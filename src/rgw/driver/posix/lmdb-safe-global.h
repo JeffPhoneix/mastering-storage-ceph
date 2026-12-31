@@ -5,6 +5,8 @@ Copyright (c) 2018 bert hubert
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 */
+// 禁用外部工具库时强制选择静态分支，导入和导出标记都会展开为空。
+// 动态分支沿用工具库的符号可见性定义，供封装接口声明使用。
 #ifndef LMDB_SAFE_GLOBAL
 #define LMDB_SAFE_GLOBAL
 

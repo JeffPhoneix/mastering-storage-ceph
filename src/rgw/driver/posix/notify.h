@@ -28,54 +28,81 @@ namespace file::listing {
 
   namespace sf = std::filesystem;
 
+  // 桶缓存实现此接口，由监听线程同步交付目录变化。
   class Notifiable
   {
   public:
+    // 事件只表达目录名字变化或整桶失效，不追踪文件内容写入。
     enum class EventType : uint8_t
     {
+      // 创建或移入使接收者按名字补查目录项。
       ADD = 0,
+      // 删除或移出使接收者按通知名移除缓存键。
       REMOVE,
+      // 增量不可信时请求放弃整个桶的列表。
       INVALIDATE
     };
 
+    // 事件借用本次读取缓冲区内的名字，不能随回调结果长期保存。
     struct Event
     {
+      // 接收者据此决定是否需要解引用名字。
       EventType type;
+      // 增删携带目录内的相对名字，整桶失效使用空值。
       std::optional<std::string_view> name;
 
+      // 将事件种类和可选视图一起放入派发向量。
       Event(EventType type, std::optional<std::string_view> name) noexcept
 	: type(type), name(name)
 	{}
 
+      // 移动只复制视图，底层字节的有效期不随之延长。
       Event(Event&& rhs) noexcept
 	: type(rhs.type), name(rhs.name)
 	{}
     };
 
+    // 允许经接口析构接收者，监听线程须先停止回调。
     virtual ~Notifiable() {};
 
+    // 依次传入桶名、注册时的指针和事件，当前监听实现忽略返回码。
     virtual int notify(const std::string&, void*, const std::vector<Event>&) = 0;
   };
 
+  // 封装监听的增删和后台线程的生命期，按桶名对外提供接口。
   class Notify
   {
+    // 非拥有指针指向桶缓存，后端退出前接收者必须有效。
     Notifiable* n;
+    // 桶名相对此路径解析为实际监听的目录。
     sf::path rp;
 
+    // 先保存回调目标与根路径，再由派生类启动事件循环。
     Notify(Notifiable* n, const std::string& bucket_root)
       : n(n), rp(bucket_root)
       {}
 
+    // 允许具体后端访问私有构造函数、根路径和回调目标。
     friend class Inotify;
   public:
+    // 返回值拥有后台线程，调用方销毁前无需另行派发停止事件。
     static std::unique_ptr<Notify> factory(Notifiable* n, const std::string& bucket_root);
     
+    // 注册成功返回监听描述符，失败返回负一，附带指针只作身份核对。
     virtual int add_watch(const std::string& dname, void* opaque) = 0;
+    // 按桶名撤销监听，未登记返回零，内核撤销失败仍移除两份映射。
     virtual int remove_watch(const std::string& dname) = 0;
+    // 经基类指针销毁时必须运行派生类的唤醒和等待流程。
     virtual ~Notify()
       {}
   }; /* Notify */
 
+// Linux 后端用同一把锁维护描述符到回调记录、桶名到描述符两张表。
+// 事件线程同时等待目录和退出描述符，每次最多读入八千一百九十二字节并按变长记录前进。
+// 在锁内复制桶名和指针后才解锁回调，撤销监听不会取消已复制的事件。
+// 找不到描述符时先跳过记录，因此溢出事件若未匹配登记，也不会走到失效分支。
+// 普通事件逐条同步交付后清空向量，下一次读取可复用名字所在的缓冲区。
+// 析构先发布退出标记并写入事件描述符唤醒等待，线程退出后才关闭两个描述符。
 #ifdef __linux__
   class Inotify : public Notify
   {
