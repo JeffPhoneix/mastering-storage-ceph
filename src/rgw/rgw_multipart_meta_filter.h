@@ -18,8 +18,10 @@
 
 #include <string>
 
+// 上传元数据的命名和列举共用这个末尾标记。
 extern const std::string MP_META_SUFFIX;
 
+// 调用方可用返回值筛选条目，只有匹配时才会改写分片键，上传标识的内容未经校验。
 /**
  * A filter to a) test whether an object name is a multipart meta
  * object, and b) filter out just the key used to determine the bucket
