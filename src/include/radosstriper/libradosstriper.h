@@ -9,14 +9,18 @@ extern "C" {
 
 #include "../rados/librados.h"
 
+// 这三个分量标识条带库头文件的接口版本，与池中对象的布局无关。
 #define LIBRADOSSTRIPER_VER_MAJOR 0
 #define LIBRADOSSTRIPER_VER_MINOR 0
 #define LIBRADOSSTRIPER_VER_EXTRA 0
 
+// 主、次版本分别左移 16 位和 8 位，低位留给补丁版本。
 #define LIBRADOSSTRIPER_VERSION(maj, min, extra) ((maj << 16) + (min << 8) + extra)
 
+// 调用方可在编译期用同一编码比较当前头文件与目标版本。
 #define LIBRADOSSTRIPER_VERSION_CODE LIBRADOSSTRIPER_VERSION(LIBRADOSSTRIPER_VER_MAJOR, LIBRADOSSTRIPER_VER_MINOR, LIBRADOSSTRIPER_VER_EXTRA)
 
+// 句柄指向绑定了 IoCtx 的条带实现，可用不同逻辑对象名复用它。
 /**
  * @typedef rados_striper_t
  *
@@ -32,6 +36,7 @@ typedef void *rados_striper_t;
  * @{
  */
 
+// 创建成功才写出持有独立引用的句柄，默认每组一个对象，条带单元和对象大小均为 4 MiB。
 /**
  * Creates a rados striper using the given io context
  * Striper has initially default object layout.
@@ -44,6 +49,7 @@ typedef void *rados_striper_t;
   int rados_striper_create(rados_ioctx_t ioctx,
                            rados_striper_t *striper);
 
+// 归还句柄持有的引用，在途请求仍可持有实现，销毁句柄不能代替等待完成。
 /**
  * Destroys a rados striper
  *
@@ -51,6 +57,7 @@ typedef void *rados_striper_t;
  */
 void rados_striper_destroy(rados_striper_t striper);
 
+// 条带单元决定连续写多少字节后轮换对象，零或非 64 KiB 的整数倍会返回 -EINVAL。
 /**
  * Sets the object layout's stripe unit of a rados striper for future objects.
  * This layout will be used when new objects are created (by writing to them)
@@ -63,6 +70,7 @@ void rados_striper_destroy(rados_striper_t striper);
 int rados_striper_set_object_layout_stripe_unit(rados_striper_t striper,
                                                 unsigned int stripe_unit);
 
+// 指定一组内轮流接收条带的对象数，零无效，已有对象读写时沿用首对象记录的布局。
 /**
  * Sets the object layout's stripe count of a rados striper for future objects.
  * This layout will be used when new objects are created (by writing to them)
@@ -75,6 +83,7 @@ int rados_striper_set_object_layout_stripe_unit(rados_striper_t striper,
 int rados_striper_set_object_layout_stripe_count(rados_striper_t striper,
                                                  unsigned int stripe_count);
 
+// 每个底层对象的容量须为当前条带单元的正整数倍，因此应先设单元再设容量。
 /**
  * Sets the object layout's object_size of a rados striper for future objects.
  * This layout will be used when new objects are created (by writing to them)
@@ -102,6 +111,7 @@ int rados_striper_set_object_layout_object_size(rados_striper_t striper,
  * @{
  */
 
+// 从逻辑字节偏移 off 写入 len 字节，提交成功后等聚合回调和首对象解锁完成，再返回聚合结果。
 /**
  * Synchronously write data to a striped object at the specified offset
  *
@@ -119,6 +129,7 @@ int rados_striper_write(rados_striper_t striper,
                         size_t len,
                         uint64_t off);
 
+// 先截到零再从头写，截断遇到 -ENOENT 仍会尝试创建，后续写失败不会恢复旧内容。
 /**
  * Synchronously write an entire striped object
  *
@@ -136,6 +147,7 @@ int rados_striper_write_full(rados_striper_t striper,
                              const char *buf,
                              size_t len);
 
+// 以打开时读到的逻辑长度为写入起点，共享锁允许其他写者同时读到这个长度。
 /**
  * Append data to an object
  *
@@ -151,6 +163,7 @@ int rados_striper_append(rados_striper_t striper,
                          const char *buf,
                          size_t len);
 
+// 按逻辑末尾限制读取范围，范围内缺失的分片补零，成功返回实际放入 buf 的字节数。
 /**
  * Synchronously read data from a striped object at the specified offset
  *
@@ -168,6 +181,7 @@ int rados_striper_read(rados_striper_t striper,
                        size_t len,
                        uint64_t off);
 
+// 先独占锁住首对象，其他分片删除成功后才删首对象，途中出错不会恢复已删分片。
 /**
  * Synchronously removes a striped object
  *
@@ -185,6 +199,7 @@ int rados_striper_read(rados_striper_t striper,
 int rados_striper_remove(rados_striper_t striper,
                          const char* soid);
 
+// 在首对象独占锁下调整逻辑字节数，扩容只改长度属性，缩容还要删除或截短尾部分片。
 /**
  * Resize an object
  *
@@ -221,6 +236,7 @@ int rados_striper_trunc(rados_striper_t striper, const char *soid, uint64_t size
  * @{
  */
 
+// 从首对象按名读二进制值，超过 len 字节时返回 -ERANGE，不复制截断的值。
 /**
  * Get the value of an extended attribute on a striped object.
  *
@@ -237,6 +253,7 @@ int rados_striper_getxattr(rados_striper_t striper,
                            char *buf,
                            size_t len);
 
+// 把 buf 的前 len 字节写到首对象，按名写入不会过滤条带布局和长度所用的内部键。
 /**
  * Set an extended attribute on a striped object.
  *
@@ -253,6 +270,7 @@ int rados_striper_setxattr(rados_striper_t striper,
                            const char *buf,
                            size_t len);
 
+// 按名删除首对象上的属性，误删布局键会使后续打开对象时无法还原映射。
 /**
  * Delete an extended attribute from a striped object.
  *
@@ -265,6 +283,7 @@ int rados_striper_rmxattr(rados_striper_t striper,
                           const char *oid,
                           const char *name);
 
+// 一次取回首对象属性并过滤布局、长度和条带锁，成功后由调用方用 end 释放迭代器。
 /**
  * Start iterating over xattrs on a striped object.
  *
@@ -279,6 +298,7 @@ int rados_striper_getxattrs(rados_striper_t striper,
                             const char *oid,
                             rados_xattrs_iter_t *iter);
 
+// 以 name 为空判断结束，空值也可能使 val 为空，需保留值时应在下次迭代前复制。
 /**
  * Get the next xattr on the striped object
  *
@@ -299,6 +319,7 @@ int rados_striper_getxattrs_next(rados_xattrs_iter_t iter,
                                  const char **val,
                                  size_t *len);
 
+// 结束遍历会释放属性集合和暂存值，此前借用的名称和值指针随之失效。
 /**
  * Close the xattr iterator.
  *
@@ -310,6 +331,7 @@ void rados_striper_getxattrs_end(rados_xattrs_iter_t iter);
 
 /** @} Xattrs */
 
+// 时间取自首对象，逻辑字节数从 striper.size 解析，不能用首对象的物理长度代替。
 /**
  * Synchronously get object stats (size/mtime)
  *
@@ -324,6 +346,7 @@ int rados_striper_stat(rados_striper_t striper,
                        uint64_t *psize,
                        time_t *pmtime);
 
+// 与 stat 共用长度查询，修改时间以含秒和纳秒字段的 timespec 返回。
 int rados_striper_stat2(rados_striper_t striper,
                        const char* soid,
                        uint64_t *psize,
@@ -336,6 +359,7 @@ int rados_striper_stat2(rados_striper_t striper,
  * @{
  */
 
+// 聚合句柄记录多笔子请求的结果，下面的条带异步读写入口接收的是普通 rados_completion_t。
 /**
  * @typedef rados_striper_multi_completion_t
  * Represents the state of a set of asynchronous operations
@@ -344,6 +368,7 @@ int rados_striper_stat2(rados_striper_t striper,
  */
 typedef void *rados_striper_multi_completion_t;
 
+// 两个可选回调共用 cb_arg，聚合器持锁调用它们，回调内重入同一聚合器的加锁接口会阻塞。
 /**
  * Constructs a multi completion to use with asynchronous operations
  *
@@ -369,6 +394,7 @@ int rados_striper_multi_aio_create_completion(void *cb_arg,
                                               rados_callback_t cb_safe,
                                               rados_striper_multi_completion_t *pc);
 
+// 等待已登记的 complete 计数归零，等待条件本身不检查是否还会添加子请求。
 /**
  * Block until all operation complete
  *
@@ -379,6 +405,7 @@ int rados_striper_multi_aio_create_completion(void *cb_arg,
  */
 void rados_striper_multi_aio_wait_for_complete(rados_striper_multi_completion_t c);
 
+// 条带写的同一次子写回调依次扣减 complete 和 safe，等待 safe 不代表另收到一次落盘通知。
 /**
  * Block until all operation are safe
  *
@@ -389,6 +416,7 @@ void rados_striper_multi_aio_wait_for_complete(rados_striper_multi_completion_t 
  */
 void rados_striper_multi_aio_wait_for_safe(rados_striper_multi_completion_t c);
 
+// 在锁内检查尚未完成的请求数，新建但尚未登记请求的聚合器也会返回真。
 /**
  * Has a multi asynchronous operation completed?
  *
@@ -400,6 +428,7 @@ void rados_striper_multi_aio_wait_for_safe(rados_striper_multi_completion_t c);
  */
 int rados_striper_multi_aio_is_complete(rados_striper_multi_completion_t c);
 
+// 只检查待报 safe 的计数，是否有子请求失败要另查聚合返回值。
 /**
  * Is a multi asynchronous operation safe?
  *
@@ -411,6 +440,7 @@ int rados_striper_multi_aio_is_complete(rados_striper_multi_completion_t c);
  */
 int rados_striper_multi_aio_is_safe(rados_striper_multi_completion_t c);
 
+// 同时等待 complete 计数归零和回调指针清空，已登记的回调返回后才会清空指针。
 /**
  * Block until all operations complete and callback completes
  *
@@ -421,6 +451,7 @@ int rados_striper_multi_aio_is_safe(rados_striper_multi_completion_t c);
  */
 void rados_striper_multi_aio_wait_for_complete_and_cb(rados_striper_multi_completion_t c);
 
+// 等待 safe 计数和对应回调都结束，若未设置回调则只需计数归零。
 /**
  * Block until all operations are safe and callback has completed
  *
@@ -431,6 +462,7 @@ void rados_striper_multi_aio_wait_for_complete_and_cb(rados_striper_multi_comple
  */
 void rados_striper_multi_aio_wait_for_safe_and_cb(rados_striper_multi_completion_t c);
 
+// 轮询 complete 计数与回调指针，尚有已注册的完成回调时返回假。
 /**
  * Has a multi asynchronous operation and callback completed
  *
@@ -439,6 +471,7 @@ void rados_striper_multi_aio_wait_for_safe_and_cb(rados_striper_multi_completion
  */
 int rados_striper_multi_aio_is_complete_and_cb(rados_striper_multi_completion_t c);
 
+// 在同一把锁内确认没有待报的 safe 请求，也没有待执行的 safe 回调。
 /**
  * Is a multi asynchronous operation safe and has the callback completed
  *
@@ -447,6 +480,7 @@ int rados_striper_multi_aio_is_complete_and_cb(rados_striper_multi_completion_t 
  */
 int rados_striper_multi_aio_is_safe_and_cb(rados_striper_multi_completion_t c);
 
+// 完成路径累加正值，遇到首个非 -EEXIST 的负值后保留该错误，后续成功不会覆盖它。
 /**
  * Get the return value of a multi asychronous operation
  *
@@ -463,6 +497,7 @@ int rados_striper_multi_aio_is_safe_and_cb(rados_striper_multi_completion_t c);
  */
 int rados_striper_multi_aio_get_return_value(rados_striper_multi_completion_t c);
 
+// 只放掉调用方的引用，已登记的子请求会在各自回报时归还所持引用。
 /**
  * Release a multi asynchrnous IO completion
  *
@@ -473,6 +508,8 @@ int rados_striper_multi_aio_get_return_value(rados_striper_multi_completion_t c)
  */
 void rados_striper_multi_aio_release(rados_striper_multi_completion_t c);
 
+// 先同步打开对象并更新所需长度，再按布局拆分已复制的输入，返回零只表示提交阶段未报错。
+// 子写通过 IoCtx::aio_write 提交，最终结果从普通 completion 读取，不能由返回零推断已解锁。
 /**
  * Asynchronously write data to a striped object at the specified offset
  *
@@ -495,6 +532,7 @@ int rados_striper_aio_write(rados_striper_t striper,
                             size_t len,
                             uint64_t off);
 
+// 先按追加长度尝试扩大逻辑尺寸，再从原末尾异步写入，写失败不会自动回退长度。
 /**
  * Asynchronously appends data to a striped object
  *
@@ -515,6 +553,7 @@ int rados_striper_aio_append(rados_striper_t striper,
                              const char *buf,
                              size_t len);
 
+// 同步截零失败就直接返回，包括 -ENOENT，此时尚未提交异步写，不能等待写回调。
 /**
  * Asynchronously fills and object with the provided data.
  * If the object exists, it is truncated and then written.
@@ -536,6 +575,7 @@ int rados_striper_aio_write_full(rados_striper_t striper,
                                  const char *buf,
                                  size_t len);
 
+// 底层直接借用 buf，调用方须保持这 len 字节可写至完成，再从 completion 获取读取字节数。
 /**
  * Asynchronously read data from a striped object at the specified offset
  *
@@ -558,6 +598,7 @@ int rados_striper_aio_read(rados_striper_t striper,
                            const size_t len,
                            uint64_t off);
 
+// 取得独占锁后提交非首对象删除，回调将缺失分片视为已删，汇总成功才继续删除首对象。
 /**
  * Asynchronously removes a striped object
  *
@@ -578,6 +619,7 @@ int rados_striper_aio_remove(rados_striper_t striper,
                              const char* soid,
                              rados_completion_t completion);
 
+// 先刷新 IoCtx，成功后再等条带实现的引用数降至至多一个，其他长期持有的句柄也会延长等待。
 /**
  * Block until all pending writes in a striper are safe
  *
@@ -590,6 +632,7 @@ int rados_striper_aio_remove(rados_striper_t striper,
 */
 void rados_striper_aio_flush(rados_striper_t striper);
 
+// 首对象状态和长度属性分两笔查询，psize 与 pmtime 的存储须保留到异步回报结束。
 /**
  * Asynchronously get object stats (size/mtime)
  *
@@ -606,6 +649,7 @@ int rados_striper_aio_stat(rados_striper_t striper,
                            uint64_t *psize,
                            time_t *pmtime);
 
+// 以 timespec 接收首对象修改时间，长度属性解析失败时完成结果为 -EINVAL。
 int rados_striper_aio_stat2(rados_striper_t striper,
                            const char* soid,
                            rados_completion_t completion,
