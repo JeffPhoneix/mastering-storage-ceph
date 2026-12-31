@@ -15,64 +15,91 @@ using ceph::bufferlist;
 using ceph::decode;
 using ceph::encode;
 
+// 按 OMAP 键值对的编码边界截取整张表，供 BlueStore 逐项生成数据库写入。
 void decode_str_str_map_to_bl(bufferlist::const_iterator& p,
 			      bufferlist *out)
 {
+  // 保留计数字段的起点，调用方的游标则要越过本次操作的全部参数。
   auto start = p;
   __u32 n;
+  // 表头给出键值对数，空表也占四个字节。
   decode(n, p);
   unsigned len = 4;
+  // 每轮依次跳过一个键和一个值，值可以包含任意二进制字节。
   while (n--) {
     __u32 l;
+    // 读出键的字节数，直接跨过内容，省去构造字符串。
     decode(l, p);
     p += l;
+    // 截取长度还须包含键自身的四字节长度字段。
     len += 4 + l;
+    // 值有独立的长度前缀，不能沿用键长。
     decode(l, p);
     p += l;
+    // 把值的长度字段和内容一起计入，下一轮从下一个键开始。
     len += 4 + l;
   }
+  // 从副本向输出追加原缓冲片段，越界异常向上传递，不回退已推进的游标。
   start.copy(len, *out);
 }
 
+// 截取 OMAP 删除所用的键集合，保留后端解码所需的元素计数。
 void decode_str_set_to_bl(bufferlist::const_iterator& p,
 			  bufferlist *out)
 {
+  // 用独立起点回取原始编码，避免再次推进调用方的游标。
   auto start = p;
   __u32 n;
+  // 先消费键数，零个键时只转交四字节表头。
   decode(n, p);
   unsigned len = 4;
+  // 删除集合每项只有一个键，不能像键值表那样继续读取值长。
   while (n--) {
     __u32 l;
+    // 按字节跳过键，空键仍消耗长度字段。
     decode(l, p);
     p += l;
+    // 逐项累加长度前缀和键内容，限定本次删除的参数范围。
     len += 4 + l;
   }
+  // 将计数和所有键追加到输出，后续操作仍从当前的 p 开始解析。
   start.copy(len, *out);
 }
 
 namespace ceph::os {
 
+// 跨区域纠删码写入在事务副本上将相对分片号换成目标的绝对分片号。
 void Transaction::remap_shard(shard_id_t new_shard) {
+  // 有序表的键不能就地修改，另建索引并保留操作记录引用的编号。
   std::map<ghobject_t, uint32_t> new_object_index;
+  // 遍历每个对象身份，要求换号后不同键仍能区分，否则同名项会覆盖旧编号。
   for (auto& [obj, idx] : object_index) {
+    // 复制完整对象标识，只替换其中的分片号。
     ghobject_t new_obj = obj;
     new_obj.shard_id = new_shard;
+    // 沿用原编号，避免改写可能与原事务共享的操作缓冲。
     new_object_index[std::move(new_obj)] = idx;
   }
+  // 遍历结束后一次替换对象表，接下来同步集合身份。
   object_index = std::move(new_object_index);
   std::map<coll_t, uint32_t> new_coll_index;
+  // 按集合种类重建键，保持每条操作的集合下标有效。
   for (auto& [coll, idx] : coll_index) {
     spg_t pgid;
+    // 普通 PG 集合直接用换号后的 PG 标识构造。
     if (coll.is_pg(&pgid)) {
       pgid.shard = new_shard;
       new_coll_index[coll_t(pgid)] = idx;
+    // 临时集合还需恢复临时标记，避免落入对应的普通 PG 集合。
     } else if (coll.is_temp(&pgid)) {
       pgid.shard = new_shard;
       new_coll_index[coll_t(pgid).get_temp()] = idx;
     } else {
+      // 其余集合沿用原键，例如不隶属任何 PG 的元数据集合。
       new_coll_index[coll] = idx;
     }
   }
+  // 只替换索引，载荷和本地回调仍归当前事务。
   coll_index = std::move(new_coll_index);
 }
 
