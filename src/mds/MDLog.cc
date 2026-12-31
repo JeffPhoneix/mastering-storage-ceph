@@ -140,7 +140,7 @@ class C_MDL_WriteError : public MDSIOContextBase {
   // 供通用输入输出回调取得秩锁和停机状态。
   MDSRank *get_mds() override {return mdlog->mds;}
 
-  // 已进入专用错误回调时区分被隔离和其他写失败。
+  // 基类遇到隔离或超时会先重启进程，其他写入错误才交给这里处理。
   void finish(int r) override {
     MDSRank *mds = get_mds();
     // assume journal is reliable, so don't choose action based on
@@ -318,11 +318,11 @@ void MDLog::create(MDSContext *c)
 
   dout(5) << "create empty log" << dendl;
 
-  // 两项写入各持一个子回调，汇聚后才交还创建结果。
+  // 指针写和头写各占一个子项，头写失败由 Journaler 转交写错误处理器。
   C_GatherBuilder gather(g_ceph_context);
   // This requires an OnFinisher wrapper because Journaler will call back the completion for write_head inside its own lock
   // XXX but should maybe that be handled inside Journaler?
-  // 经输入输出包装器回到秩的完成路径，避免直接在底层锁内执行调用方。
+  // 汇聚完成时先把包装器排到完成线程，再由它持秩锁通知创建方。
   gather.set_finisher(new C_IO_Wrapper(mds, c));
 
   // The inode of the default Journaler we will create
@@ -461,7 +461,7 @@ LogSegmentRef const& MDLog::_start_new_segment(SegmentBoundary* sb)
   segments[event_seq] = ls;
   logger->inc(l_mdl_segadd);
   logger->set(l_mdl_seg, segments.size());
-  // 将段表键写入边界，恢复无需根据新格式的字节位置猜测段号。
+  // 将段表键交给边界事件，重放能从带序号的载荷中恢复同一个键。
   sb->set_seq(event_seq);
 
   dout(20) << __func__ << ": starting new segment " << *ls << dendl;
@@ -562,7 +562,7 @@ void MDLog::_segment_upkeep()
     auto sle = mds->mdcache->create_subtree_map();
     // 直接调用内部提交以免递归执行切段维护。
     _submit_entry(sle, NULL);
-  // 已知首尾跨布局周期或事件计数达到上限时开启普通段。
+  // 首尾跨周期或事件数达标就切普通段，尚未追加的事件只计入条数。
   } else if (ls->end/period != ls->offset/period || ls->num_events >= events_per_segment) {
     dout(10) << __func__ << ": starting new segment, current " << *ls << dendl;
     // 普通边界只携带切段信息，仍依赖前面的主边界。
@@ -616,7 +616,7 @@ public:
  * as well, so they all complete here under one mds_lock acquisition rather
  * than one each.  The kicks for events already completed find nothing to do.
  */
-// 每次底层通知都尝试收割当前连续安全的回调前缀。
+// 一次成功通知可按写入顺序完成多个已到安全位置的回调。
 class C_MDL_SafeKick : public Context {
   // 唤醒对象只引用管理器，真正的业务回调保存在有序队列。
   MDLog *mdlog;
@@ -716,7 +716,7 @@ void MDLog::_drop_safe_events(int r)
     std::lock_guard l(safe_waiters_lock);
     ls.swap(safe_waiters);
   }
-  // 释放队列锁后逐项完成，允许回调再去获取秩锁。
+  // 解锁后逐项走单个完成入口，守护进程停止时基类会跳过业务 finish。
   for (auto fin : ls)
     fin->complete(r);  // frees fin
 }
@@ -737,7 +737,7 @@ void MDLog::_wait_for_flush(MDSLogContextBase *fin)
     std::lock_guard l(safe_waiters_lock);
     safe_waiters.push_back(fin);
   }
-  // 解锁后才注册唤醒，底层停止时可能同步返回重试错误。
+  // 停止中的日志流会同步回调 -EAGAIN，须先解锁以免清理队列时重复取锁。
   journaler->wait_for_flush(new C_MDL_SafeKick(this));
 }
 
@@ -808,7 +808,7 @@ void MDLog::_submit_thread()
 	      << " : " << *le << dendl;
 
       // journal it.
-      // 追加消耗缓冲区，返回包含底层封装的末尾位置，尚不能据此裁剪。
+      // 返回的写尾包含日志流封装，跨布局周期时可能只写出部分字节，仍须等整条记录安全。
       const uint64_t new_write_pos = journaler->append_entry(bl);  // bl is destroyed.
       // 段末跟随最新追加，后续须与回调完成位置比较。
       ls->end = new_write_pos;
@@ -883,7 +883,7 @@ void MDLog::wait_for_safe(Context* c)
   // 避免在提交锁内进入底层回调注册路径。
   submit_mutex.unlock();
 
-  // 没有在途提交项且提供了通知时，直接等待日志流当前写尾。
+  // 无待提交项时由包装器转交通知，绕过日志回调队列，不更新 MDLog 的 safe_pos。
   if (no_pending && c)
     journaler->wait_for_flush(new C_IO_Wrapper(mds, c));
 }
@@ -1287,7 +1287,7 @@ void MDLog::try_expire(LogSegmentRef const& ls, int op_prio)
   ceph_assert(ceph_mutex_is_locked(mds->mds_lock));
   // 每轮重新建立汇聚器，避免把前一轮完成当成本轮写回完成。
   MDSGatherBuilder gather_bld(g_ceph_context);
-  // 由段发起目录提交、表保存或解冻等等待。
+  // 除目录等写回外，未封口且打开文件表的已提交段号不大于本段号时也须等待。
   ls->try_to_expire(mds, gather_bld, op_prio);
 
   // 只要产生子项就等它们全部返回再复查。
@@ -1585,7 +1585,7 @@ void MDLog::_recovery_thread(MDSContext *completion)
       derr << "Blocklisted during journal recovery!  Respawning..." << dendl;
       mds->respawn();
       ceph_abort(); // Should be unreachable because respawn calls execv
-    // 后端恢复异常时无法可靠确定删除范围，不能继续擦除。
+    // 除被隔离外，恢复 back 的错误均按损坏处理，只有后续擦除才容许 -ENOENT。
     } else if (recovery_result != 0) {
       // Journaler.recover succeeds if no journal objects are present: an error
       // means something worse like a corrupt header, which we can't handle here.
@@ -1755,7 +1755,7 @@ void MDLog::_reformat_journal(JournalPointer const &jp_in, Journaler *old_journa
   // a log segment.  Because we change serialization, this will end up changing
   // for us, so we have to explicitly update the fields that point back to that
   // log segment.
-  // 仅旧式隐含段号会随字节布局变化，需要保存旧起点到新起点的映射。
+  // 未携带序号的边界以偏移作段号，转写后须修正截断完成记录引用的旧起点。
   std::map<LogSegment::seq_t, LogSegment::seq_t> segment_pos_rewrite;
 
   // The logic in here borrowed from replay_thread expects mds_lock to be held,
@@ -1859,7 +1859,7 @@ void MDLog::_reformat_journal(JournalPointer const &jp_in, Journaler *old_journa
 
   dout(1) << "Transcribed " << events_transcribed << " events, flushing new journal" << dendl;
   C_SaferCond flush_waiter;
-  // 全部源记录处理后要求刷出目标缓冲区并等待回调。
+  // 若写尾已等于发出位置，Journaler 可直接通知，不能仅凭此回调断定在途写已完成。
   new_journal->flush(&flush_waiter);
   // 等待结果未赋给外层状态，下一条断言检查的是源读取状态。
   flush_waiter.wait();
@@ -2086,7 +2086,7 @@ void MDLog::_replay_thread()
       if (seq > 0) {
         event_seq = seq;
       } else {
-        // 老边界没有显式号，以本条记录起始偏移充当段号。
+        // 旧格式边界和只编码时间戳的 EResetJournal 都用记录起始偏移作段号。
         event_seq = pos;
       }
       // 用实际起点创建段，后面计入本事件时再推进段末。

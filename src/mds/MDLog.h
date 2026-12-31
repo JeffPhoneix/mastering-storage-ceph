@@ -123,7 +123,7 @@ public:
 
   void flush_logger();
 
-  // 统计仍保留在段表中的事件，包含已过期但尚未移除的部分。
+  // 在线裁剪移除段时扣减事件数，备机清理本地段时不扣减。
   uint64_t get_num_events() const { return num_events; }
   // 段表覆盖当前段和等待裁剪的历史段。
   uint64_t get_num_segments() const { return segments.size(); }
@@ -184,7 +184,7 @@ public:
     return seq;
   }
 
-  // 将通知排在此前的追加之后，本调用自身不强制刷写。
+  // 等此前追加的写尾达到底层安全位置，调用方若要主动推动写出还需调用 flush。
   void wait_for_safe(Context* c);
   // 排队或直接要求刷写，返回时仍可能有在途写入。
   void flush();
@@ -347,13 +347,13 @@ protected:
   LogSegmentRef const& get_oldest_segment() {
     return segments.begin()->second;
   }
-  // 备机清理缓存依赖后移除段表首项。
+  // 备机只移除段表首项，此处不更新主段索引和事件总数。
   void remove_oldest_segment() {
     ceph_assert(!segments.empty());
     segments.erase(segments.begin());
   }
 
-  // 保留事件总量，只有段真正移出时才扣减。
+  // 在线入队和重放应用前均累加，活动端裁剪连续过期前缀时扣减。
   uint64_t num_events = 0; // in events
   // 入队和后台追加都会增加此值，只以是否为零判断刷写需求。
   uint64_t unflushed = 0;
@@ -363,7 +363,7 @@ protected:
   // Log position which is persistent *and* for which
   // submit_entry wait_for_safe callbacks have already
   // been called.
-  // 正常在线提交按回调完成顺序推进此字节位置，重放收尾则取底层安全位置。
+  // 在线裁剪使用日志回调返回后发布的字节位置，直接交给 Journaler 的等待者不负责推进它。
   uint64_t safe_pos = 0;
 
   // 新建时按秩分配的默认日志 inode，恢复另从固定指针选取。

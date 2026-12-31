@@ -87,10 +87,10 @@ class JournalPointer {
   }
 
   // The currently active journal
-  // 恢复时以此 inode 打开日志，即使另一端非零也沿用这里的选择。
+  // 唯一的活动日志 inode，恢复失败时不能用可能尚未写完的 back 顶替。
   inodeno_t front = 0;
   // The backup journal, if any (may be 0)
-  // 切换前指向新建副本，切换后指向旧日志，零表示清理标记已解除。
+  // 切换前记录转写目标，切换后记录待删旧日志，非零时跟随重放的备机会退回重试。
   inodeno_t back = 0;
 
   private:

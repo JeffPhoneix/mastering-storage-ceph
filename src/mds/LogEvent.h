@@ -110,7 +110,7 @@ public:
   virtual void encode(bufferlist& bl, uint64_t features) const = 0;
   // 从类型字段之后开始消费本类的载荷。
   virtual void decode(bufferlist::const_iterator &) = 0;
-  // 传入一条完整事件的迭代器副本，成功时移交独占所有权。
+  // 成功时移交独占所有权，未知类型返回空，首个类型字段截断则抛出异常。
   static std::unique_ptr<LogEvent> decode_event(bufferlist::const_iterator);
   virtual void dump(Formatter *f) const = 0;
 

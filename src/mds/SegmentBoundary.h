@@ -40,7 +40,7 @@ public:
   seq_t get_seq() const {
     return seq;
   }
-  // 在线建段时填入边界事件自身的序号，供后续编码。
+  // 在线建段时填入事件序号，是否写入载荷取决于具体边界的编码器。
   void set_seq(seq_t _seq) {
     seq = _seq;
   }

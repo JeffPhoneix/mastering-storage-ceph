@@ -68,7 +68,7 @@ std::unique_ptr<LogEvent> LogEvent::decode_event(bufferlist::const_iterator p)
       event = decode_event(p, type);
       DECODE_FINISH(p);
     }
-    // 封装损坏时返回空，由重放或转写路径分别决定去留。
+    // 封装解码异常返回空，重放按配置跳过或报损，格式转写仍复制原字节。
     catch (const buffer::error &e) {
       generic_dout(0) << "failed to decode LogEvent (type maybe " << type << ")" << dendl;
       return NULL;

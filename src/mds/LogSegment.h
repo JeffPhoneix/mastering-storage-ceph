@@ -47,7 +47,7 @@ struct MDPeerUpdate;
 // 一个日志段同时记录字节范围和放弃该段前仍需兑现的元数据变更。
 class LogSegment {
  public:
-  // 段号取边界事件序号，旧格式还可能取边界的字节偏移。
+  // 重放优先用边界自带的序号，未编码序号的重置事件也会用起始字节偏移作段号。
   using seq_t = uint64_t;
 
   // 在线建段时位置待定，重放可直接传入已读边界的起点。
@@ -55,7 +55,7 @@ class LogSegment {
   // 最后一个共享引用释放时销毁段，过期工作由日志管理器另行驱动。
   ~LogSegment() noexcept;
 
-  // 按指定优先级发起目录等写回，未满足的条件登记到本轮汇聚器。
+  // 按指定优先级发起写回，有子项时还会要求刷写日志，汇聚后须重新检查依赖。
   void try_to_expire(MDSRank *mds, MDSGatherBuilder &gather_bld, int op_prio);
   // 从待清除区间扣除已完成部分，最后一批负责通知等待者。
   void purge_inodes_finish(interval_set<inodeno_t>& inos);
@@ -104,7 +104,7 @@ class LogSegment {
   std::set<CInode*> truncating_inodes;
   // 以编号区间记录尚未清除完毕的 inode。
   interval_set<inodeno_t> purging_inodes;
-  // 区间清空时完成的单个子回调，未登记时为空。
+  // 区间清空时完成一次，完成后字段不置空，不能再用它判断回调是否存活。
   MDSContext* purged_cb = nullptr;
 
   // 每个元数据表编号对应一组客户端仍在等确认的事务号。

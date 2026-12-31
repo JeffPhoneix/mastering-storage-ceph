@@ -137,7 +137,7 @@ void JournalPointer::save(Objecter *objecter, Context *completion) const
   // 此重载没有空指针断言，创建方须先填好活动日志号。
   encode(data);
 
-  // 提交后即可返回，创建方通过子回调与日志头写入汇合。
+  // Objecter 的写操作保留编码数据和提交回调，栈上的指针对象及缓冲区可先销毁。
   objecter->write_full(object_t(get_object_id()), object_locator_t(pool_id),
 		       SnapContext(), data,
 		       ceph::real_clock::now(), 0,
