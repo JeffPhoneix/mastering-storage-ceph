@@ -15,15 +15,19 @@ namespace rbd {
 namespace mirror {
 namespace image_replayer {
 
+// 异步关闭已打开的镜像，回调前清空调用方的句柄。
 template <typename ImageCtxT = librbd::ImageCtx>
 class CloseImageRequest {
 public:
+  // 调用方传入有效句柄的地址并保持该槽存活到完成。
   static CloseImageRequest* create(ImageCtxT **image_ctx, Context *on_finish) {
     return new CloseImageRequest(image_ctx, on_finish);
   }
 
+  // 保存需要撤回的句柄位置和清理后的通知对象。
   CloseImageRequest(ImageCtxT **image_ctx, Context *on_finish);
 
+  // 发起一次关闭，底层错误仅记录在日志中。
   void send();
 
 private:
@@ -40,10 +44,14 @@ private:
    *
    * @endverbatim
    */
+  // 指向持有者的镜像指针，关闭完成后原位置可复用。
   ImageCtxT **m_image_ctx;
+  // 收到零表示关闭流程结束，不保证底层关闭无错。
   Context *m_on_finish;
 
+  // 将关闭委托给镜像状态机。
   void close_image();
+  // 无论底层返回码如何都撤回句柄并完成请求。
   void handle_close_image(int r);
 };
 

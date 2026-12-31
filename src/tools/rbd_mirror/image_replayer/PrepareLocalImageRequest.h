@@ -23,9 +23,11 @@ namespace image_replayer {
 
 template <typename> class StateBuilder;
 
+// 探测本地副本并为可用镜像建立对应模式的回放状态。
 template <typename ImageCtxT = librbd::ImageCtx>
 class PrepareLocalImageRequest {
 public:
+  // 名称与构建器分别写回，名称缺失仍可能取得有效构建器。
   static PrepareLocalImageRequest *create(
       librados::IoCtx &io_ctx,
       const std::string &global_image_id,
@@ -38,6 +40,7 @@ public:
                                         work_queue, on_finish);
   }
 
+  // 保留跨回调使用的查询键和调用方输出槽。
   PrepareLocalImageRequest(
       librados::IoCtx &io_ctx,
       const std::string &global_image_id,
@@ -50,6 +53,7 @@ public:
       m_work_queue(work_queue), m_on_finish(on_finish) {
   }
 
+  // 从本地镜像关系表开始查找。
   void send();
 
 private:
@@ -77,31 +81,51 @@ private:
    * @endverbatim
    */
 
+  // 借用的本地池上下文，同时用于目录查询和残留清理。
   librados::IoCtx &m_io_ctx;
+  // 两端共用的镜像身份，也是清理时的查找键。
   std::string m_global_image_id;
+  // 调用方暂存名称的地址，目录项缺失时写入空串。
   std::string *m_local_image_name;
+  // 成功后由上层持有并继续填充远端状态。
   StateBuilder<ImageCtxT>** m_state_builder;
+  // 供镜像信息查询和回收站操作调度回调。
   librbd::asio::ContextWQ *m_work_queue;
+  // 将本地准备结果交回启动请求。
   Context *m_on_finish;
 
+  // 目录反查的编码结果，保留到异步完成。
   bufferlist m_out_bl;
+  // 由全局标识反查出的本地镜像标识。
   std::string m_local_image_id;
+  // 用其状态决定是否清理，用其模式选择构建器。
   cls::rbd::MirrorImage m_mirror_image;
+  // 本地角色，供上层阻止向主镜像回放。
   librbd::mirror::PromotionState m_promotion_state;
+  // 日志模式用它核对本地副本所跟随的站点。
   std::string m_primary_mirror_uuid;
 
+  // 查找本地池内标识。
   void get_local_image_id();
+  // 标识有效才可反查目录名。
   void handle_get_local_image_id(int r);
 
+  // 从本地目录读取可显示的名称。
   void get_local_image_name();
+  // 将无目录项与不可继续的读取错误分开。
   void handle_get_local_image_name(int r);
 
+  // 按标识探测镜像模式及主从关系。
   void get_mirror_info();
+  // 处理创建残留和禁用过渡态，再发布可用状态。
   void handle_get_mirror_info(int r);
 
+  // 尝试移走仍标记为创建中的副本。
   void move_to_trash();
+  // 将清理结束统一报告为本地缺失。
   void handle_move_to_trash(int r);
 
+  // 完成通知后请求自行销毁。
   void finish(int r);
 
 };
