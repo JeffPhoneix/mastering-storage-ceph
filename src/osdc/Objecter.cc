@@ -946,7 +946,7 @@ void Objecter::_send_linger(LingerOp *info,
     sl.unlock();
   }
 
-  // 在会话锁外提交并保存本次编号，预算由长驻上下文共享。
+  // 在会话锁外提交并保存本次编号，非负的上下文预算使注册跳过普通限流。
   _op_submit_with_budget(o, sul, &info->register_tid, &info->ctx_budget);
 
   logger->inc(l_osdc_linger_send);
@@ -1263,7 +1263,7 @@ ceph_tid_t Objecter::linger_watch(LingerOp *info,
   info->pobjver = objver;
   info->on_reg_commit = std::move(oncommit);
 
-  // 在进入会话分配前建立跨多次注册共用的预算。
+  // 预置预算标记，首次注册和重连都不再单独申请额度。
   info->ctx_budget = take_linger_budget(info);
 
   // 取得独占权限后才能把注册放入目标会话表。
@@ -1295,7 +1295,7 @@ ceph_tid_t Objecter::linger_notify(LingerOp *info,
 
   // 通知首次投递也可能创建会话，提交前先取得全局写锁。
   shunique_lock sul(rwlock, ceph::acquire_unique);
-  // 取得共享预算并持全局写锁后进入长驻提交路径。
+  // 通知也先绑定长驻项，再提交本次发送用的临时请求。
   _linger_submit(info, sul);
   logger->inc(l_osdc_linger_active);
 
@@ -1653,7 +1653,7 @@ void Objecter::_scan_requests(
     int r = _calc_target(&op->target, op->snapid);
     switch (r) {
     case RECALC_OP_TARGET_NO_ACTION:
-      // 连续收图且没有适用的满载影响时才保留原尝试。
+      // 即使目标未变，跳版也会触发重发，满载则只影响遵守容量限制的写和有序读。
       if (!skipped_map && !(force_resend_writes && op->target.respects_full()))
 	break;
       // -- fall-thru --
@@ -2251,7 +2251,7 @@ void Objecter::_check_op_pool_dne(Op *op, std::unique_lock<std::shared_mutex> *s
         // If FORCE_OSD is set, the forced OSD doesn't exist in the current map.
         // This may be transient (OSD temporarily down) or permanent (OSD removed).
         // Return -EAGAIN instead of -ENOENT to allow caller to retry.
-        // 强制分片读借此要求上层重试，普通请求则报告池不存在。
+        // 强制指定节点时整数回调收到可重试的错误，错误码回调仍收到缺池错误。
         int rc = (op->target.flags & CEPH_OSD_FLAG_FORCE_OSD) ? -EAGAIN : -ENOENT;
         op->complete(make_error_code(osdc_errc::pool_dne), rc, service.get_executor());
       }
@@ -3286,7 +3286,7 @@ void Objecter::_maybe_request_map()
 {
   // rwlock is locked
   int flag = 0;
-  // 满载或读写暂停时持续收图，以便及时观察限制解除。
+  // 全局满载或读写暂停时持续收图，单个池满载本身不会触发持续订阅。
   if (_osdmap_full_flag()
       || osdmap->test_flag(CEPH_OSDMAP_PAUSERD)
       || osdmap->test_flag(CEPH_OSDMAP_PAUSEWR)) {
@@ -3742,7 +3742,7 @@ void Objecter::op_post_split_op_complete(Op* op, bs::error_code ec, int rc) {
   });
 }
 
-// 接受调用方组装好的复合请求，返回的事务号可用于取消。
+// 提交复合请求并按需写回当前事务号，内部换号重提不会改写调用方保存的旧号。
 void Objecter::op_submit(Op *op, ceph_tid_t *ptid, int *ctx_budget)
 {
   // 先共享读取映射，创建会话时由下层换成独占锁。
@@ -4040,7 +4040,7 @@ void Objecter::_op_submit(Op *op, shunique_lock<ceph::shared_mutex>& sul, ceph_t
       relock_delay();
     }
     sul.lock();
-    // 重新取得独占锁后按新图复算池是否仍缺失。
+    // 换锁期间图版本若已前进，重算后只判断是否缺池，不再进入上面的池错误分支。
     if (orig_epoch != osdmap->get_epoch()) {
       // map changed; recalculate mapping
       ldout(cct, 10) << __func__ << " relock raced with osdmap, recalc target"
@@ -4135,7 +4135,7 @@ void Objecter::_op_submit(Op *op, shunique_lock<ceph::shared_mutex>& sul, ceph_t
 
   // 解锁后回复线程可能立即释放请求，此后只能使用独立保存的会话引用。
   sl.unlock();
-  // 会话索引已持有自己的引用，释放本次查找取得的引用。
+  // 归还查找真实会话时取得的引用，暂存会话在这里不减引用。
   put_session(s);
 
   ldout(cct, 5) << num_in_flight << " in flight" << dendl;
@@ -4987,7 +4987,7 @@ int Objecter::_calc_target(op_target_t *t, snapid_t snap, bool any_change)
         t->flags &= ~CEPH_OSD_FLAG_FORCE_OSD;
       }
     }
-    // 纠删码池需要找出实际主节点对应的数据分片序号。
+    // 纠删码池需要找出实际主节点对应的分片号。
     if (pi->is_erasure()) {
       // Optimized EC pools need to be careful when calculating the shard
       // because an OSD may have multiple shards and the primary shard
@@ -5105,7 +5105,7 @@ void Objecter::_session_op_assign(OSDSession *to, Op *op)
   ceph_assert(op->session == NULL);
   ceph_assert(op->tid);
 
-  // 绑定持有独立会话引用，调用方可随后释放查找引用。
+  // 除暂存会话外，绑定会增加会话引用，事务表本身只保存请求指针。
   get_session(to);
   op->session = to;
   to->ops[op->tid] = op;
@@ -5178,7 +5178,7 @@ void Objecter::_session_linger_op_assign(OSDSession *to, LingerOp *op)
     num_homeless_ops++;
   }
 
-  // 会话引用随长驻绑定保留到迁移或注销。
+  // 长驻项对非暂存会话的引用保留到迁移或注销。
   get_session(to);
   op->session = to;
   to->linger_ops[op->linger_id] = op;
@@ -5240,7 +5240,7 @@ void Objecter::_session_command_op_assign(OSDSession *to, CommandOp *op)
     num_homeless_ops++;
   }
 
-  // 绑定引用确保命令仍在表内时会话有效。
+  // 命令绑定真实会话时另持一份引用，暂存会话由实例保活。
   get_session(to);
   op->session = to;
   to->command_ops[op->tid] = op;
@@ -5281,7 +5281,7 @@ int Objecter::_recalc_linger_op_target(LingerOp *linger_op,
       _session_linger_op_assign(s, linger_op);
     }
 
-    // 归还查找引用，注册绑定另有自己的引用。
+    // 查找真实会话时取得的引用在这里归还，即使注册没有迁移。
     put_session(s);
     return RECALC_OP_TARGET_NEED_RESEND;
   }
@@ -5300,7 +5300,7 @@ void Objecter::_cancel_linger_op(Op *op)
     num_in_flight--;
   }
 
-  // 仍按普通操作释放预算、计时器和会话索引。
+  // 共用普通收尾路径撤销计时器并摘链，带上下文预算的请求跳过额度归还。
   _finish_op(op, 0);
 }
 
@@ -5378,7 +5378,7 @@ Objecter::MOSDOp *Objecter::_prepare_osd_op(Op *op)
 
   // Nothing checks this any longer, but needed for compatibility with
   // pre-luminous osds
-  // 请求持久化确认，完成路径按单一确认类型处理。
+  // 这里请求落盘确认，回复路径假定只有一种确认，不再按确认位筛选回包。
   flags |= CEPH_OSD_FLAG_ONDISK;
 
   // 忽略容量限制的客户端同时向服务端传递强制标志。
@@ -5588,7 +5588,7 @@ void Objecter::_throttle_op(Op *op,
   }
 }
 
-// 长驻操作使用固定预算值，独立于普通子操作的长度估算。
+// 固定返回非负标记以跳过普通预算申请，这里没有实际扣取字节或操作名额。
 int Objecter::take_linger_budget(LingerOp *info)
 {
   return 1;
@@ -5679,7 +5679,7 @@ bs::error_code Objecter::process_op_reply_handlers(Op *op, const vector<OSDOp>& 
     }
   }
 
-  // 返回处理器异常供总完成路径合并，服务端总结果另行取得。
+  // 多个处理器抛错时返回最后一次异常，服务端总结果另行取得。
   return handler_error;
 }
 
@@ -5739,7 +5739,7 @@ void Objecter::_handle_osd_op_reply(cref_t<MOSDOpReply> m)
 
   // 会话锁串行化回包、重发和取消对同一事务的修改。
   unique_lock sl(s->lock);
-  // 即使取得旧私有引用，也要复核连接仍属于该会话。
+  // 私有引用只能保活会话，仍要核实来源是当前主连接或该会话仍持有的核连接。
   if (!s->owns_con(con)) {
     ldout(cct, 7) << __func__ << " no session on con " << con << dendl;
     sl.unlock();
@@ -5803,7 +5803,7 @@ void Objecter::_handle_osd_op_reply(cref_t<MOSDOpReply> m)
     // have, but that is better than doing callbacks out of order.
   }
 
-  // 通过匹配后才采纳核提示，避免旧回复改变后续路由。
+  // 轮次不符的回复已退出，尝试号为负时跳过了比较，仍会检查核提示。
   if (core_cfg.enabled) {
     if (const auto& hint = m->get_core_hint(); hint) {
       // 提示绑定当前实际分片，后续发送时才根据排空状态选择连接。
@@ -5991,7 +5991,7 @@ void Objecter::_handle_osd_op_reply(cref_t<MOSDOpReply> m)
     }
   }
 
-  // 未要求上抛重试错误时由客户端自行重新寻址。
+  // 未设置 FAIL_ON_EAGAIN 才在这里重提，否则把错误交给本次请求的完成路径。
   if (rc == -EAGAIN && (op->target.flags & CEPH_OSD_FLAG_FAIL_ON_EAGAIN) == 0) {
     ldout(cct, 7) << " got -EAGAIN, resubmitting" << dendl;
     // 此轮保留最终回调供重提使用，先调整待通知计数。
@@ -6009,7 +6009,7 @@ void Objecter::_handle_osd_op_reply(cref_t<MOSDOpReply> m)
     // that it is safe to redrive the IO to the primary, without any balanced
     // read flag.
     op->target.flags &= ~CEPH_OSD_FLAG_FORCE_OSD;
-    // 使原分组缓存失效，即使图未变也重新选择目标节点。
+    // 清掉请求保存的旧分组，让同一版图上的重算也能重新选择主节点。
     op->target.pgid = pg_t();
     // 原请求再次进入会话分配，当前回复不交给业务回调。
     _op_submit(op, sul, NULL);
@@ -6081,7 +6081,7 @@ void Objecter::_handle_osd_op_reply(cref_t<MOSDOpReply> m)
   complete_op_reply(op, handler_error, s, sl, rc);
 }
 
-// 在会话锁内摘除事务，随后按对象串行分派最终完成通知。
+// 在会话锁内摘除事务，有对象名时再按本会话的锁槽串行分派完成通知。
 void Objecter::complete_op_reply(Op *op, bs::error_code handler_error, OSDSession *s, unique_lock<std::shared_mutex> &sl, int rc) {
 
   // NOTE: we assume that since we only request ONDISK ever we will
@@ -6098,7 +6098,7 @@ void Objecter::complete_op_reply(Op *op, bs::error_code handler_error, OSDSessio
   auto completion_lock = s->get_lock(op->target.base_oid);
 
   ldout(cct, 15) << "handle_osd_op_reply completed tid " << op->tid << dendl;
-  // 此处零值用于正常回收，交付给调用方的结果仍是原返回码。
+  // 零值让收尾路径按非超时处理，最终结果还要结合返回码和处理器错误。
   _finish_op(op, 0);
 
   ldout(cct, 5) << num_in_flight << " in flight" << dendl;
@@ -6112,12 +6112,12 @@ void Objecter::complete_op_reply(Op *op, bs::error_code handler_error, OSDSessio
   sl.unlock();
 
   // do callbacks
-  // 没有最终回调的请求也已经完成资源回收。
+  // Context 直接接收整数，普通函数对象直接接收错误码，Asio 处理器经关联执行器接收错误码。
   if (Op::has_completion(onfinish)) {
-    // 服务端成功但处理器失败时，整数接口也要看到输入输出错误。
+    // 仅当原返回码为零且处理器报错时，才把整数结果改为输入输出错误。
     if (rc == 0 && handler_error) {
       Op::complete(std::move(onfinish), handler_error, -EIO, service.get_executor());
-    // 已有非零结果时保留该整数，同时传递处理器错误。
+    // 非零结果即使是正的字节数也原样交给整数接口，错误码接口收到处理器错误。
     } else if (handler_error) {
       Op::complete(std::move(onfinish), handler_error, rc, service.get_executor());
     } else {
@@ -8010,7 +8010,7 @@ int Objecter::_calc_command_target(CommandOp *c,
   c->map_check_error = 0;
 
   // ignore overlays, just like we do with pg ops
-  // 命令直接针对指定分组，禁止缓存覆盖层改写目标。
+  // 按分组寻址时直接使用指定池，跳过缓存覆盖层。
   c->target.flags |= CEPH_OSD_FLAG_IGNORE_OVERLAY;
 
   // 非负节点号表示调用方显式指定了目标。

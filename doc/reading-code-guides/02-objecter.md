@@ -103,7 +103,7 @@ if (op->has_completion()) {
 auto completion_lock = s->get_lock(op->target.base_oid);
 
 ldout(cct, 15) << "handle_osd_op_reply completed tid " << op->tid << dendl;
-// 此处零值用于正常回收，交付给调用方的结果仍是原返回码。
+// 零值让收尾路径按非超时处理，最终结果还要结合返回码和处理器错误。
 _finish_op(op, 0);
 ```
 
