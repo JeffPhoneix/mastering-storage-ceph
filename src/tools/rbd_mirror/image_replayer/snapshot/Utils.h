@@ -16,6 +16,7 @@ namespace image_replayer {
 namespace snapshot {
 namespace util {
 
+// 调用方须持有本地镜像锁；按指定远端的镜像 UUID 反查快照 ID，本地无映射时返回 CEPH_NOSNAP。
 uint64_t compute_remote_snap_id(
     const ceph::shared_mutex& local_image_lock,
     const std::map<librados::snap_t, librbd::SnapInfo>& local_snap_infos,
