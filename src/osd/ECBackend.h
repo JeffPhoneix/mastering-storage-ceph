@@ -48,7 +48,7 @@ class ECSwitch;
 
 class ECSwitch;
 
-// 纠删池启用 FLAG_EC_OPTIMIZATIONS 后由 ECSwitch 选用此实现，否则走 ECBackendL。
+// ECSwitch 按池优化标志初选后端，区间变化时先清理原实现，再允许从 ECBackendL 切到这里。
 class ECBackend : public ECCommon {
  public:
   // 创建一批恢复工作的句柄，调用方应交回同一实现运行并释放。
@@ -131,7 +131,7 @@ class ECBackend : public ECCommon {
   void on_change();
   // 清空所有对象的恢复状态，不负责清理读流水线。
   void clear_recovery_state();
-  // 只移除指定对象的恢复记录，迟到的推送确认由公共层过滤。
+  // 只移除对象的恢复记录，记录缺失时公共层跳过迟到的恢复读结果和推送确认。
   void cancel_recovery_op(const hobject_t &soid);
 
   void dump_recovery_info(ceph::Formatter *f) const;
@@ -157,7 +157,7 @@ class ECBackend : public ECCommon {
       OpRequestRef op
     );
 
-  // 用协程等待异步重建，总返回值表示状态，各段数据写入调用方缓冲。
+  // ECSwitch 要求启用优化且提供协程句柄，缺任一条件就返回 -EOPNOTSUPP。
   int objects_read_sync(
     const hobject_t &hoid,
     uint64_t object_size,
@@ -228,7 +228,7 @@ class ECBackend : public ECCommon {
       GenContextURef<ECCommon::ec_extents_t&&> &&func
     ) override;
 
-  // 合并同一对象的读范围，再按原顺序逐段填充并执行总回调。
+  // 接管逐段回调和总回调，输出缓冲仍由调用方持有，取消时只销毁未执行的回调。
   void objects_read_async(
       const hobject_t &hoid,
       uint64_t object_size,
@@ -239,7 +239,7 @@ class ECBackend : public ECCommon {
       bool fast_read = false
     );
 
-  // 询问插件能否从给定分片集合恢复全部目标。
+  // 深度清理用它判断摘要所对应的分片能否恢复整套块，普通读只判断本次所需的片。
   bool ec_can_decode(const shard_id_set &available_shards) const;
   // 为校验等调用者生成按分片号索引的编码结果。
   shard_id_map<bufferlist> ec_encode_acting_set(const bufferlist &in_bl) const;

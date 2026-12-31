@@ -159,7 +159,7 @@ void ECBackend::handle_recovery_push(
   }
 }
 
-// 公共层已把回复属性换入恢复操作，这里直接使用该映射创建对象上下文。
+// 公共层将回复属性换入 op.xattrs 并以它传入 raw_attrs，这里直接重建 op 中的缓冲。
 void ECBackend::ECRecoveryBackend::maybe_load_obc(
   const std::map<std::string, ceph::bufferlist, std::less<>>& raw_attrs,
   RecoveryOp &op)
@@ -186,7 +186,7 @@ void ECBackend::ECRecoveryBackend::maybe_load_obc(
     // 由 PG 取得对象上下文，后续恢复依赖此处成功。
     op.obc = get_parent()->get_obc(op.hoid, sanitized_attrs);
     ceph_assert(op.obc);
-    // 以对象信息中的逻辑字节数修正后续读取和推送边界。
+    // 首次取得逻辑大小后，公共层会据此修正本轮解码的补零范围和目标范围。
     op.recovery_info.size = op.obc->obs.oi.size;
     op.recovery_info.oi = op.obc->obs.oi;
   }
@@ -240,7 +240,7 @@ struct SendPushReplies : public Context {
 void ECBackend::ECRecoveryBackend::commit_txn_send_replies(
   ceph::os::Transaction &&txn,
   std::map<int, MOSDPGPushReply*> replies) {
-  // 完成事件同时等待应用和提交，单独排队成功不能触发确认。
+  // 应用和提交回调各持一份共享引用，最后一份释放时才触发推送确认。
   txn.register_on_complete(
     // 异步回调重取 PG 锁后核对重置记录，过期则销毁内层回调。
     get_parent()->bless_context(
@@ -388,10 +388,10 @@ bool ECBackend::_handle_message(
     for (vector<PushReplyOp>::const_iterator i = op->replies.begin();
          i != op->replies.end();
          ++i) {
-      // 公共层忽略已取消的对象，仍在恢复的对象要求该来源确实尚待确认。
+      // 无恢复记录则忽略，否则核销来源，全部确认且数据与键值都完成才报告全局恢复。
       recovery_backend.handle_recovery_push_reply(*i, op->from, &rm);
     }
-    // 本轮确认收齐后，未完成则续读，数据与键值都完成才向 PG 报告全局恢复。
+    // 上一步已逐对象检查待确认集合并推进状态机，这里只派发它产生的后续工作。
     recovery_backend.dispatch_recovery_messages(rm, priority);
     return true;
   }
@@ -441,7 +441,7 @@ struct SubWriteCommitted : public Context {
 void ECBackend::sub_write_committed(
   ceph_tid_t tid, eversion_t version, eversion_t last_complete,
   const ZTracer::Trace &trace) {
-  // 主端自己的事务也计入待确认数，直接回送给本地汇聚器。
+  // 主端的本地子写直接回送给汇聚器，无需发网络消息。
   if (get_parent()->pgb_is_primary()) {
     ECSubWriteReply reply;
     // 用原事务号携带提交时对应的完整版本，同时标记已应用和已提交。
@@ -801,7 +801,7 @@ void ECBackend::handle_sub_read(
         ghobject_t(*i, ghobject_t::NO_GEN, shard),
         &reply->omap_headers_read[*i], false,
         switcher->store);
-      // 接口返回负值时撤销该对象的属性、头部和数据结果。
+      // 仅包装接口返回负值才撤销前序结果，当前实现未透传存储层读取头部的错误码。
       if (r < 0) {
         reply->attrs_read.erase(*i);
         reply->omap_headers_read.erase(*i);
@@ -936,7 +936,7 @@ void ECBackend::handle_sub_write_reply(
     get_parent()->start_mon_command(std::move(vcmd), {}, nullptr, nullptr, nullptr);
   }
 
-  // 计数归零后仍要等队首写和缓存操作都就绪，才会触发全部提交回调。
+  // 提交计数归零后，这笔写还须排到队首且 pending_cache_ops 为零才能触发 on_all_commit。
   if (op->pending_commits == 0) {
     // 公共层从队首连续完成就绪写，由 PG 提供的回调推进原请求的提交状态。
     rmw_pipeline.try_finish_rmw();
@@ -1043,7 +1043,7 @@ void ECBackend::handle_sub_read_reply(
       bool attrs_satisfied = !to_read.want_attrs || complete.attrs;
 
       bool omap_satisfied = true;
-      // 只有请求了键值头部或键的对象才检查指定键值来源。
+      // 请求键值时只检查指定来源是否报错，未标出来源时保留默认通过状态。
       if (get_parent()->get_pool().supports_omap()
           && (to_read.want_omap_header || to_read.want_omap_keys)) {
         // 在本对象的分片计划中找到承担键值读取的来源。
@@ -1062,7 +1062,7 @@ void ECBackend::handle_sub_read_reply(
 
       // 元数据条件满足后，请插件判断现有输入能否还原所需目标。
       if (attrs_satisfied && omap_satisfied) {
-        // 这里只使用可解码性返回码，实际重建由读完成回调执行。
+        // 目标取本次请求的分片，实际解码留给客户端读或恢复读各自的完成器。
         err = ec_impl->minimum_to_decode(want_to_read, have, dummy_minimum);
       }
 
@@ -1076,7 +1076,7 @@ void ECBackend::handle_sub_read_reply(
           // so getting EIO from one may result in multiple passes through this code path.
 
           rop.debug_log.emplace_back(ECUtil::REQUEST_MISSING, op.from);
-          // 重算剩余来源及元数据需求，恢复时同一分片可能还有其他 OSD 可读。
+          // 此调用只重排读计划，排除报错来源并扣掉已读区间，恢复时可换读同一片的其他副本。
           int r = read_pipeline.send_all_remaining_reads(oid, rop);
           // 只有非冗余读且重新选源成功才安排重发。
           if (r == 0 && !rop.do_redundant_reads) {
@@ -1093,7 +1093,7 @@ void ECBackend::handle_sub_read_reply(
           // from different shards, so we'll return minimum_to_decode() error
           // (usually EIO) to reader.  It is likely an error here is due to a
           // damaged pg.
-          // 无法继续时保留判定错误，避免把单片不存在直接解释为整个对象不存在。
+          // 冗余读或选源失败时保留原判定错误，元数据不满足时为 -EIO，不用选源返回码覆盖。
           rop.complete.at(oid).r = err;
           ++is_complete;
         }
@@ -1155,7 +1155,7 @@ void ECBackend::handle_sub_read_reply(
         read.zeros_for_decode.erase(sinfo.get_rel_shard(pg_shard.shard));
       }
     }
-    // 公共层逐对象调用完成器，客户端读重建逻辑范围，恢复读失败则撤销恢复并通知 PG。
+    // 公共层先逐对象交付再清除在途索引，恢复读失败由 _failed_push 撤销记录并通知 PG。
     read_pipeline.complete_read_op(std::move(rop));
   } else {
     dout(10) << __func__ << " readop not complete: " << rop << dendl;
@@ -1377,7 +1377,7 @@ void ECBackend::submit_transaction(
   // 复制待分发日志，并交换可选的命中集历史。
   op->log_entries = log_entries;
   std::swap(op->updated_hit_set_history, hset_history);
-  // 保存 PG 提供的回调，等写队列允许完成时再通知原请求。
+  // 写操作接管回调，正常完成后清空指针，区间切换时未执行的回调随操作析构。
   op->on_all_commit = on_all_commit;
   // 事务号供内部确认查表，原请求号随子写传递以标识客户端操作。
   op->tid = tid;
@@ -1574,7 +1574,7 @@ void ECBackend::objects_read_async(
     flags |= read.flags;
   }
 
-  // 只有并集非空才在批量请求表中建立对象项。
+  // 只有非空并集才会登记对象，原请求全为空与登记后按对象大小裁空走不同路径。
   if (!es.empty()) {
     auto &offsets = reads[hoid];
     // 每段连续范围只提交一次，重叠部分无需重复重建。
@@ -1685,9 +1685,9 @@ void ECBackend::objects_read_async(
           }
         }
       }
-      // 正常路径已消费逐段回调，清空列表防止析构再次释放。
+      // 错误分支调用 complete 后未逐项置空，清空列表可避免析构时再次释放这些回调。
       to_read.clear();
-      // 所有输出填好后才移交总回调，允许等待中的协程继续执行。
+      // 逐段处理结束后移交总回调，读失败时也传递状态码供等待者收尾。
       if (on_complete) {
         on_complete.release()->complete(r);
       }
@@ -1717,7 +1717,7 @@ void ECBackend::objects_read_async(
          object_size)));
 }
 
-// 判断现有分片能否恢复整套块，实际可解码组合由插件决定。
+// 深度清理按可用摘要对应的分片检查整套块，读回复另在 handle_sub_read_reply 中判定。
 bool ECBackend::ec_can_decode(const shard_id_set &available_shards) const {
   shard_id_set want_to_read = sinfo.get_all_shards();
   shard_id_set available(available_shards);
