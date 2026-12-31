@@ -37,7 +37,7 @@ class SQLiteDB : public DB, virtual public DBOp {
     // 此析构体不关闭连接，显式销毁路径调用 closeDB。
     ~SQLiteDB() {}
 
-    // 返回 SQLite 的长度限制类别常量，未查询连接允许的实际字节上限。
+    // 返回长度限制的类别编号，DB 构造时初始化 ObjChunkSize 调用的是基类实现。
     uint64_t get_blob_limit() override { return SQLITE_LIMIT_LENGTH; }
     // 以可创建文件的读写模式打开连接，返回保存在 db 中的句柄。
     void *openDB(const DoutPrefixProvider *dpp) override;
@@ -53,7 +53,7 @@ class SQLiteDB : public DB, virtual public DBOp {
     // 直接执行 SQL，可选回调接收文本列，错误保留 SQLite 状态码。
     int exec(const DoutPrefixProvider *dpp, const char *schema,
         int (*callback)(void*,int,char**,char**));
-    // 同步消费结果，回调只在当前行有效时运行，零行也可成功。
+    // 有回调时逐行同步传入语句和请求，只有 SQLITE_DONE 才返回成功。
     int Step(const DoutPrefixProvider *dpp, DBOpInfo &op, sqlite3_stmt *stmt,
         int (*cbk)(const DoutPrefixProvider *dpp, DBOpInfo &op, sqlite3_stmt *stmt));
     // 清空旧参数并复位游标，保留已编译的语句供下次绑定。
@@ -468,7 +468,7 @@ class SQLPutObject : public SQLiteDB, public PutObjectOp {
     }
     // 固定桶对象表，准备插入或替换同一实例的头行。
     int Prepare(const DoutPrefixProvider *dpp, DBOpParams *params);
-    // 返回头行写入结果，不负责撤销之前已写入的尾块。
+    // 头行同时提供内联正文和列桶候选项，写入后无需再提交独立的桶索引操作。
     int Execute(const DoutPrefixProvider *dpp, DBOpParams *params);
     // 绑定对象键、目录摘要、关联尾块的标识和头部正文。
     int Bind(const DoutPrefixProvider *dpp, DBOpParams *params);
@@ -641,7 +641,7 @@ class SQLPutObjectData : public SQLiteDB, public PutObjectDataOp {
     }
     // 以本桶数据表为目标准备替换语句。
     int Prepare(const DoutPrefixProvider *dpp, DBOpParams *params);
-    // 完成一条尾块写入，返回状态由 raw_obj 转为处理字节数。
+    // 同步返回单块写入状态，DBAtomicWriter 在 complete 阶段另写对象头。
     int Execute(const DoutPrefixProvider *dpp, DBOpParams *params);
     // 绑定写入标识、分段及块号、字节范围、正文和时间。
     int Bind(const DoutPrefixProvider *dpp, DBOpParams *params);

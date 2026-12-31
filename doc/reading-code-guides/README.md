@@ -140,7 +140,7 @@
 | 0072 | rgw/driver/rados · rgw_dedup | 2 | [25 对象网关写入与索引](25-put.md) | [rgw_dedup.cc](../../src/rgw/driver/rados/rgw_dedup.cc#L1715) |
 | 0073 | crimson/os/seastore · 磁盘与日志 · async_cleaner | 2 | [29 SeaStore 的事务与回收](29-seastore.md) | [async_cleaner.cc](../../src/crimson/os/seastore/async_cleaner.cc#L1073) |
 | 0074 | pybind/cephfs · cephfs | 1 | [20 CephFS 客户端和文件条带](20-striper.md) | [cephfs.pyx](../../src/pybind/cephfs/cephfs.pyx#L4782) |
-| 0075 | rgw/driver/dbstore/sqlite · sqliteDB | 2 | [25 对象网关写入与索引](25-put.md) | [sqliteDB.cc](../../src/rgw/driver/dbstore/sqlite/sqliteDB.cc#L2806) |
+| 0075 | rgw/driver/dbstore/sqlite · sqliteDB | 2 | [25 对象网关写入与索引](25-put.md) | [sqliteDB.cc](../../src/rgw/driver/dbstore/sqlite/sqliteDB.cc#L2807) |
 | 0076 | crimson/osd/scrub · pg_scrubber | 2 | [28 Crimson 的分片执行](28-crimson.md) | [pg_scrubber.cc](../../src/crimson/osd/scrub/pg_scrubber.cc#L2699) |
 | 0077 | rgw/driver/rados · 身份与元数据 · rgw_user | 2 | [25 对象网关写入与索引](25-put.md) | [rgw_user.cc](../../src/rgw/driver/rados/rgw_user.cc#L2375) |
 | 0078 | rgw · 请求分发 · rgw_rest_swift | 2 | [24 RGW 协议入口与鉴权](24-gateway.md) | [rgw_rest_swift.cc](../../src/rgw/rgw_rest_swift.cc#L3702) |

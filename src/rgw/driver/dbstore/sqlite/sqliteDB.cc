@@ -635,7 +635,7 @@ static int list_object(const DoutPrefixProvider *dpp, DBOpInfo &op, sqlite3_stmt
   // 影子对象名和数据标志随状态返回，不触发尾块读取。
   op.obj.state.shadow_obj = (const char*)sqlite3_column_text(stmt, ShadowObj);
   op.obj.state.has_data = sqlite3_column_int(stmt, HasData); 
-  // 同名版本已由 SQL 排序，这里仅保存当前行的序号。
+  // 列桶和版本枚举按 VersionNum 降序排列同名行，点查则只取指定实例。
   op.obj.is_versioned = sqlite3_column_int(stmt, IsVersioned); 
   op.obj.version_num = sqlite3_column_int(stmt, VersionNum); 
   // 放置组版本和区域短编号与对象版本跟踪器分开恢复。
@@ -761,7 +761,7 @@ int SQLiteDB::InitializeDBOps(const DoutPrefixProvider *dpp)
 {
   // 忽略建表返回码，因此注册成功不能证明各表已经可用。
   (void)createTables(dpp);
-  // 账户增删查共用连接地址，各自缓存语句。
+  // 这里虽已登记账户增删查，DB::getDBOp 尚无对应分支，ProcessOp 无法选中这三个实例。
   dbops.InsertAccount = make_shared<SQLInsertAccount>(&this->db, this->getDBname(), cct);
   dbops.RemoveAccount = make_shared<SQLRemoveAccount>(&this->db, this->getDBname(), cct);
   dbops.GetAccount = make_shared<SQLGetAccount>(&this->db, this->getDBname(), cct);
@@ -826,7 +826,7 @@ out:
 // 尝试关闭连接并清空本地句柄，调用方无法从返回值判断是否关闭成功。
 int SQLiteDB::closeDB(const DoutPrefixProvider *dpp)
 {
-  // 尚有未释放语句时关闭可能返回忙，这里不检查或重试。
+  // DB::Destroy 先关库再清理桶操作组，若未释放的语句导致 SQLITE_BUSY，此处也不重试。
   if (db)
     sqlite3_close((sqlite3 *)db);
 
@@ -866,7 +866,7 @@ again:
   // 每轮只推进到下一行或终态，写语句通常直接到达完成状态。
   ret = sqlite3_step(stmt);
 
-  // 忙、约束失败等统一折成 -1，已经写入 op 的行不会在此撤回。
+  // SQLITE_BUSY 和约束错误都返回 -1，不在这里重试，也不撤回已写入 op 的行。
   if ((ret != SQLITE_DONE) && (ret != SQLITE_ROW)) {
     ldpp_dout(dpp, 0)<<"sqlite step failed for stmt("<<stmt \
       <<"); Errmsg - "<<sqlite3_errmsg((sqlite3*)db) << dendl;
@@ -1918,7 +1918,7 @@ int SQLInsertBucket::Prepare(const DoutPrefixProvider *dpp, struct DBOpParams *p
     goto out;
   }
 
-  // 此处先写库级桶表，桶内表由 Execute 后续创建。
+  // 这里只编译桶行写入语句，Execute 写入成功后才尝试建桶内表。
   InitPrepareParams(dpp, p_params, params);
 
   SQL_PREPARE(dpp, p_params, sdb, stmt, ret, "PrepareInsertBucket");
@@ -2292,7 +2292,7 @@ int SQLRemoveBucket::Execute(const DoutPrefixProvider *dpp, struct DBOpParams *p
 {
   int ret = -1;
 
-  // 删除映射会销毁该组，已由其他请求持有的共享操作可继续存活。
+  // 删组后，ProcessOp 已取得的 shared_ptr 仍持有具体操作，尚在查表的请求没有这层保护。
   objectmapDelete(dpp, params->op.bucket.info.bucket.name);
 
   // SQL 失败不会恢复映射，后续 GetBucket 可再次注册。
@@ -2458,7 +2458,7 @@ int SQLPutObject::Bind(const DoutPrefixProvider *dpp, struct DBOpParams *params)
 {
   int index = -1;
   int rc = 0;
-  // 插入先填零，建桶时安装的触发器再按同名行的最大序号加一。
+  // 插入先填零，只有建桶时成功安装了触发器，才会改成同名行最大序号加一。
   int VersionNum = 0;
   struct DBOpPrepareParams p_params = PrepareParams;
 
@@ -2586,7 +2586,7 @@ int SQLPutObject::Bind(const DoutPrefixProvider *dpp, struct DBOpParams *params)
   SQL_BIND_INDEX(dpp, stmt, index, p_params.op.obj.obj_attrs, sdb);
   SQL_ENCODE_BLOB_PARAM(dpp, stmt, index, params->op.obj.state.attrset, sdb);
 
-  // 分别记录头部字节数和允许的头部上限。
+  // 普通 PUT 的这两个字段可保持默认零值，读路径从解码后的 head_data 取实际字节数。
   SQL_BIND_INDEX(dpp, stmt, index, p_params.op.obj.head_size, sdb);
   SQL_BIND_INT(dpp, stmt, index, params->op.obj.head_size, sdb);
 
@@ -2644,7 +2644,8 @@ int SQLPutObject::Execute(const DoutPrefixProvider *dpp, struct DBOpParams *para
 {
   int ret = -1;
 
-  // 只执行当前头行语句，失败不会撤销此前已完成的 PutObjectData。
+  // PutObjectOp 直接按主键插入或替换，SQL 不比较 DBAtomicWriter 收到的条件头。
+  // 写头失败时 write_meta 返回错误，已写尾块留待后续按引用和时间清理。
   SQL_EXECUTE(dpp, params, stmt, NULL);
 out:
   return ret;
@@ -2757,7 +2758,7 @@ int SQLGetObject::Execute(const DoutPrefixProvider *dpp, struct DBOpParams *para
 {
   int ret = -1;
 
-  // 仅有结果行时 list_object 才设置 exists，零行由 get_object_impl 转成不存在。
+  // 零行时回调不会清除旧状态，get_object_impl 仅在查询成功且 exists 为假时返回 -ENOENT。
   SQL_EXECUTE(dpp, params, stmt, list_object);
 out:
   return ret;
@@ -3103,7 +3104,7 @@ int SQLListBucketObjects::Execute(const DoutPrefixProvider *dpp, struct DBOpPara
 {
   int ret = -1;
 
-  // 普通列表随后跳过删除标记及旧版本，不能把回调次数当作可见名字数。
+  // 普通列表遇到删除标记会记住该名称，随后跳过同名旧版本，整组候选可不返回任何名字。
   SQL_EXECUTE(dpp, params, stmt, list_object);
 out:
   return ret;
@@ -3260,7 +3261,7 @@ int SQLPutObjectData::Execute(const DoutPrefixProvider *dpp, struct DBOpParams *
 {
   int ret = -1;
 
-  // 成功后 raw_obj 才向上返回处理字节数，失败不抵消先前写好的块。
+  // raw_obj::write 仅在成功时返回字节数，失败不会撤销先前的块，也不会在这里重试。
   SQL_EXECUTE(dpp, params, stmt, NULL);
 out:
   return ret;
