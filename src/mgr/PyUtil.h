@@ -9,6 +9,7 @@
 
 #include "common/options.h"
 
+// 在持有解释器锁时按选项类型转换文本，成功返回新引用，解析失败可返回空指针。
 PyObject *get_python_typed_option_value(
   Option::type_t type,
   const std::string& value);
