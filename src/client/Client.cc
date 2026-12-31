@@ -183,12 +183,14 @@ using namespace std::literals;
 namespace bs = boost::system;
 namespace ca = ceph::async;
 
+// 对象集合刷清时，用注册时保存的客户端指针找回对应的 inode 收尾路径。
 void client_flush_set_callback(void *p, ObjectCacher::ObjectSet *oset)
 {
   Client *client = static_cast<Client*>(p);
   client->flush_set_callback(oset);
 }
 
+// 拒绝把 MDS 内部保留编号当成用户可访问的文件。
 bool Client::is_reserved_vino(vinodeno_t &vino) {
   if (MDS_IS_PRIVATE_INO(vino.ino)) {
     ldout(cct, -1) << __func__ << " attempt to access reserved inode number " << vino << dendl;
@@ -264,12 +266,15 @@ int Client::CommandHook::call(
 
 // -------------
 
+// 为相对路径解析取得起点引用，失败时调用方不能使用输出参数。
 int Client::get_fd_inode(int fd, InodeRef *in) {
   int r = 0;
+  // 特殊描述符直接引用当前工作目录，无需查打开文件表。
   if (fd == CEPHFS_AT_FDCWD) {
     *in = cwd;
   } else {
     Fh *f = get_filehandle(fd);
+    // 普通描述符已关闭或从未分配时返回 EBADF。
     if (!f) {
       r = -EBADF;
     } else {
@@ -279,6 +284,7 @@ int Client::get_fd_inode(int fd, InodeRef *in) {
   return r;
 }
 
+// 目录流保存打开时的身份和遍历进度，供跨批次读取时复用。
 dir_result_t::dir_result_t(InodeRef in, const UserPerm& perms, int fd)
   : inode(std::move(in)), offset(0), next_offset(2),
     release_count(0), ordered_count(0), cache_index(0), start_shared_gen(0),
@@ -296,6 +302,7 @@ void dir_result_t::dentry::print(std::ostream& os) const
   os << ")";
 }
 
+// 重建可分配的短编号区间，并重置挂载根与普通文件各自的游标。
 void Client::_reset_faked_inos()
 {
   ino_t start = 1024;
@@ -312,11 +319,13 @@ void Client::_reset_faked_inos()
   #endif
 }
 
+// 从上次分配位置之后寻找空闲编号，避开挂载根预留段。
 void Client::_assign_faked_ino(Inode *in)
 {
   if (0 == last_used_faked_ino)
     last_used_faked_ino = last_used_faked_ino + 2048; // start(1024)~2048 reserved for _assign_faked_root
   interval_set<ino_t>::const_iterator it = free_faked_inos.lower_bound(last_used_faked_ino + 1);
+  // 到达编号空间末尾后回绕，复用已释放的低位编号。
   if (it == free_faked_inos.end() && last_used_faked_ino > 0) {
     last_used_faked_ino = 2048;
     it = free_faked_inos.lower_bound(last_used_faked_ino + 1);
@@ -330,6 +339,7 @@ void Client::_assign_faked_ino(Inode *in)
     ceph_assert(it.get_start() + it.get_len() > last_used_faked_ino);
   }
   in->faked_ino = last_used_faked_ino;
+  // 从空闲集合移除新编号，并以文件号和快照号建立反向索引。
   free_faked_inos.erase(in->faked_ino);
   faked_ino_map[in->faked_ino] = in->vino();
 }
@@ -341,6 +351,7 @@ void Client::_assign_faked_ino(Inode *in)
  * the "fake ids" between "1024~2048" and combining the last 
  * 10bits(0x3ff) of the "root inodes".
 */
+// 给子目录挂载点单独分配根编号，避免各导出目录共用同一标识。
 void Client::_assign_faked_root(Inode *in)
 {
   interval_set<ino_t>::const_iterator it = free_faked_inos.lower_bound(last_used_faked_root + 1);
@@ -352,6 +363,7 @@ void Client::_assign_faked_root(Inode *in)
   vinodeno_t inode_info = in->vino();
   uint64_t inode_num = (uint64_t)inode_info.ino;
   ldout(cct, 10) << "inode_num " << inode_num << "inode_num & 0x3ff=" << (inode_num & 0x3ff)<< dendl;
+  // 把真实文件号的低十位叠加到空闲区间起点，区分不同导出根。
   last_used_faked_root = it.get_start()  + (inode_num & 0x3ff); // 0x3ff mask and get_start will not exceed 2048
   ceph_assert(it.get_start() + it.get_len() > last_used_faked_root);
 
@@ -360,15 +372,18 @@ void Client::_assign_faked_root(Inode *in)
   faked_ino_map[in->faked_ino] = in->vino();
 }
 
+// 回收短编号时同步撤销反向映射，避免复用后仍指向旧快照。
 void Client::_release_faked_ino(Inode *in)
 {
   free_faked_inos.insert(in->faked_ino);
   faked_ino_map.erase(in->faked_ino);
 }
 
+// 从对外编号恢复同时包含文件号和快照号的内部标识。
 vinodeno_t Client::_map_faked_ino(ino_t ino)
 {
   vinodeno_t vino;
+  // 编号一固定解释为挂载根，不能直接查普通短编号表。
   if (ino == 1)
     vino = root->vino();
   else {
@@ -382,6 +397,7 @@ vinodeno_t Client::_map_faked_ino(ino_t ino)
   return vino;
 }
 
+// 在客户端锁内查询映射，避免与 inode 回收交错。
 vinodeno_t Client::map_faked_ino(ino_t ino)
 {
   std::scoped_lock lock(client_lock);
@@ -390,6 +406,7 @@ vinodeno_t Client::map_faked_ino(ino_t ino)
 
 // cons/des
 
+// 把消息分发、监视器会话和对象请求接到同一个客户端实例。
 Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
   : Dispatcher(m->cct->get()),
     timer(m->cct, timer_lock, false),
@@ -397,6 +414,7 @@ Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
     monclient(mc),
     objecter(objecter_),
     whoami(mc->get_global_id()),
+    // 分开记录初始化和挂载状态，允许尚未挂载的实例建立控制连接。
     mount_state(CLIENT_UNMOUNTED, "Client::mountstate_lock"),
     initialize_state(CLIENT_NEW, "Client::initstate_lock"),
     cct_deleter{m->cct, [](CephContext *p) {p->put();}},
@@ -405,6 +423,7 @@ Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
     interrupt_finisher(m->cct),
     remount_finisher(m->cct),
     async_ino_releasor(m->cct),
+    // 对象完成和非阻塞读续接各有执行队列。
     objecter_finisher(m->cct),
     nonblocking_read_finisher(m->cct, "Client::nonblocking_read", "fn_client_nbrd"),
     m_command_hook(this),
@@ -431,9 +450,11 @@ Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
   _collect_and_send_global_metrics = cct->_conf.get_val<bool>(
     "client_collect_and_send_global_metrics");
 
+  // 挂载超时按秒保存，供认证和周期检查共同使用。
   mount_timeout = cct->_conf.get_val<std::chrono::seconds>(
     "client_mount_timeout");
 
+  // 以秒记录可选授权的延迟归还窗口。
   caps_release_delay = cct->_conf.get_val<std::chrono::seconds>(
     "client_caps_release_delay");
 
@@ -463,14 +484,18 @@ Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
   mdsmap.reset(new MDSMap);
 
   // Clients must direct ops to the source of a pool migration
+  // 存储池迁移期间按源池路由客户端对象操作。
   objecter->set_honor_pool_migration();
 
   // osd interfaces
+  // 缓存通过写回适配器复用 Objecter，完成队列与客户端锁都由本实例提供。
   writeback_handler.reset(new ObjecterWriteback(objecter, &objecter_finisher,
 					    &client_lock));
+  // 对象缓存共用客户端锁，集合刷清后经注册回调归还文件缓存授权。
   objectcacher.reset(new ObjectCacher(cct, "libcephfs", *writeback_handler, client_lock,
 				  client_flush_set_callback,    // all commit callback
 				  (void*)this,
+				  // 依次限制缓存字节、对象数、脏字节上限、回落目标及脏数据保留时间。
 				  cct->_conf->client_oc_size,
 				  cct->_conf->client_oc_max_objects,
 				  cct->_conf->client_oc_max_dirty,
@@ -480,6 +505,7 @@ Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
 }
 
 
+// 析构时先等维护线程退出，再清理它也可能访问的缓存。
 Client::~Client()
 {
   ceph_assert(ceph_mutex_is_not_locked(client_lock));
@@ -498,10 +524,12 @@ Client::~Client()
   // It is necessary to hold client_lock, because any inode destruction
   // may call into ObjectCacher, which asserts that it's lock (which is
   // client_lock) is held.
+  // 文件析构可能回到对象缓存，拆缓存时须持有两者共用的客户端锁。
   std::scoped_lock l{client_lock};
   tear_down_cache();
 }
 
+// 先释放打开文件和目录所持的引用，再从目录项回收 inode。
 void Client::tear_down_cache()
 {
   // fd's
@@ -526,6 +554,7 @@ void Client::tear_down_cache()
 
   // close root ino
   ceph_assert(inode_map.size() <= 1 + root_parents.size());
+  // 仅剩挂载根及其祖先时才拆除最后一组缓存引用。
   if (root && inode_map.size() == 1 + root_parents.size()) {
     root.reset();
   }
@@ -533,6 +562,7 @@ void Client::tear_down_cache()
   ceph_assert(inode_map.empty());
 }
 
+// 内部调用可要求真实根编号，对外查询按配置选择短编号。
 inodeno_t Client::_get_root_ino(bool fake)
 {
   if (fake && use_faked_inos())
@@ -541,12 +571,14 @@ inodeno_t Client::_get_root_ino(bool fake)
     return root->ino;
 }
 
+// 持锁读取挂载根，避免与卸载清理交错。
 inodeno_t Client::get_root_ino()
 {
   std::scoped_lock l(client_lock);
   return _get_root_ino(true);
 }
 
+// 在锁内增加根目录的低层引用，再把裸指针交给调用方。
 Inode *Client::get_root()
 {
   std::scoped_lock l(client_lock);
@@ -654,12 +686,14 @@ void Client::dump_subvolume_metrics(Formatter* f) {
   subvolume_tracker->dump(f);
 }
 
+// 先启动完成队列，再让文件条带层和对象缓存开始接收工作。
 void Client::_pre_init()
 {
   timer.init();
 
   objecter_finisher.start();
   nonblocking_read_finisher.start();
+  // Filer 共用客户端的 Objecter，负责把文件范围转换为对象请求。
   filer.reset(new Filer(objecter, &objecter_finisher));
 #if defined(__linux__)
   fscrypt.reset(new FSCrypt(cct));
@@ -667,6 +701,7 @@ void Client::_pre_init()
   objectcacher->start();
 }
 
+// 由首个初始化写者安装消息分发器并发布可用状态。
 int Client::init()
 {
   RWRef_t iref_writer(initialize_state, CLIENT_INITIALIZING, false);
@@ -678,6 +713,7 @@ int Client::init()
     messenger->add_dispatcher_tail(this);
   }
   _finish_init();
+  // 依赖和分发入口就绪后才允许其他路径按已初始化状态进入。
   iref_writer.update_state(CLIENT_INITIALIZED);
   return 0;
 }
@@ -793,6 +829,7 @@ void Client::_finish_init()
     cct->get_perfcounters_collection()->add(readahead_logger.get());
   }
 
+  // 注册配置观察者，使权限策略和对象缓存限制能随配置更新。
   cct->_conf.add_observer(this);
 
   AdminSocket* admin_socket = cct->get_admin_socket();
@@ -841,6 +878,7 @@ void Client::_finish_init()
     }
 }
 
+// 关闭时停止周期维护并清理未成功挂载也可能留下的会话。
 void Client::shutdown() 
 {
   ldout(cct, 1) << __func__ << dendl;
@@ -893,6 +931,7 @@ void Client::shutdown()
     async_ino_releasor.stop();
   }
 
+  // 等缓存线程退出时让出客户端锁，避免阻塞线程最后的回调。
   objectcacher->stop();  // outside of client_lock! this does a join.
 
   /*
@@ -988,11 +1027,13 @@ void Client::update_io_stat_write(utime_t latency) {
 // ===================
 // metadata cache stuff
 
+// 按目录项最近使用顺序回收，卸载时即使低于容量上限也继续清理。
 void Client::trim_cache(bool trim_kernel_dcache)
 {
   uint64_t max = cct->_conf->client_cache_size;
   ldout(cct, 20) << "trim_cache size " << lru.lru_get_size() << " max " << max << dendl;
   unsigned last = 0;
+  // 一轮后规模不变就停止，避免对仍被引用的条目空转。
   while (lru.lru_get_size() != last) {
     last = lru.lru_get_size();
 
@@ -1006,6 +1047,7 @@ void Client::trim_cache(bool trim_kernel_dcache)
     trim_dentry(dn);
   }
 
+  // 本地淘汰仍超限时尝试让内核释放持有的目录项。
   if (trim_kernel_dcache && lru.lru_get_size() > max)
     _invalidate_kernel_dcache();
 
@@ -1016,6 +1058,7 @@ void Client::trim_cache(bool trim_kernel_dcache)
   }
 }
 
+// 重连前优先淘汰与目标 MDS 有关的缓存，减少要重报的授权。
 void Client::trim_cache_for_reconnect(MetaSession *s)
 {
   mds_rank_t mds = s->mds_num;
@@ -1036,6 +1079,7 @@ void Client::trim_cache_for_reconnect(MetaSession *s)
       skipped.push_back(dn);
   }
 
+  // 把本轮跳过的其他会话条目放回淘汰队列。
   for(list<Dentry*>::iterator p = skipped.begin(); p != skipped.end(); ++p)
     lru.lru_insert_mid(*p);
 
@@ -1046,6 +1090,7 @@ void Client::trim_cache_for_reconnect(MetaSession *s)
     _invalidate_kernel_dcache();
 }
 
+// 淘汰正目录项会使目录失去完整性，后续查无此名需重新验证。
 void Client::trim_dentry(Dentry *dn)
 {
   ldout(cct, 15) << "trim_dentry unlinking dn " << dn->name 
@@ -1092,6 +1137,7 @@ void Client::update_write_io_size(size_t size) {
   }
 }
 
+// 按截断序列合并文件字节长度，避免旧回复撤销较新的截断。
 void Client::update_inode_file_size(Inode *in, int issued, uint64_t size,
 				    uint64_t truncate_seq, uint64_t truncate_size)
 {
@@ -1099,9 +1145,11 @@ void Client::update_inode_file_size(Inode *in, int issued, uint64_t size,
   // In the case of a pending trunc size that is smaller than orig size
   // (i.e. truncating from 8M to 4M) passed truncate_seq will be larger
   // than inode truncate_seq. This shows passed size is latest.
+  // 同一截断序列只接受增长，缩短文件需要更新的序列。
   if (truncate_seq > in->truncate_seq ||
       (truncate_seq == in->truncate_seq && size > in->effective_size())) {
     ldout(cct, 10) << "size " << in->effective_size() << " -> " << size << dendl;
+    // 加密文件的用户可见长度与按块对齐的对象长度需要分开维护。
     if (in->is_fscrypt_enabled()) {
       in->set_effective_size(size);
 #if defined(__linux__)
@@ -1129,17 +1177,20 @@ void Client::update_inode_file_size(Inode *in, int issued, uint64_t size,
 	  _invalidate_inode_cache(in, fscrypt_block_start(size), FSCRYPT_BLOCK_SIZE);
 	} else
 #endif
+          // 丢弃新文件尾之后的旧缓存，防止再次扩展时读出旧内容。
           _invalidate_inode_cache(in, size, prior_size - size);
       }
     }
 
     // truncate inline data
+    // 内联副本也必须裁到新的文件尾。
     if (in->inline_version < CEPH_INLINE_NONE) {
       uint32_t len = in->inline_data.length();
       if (size < len)
         in->inline_data.splice(size, len - size);
     }
   }
+  // 截断边界另按序列更新，避免把旧边界传给后续对象读写。
   if (truncate_seq >= in->truncate_seq &&
       in->truncate_size != truncate_size) {
     if (in->is_file()) {
@@ -1153,6 +1204,7 @@ void Client::update_inode_file_size(Inode *in, int issued, uint64_t size,
   }
 }
 
+// 按时间调整序列区分显式改时和并发读写推进的时间戳。
 void Client::update_inode_file_time(Inode *in, int issued, uint64_t time_warp_seq,
 				    utime_t ctime, utime_t mtime, utime_t atime)
 {
@@ -1166,6 +1218,7 @@ void Client::update_inode_file_time(Inode *in, int issued, uint64_t time_warp_se
 
   int warn = false;
   // be careful with size, mtime, atime
+  // 本地持有可修改时间的授权时，要合并尚未上报的变化。
   if (issued & (CEPH_CAP_FILE_EXCL|
 		CEPH_CAP_FILE_WR|
 		CEPH_CAP_FILE_BUFFER|
@@ -1181,6 +1234,7 @@ void Client::update_inode_file_time(Inode *in, int issued, uint64_t time_warp_se
       in->time_warp_seq = time_warp_seq;
     } else if (time_warp_seq == in->time_warp_seq) {
       //take max times
+      // 同代时间只向前推进，较旧的回复不能覆盖本地更新。
       if (mtime > in->mtime)
 	in->mtime = mtime;
       if (atime > in->atime)
@@ -1205,6 +1259,7 @@ void Client::update_inode_file_time(Inode *in, int issued, uint64_t time_warp_se
   }
 }
 
+// 分片树变化后删除非叶节点的路由，查找只使用当前分片。
 void Client::_fragmap_remove_non_leaves(Inode *in)
 {
   for (map<frag_t,int>::iterator p = in->fragmap.begin(); p != in->fragmap.end(); )
@@ -1214,15 +1269,18 @@ void Client::_fragmap_remove_non_leaves(Inode *in)
       ++p;
 }
 
+// 清除指向已停止 MDS 的目录分片位置。
 void Client::_fragmap_remove_stopped_mds(Inode *in, mds_rank_t mds)
 {
   for (auto p = in->fragmap.begin(); p != in->fragmap.end(); )
+    // 只擦除指向指定服务端的路由，其他分片仍可继续使用。
     if (p->second == mds)
       in->fragmap.erase(p++);
     else
       ++p;
 }
 
+// 按文件号和快照号复用 inode，分别合并属性、数据版本与授权。
 Inode * Client::add_update_inode(InodeStat *st, utime_t from,
 				 MetaSession *session,
 				 const UserPerm& request_perms)
@@ -1238,9 +1296,11 @@ Inode * Client::add_update_inode(InodeStat *st, utime_t from,
     in = new Inode(this, st->vino, &st->layout);
     it->second = in;
 
+    // 新建 inode 时分配对外编号，命中已有缓存时沿用原映射。
     if (use_faked_inos())
       _assign_faked_ino(in);
 
+    // 首个建立的根还要作为路径遍历起点，挂载期间另保留祖先。
     if (!root) {
       root = in;
       if (use_faked_inos())
@@ -1267,6 +1327,7 @@ Inode * Client::add_update_inode(InodeStat *st, utime_t from,
 
   // only update inode if mds info is strictly newer, or it is the same and projected (odd).
   bool new_version = false;
+  // 比较时去掉本地版本的投影位，已缓存的版本只由权威回复推进。
   if (in->version == 0 ||
       ((st->cap.flags & CEPH_CAP_FLAG_AUTH) &&
        (in->version & ~1) < st->version))
@@ -1274,10 +1335,12 @@ Inode * Client::add_update_inode(InodeStat *st, utime_t from,
 
   int issued;
   in->caps_issued(&issued);
+  // 把未刷回的修改也计入保护范围，防止旧属性覆盖本地脏值。
   issued |= in->caps_dirty();
   int new_issued = ~issued & (int)st->cap.caps;
 
   bool need_snapdir_attr_refresh = false;
+  // 仅在没有本地独占权限属性时接收远端属主和模式。
   if ((new_version || (new_issued & CEPH_CAP_AUTH_SHARED)) &&
       !(issued & CEPH_CAP_AUTH_EXCL)) {
     in->mode = st->mode;
@@ -1313,6 +1376,7 @@ Inode * Client::add_update_inode(InodeStat *st, utime_t from,
         size = *(ceph_le64 *)st->fscrypt_file.data();
       }
     }
+    // 文件长度与截断序列一起合并，缩短时还会失效越界缓存。
     update_inode_file_size(in, issued, size, st->truncate_seq, st->truncate_size);
   }
 
@@ -1332,10 +1396,12 @@ Inode * Client::add_update_inode(InodeStat *st, utime_t from,
     // move me if/when version reflects fragtree changes.
     if (in->dirfragtree != st->dirfragtree) {
       in->dirfragtree = st->dirfragtree;
+      // 分片树改变后旧的非叶路由不再参与名字定位。
       _fragmap_remove_non_leaves(in);
     }
   }
 
+  // 扩展属性有独立版本，持有独占权时优先保留已缓存的修改。
   if ((in->xattr_version  == 0 || !(issued & CEPH_CAP_XATTR_EXCL)) &&
       st->xattrbl.length() &&
       st->xattr_version > in->xattr_version) {
@@ -1345,6 +1411,7 @@ Inode * Client::add_update_inode(InodeStat *st, utime_t from,
     need_snapdir_attr_refresh = true;
   }
 
+  // 只有更高的内联版本能替换数据或标记数据已迁出。
   if (st->inline_version > in->inline_version) {
     in->inline_data = st->inline_data;
     in->inline_version = st->inline_version;
@@ -1361,10 +1428,13 @@ Inode * Client::add_update_inode(InodeStat *st, utime_t from,
   if (was_new)
     ldout(cct, 12) << __func__ << " adding " << *in << " caps " << ccap_string(st->cap.caps) << dendl;
 
+  // 跨快照域的目录结果可能只携带属性，无需建立会话授权。
   if (!st->cap.caps)
     return in;   // as with readdir returning indoes in different snaprealms (no caps!)
 
+  // 活动文件按会话跟踪授权，快照另存只读授权位。
   if (in->snapid == CEPH_NOSNAP) {
+    // 按回复来源建立授权，并把随附的快照域编号关联到文件。
     add_update_cap(in, session, st->cap.cap_id, st->cap.caps, st->cap.wanted,
 		   st->cap.seq, st->cap.mseq, inodeno_t(st->cap.realm),
 		   st->cap.flags, request_perms);
@@ -1374,6 +1444,7 @@ Inode * Client::add_update_inode(InodeStat *st, utime_t from,
     }
 
     // setting I_COMPLETE needs to happen after adding the cap
+    // 先安装共享授权再标记空目录完整有序，避免新授权的代次变化清掉标记。
     if (in->is_dir() &&
 	(st->cap.caps & CEPH_CAP_FILE_SHARED) &&
 	(issued & CEPH_CAP_FILE_EXCL) == 0 &&
@@ -1396,6 +1467,7 @@ Inode * Client::add_update_inode(InodeStat *st, utime_t from,
     in->snap_caps |= st->cap.caps;
   }
 
+  // 活动目录的相关属性变化后，同步刷新已实例化的虚拟快照目录。
   if (need_snapdir_attr_refresh && in->is_dir() && in->snapid == CEPH_NOSNAP) {
     vinodeno_t vino(in->ino, CEPH_SNAPDIR);
     auto it = inode_map.find(vino);
@@ -1411,6 +1483,7 @@ Inode * Client::add_update_inode(InodeStat *st, utime_t from,
 /*
  * insert_dentry_inode - insert + link a single dentry + inode into the metadata cache.
  */
+// 将回复中的名字绑定到目标 inode，同时修正改名留下的旧链接。
 Dentry *Client::insert_dentry_inode(Dir *dir, const string& dname, LeaseStat *dlease, 
 				    Inode *in, utime_t from, MetaSession *session,
 				    Dentry *old_dentry)
@@ -1425,6 +1498,7 @@ Dentry *Client::insert_dentry_inode(Dir *dir, const string& dname, LeaseStat *dl
 		 << dendl;
 
   if (dn && dn->inode) {
+    // 同名且指向同一快照版本时沿用目录项，只更新活跃度和租约。
     if (dn->inode->vino() == in->vino()) {
       touch_dn(dn);
       ldout(cct, 12) << " had dentry " << dname
@@ -1441,6 +1515,7 @@ Dentry *Client::insert_dentry_inode(Dir *dir, const string& dname, LeaseStat *dl
   if (!dn || !dn->inode) {
     InodeRef tmp_ref(in);
     if (old_dentry) {
+      // 跨目录移动还会破坏源目录原有的枚举顺序。
       if (old_dentry->dir != dir) {
 	Inode *old_diri = old_dentry->dir->parent_inode;
 	clear_dir_complete_and_ordered(old_diri, false);
@@ -1448,29 +1523,35 @@ Dentry *Client::insert_dentry_inode(Dir *dir, const string& dname, LeaseStat *dl
       unlink(old_dentry, dir == old_dentry->dir, false);  // drop dentry, keep dir open if its the same dir
     }
     Inode *diri = dir->parent_inode;
+    // 新绑定会打乱原有枚举位置，但不一定丢失目录内容。
     clear_dir_complete_and_ordered(diri, false);
     dn = link(dir, dname, in, dn);
 
     if (old_dentry) {
       dn->is_renaming = false;
+      // 新绑定已经建立，此时才唤醒等待改名结束的查找者。
       signal_cond_list(waiting_for_rename);
     }
   }
 
+  // 路径绑定完成后再用发送时间和会话代次更新租约。
   update_dentry_lease(dn, dlease, from, session);
   return dn;
 }
 
+// 按父目录规则生成查找键，并在需要时保留原始显示名。
 bool Client::_wrap_name(Inode& diri, std::string& dname, std::string& alternate_name)
 {
   ldout(cct, 20) << __func__ << ": (" << binstrprint(dname) << " len=" << dname.size() << ", " << binstrprint(alternate_name) << ") on " << diri << dendl;
   ceph_assert(dname.size() > 0);
   alternate_name = "";
 
+  // 返回类型为布尔值，负的长度错误码在这里会转成真。
   if (dname.size() > NAME_MAX) {
     return -ENAMETOOLONG;
   }
 
+  // 虚拟快照目录名绕过普通名字的规范化与加密。
   if (dname == cct->_conf->client_snapdir) {
     ldout(cct, 25) << __func__ << ": is special name" << dendl;
     return true;
@@ -1526,6 +1607,7 @@ bool Client::_wrap_name(Inode& diri, std::string& dname, std::string& alternate_
     }
 
     std::string folded;
+    // 大小写不敏感的目录在规范化之后折叠字符。
     if (is_insensitive) {
       if (normalized.empty()) {
         ldout(cct, 2) << __func__ << " normalization is required before case folding: " << binstrprint(dname) << dendl;
@@ -1575,6 +1657,7 @@ bool Client::_wrap_name(Inode& diri, std::string& dname, std::string& alternate_
   }
 #endif
 
+  // 名字经过转换后字节数可能增长，因此还要检查转换后的长度。
   if (dname.size() > NAME_MAX) {
     return -ENAMETOOLONG;
   }
@@ -1582,6 +1665,7 @@ bool Client::_wrap_name(Inode& diri, std::string& dname, std::string& alternate_
   return true;
 }
 
+// 将协议中的名字和备用名还原为目录枚举使用的显示名。
 std::string Client::_unwrap_name(Inode& diri, const std::string& dname, const std::string& alternate_name)
 {
   ldout(cct, 20) << __func__ << ": (" << binstrprint(dname) << ", " << binstrprint(alternate_name) << ") on " << diri << dendl;
@@ -1621,9 +1705,11 @@ std::string Client::_unwrap_name(Inode& diri, const std::string& dname, const st
 }
 
 
+// 从请求发送时刻推算租约期限，避免把传输延迟计入剩余有效期。
 void Client::update_dentry_lease(Dentry *dn, LeaseStat *dlease, utime_t from, MetaSession *session)
 {
   utime_t dttl = from;
+  // 服务端给出毫秒数，换算为秒后加到请求发送时刻。
   dttl += (float)dlease->duration_ms / 1000.0;
 
   ldout(cct, 15) << __func__ << " " << *dn << " " << *dlease << " from " << from << dendl;
@@ -1631,6 +1717,7 @@ void Client::update_dentry_lease(Dentry *dn, LeaseStat *dlease, utime_t from, Me
   ceph_assert(dn);
 
   if (dlease->mask & CEPH_LEASE_VALID) {
+    // 迟到的较短租约不能缩短当前缓存的有效期。
     if (dttl > dn->lease_ttl) {
       ldout(cct, 10) << "got dentry lease on " << dn->name
 	       << " dur " << dlease->duration_ms << "ms ttl " << dttl << dendl;
@@ -1640,6 +1727,7 @@ void Client::update_dentry_lease(Dentry *dn, LeaseStat *dlease, utime_t from, Me
       dn->lease_gen = session->cap_gen;
     }
   }
+  // 即使没有独立租约也记录父目录共享代次，供目录授权路径核对。
   dn->cap_shared_gen = dn->dir->parent_inode->shared_gen;
   if (dlease->mask & CEPH_LEASE_PRIMARY_LINK)
     dn->mark_primary();
@@ -1650,6 +1738,7 @@ void Client::update_dentry_lease(Dentry *dn, LeaseStat *dlease, utime_t from, Me
 /*
  * update MDS location cache for a single inode
  */
+// 根据目录分片回复更新后续元数据请求的路由。
 void Client::update_dir_dist(Inode *in, DirStat *dst, mds_rank_t from)
 {
   // auth
@@ -1665,6 +1754,7 @@ void Client::update_dir_dist(Inode *in, DirStat *dst, mds_rank_t from)
   }
 
   // replicated, only update from auth mds reply
+  // 仅用权威端的分布信息判定目录是否有副本。
   if (from == dst->auth) {
     in->dir_replicated = !dst->dist.empty();
     if (!dst->dist.empty())
@@ -1674,6 +1764,7 @@ void Client::update_dir_dist(Inode *in, DirStat *dst, mds_rank_t from)
   }
 }
 
+// 用不同计数区分丢失条目和顺序失效，让正在枚举的目录流发现变化。
 void Client::clear_dir_complete_and_ordered(Inode *diri, bool complete)
 {
   if (complete)
@@ -1690,6 +1781,7 @@ void Client::clear_dir_complete_and_ordered(Inode *diri, bool complete)
 	diri->flags &= ~I_DIR_ORDERED;
       }
     }
+    // 顺序一旦不可信就清空按位置索引的目录缓存。
     if (diri->dir)
       diri->dir->readdir_cache.clear();
   }
@@ -1698,6 +1790,7 @@ void Client::clear_dir_complete_and_ordered(Inode *diri, bool complete)
 /*
  * insert results from readdir or lssnap into the metadata cache.
  */
+// 将一批目录回复同时填入当前目录流和符合条件的共享缓存。
 void Client::insert_readdir_results(MetaRequest *request, MetaSession *session,
                                     Inode *diri, Inode *diri_other) {
 
@@ -1755,6 +1848,7 @@ void Client::insert_readdir_results(MetaRequest *request, MetaSession *session,
 
     bool end = ((unsigned)flags & CEPH_READDIR_FRAG_END);
     bool hash_order = ((unsigned)flags & CEPH_READDIR_HASH_ORDER);
+    // 哈希排序需要从上次返回的名字或协议偏移恢复起始位置。
     if (hash_order) {
       dirp->set_hash_order();
     }
@@ -1773,6 +1867,7 @@ void Client::insert_readdir_results(MetaRequest *request, MetaSession *session,
       }
     }
 
+    // 服务端返回的分片可能已变化，按实际分片修正续读位置。
     if (fg != dst.frag) {
       ldout(cct, 10) << "insert_trace got new frag " << fg << " -> " << dst.frag << dendl;
       fg = dst.frag;
@@ -1811,12 +1906,14 @@ void Client::insert_readdir_results(MetaRequest *request, MetaSession *session,
 
     dirp->buffer_frag = fg;
 
+    // 开始填充新批次前释放上批目录流保存的条目引用。
     _readdir_drop_dirp_buffer(dirp);
     dirp->buffer.reserve(numdn);
 
     string dname;
     LeaseStat dlease;
     for (unsigned i=0; i<numdn; i++) {
+      // 逐项解码名字、租约和文件属性，保留本批次内的顺序。
       decode(dname, p);
       dlease.decode(p, features);
       InodeStat ist(p, features);
@@ -1828,6 +1925,7 @@ void Client::insert_readdir_results(MetaRequest *request, MetaSession *session,
       auto *effective_dir = dir;
       auto *effective_diri = diri;
 
+      // 快照差异中的条目可能属于另一侧目录，不能混入当前快照。
       if (snapdiff_req && in->snapid != diri->snapid) {
         ceph_assert(diri_other);
         ceph_assert(dir_other);
@@ -1853,9 +1951,11 @@ void Client::insert_readdir_results(MetaRequest *request, MetaSession *session,
 	dn = link(effective_dir, dname, in, NULL);
       }
 
+      // 以本次目录请求的发送时刻为每个名字计算有效期。
       update_dentry_lease(dn, &dlease, request->sent_stamp, session);
       if (hash_order) {
 	unsigned hash = ceph_frag_value(effective_diri->hash_dentry_name(dname));
+	// 哈希变化才重置同值条目的序号，保留冲突名字的续读位置。
 	if (hash != last_hash)
 	  readdir_offset = 2;
 	last_hash = hash;
@@ -1864,6 +1964,7 @@ void Client::insert_readdir_results(MetaRequest *request, MetaSession *session,
 	dn->offset = dir_result_t::make_fpos(fg, readdir_offset++, false);
       }
       // add to readdir cache
+      // 差异枚举不是完整目录，普通枚举也须确认期间未丢项或乱序。
       if (!snapdiff_req &&
           dirp->release_count == effective_diri->dir_release_count &&
 	  dirp->ordered_count == effective_diri->dir_ordered_count &&
@@ -1896,6 +1997,7 @@ void Client::insert_readdir_results(MetaRequest *request, MetaSession *session,
     else
       dirp->next_offset = readdir_offset;
 
+    // 远端可能返回空批次，关闭不再持有条目的临时目录缓存。
     if (dir->is_empty())
       close_dir(dir);
     if (dir_other && dir_other->is_empty())
@@ -1907,6 +2009,7 @@ void Client::insert_readdir_results(MetaRequest *request, MetaSession *session,
  *
  * insert a trace from a MDS reply into the cache.
  */
+// 在唤醒请求调用方之前，把回复携带的路径和目标合入本地缓存。
 Inode* Client::insert_trace(MetaRequest *request, MetaSession *session)
 {
   auto& reply = request->reply;
@@ -1918,12 +2021,14 @@ Inode* Client::insert_trace(MetaRequest *request, MetaSession *session)
 	   << dendl;
 
   auto p = reply->get_trace_bl().cbegin();
+  // 首次非安全回复已应用路径变化，后续安全确认不能再执行一次。
   if (request->got_unsafe) {
     ldout(cct, 10) << "insert_trace -- already got unsafe; ignoring" << dendl;
     ceph_assert(p.end());
     return NULL;
   }
 
+  // 没有路径记录时保守撤销目录完整性，并按成功的操作解除旧绑定。
   if (p.end()) {
     ldout(cct, 10) << "insert_trace -- no trace" << dendl;
 
@@ -1962,6 +2067,7 @@ Inode* Client::insert_trace(MetaRequest *request, MetaSession *session)
 
   // snap trace
   SnapRealm *realm = NULL;
+  // 先更新快照域，再把目标 inode 的授权挂入相应的域。
   if (reply->snapbl.length())
     update_snap_trace(session, reply->snapbl, &realm);
 
@@ -2012,10 +2118,12 @@ Inode* Client::insert_trace(MetaRequest *request, MetaSession *session)
     diri = add_update_inode(&dirst, request->sent_stamp, session,
 			    request->perms);
     mds_rank_t from_mds = mds_rank_t(reply->get_source().num());
+    // 目录分布描述的是父目录，不能作为目标文件的路由。
     update_dir_dist(diri, &dst, from_mds);  // dir stat info is attached to ..
 
     if (in) {
       Dir *dir = diri->open_dir();
+      // 用服务端确认的目标建立新链接，改名时同时传入原目录项。
       insert_dentry_inode(dir, dname, &dlease, in, request->sent_stamp, session,
                           (op == CEPH_MDS_OP_RENAME) ? request->old_dentry() : NULL);
     } else {
@@ -2024,6 +2132,7 @@ Inode* Client::insert_trace(MetaRequest *request, MetaSession *session)
         auto it = diri->dir->dentries.find(dname);
         if (it != diri->dir->dentries.end()) {
 	  dn = it->second;
+	  // 查找返回空目标时先断开缓存里已过期的正链接。
 	  if (dn->inode) {
 	    clear_dir_complete_and_ordered(diri, false);
 	    unlink(dn, true, true);  // keep dir, dentry
@@ -2033,6 +2142,7 @@ Inode* Client::insert_trace(MetaRequest *request, MetaSession *session)
       // no lease is issued when the client already holds Fs/Fx on the parent.
       // the dentry is still cacheable by the parent's shared_gen rather than
       // by a lease ttl.
+      // 根据租约和缓存策略决定是否保留查无此名的结果。
       if (dlease.duration_ms > 0 ||
 	  diri->caps_issued_mask(CEPH_CAP_FILE_SHARED)) {
 	if (dlease.duration_ms == 0) {
@@ -2047,6 +2157,7 @@ Inode* Client::insert_trace(MetaRequest *request, MetaSession *session)
 	    lru.lru_bottouch(dn);
 	  }
 	}
+	// 负目录项同样记录租约，后续查找可在有效期内直接返回不存在。
 	update_dentry_lease(dn, &dlease, request->sent_stamp, session);
       }
     }
@@ -2081,6 +2192,7 @@ Inode* Client::insert_trace(MetaRequest *request, MetaSession *session)
   }
 
   if (in) {
+    // 目录内容在额外载荷中，需在目标目录就绪后单独解码。
     if (op == CEPH_MDS_OP_READDIR ||
 	op == CEPH_MDS_OP_LSSNAP) {
       insert_readdir_results(request,
@@ -2117,6 +2229,7 @@ Inode* Client::insert_trace(MetaRequest *request, MetaSession *session)
     }
   }
 
+  // 归还解析快照记录时临时取得的域引用。
   if (realm)
     put_snap_realm(realm);
 
@@ -2126,6 +2239,7 @@ Inode* Client::insert_trace(MetaRequest *request, MetaSession *session)
 
 // -------
 
+// 结合转发目标、目录分片和现有授权选择本轮接收请求的 MDS。
 mds_rank_t Client::choose_target_mds(MetaRequest *req, Inode** phash_diri)
 {
   mds_rank_t mds = MDS_RANK_NONE;
@@ -2136,6 +2250,7 @@ mds_rank_t Client::choose_target_mds(MetaRequest *req, Inode** phash_diri)
   Inode *in = NULL;
   Dentry *de = NULL;
 
+  // 服务端指定的重发目标优先于本地缓存的路由。
   if (req->resend_mds >= 0) {
     mds = req->resend_mds;
     ldout(cct, 10) << __func__ << " resend_mds specified as mds." << mds << dendl;
@@ -2172,6 +2287,7 @@ mds_rank_t Client::choose_target_mds(MetaRequest *req, Inode** phash_diri)
   if (in) {
     if (in->snapid != CEPH_NOSNAP) {
       ldout(cct, 10) << __func__ << " " << *in << " is snapped, using nonsnap parent" << dendl;
+      // 快照自身缺少活动授权时沿父链寻找可用于路由的目录。
       while (in->snapid != CEPH_NOSNAP) {
         if (in->snapid == CEPH_SNAPDIR)
 	  in = in->snapdir_parent.get();
@@ -2194,6 +2310,7 @@ mds_rank_t Client::choose_target_mds(MetaRequest *req, Inode** phash_diri)
     if (req->get_op() == CEPH_MDS_OP_GETATTR)
       issued = req->inode()->caps_issued();
 
+    // 将名字哈希映射到当前叶分片，再区分副本可读和需要权威端的请求。
     if (is_hash && S_ISDIR(in->mode) && (!in->fragmap.empty() || !in->frag_repmap.empty())) {
       frag_t fg = in->dirfragtree[hash];
       if (!req->auth_is_best(issued)) {
@@ -2207,9 +2324,11 @@ mds_rank_t Client::choose_target_mds(MetaRequest *req, Inode** phash_diri)
         auto it = in->fragmap.find(fg);
         if (it != in->fragmap.end()) {
 	  mds = it->second;
+	  // 记下路由来源，若目标已撤销可定点删除过期分片信息。
 	  if (phash_diri)
 	    *phash_diri = in;
         } else if (in->auth_cap) {
+	  // 缺少分片位置但持有目录权威授权时改走权威会话。
 	  req->send_to_auth = true;
 	  mds = in->auth_cap->session->mds_num;
 	}
@@ -2233,6 +2352,7 @@ mds_rank_t Client::choose_target_mds(MetaRequest *req, Inode** phash_diri)
   }
 
 random_mds:
+  // 无可用位置提示时从在线 MDS 中选择入口。
   if (mds < 0) {
     mds = _get_random_up_mds();
     ldout(cct, 10) << "did not get mds through better means, so chose random mds " << mds << dendl;
@@ -2243,6 +2363,7 @@ out:
   return mds;
 }
 
+// 预先连接会话可能迁往的目标，跳过已在建立或使用的连接。
 void Client::connect_mds_targets(mds_rank_t mds)
 {
   ldout(cct, 10) << __func__ << " for mds." << mds << dendl;
@@ -2294,6 +2415,7 @@ void Client::dump_mds_requests(Formatter *f)
   f->close_section();
 }
 
+// 核实创建结果与路径记录是否指向同一个文件，必要时补查目标。
 int Client::verify_reply_trace(int r, MetaSession *session,
 			       MetaRequest *request, const MConstRef<MClientReply>& reply,
 			       InodeRef *ptarget, bool *pcreated,
@@ -2308,6 +2430,7 @@ int Client::verify_reply_trace(int r, MetaSession *session,
   extra_bl = reply->get_extra_bl();
   if (extra_bl.length()) {
     // Check size to determine how to decode payload from mds
+    // 带委托编号的回复按扩展结构解码，当前客户端只采用实际创建的文件号。
     if (extra_bl.length() > 8 && session->mds_features.test(CEPHFS_FEATURE_DELEG_INO)) {
      struct openc_response_t	ocres;
 
@@ -2328,6 +2451,7 @@ int Client::verify_reply_trace(int r, MetaSession *session,
     got_created_ino = true;
   }
 
+  // 是否真正创建取决于回复是否携带新文件编号。
   if (pcreated)
     *pcreated = got_created_ino;
 
@@ -2335,6 +2459,7 @@ int Client::verify_reply_trace(int r, MetaSession *session,
     *ptarget = request->target;
     ldout(cct, 20) << "make_request target is " << *ptarget->get() << dendl;
   } else {
+    // 缺少目标记录时先按创建返回的编号查缓存，避免再次按可能已改动的名字查找。
     if (got_created_ino && (p = inode_map.find(vinodeno_t(created_ino, CEPH_NOSNAP))) != inode_map.end()) {
       (*ptarget) = p->second;
       ldout(cct, 20) << "make_request created, target is " << *ptarget->get() << dendl;
@@ -2366,6 +2491,7 @@ int Client::verify_reply_trace(int r, MetaSession *session,
       }
       if (r >= 0) {
 	// verify ino returned in reply and trace_dist are the same
+	// 补查成功仍须核对编号，以免把同名替换文件交给创建者。
 	if (got_created_ino &&
 	    created_ino.val != target->ino.val) {
 	  ldout(cct, 5) << "create got ino " << created_ino << " but then failed on lookup; EINTR?" << dendl;
@@ -2400,6 +2526,7 @@ int Client::verify_reply_trace(int r, MetaSession *session,
  * @param use_mds [optional] prefer a specific mds (-1 for default)
  * @param pdirbl [optional; disallowed if ptarget] where to pass extra reply payload to the caller
  */
+// 登记一次元数据操作，跨转发和重试沿用同一事务号，向调用者交付首次回复。
 int Client::make_request(MetaRequest *request,
 			 const UserPerm& perms,
 			 InodeRef *ptarget, bool *pcreated,
@@ -2410,6 +2537,7 @@ int Client::make_request(MetaRequest *request,
   int r = 0;
 
   // assign a unique tid
+  // 在客户端锁保护下递增事务号，重发循环不会重新分配。
   ceph_tid_t tid = ++last_tid;
   request->set_tid(tid);
 
@@ -2418,10 +2546,13 @@ int Client::make_request(MetaRequest *request,
   request->created = ceph::coarse_mono_clock::now();
 
   // make note
+  // 在途表单独持有引用，调用者返回后仍可能需要等待安全确认。
   mds_requests[tid] = request->get();
+  // 文件锁请求可能长期阻塞，不用它推进普通请求的最早事务边界。
   if (oldest_tid == 0 && request->get_op() != CEPH_MDS_OP_SETFILELOCK)
     oldest_tid = tid;
 
+  // 保存原始调用身份，重发时仍按该身份构造消息。
   request->set_caller_perms(perms);
 
   if (cct->_conf->client_inject_fixed_oldest_tid) {
@@ -2437,9 +2568,11 @@ int Client::make_request(MetaRequest *request,
 
   MetaSessionRef session = NULL;
   while (1) {
+    // 会话关闭或挂载超时可在等待期间中止请求，每轮重新检查。
     if (request->aborted())
       break;
 
+    // 被列入阻止名单后终止本轮操作，避免继续等待会话恢复。
     if (blocklisted) {
       request->abort(-EBLOCKLISTED);
       break;
@@ -2447,13 +2580,17 @@ int Client::make_request(MetaRequest *request,
 
     // set up wait cond
     ceph::condition_variable caller_cond;
+    // 将当前栈帧的通知入口公开给回复、转发和中止路径。
     request->caller_cond = &caller_cond;
 
     // choose mds
     Inode *hash_diri = NULL;
+    // 同时取得路由来源目录，以便服务实例消失时修正分片缓存。
     mds_rank_t mds = choose_target_mds(request, &hash_diri);
     int mds_state = (mds == MDS_RANK_NONE) ? MDSMap::STATE_NULL : mdsmap->get_state(mds);
+    // 活跃和正在停止的服务仍可接单，其他状态要改选目标或等地图。
     if (mds_state != MDSMap::STATE_ACTIVE && mds_state != MDSMap::STATE_STOPPING) {
+      // 目标编号已超出当前集群范围时丢弃失效路由并重新选择。
       if (mds_state == MDSMap::STATE_NULL && mds >= mdsmap->get_max_mds()) {
 	if (hash_diri) {
 	  ldout(cct, 10) << " target mds." << mds << " has stopped, remove it from fragmap" << dendl;
@@ -2464,6 +2601,7 @@ int Client::make_request(MetaRequest *request,
 	}
       } else {
 	ldout(cct, 10) << " target mds." << mds << " not active, waiting for new mdsmap" << dendl;
+	// 暂不可服务的目标需要等新地图，醒来后重新判断状态。
 	wait_on_list(waiting_for_mdsmap);
       }
       continue;
@@ -2471,7 +2609,9 @@ int Client::make_request(MetaRequest *request,
 
     // open a session?
     if (!have_open_session(mds)) {
+      // 同一目标共用握手状态，后续请求加入现有打开过程。
       session = _get_or_open_mds_session(mds);
+      // 已被拒绝的会话直接返回错误，不能当成仍在握手。
       if (session->state == MetaSession::STATE_REJECTED) {
 	request->abort(-EPERM);
 	break;
@@ -2479,6 +2619,7 @@ int Client::make_request(MetaRequest *request,
       // wait
       if (session->state == MetaSession::STATE_OPENING) {
 	ldout(cct, 10) << "waiting for session to mds." << mds << " to open" << dendl;
+	// 等待期间其他线程可关闭会话，醒来必须重新核实能否发送。
 	wait_on_context_list(session->waiting_for_open);
 	continue;
       }
@@ -2489,43 +2630,52 @@ int Client::make_request(MetaRequest *request,
       session = mds_sessions.at(mds);
     }
 
+    // 操作依赖的协议特性未协商成功时在本地终止。
     if (feature_needed != ULONG_MAX && !session->mds_features.test(feature_needed)) {
       request->abort(-EOPNOTSUPP);
       break;
     }
 
     // send request.
+    // 将请求交给当前会话，发送本身没有给出操作结果。
     send_request(request, session.get());
 
     // wait for signal
     ldout(cct, 20) << "awaiting reply|forward|kick on " << &caller_cond << dendl;
+    // 清掉触发上一轮重发的目标，避免等待谓词立即再次成立。
     request->resend_mds = -1; /* reset for retries */
     request->kick = false;
+    // 接管调用方已持有的锁，等待时释放它让回复分发线程写入结果。
     std::unique_lock l{client_lock, std::adopt_lock};
     caller_cond.wait(l, [request] {
       return (request->reply ||	          // reply
 	      request->resend_mds >= 0 || // forward
 	      request->kick);
     });
+    // 保留重新取得的锁给外层调用者，撤销请求对栈上条件变量的引用。
     l.release();
     request->caller_cond = nullptr;
 
     // did we get a reply?
+    // 只有收到回复才退出发送循环，转发或唤醒都需重新检查请求。
     if (request->reply)
       break;
   }
 
+  // 无回复退出说明请求已中止，分别释放在途表和调用方的引用。
   if (!request->reply) {
     ceph_assert(request->aborted());
     ceph_assert(!request->got_unsafe);
     r = request->get_abort_code();
     request->item.remove_myself();
+    // 注销在途表时会放下一次引用，调用方自己的引用仍须另外归还。
     unregister_request(request);
     put_request(request);
     return r;
   }
 
   // got it!
+  // 先取走回复再通知分发线程，避免它提前清理本次交接状态。
   auto reply = std::move(request->reply);
   r = reply->get_result();
   if (r >= 0)
@@ -2533,13 +2683,16 @@ int Client::make_request(MetaRequest *request,
 
   // kick dispatcher (we've got it!)
   ceph_assert(request->dispatch_cond);
+  // 交接确认发出后仍持有客户端锁，先清空指针再允许分发线程继续。
   request->dispatch_cond->notify_all();
   ldout(cct, 20) << "sendrecv kickback on tid " << tid << " " << request->dispatch_cond << dendl;
   request->dispatch_cond = 0;
   
+  // 操作已成功仍可能在补查目标时失败，这一步只对需要目标的调用者执行。
   if (r >= 0 && ptarget)
     r = verify_reply_trace(r, session.get(), request, reply, ptarget, pcreated, perms);
 
+  // 目录枚举等操作可通过独立输出参数带回额外载荷。
   if (pdirbl)
     *pdirbl = reply->get_extra_bl();
 
@@ -2551,10 +2704,12 @@ int Client::make_request(MetaRequest *request,
   ++nr_metadata_request;
   update_io_stat_metadata(lat);
 
+  // 此处只交还调用方引用，尚未安全的事务仍可由在途表保留。
   put_request(request);
   return r;
 }
 
+// 从在途表撤销事务，并重新定位最早尚未完成的非文件锁请求。
 void Client::unregister_request(MetaRequest *req)
 {
   mds_requests.erase(req->tid);
@@ -2575,6 +2730,7 @@ void Client::unregister_request(MetaRequest *req)
   put_request(req);
 }
 
+// 最后一个引用释放时再销毁请求并尝试回收关联的 inode。
 void Client::put_request(MetaRequest *request)
 {
   ceph_assert(request->ref >= 1);
@@ -2595,6 +2751,7 @@ void Client::put_request(MetaRequest *request)
   }
 }
 
+// 把可交还的授权随请求发送，避免 MDS 为同一操作另发召回。
 int Client::encode_inode_release(Inode *in, MetaRequest *req,
 			 mds_rank_t mds, int drop,
 			 int unless, int force)
@@ -2606,7 +2763,9 @@ int Client::encode_inode_release(Inode *in, MetaRequest *req,
   auto it = in->caps.find(mds);
   if (it != in->caps.end()) {
     Cap &cap = it->second;
+    // 本地已修改或仍被使用的位不能随请求提前交回。
     drop &= ~(in->dirty_caps | get_caps_used(in));
+    // 只有当前持有待释放位且未命中保留条件时才缩减授权。
     if ((drop & cap.issued) &&
 	!(unless & cap.issued)) {
       ldout(cct, 25) << "dropping caps " << ccap_string(drop) << dendl;
@@ -2614,10 +2773,12 @@ int Client::encode_inode_release(Inode *in, MetaRequest *req,
       cap.implemented &= ~drop;
       released = 1;
     } else {
+      // 强制编码可在没有实际缩减授权时仍携带目录项释放信息。
       released = force;
     }
     if (released) {
       cap.wanted = in->caps_wanted();
+      // 不再请求任何写能力时清除上次发给权威端的长度申请。
       if (&cap == in->auth_cap &&
 	  !(cap.wanted & CEPH_CAP_ANY_FILE_WR)) {
 	in->requested_max_size = 0;
@@ -2634,6 +2795,7 @@ int Client::encode_inode_release(Inode *in, MetaRequest *req,
       rel.dname_len = 0;
       rel.dname_seq = 0;
       inc_caps_release();
+      // 将本轮释放记录附在原请求上，后续构造消息时一起编码。
       req->cap_releases.push_back(MClientRequest::Release(rel,""));
     }
   }
@@ -2642,6 +2804,7 @@ int Client::encode_inode_release(Inode *in, MetaRequest *req,
   return released;
 }
 
+// 将目录授权释放和同一 MDS 颁发的名字租约放在一起编码。
 void Client::encode_dentry_release(Dentry *dn, MetaRequest *req,
 			   mds_rank_t mds, int drop, int unless)
 {
@@ -2651,12 +2814,14 @@ void Client::encode_dentry_release(Dentry *dn, MetaRequest *req,
   if (dn->dir)
     released = encode_inode_release(dn->dir->parent_inode, req,
 				    mds, drop, unless, 1);
+  // 只有释放记录和名字租约属于同一会话时，才能把租约序号附在该记录上。
   if (released && dn->lease_mds == mds) {
     ldout(cct, 25) << "preemptively releasing dn to mds" << dendl;
     auto& rel = req->cap_releases.back();
     rel.item.dname_len = dn->name.length();
     rel.item.dname_seq = dn->lease_seq;
     rel.dname = dn->name;
+    // 本地立即停止使用已随请求交出的名字租约。
     dn->lease_mds = -1;
   }
   ldout(cct, 25) << __func__ << " exit(dn:"
@@ -2670,6 +2835,7 @@ void Client::encode_dentry_release(Dentry *dn, MetaRequest *req,
  * Additionally, if you set any *drop member, you'd better have
  * set the corresponding dentry!
  */
+// 逐个检查本次操作涉及的新旧 inode 与目录项，改名可能同时涉及两端。
 void Client::encode_cap_releases(MetaRequest *req, mds_rank_t mds)
 {
   ldout(cct, 20) << __func__ << " enter (req: "
@@ -2701,6 +2867,7 @@ void Client::encode_cap_releases(MetaRequest *req, mds_rank_t mds)
 	   << req << ", mds " << mds <<dendl;
 }
 
+// 已打开和标为过期的会话都满足此处的路由判断，授权有效性另行检查。
 bool Client::have_open_session(mds_rank_t mds)
 {
   const auto &it = mds_sessions.find(mds);
@@ -2709,6 +2876,7 @@ bool Client::have_open_session(mds_rank_t mds)
      it->second->state == MetaSession::STATE_STALE);
 }
 
+// 同一编号可在故障后换连接，拒绝旧连接迟到的消息。
 MetaSessionRef Client::_get_mds_session(mds_rank_t mds, Connection *con)
 {
   const auto &it = mds_sessions.find(mds);
@@ -2719,6 +2887,7 @@ MetaSessionRef Client::_get_mds_session(mds_rank_t mds, Connection *con)
   }
 }
 
+// 复用现存会话，缺失时发起握手供请求路径等待。
 MetaSessionRef Client::_get_or_open_mds_session(mds_rank_t mds)
 {
   auto it = mds_sessions.find(mds);
@@ -2729,6 +2898,7 @@ MetaSessionRef Client::_get_or_open_mds_session(mds_rank_t mds)
  * Populate a map of strings with client-identifying metadata,
  * such as the hostname.  Call this once at initialization.
  */
+// 组装建立会话所需的客户端身份和挂载信息。
 void Client::populate_metadata(const std::string &mount_root)
 {
   // Hostname
@@ -2780,6 +2950,7 @@ void Client::populate_metadata(const std::string &mount_root)
 /**
  * Optionally add or override client metadata fields.
  */
+// 更新会话元数据时按键处理已有值。
 void Client::update_metadata(std::string const &k, std::string const &v)
 {
   RWRef_t iref_reader(initialize_state, CLIENT_INITIALIZED);
@@ -2796,6 +2967,7 @@ void Client::update_metadata(std::string const &k, std::string const &v)
   metadata[k] = v;
 }
 
+// 创建与指定 MDS 的连接并发送包含客户端特性的打开请求。
 MetaSessionRef Client::_open_mds_session(mds_rank_t mds)
 {
   ldout(cct, 10) << __func__ << " mds." << mds << dendl;
@@ -2814,6 +2986,7 @@ MetaSessionRef Client::_open_mds_session(mds_rank_t mds)
   return session;
 }
 
+// 用当前推送序号申请关闭，会话仍需等待对端确认。
 void Client::_close_mds_session(MetaSession *s)
 {
   ldout(cct, 2) << __func__ << " mds." << s->mds_num << " seq " << s->seq << dendl;
@@ -2821,6 +2994,7 @@ void Client::_close_mds_session(MetaSession *s)
   s->con->send_message2(make_message<MClientSession>(CEPH_SESSION_REQUEST_CLOSE, s->seq));
 }
 
+// 关闭或拒绝会话时解除等待、回收授权并处理尚未结束的事务。
 void Client::_closed_mds_session(MetaSession *s, int err, bool rejected)
 {
   ldout(cct, 5) << __func__ << " mds." << s->mds_num << " seq " << s->seq << dendl;
@@ -2830,8 +3004,10 @@ void Client::_closed_mds_session(MetaSession *s, int err, bool rejected)
     s->state = MetaSession::STATE_CLOSED;
   s->con->mark_down();
   s->deferred_msgs.clear();
+  // 唤醒打开等待者，使其能观察拒绝或关闭状态。
   signal_context_list(s->waiting_for_open);
   mount_cond.notify_all();
+  // 先让失效会话的授权退出，再让受影响请求重新选择可用状态。
   remove_session_caps(s, err);
   kick_requests_closed(s);
   mds_ranks_closing.erase(s->mds_num);
@@ -2839,12 +3015,14 @@ void Client::_closed_mds_session(MetaSession *s, int err, bool rejected)
     mds_sessions.erase(s->mds_num);
 }
 
+// 从握手回复更新对端支持的功能集合，供后续消息选择解码格式。
 static void reinit_mds_features(MetaSession *session,
 				const MConstRef<MClientSession>& m) {
   session->mds_features = std::move(m->supported_features);
   session->mds_metric_flags = std::move(m->metric_spec.metric_flags);
 }
 
+// 握手尚未确定协议特性时暂存依赖这些特性的消息。
 bool Client::maybe_defer_mds_msg(MetaSession *session, const MessageConstRef& m)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
@@ -2863,15 +3041,18 @@ bool Client::maybe_defer_mds_msg(MetaSession *session, const MessageConstRef& m)
 
   ldout(cct, 5) << __func__ << " mds." << session->mds_num << " session is "
 		<< session->get_state_name() << ", deferring " << *m << dendl;
+  // 保存消息引用而非立即解码，等打开回复明确协议能力。
   session->deferred_msgs.push_back(m);
   return true;
 }
 
+// 按暂存顺序重新分发快照和授权消息。
 void Client::replay_deferred_mds_msgs(MetaSession *session)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
   ceph_assert(session->state == MetaSession::STATE_OPEN);
 
+  // 先取走整批暂存消息，避免处理旧消息时再次访问会话中的同一队列。
   auto msgs = std::move(session->deferred_msgs);
   session->deferred_msgs.clear();
   for (auto& m : msgs) {
@@ -2889,6 +3070,7 @@ void Client::replay_deferred_mds_msgs(MetaSession *session)
   }
 }
 
+// 只在连接匹配的会话上处理打开、续租、召回和关闭通知。
 void Client::handle_client_session(const MConstRef<MClientSession>& m)
 {
   mds_rank_t from = mds_rank_t(m->get_source().num());
@@ -2925,11 +3107,13 @@ void Client::handle_client_session(const MConstRef<MClientSession>& m)
       reinit_mds_features(session.get(), m);
       cap_auths = std::move(m->cap_auths);
 
+      // 建立会话后发起首次续租，恢复对缓存授权有效期的跟踪。
       renew_caps(session.get());
       session->state = MetaSession::STATE_OPEN;
 
       // Process the pushes that arrived before this reply now that the
       // MDS features are known, ahead of anything waiting for the open.
+      // 先应用握手期间积压的状态变化，再放行等待会话的请求。
       replay_deferred_mds_msgs(session.get());
       // The push seq in the reply already accounts for the replayed pushes.
       if (reset_seq)
@@ -2948,8 +3132,10 @@ void Client::handle_client_session(const MConstRef<MClientSession>& m)
     break;
 
   case CEPH_SESSION_RENEWCAPS:
+    // 只有匹配当前续租序号的回复能更新有效期。
     if (session->cap_renew_seq == m->get_seq()) {
       bool was_stale = ceph_clock_now() >= session->cap_ttl;
+      // 从发送续租请求的时刻推算到期时间，不把回复路上的耗时额外算入租期。
       session->cap_ttl =
 	session->last_cap_renew_request + mdsmap->get_session_timeout();
       if (was_stale)
@@ -2959,6 +3145,7 @@ void Client::handle_client_session(const MConstRef<MClientSession>& m)
 
   case CEPH_SESSION_STALE:
     // invalidate session caps/leases
+    // 过期通知推进会话代次，使旧租约即使尚未到期也无法继续通过校验。
     session->cap_gen++;
     session->cap_ttl = ceph_clock_now();
     session->cap_ttl -= 1;
@@ -2983,6 +3170,7 @@ void Client::handle_client_session(const MConstRef<MClientSession>& m)
 
   case CEPH_SESSION_FLUSHMSG:
     /* flush cap release */
+    // 先发积压的授权释放消息，再确认已处理对端要求的消息边界。
     if (auto& m = session->release; m) {
       session->con->send_message2(std::move(m));
     }
@@ -3003,6 +3191,7 @@ void Client::handle_client_session(const MConstRef<MClientSession>& m)
 	error_str = "unknown error";
       lderr(cct) << "mds." << from << " rejected us (" << error_str << ")" << dendl;
 
+      // 保留被拒绝状态，让后续请求得到权限错误。
       _closed_mds_session(session.get(), -EPERM, true);
     }
     break;
@@ -3012,6 +3201,7 @@ void Client::handle_client_session(const MConstRef<MClientSession>& m)
   }
 }
 
+// 检查是否还有需要清理的过期会话。
 bool Client::_any_stale_sessions() const
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
@@ -3025,6 +3215,7 @@ bool Client::_any_stale_sessions() const
   return false;
 }
 
+// 重新检查失效会话并解除其对请求和授权的占用。
 void Client::_kick_stale_sessions()
 {
   ldout(cct, 1) << __func__ << dendl;
@@ -3042,6 +3233,7 @@ void Client::_kick_stale_sessions()
   }
 }
 
+// 按本轮目标构造可发送的消息，保留原请求以便重试。
 void Client::send_request(MetaRequest *request, MetaSession *session,
 			  bool drop_cap_releases)
 {
@@ -3056,12 +3248,15 @@ void Client::send_request(MetaRequest *request, MetaSession *session,
   if (request->dentry()) {
     r->set_dentry_wanted();
   }
+  // 已交付结果的重放携带原目标编号，避免重新执行普通授权释放。
   if (request->got_unsafe) {
     r->set_replayed_op();
     if (request->target)
       r->head.ino = request->target->ino;
   } else {
+    // 普通请求可顺带交回已不用的授权，减少服务端另行召回。
     encode_cap_releases(request, mds);
+    // 重连尚未上报授权时不夹带释放记录。
     if (drop_cap_releases) // we haven't send cap reconnect yet, drop cap releases
       request->cap_releases.clear();
     else
@@ -3074,6 +3269,7 @@ void Client::send_request(MetaRequest *request, MetaSession *session,
       });
   }
 
+  // 首次发送才记录这一轮的起始信息。
   if (request->mds == -1) {
     request->sent_stamp = ceph_clock_now();
     ldout(cct, 20) << __func__ << " set sent_stamp to " << request->sent_stamp << dendl;
@@ -3083,11 +3279,13 @@ void Client::send_request(MetaRequest *request, MetaSession *session,
   Inode *in = request->inode();
   if (in) {
     auto it = in->caps.find(mds);
+    // 记下发送时的迁移序号，以便关联本轮请求与当时的授权归属。
     if (it != in->caps.end()) {
       request->sent_on_mseq = it->second.mseq;
     }
   }
 
+  // 连接接手消息前先把请求挂入会话，便于连接中断时集中处理。
   session->requests.push_back(&request->item);
 
   logger->inc(l_c_mds_req);
@@ -3138,9 +3336,11 @@ void Client::send_request(MetaRequest *request, MetaSession *session,
   }
 
   ldout(cct, 10) << __func__ << " " << *r << " to mds." << mds << dendl;
+  // 消息所有权转交连接，事务仍由客户端在途表跟踪。
   session->con->send_message2(std::move(r));
 }
 
+// 每轮从同一请求重建协议消息，发送后仍可依据原请求重试。
 ref_t<MClientRequest> Client::build_client_request(MetaRequest *request, mds_rank_t mds)
 {
   auto session = mds_sessions.at(mds);
@@ -3155,6 +3355,7 @@ ref_t<MClientRequest> Client::build_client_request(MetaRequest *request, mds_ran
   if (request->retry_attempt) {
     int old_max_retry = sizeof(((struct ceph_mds_request_head*)0)->num_retry);
     old_max_retry = 1 << (old_max_retry * CHAR_BIT);
+    // 按对端支持的字段宽度限制重试次数，避免计数回绕。
     if ((old_version && request->retry_attempt >= old_max_retry) ||
         (uint32_t)request->retry_attempt >= UINT32_MAX) {
       request->abort(-EMULTIHOP);
@@ -3171,6 +3372,7 @@ ref_t<MClientRequest> Client::build_client_request(MetaRequest *request, mds_ran
   memcpy(&req->head, &request->head, sizeof(ceph_mds_request_head));
 
   // if the filepath's haven't been set, set them!
+  // 未显式指定路径时从 inode 或父目录与名字恢复请求路径。
   if (request->path.empty()) {
     Inode *in = request->inode();
     Dentry *de = request->dentry();
@@ -3210,6 +3412,7 @@ ref_t<MClientRequest> Client::build_client_request(MetaRequest *request, mds_ran
 
 
 
+// 校验转发序号后将重发工作交还等待中的调用线程。
 void Client::handle_client_request_forward(const MConstRef<MClientRequestForward>& fwd)
 {
   mds_rank_t mds = mds_rank_t(fwd->get_source().num());
@@ -3239,6 +3442,7 @@ void Client::handle_client_request_forward(const MConstRef<MClientRequestForward
    * 8 bits.
    */
   auto num_fwd = fwd->get_num_fwd();
+  // 转发序号不前进或耗尽时以多跳错误中止，防止无限绕行。
   if (num_fwd <= request->num_fwd || (uint32_t)num_fwd >= UINT32_MAX) {
     request->abort(-EMULTIHOP);
     request->caller_cond->notify_all();
@@ -3260,12 +3464,14 @@ void Client::handle_client_request_forward(const MConstRef<MClientRequestForward
 	   << dendl;
   
   request->mds = -1;
+  // 先脱离旧会话队列，再发布新目标并唤醒调用者。
   request->item.remove_myself();
   request->num_fwd = num_fwd;
   request->resend_mds = fwd->get_dest_mds();
   request->caller_cond->notify_all();
 }
 
+// 判定哪些名字空间修改还需挂到父目录的待确认队列。
 bool Client::is_dir_operation(MetaRequest *req)
 {
   int op = req->get_op();
@@ -3277,10 +3483,12 @@ bool Client::is_dir_operation(MetaRequest *req)
   return false;
 }
 
+// 区分首次可见结果和安全确认，分别完成调用者交接与事务注销。
 void Client::handle_client_reply(const MConstRef<MClientReply>& reply)
 {
   mds_rank_t mds_num = mds_rank_t(reply->get_source().num());
 
+  // 持锁核对会话和在途表，使回复不会与转发重选或注销交错。
   std::scoped_lock cl(client_lock);
   auto session = _get_mds_session(mds_num, reply->get_connection().get());
   if (!session) {
@@ -3291,6 +3499,7 @@ void Client::handle_client_reply(const MConstRef<MClientReply>& reply)
   bool is_safe = reply->is_safe();
 
   auto it = mds_requests.find(tid);
+  // 事务已从表中删除时忽略迟到回复，避免再次交付。
   if (it == mds_requests.end()) {
     lderr(cct) << __func__ << " no pending request on tid " << tid
 	       << " safe is:" << is_safe << dendl;
@@ -3302,12 +3511,14 @@ void Client::handle_client_reply(const MConstRef<MClientReply>& reply)
 		 << " tid " << tid << dendl;
 
   // correct sessions ?
+  // 请求改投其他 MDS 后，原目标迟到的回复不能再更新缓存。
   if (request->mds != mds_num) {
     ldout(cct, 0) << "got a stale reply from mds." << mds_num
             << " instead of mds." << request->mds << dendl;
     return;
   }
 
+  // 重复的非安全回复不能再次插入待确认链表。
   if (request->got_unsafe && !is_safe) {
     //duplicate response
     ldout(cct, 0) << "got a duplicate reply on tid " << tid << " from mds "
@@ -3317,17 +3528,21 @@ void Client::handle_client_reply(const MConstRef<MClientReply>& reply)
 
   ceph_assert(!request->reply);
   request->reply = reply;
+  // 先合入路径记录，使被唤醒的调用者能看到新的目录绑定。
   insert_trace(request, session.get());
 
   // Handle unsafe reply
+  // 首次回复尚未安全时，保留会话及相关目录和目标上的同步等待依据。
   if (!is_safe) {
     request->got_unsafe = true;
     session->unsafe_requests.push_back(&request->unsafe_item);
+    // 名字空间修改额外挂到父目录，目录同步也能等待本次事务。
     if (is_dir_operation(request)) {
       Inode *dir = request->inode();
       ceph_assert(dir);
       dir->unsafe_ops.push_back(&request->unsafe_dir_item);
     }
+    // 目标文件上的等待项供按文件同步时选取确认边界。
     if (request->target) {
       InodeRef &in = request->target;
       in->unsafe_ops.push_back(&request->unsafe_target_item);
@@ -3336,6 +3551,7 @@ void Client::handle_client_reply(const MConstRef<MClientReply>& reply)
 
   // Only signal the caller once (on the first reply):
   // Either its an unsafe reply, or its a safe reply and no unsafe reply was sent.
+  // 直接安全回复也要交给调用者，第二阶段确认则跳过重复交付。
   if (!is_safe || !request->got_unsafe) {
     ceph::condition_variable cond;
     request->dispatch_cond = &cond;
@@ -3345,6 +3561,7 @@ void Client::handle_client_reply(const MConstRef<MClientReply>& reply)
     request->caller_cond->notify_all();
 
     // wake for kick back
+    // 等待时释放客户端锁，直到调用线程取走回复并清空栈上条件变量指针。
     std::unique_lock l{client_lock, std::adopt_lock};
     cond.wait(l, [tid, request, &cond, this] {
       if (request->dispatch_cond) {
@@ -3356,22 +3573,27 @@ void Client::handle_client_reply(const MConstRef<MClientReply>& reply)
     l.release();
   }
 
+  // 安全确认到达后才允许移除待确认记录并注销事务。
   if (is_safe) {
     // the filesystem change is committed to disk
     // we're done, clean up
+    // 只有先收到非安全回复的事务才登记过这三条待确认链。
     if (request->got_unsafe) {
       request->unsafe_item.remove_myself();
       request->unsafe_dir_item.remove_myself();
       request->unsafe_target_item.remove_myself();
+      // 解除同步等待者对该事务的依赖。
       signal_context_list(request->waitfor_safe);
     }
     request->item.remove_myself();
     unregister_request(request);
   }
+  // 注销写事务可能满足卸载等待条件，通知卸载线程重新检查。
   if (is_unmounting())
     mount_cond.notify_all();
 }
 
+// 空间耗尽时取消受影响的写入，避免脏缓存反复提交并阻碍授权回收。
 void Client::_handle_full_flag(int64_t pool)
 {
   ldout(cct, 1) << __func__ << ": FULL: cancelling outstanding operations "
@@ -3381,6 +3603,7 @@ void Client::_handle_full_flag(int64_t pool)
   // potentially lock caps forever on files with dirty pages, and we need
   // to be able to release those caps to the MDS so that it can delete files
   // and free up space.
+  // 取消匹配池的在途写入，记录执行取消时的地图版本。
   epoch_t cancelled_epoch = objecter->op_cancel_writes(-ENOSPC, pool);
 
   // For all inodes with layouts in this pool and a pending flush write op
@@ -3395,20 +3618,24 @@ void Client::_handle_full_flag(int64_t pool)
   // in this pool.
   for (auto i = inode_map.begin(); i != inode_map.end(); ++i) {
     Inode *inode = i->second;
+    // 负一表示所有池，单池满时不能清掉其他池的脏数据。
     if (inode->oset.dirty_or_tx
         && (pool == -1 || inode->layout.pool_id == pool)) {
       ldout(cct, 4) << __func__ << ": FULL: inode 0x" << std::hex << i->first << std::dec
         << " has dirty objects, purging and setting ENOSPC" << dendl;
+      // 丢弃无法刷出的对象数据，并记录供文件句柄稍后领取的异步错误。
       objectcacher->purge_set(&inode->oset);
       inode->set_async_err(-ENOSPC);
     }
   }
 
+  // 发生取消时保留对应的对象地图版本屏障。
   if (cancelled_epoch != (epoch_t)-1) {
     set_cap_epoch_barrier(cancelled_epoch);
   }
 }
 
+// 根据对象地图变化处理客户端被阻止和存储池写满两类事件。
 void Client::handle_osd_map(const MConstRef<MOSDMap>& m)
 {
   std::scoped_lock cl(client_lock);
@@ -3426,6 +3653,7 @@ void Client::handle_osd_map(const MConstRef<MOSDMap>& m)
     lderr(cct) << "I was blocklisted at osd epoch " << epoch << dendl;
     blocklisted = true;
 
+    // 中断元数据会话，让等待中的文件操作也感知连接已失效。
     _abort_mds_sessions(-EBLOCKLISTED);
 
     // Since we know all our OSD ops will fail, cancel them all preemtively,
@@ -3481,6 +3709,7 @@ void Client::handle_osd_map(const MConstRef<MOSDMap>& m)
 // incoming messages
 
 
+// 分发期间持有初始化状态读引用，防止关闭路径提前销毁处理消息所需的资源。
 Dispatcher::dispatch_result_t Client::ms_dispatch2(const MessageRef &m)
 {
   RWRef_t iref_reader(initialize_state, CLIENT_INITIALIZED);
@@ -3554,6 +3783,7 @@ Dispatcher::dispatch_result_t Client::ms_dispatch2(const MessageRef &m)
 
   // unmounting?
   std::scoped_lock cl(client_lock);
+  // 卸载期间每次处理消息后再尝试回收可能刚解除引用的缓存。
   if (is_unmounting()) {
     ldout(cct, 10) << "unmounting: trim pass, size was " << lru.lru_get_size() 
              << "+" << inode_map.size() << dendl;
@@ -3571,6 +3801,7 @@ Dispatcher::dispatch_result_t Client::ms_dispatch2(const MessageRef &m)
   return Dispatcher::HANDLED();
 }
 
+// 安装文件系统地图后唤醒等待文件系统选择的线程。
 void Client::handle_fs_map(const MConstRef<MFSMap>& m)
 {
   std::scoped_lock cl(client_lock);
@@ -3581,6 +3812,7 @@ void Client::handle_fs_map(const MConstRef<MFSMap>& m)
   monclient->sub_got("fsmap", fsmap->get_epoch());
 }
 
+// 更新面向用户的文件系统视图并通知等待者。
 void Client::handle_fs_map_user(const MConstRef<MFSMapUser>& m)
 {
   std::scoped_lock cl(client_lock);
@@ -3615,9 +3847,11 @@ void Client::cancel_commands(const MDSMap& newmap)
   });
 }
 
+// 对比新旧 MDS 地图，按服务实例和恢复阶段决定重连、重发或关闭。
 void Client::handle_mds_map(const MConstRef<MMDSMap>& m)
 {
   std::unique_lock cl(client_lock);
+  // 忽略重复或倒退的地图，避免再次触发已完成的恢复阶段。
   if (m->get_epoch() <= mdsmap->get_epoch()) {
     ldout(cct, 1) << __func__ << " epoch " << m->get_epoch()
                   << " is identical to or older than our "
@@ -3647,6 +3881,7 @@ void Client::handle_mds_map(const MConstRef<MMDSMap>& m)
     } else if (mdsmap->get_addrs(mds) != session->addrs) {
       auto old_inc = _mdsmap->get_incarnation(mds);
       auto new_inc = mdsmap->get_incarnation(mds);
+      // 地址变化时还需比较实例代次，区分服务重启与地址更新。
       if (old_inc != new_inc) {
         ldout(cct, 1) << "mds incarnation changed from "
 		      << old_inc << " to " << new_inc << dendl;
@@ -3662,10 +3897,12 @@ void Client::handle_mds_map(const MConstRef<MMDSMap>& m)
       continue;  // no change
 
     session->mds_state = newstate;
+    // 在重连阶段上报客户端仍持有的状态。
     if (newstate == MDSMap::STATE_RECONNECT) {
       session->con = messenger->connect_to_mds(session->addrs);
       send_reconnect(session.get());
     } else if (newstate > MDSMap::STATE_RECONNECT) {
+      // 错过重连窗口的旧会话必须关闭，不能假设新实例继承了授权。
       if (oldstate < MDSMap::STATE_RECONNECT) {
 	ldout(cct, 1) << "we may miss the MDSMap::RECONNECT, close mds session ... " << dendl;
 	_closed_mds_session(session.get());
@@ -3674,6 +3911,7 @@ void Client::handle_mds_map(const MConstRef<MMDSMap>& m)
       if (newstate >= MDSMap::STATE_ACTIVE) {
 	if (oldstate < MDSMap::STATE_ACTIVE) {
 	  // kick new requests
+	  // 恢复服务后重发请求和未确认的授权刷回，再唤醒等待者。
 	  kick_requests(session.get());
 	  kick_flushing_caps(session.get());
 	  signal_context_list(session->waiting_for_open);
@@ -3693,6 +3931,7 @@ void Client::handle_mds_map(const MConstRef<MMDSMap>& m)
   monclient->sub_got("mdsmap", mdsmap->get_epoch());
 }
 
+// 重建会话时先重放事务，再上报仍保留的授权、文件锁和快照域。
 void Client::send_reconnect(MetaSession *session)
 {
   mds_rank_t mds = session->mds_num;
@@ -3710,8 +3949,10 @@ void Client::send_reconnect(MetaSession *session)
   //connect to the mds' offload targets
   connect_mds_targets(mds);
   //make sure unsafe requests get saved
+  // 已经向用户返回的修改优先重放，保留原事务号用于识别重复请求。
   resend_unsafe_requests(session);
 
+  // 对已失去对应授权的在途属性提前重发，避免服务端先把授权转给其他客户端。
   early_kick_flushing_caps(session);
 
   auto m = make_message<MClientReconnect>();
@@ -3723,6 +3964,7 @@ void Client::send_reconnect(MetaSession *session)
     Inode *in = p->second;
     auto it = in->caps.find(mds);
     if (it != in->caps.end()) {
+      // 对端允许分批重连时才可在遍历中途发送部分记录。
       if (allow_multi &&
 	  m->get_approx_size() >=
 	  static_cast<size_t>((std::numeric_limits<int>::max() >> 1))) {
@@ -3742,6 +3984,7 @@ void Client::send_reconnect(MetaSession *session)
       ldout(cct, 10) << "    path " << path << dendl;
 
       bufferlist flockbl;
+      // 把本地记录的文件锁一并交给恢复中的 MDS。
       _encode_filelocks(in, flockbl);
 
       cap.seq = 0;  // reset seq.
@@ -3768,6 +4011,7 @@ void Client::send_reconnect(MetaSession *session)
 		 flockbl);
 
       auto [it, inserted] = did_snaprealm.emplace(in->snaprealm->ino);
+      // 同一快照域只需随重连消息描述一次。
       if (inserted) {
 	ldout(cct, 10) << " snaprealm " << *in->snaprealm << dendl;
 	m->add_snaprealm(in->snaprealm->ino, in->snaprealm->seq, in->snaprealm->parent);
@@ -3786,6 +4030,7 @@ void Client::send_reconnect(MetaSession *session)
 }
 
 
+// 会话重新可用时只重发仍归它负责且未由重连路径处理的请求。
 void Client::kick_requests(MetaSession *session)
 {
   ldout(cct, 10) << __func__ << " for mds." << session->mds_num << dendl;
@@ -3810,6 +4055,7 @@ void Client::kick_requests(MetaSession *session)
   }
 }
 
+// 先重放待安全确认的事务，再补发已尝试过但还未收到结果的事务。
 void Client::resend_unsafe_requests(MetaSession *session)
 {
   for (xlist<MetaRequest*>::iterator iter = session->unsafe_requests.begin();
@@ -3827,6 +4073,7 @@ void Client::resend_unsafe_requests(MetaSession *session)
       continue;
     if (req->aborted())
       continue;
+    // 尚未重试的普通请求留给恢复到活跃状态后的发送路径。
     if (req->retry_attempt == 0)
       continue; // old requests only
     if (req->mds == session->mds_num)
@@ -3834,6 +4081,7 @@ void Client::resend_unsafe_requests(MetaSession *session)
   }
 }
 
+// 为各会话选取等待边界并持有引用，避免等待期间事务被注销销毁。
 void Client::wait_unsafe_requests()
 {
   list<MetaRequest*> last_unsafe_reqs;
@@ -3850,12 +4098,14 @@ void Client::wait_unsafe_requests()
        p != last_unsafe_reqs.end();
        ++p) {
     MetaRequest *req = *p;
+    // 前面等待时本事务可能已经确认，仍在链表上才需要睡眠。
     if (req->unsafe_item.is_on_list())
       wait_on_context_list(req->waitfor_safe);
     put_request(req);
   }
 }
 
+// 会话关闭时唤醒普通请求，并向已返回但未确认的修改报告异步错误。
 void Client::kick_requests_closed(MetaSession *session)
 {
   ldout(cct, 10) << __func__ << " for mds." << session->mds_num << dendl;
@@ -3869,9 +4119,11 @@ void Client::kick_requests_closed(MetaSession *session)
 	req->caller_cond->notify_all();
       }
       req->item.remove_myself();
+      // 调用方已取得结果的事务无法通过原调用栈报错，改为记录异步错误。
       if (req->got_unsafe) {
 	lderr(cct) << __func__ << " removing unsafe request " << req->get_tid() << dendl;
 	req->unsafe_item.remove_myself();
+	// 目录修改的错误还需留在父目录，供目录同步路径领取。
 	if (is_dir_operation(req)) {
 	  Inode *dir = req->inode();
 	  ceph_assert(dir);
@@ -3887,6 +4139,7 @@ void Client::kick_requests_closed(MetaSession *session)
 		     <<  in->ino  << " " << req->get_tid() << dendl;
 	  req->unsafe_target_item.remove_myself();
 	}
+	// 即使无法再取得安全确认也要解除等待并移除事务记录。
 	signal_context_list(req->waitfor_safe);
 	unregister_request(req);
       }
@@ -3903,6 +4156,7 @@ void Client::kick_requests_closed(MetaSession *session)
  * leases
  */
 
+// 关闭请求之后又收到推送时，用更新的序号重新申请关闭。
 void Client::got_mds_push(MetaSession *s)
 {
   s->seq++;
@@ -3912,6 +4166,7 @@ void Client::got_mds_push(MetaSession *s)
   }
 }
 
+// 撤销名称租约后应答 MDS，本地目录项可能早已被淘汰。
 void Client::handle_lease(const MConstRef<MClientLease>& m)
 {
   ldout(cct, 10) << __func__ << " " << *m << dendl;
@@ -3950,6 +4205,7 @@ void Client::handle_lease(const MConstRef<MClientLease>& m)
     }
     Dentry *dn = it->second;
     ldout(cct, 10) << " revoked DN lease on " << dn << dendl;
+    // 撤销本地租约来源，后续查找需另凭有效的目录授权或向服务端查询。
     dn->lease_mds = -1;
   }
 
@@ -3958,10 +4214,12 @@ void Client::handle_lease(const MConstRef<MClientLease>& m)
     auto reply = make_message<MClientLease>(CEPH_MDS_LEASE_RELEASE, seq,
 					    m->get_mask(), m->get_ino(),
 					    m->get_first(), m->get_last(), m->dname);
+    // 即使找不到本地目录项，也要用收到的序号确认释放租约。
     m->get_connection()->send_message2(std::move(reply));
   }
 }
 
+// 只剩索引引用时撤销授权和编号映射，再从缓存移除 inode。
 void Client::_put_inode(Inode *in, int n)
 {
   ldout(cct, 10) << __func__ << " on " << *in << " n = " << n << dendl;
@@ -3976,6 +4234,7 @@ void Client::_put_inode(Inode *in, int n)
 
     ldout(cct, 10) << __func__ << " deleting " << *in << dendl;
     bool unclean = objectcacher->release_set(&in->oset);
+    // 必须确认对象集合没有未清数据，才能撤销 inode 索引的最后一个引用。
     ceph_assert(!unclean);
     inode_map.erase(in->vino());
     if (use_faked_inos())
@@ -3991,12 +4250,14 @@ void Client::_put_inode(Inode *in, int n)
   }
 }
 
+// 批量消化延迟释放的引用，并在卸载取得进展时通知等待方。
 void Client::delay_put_inodes(bool wakeup)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
 
   std::map<Inode*,int> release;
   {
+    // 只在延迟队列锁内交换待释放批次，实际销毁放在此锁之外。
     std::scoped_lock dl(delay_i_lock);
     release.swap(delay_i_release);
   }
@@ -4005,12 +4266,14 @@ void Client::delay_put_inodes(bool wakeup)
     return;
 
   for (auto &[in, cnt] : release)
+    // 仍持有客户端锁，逐文件执行本批次累计的减引用次数。
     _put_inode(in, cnt);
 
   if (wakeup)
     mount_cond.notify_all();
 }
 
+// 把待归还数量累加到延迟队列，实际减引用由持有客户端锁的批处理执行。
 void Client::put_inode(Inode *in, int n)
 {
   ldout(cct, 20) << __func__ << " on " << *in << " n = " << n << dendl;
@@ -4019,6 +4282,7 @@ void Client::put_inode(Inode *in, int n)
   delay_i_release[in] += n;
 }
 
+// 空目录缓存关闭后归还打开目录时固定的 inode 引用。
 void Client::close_dir(Dir *dir)
 {
   Inode *in = dir->parent_inode;
@@ -4039,6 +4303,7 @@ void Client::close_dir(Dir *dir)
    * leave dn set to default NULL unless you're trying to add
    * a new inode to a pre-created Dentry
    */
+// 建立目录项与 inode 的双向关联，空目标可表示负目录项。
 Dentry* Client::link(Dir *dir, const string& name, Inode *in, Dentry *dn)
 {
   if (!dn) {
@@ -4063,6 +4328,7 @@ Dentry* Client::link(Dir *dir, const string& name, Inode *in, Dentry *dn)
   if (in) {    // link to inode
     InodeRef tmp_ref;
     // only one parent for directories!
+    // 目录只保留一个父链接，迁移时旧父目录不再完整。
     if (in->is_dir() && !in->dentries.empty()) {
       tmp_ref = in; // prevent unlink below from freeing the inode.
       Dentry *olddn = in->get_first_parent();
@@ -4080,6 +4346,7 @@ Dentry* Client::link(Dir *dir, const string& name, Inode *in, Dentry *dn)
   return dn;
 }
 
+// 分开控制是否保留空目录和空目录项，以便改名期间复用它们。
 void Client::unlink(Dentry *dn, bool keepdir, bool keepdentry)
 {
   InodeRef in(dn->inode);
@@ -4125,14 +4392,17 @@ void Client::unlink(Dentry *dn, bool keepdir, bool keepdentry)
  * For asynchronous flushes, check for errors from the IO and
  * update the inode if necessary
  */
+// 后台刷写靠强引用保留 inode，失败时把结果留给后续文件操作。
 class C_Client_FlushComplete : public Context {
 private:
   Client *client;
+  // 保存强引用，防止后台写回结束前文件被缓存回收。
   InodeRef inode;
 public:
   C_Client_FlushComplete(Client *c, Inode *in) : client(c), inode(in) { }
   void finish(int r) override {
     ceph_assert(ceph_mutex_is_locked_by_me(client->client_lock));
+    // 在共享锁保护下把失败写入文件的异步错误状态。
     if (r != 0) {
       client_t const whoami = client->whoami;  // For the benefit of ldout prefix
       ldout(client->cct, 1) << "I/O error from flush on inode " << inode
@@ -4148,6 +4418,7 @@ public:
  * caps
  */
 
+// 首次使用缓冲或读缓存授权时额外固定 inode，防止异步数据操作期间被回收。
 void Client::get_cap_ref(Inode *in, int cap)
 {
   if ((cap & CEPH_CAP_FILE_BUFFER) &&
@@ -4155,6 +4426,7 @@ void Client::get_cap_ref(Inode *in, int cap)
     ldout(cct, 5) << __func__ << " got first FILE_BUFFER ref on " << *in << dendl;
     in->iget();
   }
+  // 读缓存与写缓冲分别计数，即使同时取得也各自固定一次文件。
   if ((cap & CEPH_CAP_FILE_CACHE) &&
       in->cap_refs[CEPH_CAP_FILE_CACHE] == 0) {
     ldout(cct, 5) << __func__ << " got first FILE_CACHE ref on " << *in << dendl;
@@ -4163,6 +4435,7 @@ void Client::get_cap_ref(Inode *in, int cap)
   in->get_cap_ref(cap);
 }
 
+// 按最后一次释放的授权位分别推进快照、提交等待和引用回收。
 void Client::put_cap_ref(Inode *in, int cap)
 {
   int last = in->put_cap_ref(cap);
@@ -4175,15 +4448,19 @@ void Client::put_cap_ref(Inode *in, int cap)
 	  in->cap_snaps.rbegin()->second.writing) {
 	ldout(cct, 10) << __func__ << " finishing pending cap_snap on " << *in << dendl;
 	in->cap_snaps.rbegin()->second.writing = 0;
+	// 最后一个写者退出后才能确定快照所见的文件大小和时间。
 	finish_cap_snap(in, in->cap_snaps.rbegin()->second, get_caps_used(in));
 	ldout(cct, 10) << __func__ << " calling signal_caps_inode" << dendl;
 	signal_caps_inode(in);  // wake up blocked sync writers
       }
+      // 最后一个缓冲引用消失时，提交等待者和依赖脏数据的快照都可继续推进。
       if (last & CEPH_CAP_FILE_BUFFER) {
 	for (auto &p : in->cap_snaps)
 	  p.second.dirty_data = 0;
+	// 数据提交条件满足后唤醒等待者，写委托自身保留的引用不计为待提交写入。
 	signal_context_list(in->waitfor_commit);
 	ldout(cct, 5) << __func__ << " dropped last FILE_BUFFER ref on " << *in << dendl;
+        // 写委托仍持有缓冲引用时，不能提前放下与它配对的文件引用。
         if (!in->is_write_delegated()) {
           ++put_nref;
         }
@@ -4200,6 +4477,7 @@ void Client::put_cap_ref(Inode *in, int cap)
       ldout(cct, 10) << __func__ << " calling signal_caps_inode" << dendl;
       signal_caps_inode(in);
     }
+    // 先重新判断哪些授权可以归还，再释放固定 inode 的引用。
     if (drop)
       check_caps(in, 0);
     if (put_nref)
@@ -4211,16 +4489,19 @@ void Client::put_cap_ref(Inode *in, int cap)
 // issued by the mds and @want caps not revoked (or not under revocation).
 // this routine blocks till the cap requirement is satisfied. also account
 // (track) for capability hit when required (when cap requirement succeedes).
+// 为打开句柄取得必需授权，并通过输出掩码告知当前可选的缓存能力。
 int Client::get_caps(Fh *fh, int need, int want, int *phave, loff_t endoff)
 {
   Inode *in = fh->inode.get();
 
+  // 先核实数据池权限，元数据授权本身不足以保证对象读写获准。
   int r = check_pool_perm(in, need);
   if (r < 0)
     return r;
 
   while (1) {
     int file_wanted = in->caps_file_wanted();
+    // 等待后打开模式可能已经改变，不能继续索取已不再需要的权限。
     if ((file_wanted & need) != need) {
       ldout(cct, 10) << "get_caps " << *in << " need " << ccap_string(need)
 		     << " file_wanted " << ccap_string(file_wanted) << ", EBADF "
@@ -4228,9 +4509,11 @@ int Client::get_caps(Fh *fh, int need, int want, int *phave, loff_t endoff)
       return -EBADF;
     }
 
+    // 旧代写句柄不能跨会话失效继续写入。
     if ((fh->mode & CEPH_FILE_MODE_WR) && fh->gen != fd_gen)
       return -EBADF;
 
+    // 文件锁丢失时拒绝依赖该锁的句柄继续操作。
     if ((in->flags & I_ERROR_FILELOCK) && fh->has_any_filelocks())
       return -EIO;
 
@@ -4242,6 +4525,7 @@ int Client::get_caps(Fh *fh, int need, int want, int *phave, loff_t endoff)
 
     if (have & need & CEPH_CAP_FILE_WR) {
       if (endoff > 0) {
+	 // 写入末端接近授权范围时提前请求扩大可写字节上限。
 	 if ((endoff >= (loff_t)in->max_size ||
 	      endoff > (loff_t)(in->size << 1)) &&
 	     endoff > (loff_t)in->wanted_max_size) {
@@ -4254,15 +4538,18 @@ int Client::get_caps(Fh *fh, int need, int want, int *phave, loff_t endoff)
 #endif
 	   in->wanted_max_size = want;
 	 }
+	 // 已提出但尚未发出的增长需求由授权更新消息带给权威端。
 	 if (in->wanted_max_size > in->max_size &&
 	     in->wanted_max_size > in->requested_max_size)
 	   check_caps(in, 0);
       }
 
+      // 只有实际越过已批上限的写入才必须等扩容。
       if (endoff >= 0 && endoff > (loff_t)in->max_size) {
 	ldout(cct, 10) << "waiting on max_size, endoff " << endoff << " max_size " << in->max_size << " on " << *in << dendl;
 	waitfor_caps = true;
       }
+      // 快照边界上仍有写者或脏数据时，新写必须先让旧版本定型。
       if (!in->cap_snaps.empty()) {
 	if (in->cap_snaps.rbegin()->second.writing) {
 	  ldout(cct, 10) << "waiting on cap_snap write to complete" << dendl;
@@ -4275,6 +4562,7 @@ int Client::get_caps(Fh *fh, int need, int want, int *phave, loff_t endoff)
 	  }
         }
 	if (waitfor_commit) {
+	  // 发起旧版本数据刷回，完成回调负责记录异步错误。
 	  _flush(in, new C_Client_FlushComplete(this, in));
 	  ldout(cct, 10) << "waiting for WRBUFFER to get dropped" << dendl;
 	}
@@ -4282,14 +4570,18 @@ int Client::get_caps(Fh *fh, int need, int want, int *phave, loff_t endoff)
     }
 
     if (!waitfor_caps && !waitfor_commit) {
+      // 必需位必须全部可用，可选位未全部取得也允许回退到直接读写。
       if ((have & need) == need) {
 	int revoking = implemented & ~have;
 	ldout(cct, 10) << "get_caps " << *in << " have " << ccap_string(have)
 		 << " need " << ccap_string(need) << " want " << ccap_string(want)
 		 << " revoking " << ccap_string(revoking)
 		 << dendl;
+	// 必需位齐全后仍要避开正在收回的可选位。
 	if ((revoking & want) == 0) {
+	  // 只返回本次操作实际可用的位，避免上层误用其他已颁发能力。
 	  *phave = need | (have & want);
+	  // 此处只固定必需位，实际选择缓存路径时再固定相应缓存位。
 	  in->get_cap_ref(need);
 	  cap_hit();
 	  return 0;
@@ -4299,6 +4591,7 @@ int Client::get_caps(Fh *fh, int need, int want, int *phave, loff_t endoff)
       waitfor_caps = true;
     }
 
+    // 等待写授权前检查只读限制，避免等待无法获得的写权限。
     if ((need & CEPH_CAP_FILE_WR) &&
         ((in->auth_cap && in->auth_cap->session->readonly)
         // (is locked)
@@ -4308,11 +4601,13 @@ int Client::get_caps(Fh *fh, int need, int want, int *phave, loff_t endoff)
        ))
       return -EROFS;
 
+    // 会话丢失授权后，对照已向 MDS 申请的掩码决定是否重新打开。
     if (in->flags & I_CAP_DROPPED) {
       ldout(cct, 10) << "  I_CAP_DROPPED" << dendl;
       int mds_wanted = in->caps_mds_wanted();
       if ((mds_wanted & need) != need) {
         ldout(cct, 10) << "  renewing caps" << dendl;
+	// 重新申请可能让锁，成功后也必须回到循环复查当前状态。
 	int ret = _renew_caps(in);
         ldout(cct, 10) << "  renew caps returned " << ret << dendl;
 	if (ret < 0)
@@ -4323,6 +4618,7 @@ int Client::get_caps(Fh *fh, int need, int want, int *phave, loff_t endoff)
 	in->flags &= ~I_CAP_DROPPED;
     }
 
+    // 授权变化与旧数据提交有不同的唤醒源，醒后从头复核条件。
     if (waitfor_caps) {
       ldout(cct, 10) << "  waitfor_caps" << dendl;
       wait_on_context_list(in->waitfor_caps);
@@ -4333,6 +4629,7 @@ int Client::get_caps(Fh *fh, int need, int want, int *phave, loff_t endoff)
   }
 }
 
+// 合并显式引用和实际缓存占用，避免误报缓存授权空闲。
 int Client::get_caps_used(Inode *in)
 {
   unsigned used = in->caps_used();
@@ -4342,6 +4639,7 @@ int Client::get_caps_used(Inode *in)
   return used;
 }
 
+// 延后归还可复用的授权，由维护线程到期复查。
 void Client::cap_delay_requeue(Inode *in)
 {
   ldout(cct, 10) << __func__ << " on " << *in << dendl;
@@ -4350,11 +4648,13 @@ void Client::cap_delay_requeue(Inode *in)
   delayed_list.push_back(&in->delay_cap_item);
 }
 
+// 向单个会话报告当前使用、仍需保留和本轮刷回的授权状态。
 void Client::send_cap(Inode *in, MetaSession *session, Cap *cap,
 		      int flags, int used, int want, int retain,
 		      int flush, ceph_tid_t flush_tid)
 {
   int held = cap->issued | cap->implemented;
+  // 已实现但不再颁发的位正在被召回，不能继续作为保留目标。
   int revoking = cap->implemented & ~cap->issued;
   retain &= ~revoking;
   int dropping = cap->issued & ~retain;
@@ -4391,12 +4691,14 @@ void Client::send_cap(Inode *in, MetaSession *session, Cap *cap,
     ldout(cct, 20) << __func__ << " implemented " << ccap_string(cap->implemented) << " vs " << ccap_string(would_have_implemented) << dendl;
   } else {
     // Normal behaviour
+    // 先缩小可用于新操作的范围，仍在使用的位暂留到引用释放。
     cap->issued &= retain;
     cap->implemented &= cap->issued | used;
   }
 
   snapid_t follows = 0;
 
+  // 有脏属性要刷回时记录它所跟随的快照序列。
   if (flush)
     follows = in->snaprealm->get_snap_context().seq;
 
@@ -4430,6 +4732,7 @@ void Client::send_cap(Inode *in, MetaSession *session, Cap *cap,
 
   m->head.nlink = in->nlink;
 
+  // 仅刷扩展属性独占位时附上本地属性内容。
   if (flush & CEPH_CAP_XATTR_EXCL) {
     encode(in->xattrs, m->xattrbl);
     m->head.xattr_version = in->xattr_version;
@@ -4462,6 +4765,7 @@ void Client::send_cap(Inode *in, MetaSession *session, Cap *cap,
   in->reported_size = in->size;
   m->set_snap_follows(follows);
   cap->wanted = want;
+  // 可写范围的申请与上报只发给权威会话。
   if (cap == in->auth_cap) {
     if (want & CEPH_CAP_ANY_FILE_WR) {
       m->set_max_size(in->wanted_max_size);
@@ -4473,26 +4777,31 @@ void Client::send_cap(Inode *in, MetaSession *session, Cap *cap,
     }
   }
 
+  // 携带会话中最早未确认的刷回编号，供对端判断重放范围。
   if (!session->flushing_caps_tids.empty())
     m->set_oldest_flush_tid(*session->flushing_caps_tids.begin());
 
   session->con->send_message2(std::move(m));
 }
 
+// 结合已报告长度与当前上限判断是否应提前扩展可写范围。
 static bool is_max_size_approaching(Inode *in)
 {
   /* mds will adjust max size according to the reported size */
+  // 已有文件写属性在途时避免重复催促服务端调整上限。
   if (in->flushing_caps & CEPH_CAP_FILE_WR)
     return false;
   if (in->size >= in->max_size)
     return true;
   /* half of previous max_size increment has been used */
+  // 增长消耗了上次报告后可用余量的一半时，提前报告新的文件长度。
   if (in->max_size > in->reported_size &&
       (in->size << 1) >= in->max_size + in->reported_size)
     return true;
   return false;
 }
 
+// 把缓存引用折算到实际支撑它的延迟读写授权上。
 static int adjust_caps_used_for_lazyio(int used, int issued, int implemented)
 {
   if (!(used & (CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_BUFFER)))
@@ -4531,6 +4840,7 @@ static int adjust_caps_used_for_lazyio(int used, int issued, int implemented)
  * @param in the inode to check
  * @param flags flags to apply to cap check
  */
+// 根据打开需求、实际占用和召回状态决定每个会话本轮应收到的更新。
 void Client::check_caps(const InodeRef& in, unsigned flags)
 {
   unsigned wanted = in->caps_wanted();
@@ -4542,9 +4852,11 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
   int revoking = implemented & ~issued;
 
   int orig_used = used;
+  // 延迟读写可能替代普通缓存位，先换算实际占用再决定交还哪些授权。
   used = adjust_caps_used_for_lazyio(used, issued, implemented);
 
   int retain = wanted | used | CEPH_CAP_PIN;
+  // 正常使用且尚有链接的文件可以保留额外授权，卸载时收紧保留范围。
   if (!is_unmounting() && in->nlink > 0) {
     if (wanted) {
       retain |= CEPH_CAP_ANY;
@@ -4574,12 +4886,14 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
 	   << " flags=" << flags
 	   << dendl;
 
+  // 历史视图没有活动文件的授权协商过程。
   if (in->snapid != CEPH_NOSNAP)
     return; //snap caps last forever, can't write
 
   if (in->caps.empty())
     return;   // guard if at end of func
 
+  // 没有写缓冲占用时尝试释放读缓存，成功后修正使用掩码。
   if (!(orig_used & CEPH_CAP_FILE_BUFFER) &&
       (revoking & used & (CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_LAZYIO))) {
     if (_release(in.get()))
@@ -4590,6 +4904,7 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
     auto session = mds_sessions.at(mds);
 
     cap_used = used;
+    // 非权威会话无需为权威端已覆盖的使用位重复保留授权。
     if (in->auth_cap && &cap != in->auth_cap)
       cap_used &= ~in->auth_cap->issued;
 
@@ -4600,6 +4915,7 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
 	     << " implemented " << ccap_string(cap.implemented)
 	     << " revoking " << ccap_string(revoking) << dendl;
 
+    // 只在所需上限超过已获批和已申请范围时追加申请。
     if (in->wanted_max_size > in->max_size &&
 	in->wanted_max_size > in->requested_max_size &&
 	&cap == in->auth_cap)
@@ -4615,12 +4931,14 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
     }
 
     /* completed revocation? */
+    // 被召回的位已无人使用时可以立即确认交还。
     if (revoking && (revoking & cap_used) == 0) {
       ldout(cct, 10) << "completed revocation of " << ccap_string(cap.implemented & ~cap.issued) << dendl;
       goto ack;
     }
 
     /* want more caps from mds? */
+    // 新增需求尚未申请也未获批时，不能因没有脏属性而跳过发送。
     if (wanted & ~(cap.wanted | cap.issued))
       goto ack;
 
@@ -4631,6 +4949,7 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
 	!in->dirty_caps)               // and we have no dirty caps
       continue;
 
+    // 不紧急的归还可以延迟，给短时间内再次打开留出复用机会。
     if (!(flags & CHECK_CAPS_NODELAY)) {
       ldout(cct, 10) << "delaying cap release" << dendl;
       cap_delay_requeue(in.get());
@@ -4642,6 +4961,7 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
       if (in->flags & I_KICK_FLUSH) {
 	ldout(cct, 20) << " reflushing caps (check_caps) on " << *in
 		       << " to mds." << mds << dendl;
+	// 先补发旧的在途记录，保持同一文件的刷回顺序。
 	kick_flushing_caps(in.get(), session.get());
       }
       if (!in->cap_snaps.empty() &&
@@ -4652,8 +4972,10 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
     int flushing;
     int msg_flags = 0;
     ceph_tid_t flush_tid;
+    // 仅权威端接收脏属性，发送前先登记对应事务号。
     if (in->auth_cap == &cap && in->dirty_caps) {
       flushing = mark_caps_flushing(in.get(), &flush_tid);
+      // 同步调用要求服务端及时确认这次刷回。
       if (flags & CHECK_CAPS_SYNCHRONOUS)
 	msg_flags |= MClientCaps::FLAG_SYNC;
     } else {
@@ -4662,6 +4984,7 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
     }
 
     in->delay_cap_item.remove_myself();
+    // 统一发送使用位、需求位、保留位和本轮刷回事务信息。
     send_cap(in.get(), session.get(), &cap, msg_flags, cap_used, wanted, retain,
 	     flushing, flush_tid);
     inc_caps_release();
@@ -4669,6 +4992,7 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
 }
 
 
+// 在快照上下文切换前保存尚未稳定的文件状态。
 void Client::queue_cap_snap(Inode *in, const SnapContext& old_snapc)
 {
   int used = get_caps_used(in);
@@ -4683,6 +5007,7 @@ void Client::queue_cap_snap(Inode *in, const SnapContext& old_snapc)
     const auto &capsnapem = in->cap_snaps.emplace(std::piecewise_construct, std::make_tuple(old_snapc.seq), std::make_tuple(in));
     ceph_assert(capsnapem.second); /* element inserted */
     CapSnap &capsnap = capsnapem.first->second;
+    // 保留切换前的快照上下文，后续写入已可能使用新的快照序列。
     capsnap.context = old_snapc;
     capsnap.issued = in->caps_issued();
     capsnap.dirty = dirty;
@@ -4696,6 +5021,7 @@ void Client::queue_cap_snap(Inode *in, const SnapContext& old_snapc)
     capsnap.xattrs = in->xattrs;
     capsnap.xattr_version = in->xattr_version;
 
+    // 还有写者时把最终取值推迟到最后一个写引用释放。
     if (used & CEPH_CAP_FILE_WR) {
       ldout(cct, 10) << __func__ << " WR used on " << *in << dendl;
       capsnap.writing = 1;
@@ -4707,6 +5033,7 @@ void Client::queue_cap_snap(Inode *in, const SnapContext& old_snapc)
   }
 }
 
+// 固定快照对应的属性，并根据缓冲占用决定是否先提交数据。
 void Client::finish_cap_snap(Inode *in, CapSnap &capsnap, int used)
 {
   ldout(cct, 10) << __func__ << " " << *in << " capsnap " << (void *)&capsnap << " used " << ccap_string(used) << dendl;
@@ -4730,6 +5057,7 @@ void Client::finish_cap_snap(Inode *in, CapSnap &capsnap, int used)
 	     << " WRBUFFER, trigger to flush dirty buffer" << dendl;
 
     /* trigger to flush the buffer */
+    // 脏数据完成前不能把对应快照属性报告为稳定。
     _flush(in, new C_Client_FlushComplete(this, in));
   } else {
     capsnap.dirty_data = 0;
@@ -4737,6 +5065,7 @@ void Client::finish_cap_snap(Inode *in, CapSnap &capsnap, int used)
   }
 }
 
+// 用快照保存的属性和事务号构造独立于当前文件状态的刷回消息。
 void Client::send_flush_snap(Inode *in, MetaSession *session,
 			     snapid_t follows, CapSnap& capsnap)
 {
@@ -4787,6 +5116,7 @@ void Client::send_flush_snap(Inode *in, MetaSession *session,
   session->con->send_message2(std::move(m));
 }
 
+// 遍历待刷快照，为可发送的记录分配确认编号。
 void Client::flush_snaps(Inode *in)
 {
   ldout(cct, 10) << "flush_snaps on " << *in << dendl;
@@ -4799,6 +5129,7 @@ void Client::flush_snaps(Inode *in)
   for (auto &p : in->cap_snaps) {
     CapSnap &capsnap = p.second;
     // only do new flush
+    // 已有事务号的快照仍在等待回复，避免重复登记。
     if (capsnap.flush_tid > 0)
       continue;
 
@@ -4809,6 +5140,7 @@ void Client::flush_snaps(Inode *in)
 	     << " dirty_data=" << capsnap.dirty_data
 	     << " writing=" << capsnap.writing
 	     << " on " << *in << dendl;
+    // 数据未提交或写者未退出的快照暂不能发出。
     if (capsnap.dirty_data || capsnap.writing)
       break;
 
@@ -4822,6 +5154,7 @@ void Client::flush_snaps(Inode *in)
   }
 }
 
+// 把栈上条件变量挂到等待队列，睡眠时让出客户端锁。
 void Client::wait_on_list(list<ceph::condition_variable*>& ls)
 {
   ceph::condition_variable cond;
@@ -4829,9 +5162,11 @@ void Client::wait_on_list(list<ceph::condition_variable*>& ls)
   std::unique_lock l{client_lock, std::adopt_lock};
   cond.wait(l);
   l.release();
+  // 栈上条件变量离开作用域前，先把它从共享等待列表摘下。
   ls.remove(&cond);
 }
 
+// 只负责逐个通知，等待者重新取得客户端锁后自行移除栈上条件变量。
 void Client::signal_cond_list(list<ceph::condition_variable*>& ls)
 {
   for (auto cond : ls) {
@@ -4839,6 +5174,7 @@ void Client::signal_cond_list(list<ceph::condition_variable*>& ls)
   }
 }
 
+// 通过完成上下文接收通知，带谓词等待可过滤无关唤醒。
 void Client::wait_on_context_list(std::vector<Context*>& ls)
 {
   ceph::condition_variable cond;
@@ -4850,6 +5186,7 @@ void Client::wait_on_context_list(std::vector<Context*>& ls)
   l.release();
 }
 
+// 通知等待该 inode 授权变化的操作重新判断条件。
 void Client::signal_caps_inode(Inode *in)
 {
   // Process the waitfor_caps list
@@ -4857,9 +5194,11 @@ void Client::signal_caps_inode(Inode *in)
 
   // New items may have been added to the pending list, move them onto the
   // waitfor_caps list
+  // 回调执行期间新登记的等待者移到下一批，避免递归重复唤醒。
   std::swap(in->waitfor_caps, in->waitfor_caps_pending);
 }
 
+// 恢复会话时逐个检查授权代次和未满足的打开需求。
 void Client::wake_up_session_caps(MetaSession *s, bool reconnect)
 {
   for (const auto &cap : s->caps) {
@@ -4870,6 +5209,7 @@ void Client::wake_up_session_caps(MetaSession *s, bool reconnect)
     } else {
       if (cap->gen < s->cap_gen) {
 	// mds did not re-issue stale cap.
+	// 会话未重新颁发旧代授权时只保留固定引用的能力。
 	cap->issued = cap->implemented = CEPH_CAP_PIN;
 	// make sure mds knows what we want.
 	if (in.caps_file_wanted() & ~cap->wanted)
@@ -4884,10 +5224,13 @@ void Client::wake_up_session_caps(MetaSession *s, bool reconnect)
 
 // flush dirty data (from objectcache)
 
+// 异步失效任务只复制对外文件标识和区间，不依赖原 inode 继续存活。
 class C_Client_CacheInvalidate : public Context  {
 private:
   Client *client;
+  // 文件标识按当前编号模式保存，交给内核时无需再查映射。
   vinodeno_t ino;
+  // 偏移和长度均以字节计，整文件失效使用两个零。
   int64_t offset, length;
 public:
   C_Client_CacheInvalidate(Client *c, Inode *in, int64_t off, int64_t len) :
@@ -4897,6 +5240,7 @@ public:
     else
       ino = in->vino();
   }
+  // 外部失效逻辑自行管理锁，完成线程不得带着客户端锁进入。
   void finish(int r) override {
     // _async_invalidate takes the lock when it needs to, call this back from outside of lock.
     ceph_assert(ceph_mutex_is_not_locked_by_me(client->client_lock));
@@ -4904,6 +5248,7 @@ public:
   }
 };
 
+// 执行内核失效通知前复查挂载状态，避免对已卸载实例调用外部接口。
 void Client::_async_invalidate(vinodeno_t ino, int64_t off, int64_t len)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -4914,6 +5259,7 @@ void Client::_async_invalidate(vinodeno_t ino, int64_t off, int64_t len)
   ino_invalidate_cb(callback_handle, ino, off, len);
 }
 
+// 将失效通知移交专用队列，避免直接在缓存操作中进入外部回调。
 void Client::_schedule_invalidate_callback(Inode *in, int64_t off, int64_t len) {
 
   if (ino_invalidate_cb)
@@ -4921,6 +5267,7 @@ void Client::_schedule_invalidate_callback(Inode *in, int64_t off, int64_t len) 
     async_ino_invalidator.queue(new C_Client_CacheInvalidate(this, in, off, len));
 }
 
+// 整个文件失效时同时处理客户端对象缓存和内核缓存。
 void Client::_invalidate_inode_cache(Inode *in)
 {
   ldout(cct, 10) << __func__ << " " << *in << dendl;
@@ -4935,6 +5282,7 @@ void Client::_invalidate_inode_cache(Inode *in)
   _schedule_invalidate_callback(in, 0, 0);
 }
 
+// 按文件字节区间失效，向内核传递相同的偏移和长度。
 void Client::_invalidate_inode_cache(Inode *in, int64_t off, int64_t len)
 {
   ldout(cct, 10) << __func__ << " " << *in << " " << off << "~" << len << dendl;
@@ -4942,13 +5290,16 @@ void Client::_invalidate_inode_cache(Inode *in, int64_t off, int64_t len)
   // invalidate our userspace inode cache
   if (cct->_conf->client_oc) {
     vector<ObjectExtent> ls;
+    // 将要失效的文件区间转换为对象区间，覆盖交错条带中的所有相关对象。
     Striper::file_to_extents(cct, in->ino, &in->layout, off, len, in->truncate_size, ls);
+    // 撤销区间内的缓存写回，避免截断或打洞后旧数据再次写出。
     objectcacher->discard_writeback(&in->oset, ls, nullptr);
   }
 
   _schedule_invalidate_callback(in, off, len);
 }
 
+// 只有读缓存引用全部归还后才可主动丢弃文件缓存。
 bool Client::_release(Inode *in)
 {
   ldout(cct, 20) << "_release " << *in << dendl;
@@ -4959,16 +5310,19 @@ bool Client::_release(Inode *in)
   return false;
 }
 
+// 返回值表示刷回是否同步结束，具体成败交给完成上下文。
 bool Client::_flush(Inode *in, Context *onfinish)
 {
   ldout(cct, 10) << "_flush " << *in << dendl;
 
+  // 没有脏数据或在途写时就在当前调用栈完成。
   if (!in->oset.dirty_or_tx) {
     ldout(cct, 10) << " nothing to flush" << dendl;
     onfinish->complete(0);
     return true;
   }
 
+  // 存储池已满时清除待写缓存并回报空间不足，此时也返回真。
   if (objecter->osdmap_pool_full(in->layout.pool_id)) {
     ldout(cct, 8) << __func__ << ": FULL, purging for ENOSPC" << dendl;
     objectcacher->purge_set(&in->oset);
@@ -4978,9 +5332,11 @@ bool Client::_flush(Inode *in, Context *onfinish)
     return true;
   }
 
+  // 有待提交的数据时由对象缓存接管完成通知。
   return objectcacher->flush_set(&in->oset, onfinish);
 }
 
+// 对指定字节范围建立刷回等待点，供直接读写等路径使用。
 void Client::_flush_range(Inode *in, int64_t offset, uint64_t size)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
@@ -4989,31 +5345,37 @@ void Client::_flush_range(Inode *in, int64_t offset, uint64_t size)
     return;
   }
 
+  // 零长度不代表整个文件，此处跳过空范围。
   if (size == 0) {
     ldout(cct, 10) << "zero size flush is not supported by OSD" << dendl;
     return;
   }
 
   C_SaferCond onflush("Client::_flush_range flock");
+  // 文件范围刷回沿用当前布局和快照域，返回值只决定是否需要等待。
   bool ret = objectcacher->file_flush(&in->oset, &in->layout, in->snaprealm->get_snap_context(),
 				      offset, size, &onflush);
   if (!ret) {
     // wait for flush
+    // 让出客户端锁供对象完成路径推进，等待后恢复调用方锁状态。
     client_lock.unlock();
     onflush.wait();
     client_lock.lock();
   }
 }
 
+// 从对象集合反查所属文件，在集合刷清时结束缓冲占用。
 void Client::flush_set_callback(ObjectCacher::ObjectSet *oset)
 {
   //  std::scoped_lock l(client_lock);
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));   // will be called via dispatch() -> objecter -> ...
+  // 回调已在共享锁内执行，可直接通过集合的父指针恢复文件。
   Inode *in = static_cast<Inode *>(oset->parent);
   ceph_assert(in);
   _flushed(in);
 }
 
+// 归还缓存写入期间成对持有的读缓存和写缓冲引用。
 void Client::_flushed(Inode *in)
 {
   ldout(cct, 10) << "_flushed " << *in << dendl;
@@ -5024,6 +5386,7 @@ void Client::_flushed(Inode *in)
 
 
 // checks common to add_update_cap, handle_cap_grant
+// 授权变化时推进缓存代次，使旧目录项不能凭过期状态命中。
 void Client::check_cap_issue(Inode *in, unsigned issued)
 {
   unsigned had = in->caps_issued();
@@ -5032,6 +5395,7 @@ void Client::check_cap_issue(Inode *in, unsigned issued)
       !(had & CEPH_CAP_FILE_CACHE))
     in->cache_gen++;
 
+  // 目录共享授权变化会使依赖原代次的完整性判断失效。
   if ((issued & CEPH_CAP_FILE_SHARED) !=
       (had & CEPH_CAP_FILE_SHARED)) {
     if (issued & CEPH_CAP_FILE_SHARED)
@@ -5041,6 +5405,7 @@ void Client::check_cap_issue(Inode *in, unsigned issued)
   }
 }
 
+// 按会话合并授权，并在权威归属变化时迁移未完成的刷回记录。
 void Client::add_update_cap(Inode *in, MetaSession *mds_session, uint64_t cap_id,
 			    unsigned issued, unsigned wanted, unsigned seq, unsigned mseq,
 			    inodeno_t realm, int flags, const UserPerm& cap_perms)
@@ -5066,6 +5431,7 @@ void Client::add_update_cap(Inode *in, MetaSession *mds_session, uint64_t cap_id
   const auto &capem = in->caps.emplace(std::piecewise_construct, std::forward_as_tuple(mds), std::forward_as_tuple(*in, mds_session));
   Cap &cap = capem.first->second;
   if (!capem.second) {
+    // 旧代授权不能作为本轮会话的有效授权继续使用。
     if (cap.gen < mds_session->cap_gen) {
       cap.issued = cap.implemented = CEPH_CAP_PIN;
       inc_pinned_icaps();
@@ -5081,6 +5447,7 @@ void Client::add_update_cap(Inode *in, MetaSession *mds_session, uint64_t cap_id
      * a message that was send before the cap import message. So
      * don't remove caps.
      */
+    // 序号未前进的消息可能与授权迁移交错，不能直接覆盖新状态。
     if (ceph_seq_cmp(seq, cap.seq) <= 0) {
       if (&cap != in->auth_cap)
          ldout(cct, 0) << "WARNING: " <<  "inode " << *in << " caps on mds." << mds << " != auth_cap." << dendl;
@@ -5105,6 +5472,7 @@ void Client::add_update_cap(Inode *in, MetaSession *mds_session, uint64_t cap_id
         if (in->flushing_cap_item.is_on_list()) {
           ldout(cct, 10) << __func__ << " changing auth cap: "
                          << "add myself to new auth MDS' flushing caps list" << dendl;
+          // 新权威会话接手原会话等待的刷回编号。
           adjust_session_flushing_caps(in, in->auth_cap->session, mds_session);
         }
         if (in->dirty_cap_item.is_on_list()) {
@@ -5148,12 +5516,14 @@ void Client::add_update_cap(Inode *in, MetaSession *mds_session, uint64_t cap_id
     }
   }
 
+  // 新增授权可能满足等待中的读写条件。
   if (issued & ~old_caps) {
     ldout(cct, 10) << __func__ << " calling signal_caps_inode" << dendl;
     signal_caps_inode(in);
   }
 }
 
+// 移除单个会话的授权，并按调用场景决定是否排队通知对端。
 void Client::remove_cap(Cap *cap, bool queue_release)
 {
   auto &in = cap->inode;
@@ -5186,6 +5556,7 @@ void Client::remove_cap(Cap *cap, bool queue_release)
   ceph_assert(n == 1);
   cap = nullptr;
 
+  // 最后一份授权消失后解除文件与快照域的关联。
   if (!in.is_any_caps()) {
     ldout(cct, 15) << __func__ << " last one, closing snaprealm " << in.snaprealm << dendl;
     in.snaprealm_item.remove_myself();
@@ -5194,12 +5565,14 @@ void Client::remove_cap(Cap *cap, bool queue_release)
   }
 }
 
+// 逐项删除授权，删除本身会改变容器。
 void Client::remove_all_caps(Inode *in)
 {
   while (!in->caps.empty())
     remove_cap(&in->caps.begin()->second, true);
 }
 
+// 会话失效时逐个撤回授权，处理已无法由该会话确认的脏状态。
 void Client::remove_session_caps(MetaSession *s, int err)
 {
   ldout(cct, 10) << __func__ << " mds." << s->mds_num << dendl;
@@ -5212,6 +5585,7 @@ void Client::remove_session_caps(MetaSession *s, int err)
       dirty_caps = in->dirty_caps | in->flushing_caps;
       in->wanted_max_size = 0;
       in->requested_max_size = 0;
+      // 权威会话丢失后记录文件锁失效，供下次取得授权时检查。
       if (in->has_any_filelocks())
 	in->flags |= I_ERROR_FILELOCK;
     }
@@ -5232,6 +5606,7 @@ void Client::remove_session_caps(MetaSession *s, int err)
     }
     caps &= CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_BUFFER;
     if (caps && !in->caps_issued_mask(caps, true)) {
+      // 被阻止的客户端不能再依赖旧对象缓存完成写回。
       if (err == -EBLOCKLISTED) {
 	if (in->oset.dirty_or_tx) {
 	  lderr(cct) << __func__ << " still has dirty data on " << *in << dendl;
@@ -5245,12 +5620,14 @@ void Client::remove_session_caps(MetaSession *s, int err)
     }
 
     ldout(cct, 10) << __func__ << " calling signal_caps_inode" << dendl;
+    // 唤醒等待者，使其能重新申请授权或返回错误。
     signal_caps_inode(in.get());
   }
   s->flushing_caps_tids.clear();
   sync_cond.notify_all();
 }
 
+// 执行外部重新挂载回调以促使内核清理缓存。
 std::pair<int, bool> Client::_do_remount(bool retry_on_error)
 {
   uint64_t max_retries = cct->_conf.get_val<uint64_t>("client_max_retries_on_remount_failure");
@@ -5284,6 +5661,7 @@ std::pair<int, bool> Client::_do_remount(bool retry_on_error)
   return std::make_pair(r, abort_on_failure);
 }
 
+// 把重新挂载放到独立队列，按回调结果决定是否必须终止。
 class C_Client_Remount : public Context  {
 private:
   Client *client;
@@ -5298,6 +5676,7 @@ public:
   }
 };
 
+// 优先逐项通知内核失效，缺少该能力时使用重新挂载回调。
 void Client::_invalidate_kernel_dcache()
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -5320,6 +5699,7 @@ void Client::_invalidate_kernel_dcache()
   }
 }
 
+// 仅剩负目录项时尝试解除它们对父目录的占用。
 void Client::_trim_negative_child_dentries(const InodeRef& in)
 {
   if (!in->is_dir())
@@ -5345,6 +5725,7 @@ void Client::_trim_negative_child_dentries(const InodeRef& in)
   }
 }
 
+// 将内核需要释放的编号保存在任务中，避免异步访问已回收的文件。
 class C_Client_CacheRelease : public Context  {
 private:
   Client *client;
@@ -5352,6 +5733,7 @@ private:
 public:
   C_Client_CacheRelease(Client *c, Inode *in) :
     client(c) {
+    // 排队时就确定外部可见编号，避免执行时依赖可变映射。
     if (client->use_faked_inos())
       ino = vinodeno_t(in->faked_ino, CEPH_NOSNAP);
     else
@@ -5363,6 +5745,7 @@ public:
   }
 };
 
+// 挂载仍有效时通知外部释放指定编号的 inode。
 void Client::_async_inode_release(vinodeno_t ino)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -5373,6 +5756,7 @@ void Client::_async_inode_release(vinodeno_t ino)
   ino_release_cb(callback_handle, ino);
 }
 
+// 异步排队释放通知，避免在授权回收循环中直接进入内核接口。
 void Client::_schedule_ino_release_callback(Inode *in) {
 
   if (ino_release_cb)
@@ -5380,6 +5764,7 @@ void Client::_schedule_ino_release_callback(Inode *in) {
     async_ino_releasor.queue(new C_Client_CacheRelease(this, in));
 }
 
+// 按 MDS 要求压缩会话授权，优先清除可替代授权和可淘汰目录项。
 void Client::trim_caps(MetaSession *s, uint64_t max)
 {
   mds_rank_t mds = s->mds_num;
@@ -5406,6 +5791,7 @@ void Client::trim_caps(MetaSession *s, uint64_t max)
       int mine = cap->issued | cap->implemented;
       int oissued = in->auth_cap ? in->auth_cap->issued : 0;
       // disposable non-auth cap
+      // 其他会话能覆盖使用中的位时可以单独移除这一份授权。
       if (!(get_caps_used(in.get()) & ~oissued & mine)) {
 	ldout(cct, 20) << " removing unused, unneeded non-auth cap on " << *in << dendl;
 	cap = (remove_cap(cap, true), nullptr);
@@ -5434,6 +5820,7 @@ void Client::trim_caps(MetaSession *s, uint64_t max)
 	  all = false;
         }
       }
+      // 只剩一个低层引用时可请求内核释放，挂载根除外。
       if (in->ll_ref == 1 && in->ino != CEPH_INO_ROOT) {
          _schedule_ino_release_callback(in.get());
       }
@@ -5455,6 +5842,7 @@ void Client::trim_caps(MetaSession *s, uint64_t max)
     _invalidate_kernel_dcache();
 }
 
+// 标记会话只读并唤醒等待写权限的操作。
 void Client::force_session_readonly(MetaSession *s)
 {
   s->readonly = true;
@@ -5467,6 +5855,7 @@ void Client::force_session_readonly(MetaSession *s)
   }
 }
 
+// 将当前脏位转入待确认集合，返回本轮掩码和全局递增的刷回编号。
 int Client::mark_caps_flushing(Inode *in, ceph_tid_t* ptid)
 {
   MetaSession *session = in->auth_cap->session;
@@ -5477,6 +5866,7 @@ int Client::mark_caps_flushing(Inode *in, ceph_tid_t* ptid)
   ceph_tid_t flush_tid = ++last_flush_tid;
   in->flushing_cap_tids[flush_tid] = flushing;
 
+  // 同一文件多轮在途刷回只计一次文件数。
   if (!in->flushing_caps) {
     ldout(cct, 10) << __func__ << " " << ccap_string(flushing) << " " << *in << dendl;
     num_flushing_caps++;
@@ -5484,17 +5874,20 @@ int Client::mark_caps_flushing(Inode *in, ceph_tid_t* ptid)
     ldout(cct, 10) << __func__ << " (more) " << ccap_string(flushing) << " " << *in << dendl;
   }
 
+  // 保留在途位并清空本轮脏位，后续新修改可以再次独立置脏。
   in->flushing_caps |= flushing;
   in->mark_caps_clean();
  
   if (!in->flushing_cap_item.is_on_list())
     session->flushing_caps.push_back(&in->flushing_cap_item);
+  // 会话级编号集合供全局同步判断哪些旧事务尚未确认。
   session->flushing_caps_tids.insert(flush_tid);
 
   *ptid = flush_tid;
   return flushing;
 }
 
+// 权威迁移时把快照和普通属性的在途编号一起转交新会话。
 void Client::adjust_session_flushing_caps(Inode *in, MetaSession *old_s,  MetaSession *new_s)
 {
   for (auto &p : in->cap_snaps) {
@@ -5518,6 +5911,7 @@ void Client::adjust_session_flushing_caps(Inode *in, MetaSession *old_s,  MetaSe
  * generally wait on the result of this function (syncfs and umount
  * cases), we set CHECK_CAPS_SYNCHRONOUS on the last check_caps call.
  */
+// 遍历脏文件并立即发起属性刷回，为同步操作建立等待边界。
 void Client::flush_caps_sync()
 {
   ldout(cct, 10) << __func__ << dendl;
@@ -5536,6 +5930,7 @@ void Client::flush_caps_sync()
   }
 }
 
+// 只等待该文件截至指定编号的刷回，允许之后的新修改继续进行。
 void Client::wait_sync_caps(Inode *in, ceph_tid_t want)
 {
   while (in->flushing_caps) {
@@ -5550,6 +5945,7 @@ void Client::wait_sync_caps(Inode *in, ceph_tid_t want)
   }
 }
 
+// 检查各会话最早未确认编号，全部越过同步边界才返回。
 void Client::wait_sync_caps(ceph_tid_t want)
 {
  retry:
@@ -5571,6 +5967,7 @@ void Client::wait_sync_caps(ceph_tid_t want)
   }
 }
 
+// 沿用原事务号补发尚未确认的属性和快照记录。
 void Client::kick_flushing_caps(Inode *in, MetaSession *session)
 {
   in->flags &= ~I_KICK_FLUSH;
@@ -5606,6 +6003,7 @@ void Client::kick_flushing_caps(Inode *in, MetaSession *session)
   }
 }
 
+// 恢复阶段只重新驱动被标记为需要补发的文件。
 void Client::kick_flushing_caps(MetaSession *session)
 {
   mds_rank_t mds = session->mds_num;
@@ -5620,6 +6018,7 @@ void Client::kick_flushing_caps(MetaSession *session)
   }
 }
 
+// 重连时检查旧授权能否覆盖在途脏位，决定是否提前补发。
 void Client::early_kick_flushing_caps(MetaSession *session)
 {
   for (xlist<Inode*>::iterator p = session->flushing_caps.begin(); !p.end(); ++p) {
@@ -5630,6 +6029,7 @@ void Client::early_kick_flushing_caps(MetaSession *session)
     // if flushing caps were revoked, we re-send the cap flush in client reconnect
     // stage. This guarantees that MDS processes the cap flush message before issuing
     // the flushing caps to other client.
+    // 原授权仍覆盖全部在途位时可以延后到服务恢复再补发。
     if ((in->flushing_caps & in->auth_cap->issued) == in->flushing_caps) {
       in->flags |= I_KICK_FLUSH;
       continue;
@@ -5648,6 +6048,7 @@ void Client::early_kick_flushing_caps(MetaSession *session)
   }
 }
 
+// 广度遍历子域，清除从旧父链派生的快照上下文。
 void Client::invalidate_snaprealm_and_children(SnapRealm *realm)
 {
   list<SnapRealm*> q;
@@ -5667,6 +6068,7 @@ void Client::invalidate_snaprealm_and_children(SnapRealm *realm)
   }
 }
 
+// 按域编号取得引用，首次遇到时建立快照域。
 SnapRealm *Client::get_snap_realm(inodeno_t r)
 {
   SnapRealm *realm = snap_realms[r];
@@ -5677,6 +6079,7 @@ SnapRealm *Client::get_snap_realm(inodeno_t r)
     snap_realms[r] = realm = new SnapRealm(r);
 
     // Do not release the global snaprealm until unmounting.
+    // 全局域另持有一份跨文件的引用，直到卸载才统一释放。
     if (r == CEPH_INO_GLOBAL_SNAPREALM)
       realm->nref++;
   }
@@ -5687,6 +6090,7 @@ SnapRealm *Client::get_snap_realm(inodeno_t r)
   return realm;
 }
 
+// 只查找已经存在的域，避免为无关的分裂通知创建占位域。
 SnapRealm *Client::get_snap_realm_maybe(inodeno_t r)
 {
   auto it = snap_realms.find(r);
@@ -5700,6 +6104,7 @@ SnapRealm *Client::get_snap_realm_maybe(inodeno_t r)
   return realm;
 }
 
+// 最后一个引用离开时解除父子关系并递归归还父域引用。
 void Client::put_snap_realm(SnapRealm *realm)
 {
   ldout(cct, 20) << __func__ << " " << realm->ino << " " << realm
@@ -5714,6 +6119,7 @@ void Client::put_snap_realm(SnapRealm *realm)
   }
 }
 
+// 更换父域时同步维护两侧的子域集合和引用。
 bool Client::adjust_realm_parent(SnapRealm *realm, inodeno_t parent)
 {
   if (realm->parent != parent) {
@@ -5731,12 +6137,14 @@ bool Client::adjust_realm_parent(SnapRealm *realm, inodeno_t parent)
   return false;
 }
 
+// 比较前后上下文，判断是否需要为新快照保留旧文件状态。
 static bool has_new_snaps(const SnapContext& old_snapc,
 			  const SnapContext& new_snapc)
 {
   return !new_snapc.snaps.empty() && new_snapc.snaps[0] > old_snapc.seq;
 }
 
+// 新格式快照域附带虚拟快照目录的时间、版本和可见性。
 struct SnapRealmInfoMeta {
   SnapRealmInfoMeta(utime_t last_modified,
                     uint64_t change_attr,
@@ -5745,11 +6153,15 @@ struct SnapRealmInfoMeta {
       change_attr(change_attr),
       is_snapdir_visible(is_snapdir_visible) {}
 
+  // 快照目录的变更时间由快照域统一维护。
   utime_t last_modified;
+  // 保存快照域返回的变更序号，刷新虚拟目录属性时沿用该值。
   uint64_t change_attr;
+  // 标记客户端是否应展示该域的快照目录入口。
   bool is_snapdir_visible;
 };
 
+// 按会话协商的格式解码快照域及可选的附加属性。
 static std::pair<SnapRealmInfo, std::optional<SnapRealmInfoMeta>> get_snap_realm_info(
     MetaSession *session, bufferlist::const_iterator &p) {
   if (session->mds_features.test(CEPHFS_FEATURE_NEW_SNAPREALM_INFO)) {
@@ -5765,6 +6177,7 @@ static std::pair<SnapRealmInfo, std::optional<SnapRealmInfoMeta>> get_snap_realm
 }
 
 
+// 合入快照域链，在修改父子关系前保存受影响文件原有的快照上下文。
 void Client::update_snap_trace(MetaSession *session, const bufferlist& bl, SnapRealm **realm_ret, bool flush)
 {
   SnapRealm *first_realm = NULL;
@@ -5784,6 +6197,7 @@ void Client::update_snap_trace(MetaSession *session, const bufferlist& bl, SnapR
       ldout(cct, 10) << __func__ << " " << *realm << " seq " << info.seq() << " > " << realm->seq
                      << dendl;
 
+      // 需要刷回时先遍历受影响子树，避免更新后再取到新上下文。
       if (flush) {
 	// writeback any dirty caps _before_ updating snap list (i.e. with old snap info)
 	//  flush me + children
@@ -5824,6 +6238,7 @@ void Client::update_snap_trace(MetaSession *session, const bufferlist& bl, SnapR
     if (adjust_realm_parent(realm, info.parent()))
       invalidate = true;
 
+    // 父链或域内容变化会使所有后代继承的快照列表过期。
     if (invalidate) {
       invalidate_snaprealm_and_children(realm);
       ldout(cct, 15) << __func__ << " " << *realm << " self|parent updated" << dendl;
@@ -5841,6 +6256,7 @@ void Client::update_snap_trace(MetaSession *session, const bufferlist& bl, SnapR
 
   for (auto &[realm, snapc] : dirty_realms) {
     // if there are new snaps ?
+    // 只有出现新快照才按旧上下文排队保存文件状态。
     if (has_new_snaps(snapc, realm->get_snap_context())) {
       ldout(cct, 10) << " flushing caps on " << *realm << dendl;
       for (auto&& in : realm->inodes_with_caps) {
@@ -5852,12 +6268,14 @@ void Client::update_snap_trace(MetaSession *session, const bufferlist& bl, SnapR
     put_snap_realm(realm);
   }
 
+  // 调用者需要首个域时转交引用，否则在本地归还。
   if (realm_ret)
     *realm_ret = first_realm;
   else
     put_snap_realm(first_realm);
 }
 
+// 快照消息先核对来源会话，握手期间暂缓解码。
 void Client::handle_snap(const MConstRef<MClientSnap>& m)
 {
   ldout(cct, 10) << __func__ << " " << *m << dendl;
@@ -5875,6 +6293,7 @@ void Client::handle_snap(const MConstRef<MClientSnap>& m)
   _handle_snap(session.get(), m);
 }
 
+// 处理快照域分裂时先记录旧归属，再按新域信息重建关系。
 void Client::_handle_snap(MetaSession *session, const MConstRef<MClientSnap>& m)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
@@ -5900,6 +6319,7 @@ void Client::_handle_snap(MetaSession *session, const MConstRef<MClientSnap>& m)
 	Inode *in = it->second;
 	if (!in->snaprealm || in->snaprealm == realm)
 	  continue;
+	// 已迁到更新域的文件不能被迟到的分裂通知迁回。
 	if (in->snaprealm->created > info.created()) {
 	  ldout(cct, 10) << " NOT moving " << *in << " from _newer_ realm " 
 		   << *in->snaprealm << dendl;
@@ -5925,6 +6345,7 @@ void Client::_handle_snap(MetaSession *session, const MConstRef<MClientSnap>& m)
     }
   }
 
+  // 删除快照无需为新快照冻结旧数据。
   update_snap_trace(session, m->bl, NULL, m->head.op != CEPH_SNAP_OP_DESTROY);
 
   if (realm) {
@@ -5941,6 +6362,7 @@ void Client::_handle_snap(MetaSession *session, const MConstRef<MClientSnap>& m)
   }
 }
 
+// 用服务端推送的统计更新已缓存目录的配额判断依据。
 void Client::handle_quota(const MConstRef<MClientQuota>& m)
 {
   mds_rank_t mds = mds_rank_t(m->get_source().num());
@@ -5966,6 +6388,7 @@ void Client::handle_quota(const MConstRef<MClientQuota>& m)
   }
 }
 
+// 解除隔离后通知等待该文件授权的线程。
 void Client::handle_quarantine_disable(const MConstRef<MQuarantineDisable>& m)
 {
   std::scoped_lock cl(client_lock);
@@ -5981,6 +6404,7 @@ void Client::handle_quarantine_disable(const MConstRef<MQuarantineDisable>& m)
   }
 }
 
+// 验证连接并在协议特性就绪后分发授权消息。
 void Client::handle_caps(const MConstRef<MClientCaps>& m)
 {
   mds_rank_t mds = mds_rank_t(m->get_source().num());
@@ -5997,12 +6421,14 @@ void Client::handle_caps(const MConstRef<MClientCaps>& m)
   _handle_caps(session.get(), m);
 }
 
+// 先应用对象地图屏障，再按授权消息类型更新文件状态。
 void Client::_handle_caps(MetaSession *session, const MConstRef<MClientCaps>& m)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
 
   mds_rank_t mds = session->mds_num;
 
+  // 本地地图尚未追上要求的版本时，约束后续对象操作的发送。
   if (m->osd_epoch_barrier && !objecter->have_map(m->osd_epoch_barrier)) {
     // Pause RADOS operations until we see the required epoch
     objecter->set_epoch_barrier(m->osd_epoch_barrier);
@@ -6055,6 +6481,7 @@ void Client::_handle_caps(MetaSession *session, const MConstRef<MClientCaps>& m)
   }
 
   // In case the mds is waiting on e.g. a revocation
+  // 已无对应本地状态时主动通知对端释放多余授权。
   if (do_cap_release) {
     session->enqueue_cap_release(
       m->get_ino(),
@@ -6089,6 +6516,7 @@ void Client::_handle_caps(MetaSession *session, const MConstRef<MClientCaps>& m)
   }
 }
 
+// 接收迁入授权，核对来源编号后再删除旧会话上的副本。
 void Client::handle_cap_import(MetaSession *session, Inode *in, const MConstRef<MClientCaps>& m)
 {
   mds_rank_t mds = session->mds_num;
@@ -6128,6 +6556,7 @@ void Client::handle_cap_import(MetaSession *session, Inode *in, const MConstRef<
       ldout(cct, 15) << "reset requested_max_size after cap import" << dendl;
     }
     // reflush any/all caps (if we are now the auth_cap)
+    // 新权威端需要接手未确认的元数据刷回。
     kick_flushing_caps(in, session);
 
     /*
@@ -6141,6 +6570,7 @@ void Client::handle_cap_import(MetaSession *session, Inode *in, const MConstRef<
   }
 }
 
+// 处理授权迁出，利用对端编号和序号兼容迁入消息先到的情况。
 void Client::handle_cap_export(MetaSession *session, Inode *in, const MConstRef<MClientCaps>& m)
 {
   mds_rank_t mds = session->mds_num;
@@ -6168,6 +6598,7 @@ void Client::handle_cap_export(MetaSession *session, Inode *in, const MConstRef<
 	    if (&cap == in->auth_cap)
 	      in->auth_cap = &tcap;
 	    if (in->auth_cap == &tcap && in->flushing_cap_item.is_on_list())
+	      // 在旧授权移除前把等待确认的事务转给接管方。
 	      adjust_session_flushing_caps(in, session, tsession.get());
 	  }
         } else {
@@ -6186,6 +6617,7 @@ void Client::handle_cap_export(MetaSession *session, Inode *in, const MConstRef<
   }
 }
 
+// 将远端截断通知送入与属性回复相同的长度合并路径。
 void Client::handle_cap_trunc(MetaSession *session, Inode *in, const MConstRef<MClientCaps>& m)
 {
   mds_rank_t mds = session->mds_num;
@@ -6203,6 +6635,7 @@ void Client::handle_cap_trunc(MetaSession *session, Inode *in, const MConstRef<M
                          m->get_truncate_size());
 }
 
+// 按确认编号清理普通刷回事务，保留后续事务仍在修改的位。
 void Client::handle_cap_flush_ack(MetaSession *session, Inode *in, Cap *cap, const MConstRef<MClientCaps>& m)
 {
   ceph_tid_t flush_ack_tid = m->get_client_tid();
@@ -6217,6 +6650,7 @@ void Client::handle_cap_flush_ack(MetaSession *session, Inode *in, Cap *cap, con
                    << " expected is " << it->first << dendl;
   }
   for (; it != in->flushing_cap_tids.end(); ) {
+    // 零掩码代表快照刷回，由独立的快照确认路径处理。
     if (!it->second) {
       // cap snap
       ++it;
@@ -6230,6 +6664,7 @@ void Client::handle_cap_flush_ack(MetaSession *session, Inode *in, Cap *cap, con
       ++flushed;
       continue;
     }
+    // 后续刷回再次覆盖的位不能随较早确认一起清除。
     cleaned &= ~it->second;
     if (!cleaned)
       break;
@@ -6264,21 +6699,25 @@ void Client::handle_cap_flush_ack(MetaSession *session, Inode *in, Cap *cap, con
       sync_cond.notify_all();
   }
 
+  // 全部脏状态消失后才归还刷回期间固定的引用。
   if (cleaned && !in->caps_dirty()) {
     put_inode(in);
   }
 }
 
 
+// 同时匹配快照边界与刷回编号，防止迟到确认删除新记录。
 void Client::handle_cap_flushsnap_ack(MetaSession *session, Inode *in, const MConstRef<MClientCaps>& m)
 {
   ceph_tid_t flush_ack_tid = m->get_client_tid();
   mds_rank_t mds = session->mds_num;
   ceph_assert(in->caps.count(mds));
+  // 按回复对应的快照边界查找待确认记录。
   snapid_t follows = m->get_snap_follows();
 
   if (auto it = in->cap_snaps.find(follows); it != in->cap_snaps.end()) {
     auto& capsnap = it->second;
+    // 同一边界仍要核实事务号，避免旧确认误删重发后的记录。
     if (flush_ack_tid != capsnap.flush_tid) {
       ldout(cct, 10) << " tid " << flush_ack_tid << " != " << capsnap.flush_tid << dendl;
     } else {
@@ -6304,11 +6743,15 @@ void Client::handle_cap_flushsnap_ack(MetaSession *session, Inode *in, const MCo
   }
 }
 
+// 在目录项仍有效时复制异步通知所需的父编号、目标编号和名字。
 class C_Client_DentryInvalidate : public Context  {
 private:
   Client *client;
+  // 父目录标识与名字共同定位要失效的链接。
   vinodeno_t dirino;
+  // 删除通知带目标文件编号，普通失效通知只需要父目录和名字。
   vinodeno_t ino;
+  // 独立保存名字，避免异步执行时原目录项已改名或释放。
   string name;
 public:
   C_Client_DentryInvalidate(Client *c, Dentry *dn, bool del) :
@@ -6332,6 +6775,7 @@ public:
   }
 };
 
+// 使用排队时保存的编号和名字通知内核，不再依赖原目录项存活。
 void Client::_async_dentry_invalidate(vinodeno_t dirino, vinodeno_t ino, string& name)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -6343,12 +6787,14 @@ void Client::_async_dentry_invalidate(vinodeno_t dirino, vinodeno_t ino, string&
   dentry_invalidate_cb(callback_handle, dirino, ino, name.c_str(), name.length());
 }
 
+// 只有低层仍持有引用时才向外部排队失效通知。
 void Client::_schedule_invalidate_dentry_callback(Dentry *dn, bool del)
 {
   if (dentry_invalidate_cb && dn->inode->ll_ref > 0)
     async_dentry_invalidator.queue(new C_Client_DentryInvalidate(this, dn, del));
 }
 
+// 尝试从子项、快照目录和父链接逐层解除缓存引用。
 void Client::_try_to_trim_inode(Inode *in, bool sched_inval)
 {
   int ref = in->get_nref();
@@ -6396,6 +6842,7 @@ void Client::_try_to_trim_inode(Inode *in, bool sched_inval)
   }
 }
 
+// 合并授权变化及随附属性，再决定是否刷数据、丢缓存或唤醒使用方。
 void Client::handle_cap_grant(MetaSession *session, Inode *in, Cap *cap, const MConstRef<MClientCaps>& m)
 {
   mds_rank_t mds = session->mds_num;
@@ -6411,6 +6858,7 @@ void Client::handle_cap_grant(MetaSession *session, Inode *in, Cap *cap, const M
 		<< " was " << ccap_string(cap->issued)
 		<< (was_stale ? " (stale)" : "") << dendl;
 
+  // 过期代次只保留固定引用的能力，再合并本轮实际授予的位。
   if (was_stale)
       cap->issued = cap->implemented = CEPH_CAP_PIN;
   cap->seq = m->get_seq();
@@ -6437,6 +6885,7 @@ void Client::handle_cap_grant(MetaSession *session, Inode *in, Cap *cap, const M
     if (in->nlink == 0)
       deleted_inode = true;
   }
+  // 本地独占修改期间不接受远端扩展属性覆盖。
   if (!(issued & CEPH_CAP_XATTR_EXCL) &&
       m->xattrbl.length() &&
       m->head.xattr_version > in->xattr_version) {
@@ -6471,6 +6920,7 @@ void Client::handle_cap_grant(MetaSession *session, Inode *in, Cap *cap, const M
     in->change_attr = m->get_change_attr();
 
   // max_size
+  // 只有权威端能更新可写文件长度上限。
   if (cap == in->auth_cap &&
       (new_caps & CEPH_CAP_ANY_FILE_WR) &&
       (m->get_max_size() != in->max_size)) {
@@ -6506,6 +6956,7 @@ void Client::handle_cap_grant(MetaSession *session, Inode *in, Cap *cap, const M
   if (revoked) {
     inc_caps_revoke();
     ldout(cct, 10) << "  revocation of " << ccap_string(revoked) << dendl;
+    // 新操作立即受新授权约束，旧操作尚未归还的位继续留在已实现集合中。
     cap->issued = new_caps;
     cap->implemented |= new_caps;
 
@@ -6514,12 +6965,14 @@ void Client::handle_cap_grant(MetaSession *session, Inode *in, Cap *cap, const M
     }
 
     // recall delegations if we're losing caps necessary for them
+    // 收回支撑委托的能力前先打破相应读写委托。
     if (revoked & ceph_deleg_caps_for_type(CEPH_DELEGATION_RD))
       in->recall_deleg(false);
     else if (revoked & ceph_deleg_caps_for_type(CEPH_DELEGATION_WR))
       in->recall_deleg(true);
 
     used = adjust_caps_used_for_lazyio(used, cap->issued, cap->implemented);
+    // 写缓冲仍在使用时先启动刷回，读缓存则尝试释放。
     if ((used & revoked & (CEPH_CAP_FILE_BUFFER | CEPH_CAP_FILE_LAZYIO)) &&
 	!_flush(in, new C_Client_FlushComplete(this, in))) {
       // waitin' for flush
@@ -6529,6 +6982,7 @@ void Client::handle_cap_grant(MetaSession *session, Inode *in, Cap *cap, const M
         flags = CHECK_CAPS_NODELAY;
       }
     } else {
+      // 即使需求没有改变也要响应召回，清空旧需求记录以免发送被跳过。
       cap->wanted = 0; // don't let check_caps skip sending a response to MDS
       check = true;
       flags = CHECK_CAPS_NODELAY;
@@ -6561,6 +7015,7 @@ void Client::handle_cap_grant(MetaSession *session, Inode *in, Cap *cap, const M
     flags = CHECK_CAPS_NODELAY;
   }
 
+  // 需要回报召回进度时重新计算仍在占用的授权位。
   if (check)
     check_caps(in, flags);
 
@@ -6572,10 +7027,12 @@ void Client::handle_cap_grant(MetaSession *session, Inode *in, Cap *cap, const M
   }
 
   // may drop inode's last ref
+  // 确认链接已经消失后尝试清理目录项和内核引用。
   if (deleted_inode)
     _try_to_trim_inode(in, true);
 }
 
+// 对匹配路径和调用身份的 MDS 授权规则检查读写限制。
 int Client::mds_check_access(std::string& path, const UserPerm& perms, int mask)
 {
   const gid_t *gids;
@@ -6595,6 +7052,7 @@ int Client::mds_check_access(std::string& path, const UserPerm& perms, int mask)
   }
 
   // drop any leading /
+  // 路径规则以文件系统内的相对名字匹配，这里直接移除传入字符串的前导斜杠。
   while (path.length() && path[0] == '/') {
     path = path.substr(1);
   }
@@ -6604,12 +7062,14 @@ int Client::mds_check_access(std::string& path, const UserPerm& perms, int mask)
     ldout(cct, 20) << __func__ << " auth match fsname " << s.match.fs_name << " auth match path "
                    << s.match.path << " r: " << s.readable << " w: " << s.writeable << dendl;
     ldout(cct, 20) << " match.uid " << s.match.uid << dendl;
+    // 每次命中都重置上次判断，因此最后一条匹配规则决定本地结果。
     if (s.match.match(fs_name, path, perms.uid(), perms.gid(), &gid_list)) {
       ldout(cct, 20) << " is matched" << dendl;
       // always follow the last auth caps' permision
       root_squash_perms = true;
       rw_perms_s = nullptr;
 
+      // 写请求命中根身份限制时，用户号或组号为零都会触发拒绝。
       if ((mask & MAY_WRITE) && s.writeable &&
 	  s.match.root_squash && ((perms.uid() == 0) || (perms.gid() == 0))) {
         root_squash_perms = false;
@@ -6624,6 +7084,7 @@ int Client::mds_check_access(std::string& path, const UserPerm& perms, int mask)
     }
   }
 
+  // 本地只检测命中规则中的限制，未命中任何规则也可能返回零。
   if (root_squash_perms && rw_perms_s == nullptr) {
     return 0;
   }
@@ -6642,12 +7103,14 @@ int Client::mds_check_access(std::string& path, const UserPerm& perms, int mask)
   return -EACCES;
 }
 
+// 按调用身份、访问控制列表和模式位判断本地文件访问权限。
 int Client::inode_permission(const InodeRef& in, const UserPerm& perms, unsigned want)
 {
   if (perms.uid() == 0) {
     // For directories, DACs are overridable.
     // For files, Read/write DACs are always overridable but executable DACs are
     // overridable when there is at least one exec bit set
+    // 特权用户执行普通文件也要求至少存在一个执行位。
     if(!S_ISDIR(in->mode) && (want & CLIENT_MAY_EXEC) && !(in->mode & S_IXUGO))
       return -EACCES;
     return 0;
@@ -6655,6 +7118,7 @@ int Client::inode_permission(const InodeRef& in, const UserPerm& perms, unsigned
   
   if (perms.uid() != in->uid && (in->mode & S_IRWXG)) {
     int ret = _posix_acl_permission(in, perms, want);
+    // 访问控制列表返回重试标记时才退回传统模式位判断。
     if (ret != -EAGAIN)
       return ret;
   }
@@ -6665,6 +7129,7 @@ int Client::inode_permission(const InodeRef& in, const UserPerm& perms, unsigned
   return 0;
 }
 
+// 刷新权限属性后对系统扩展属性应用单独的写入限制。
 int Client::xattr_permission(Inode *in, const char *name, unsigned want,
 			     const UserPerm& perms)
 {
@@ -6689,6 +7154,7 @@ std::ostream& operator<<(std::ostream &out, const UserPerm& perm) {
   return out;
 }
 
+// 按本次实际修改的属性逐项核实调用者权限。
 int Client::may_setattr(const InodeRef& in, struct ceph_statx *stx, int mask,
 			const UserPerm& perms)
 {
@@ -6698,6 +7164,7 @@ int Client::may_setattr(const InodeRef& in, struct ceph_statx *stx, int mask,
   if (r < 0)
     goto out;
 
+  // 改变文件长度要求写权限，即使没有修改属主和模式。
   if (mask & CEPH_SETATTR_SIZE) {
     r = inode_permission(in, perms, CLIENT_MAY_WRITE);
     if (r < 0)
@@ -6736,12 +7203,14 @@ int Client::may_setattr(const InodeRef& in, struct ceph_statx *stx, int mask,
       goto out;
 
     gid_t i_gid = (mask & CEPH_SETATTR_GID) ? stx->stx_gid : in->gid;
+    // 调用者不属于目标组时清除不能保留的设置组身份位。
     if (perms.uid() != 0 && !perms.gid_in_groups(i_gid))
       stx->stx_mode &= ~S_ISGID;
   }
 
   if (mask & (CEPH_SETATTR_CTIME | CEPH_SETATTR_BTIME |
 	      CEPH_SETATTR_MTIME | CEPH_SETATTR_ATIME)) {
+    // 非属主指定具体时间和请求使用当前时间有不同的权限要求。
     if (perms.uid() != 0 && perms.uid() != in->uid) {
       int check_mask = CEPH_SETATTR_CTIME | CEPH_SETATTR_BTIME;
       if (!(mask & CEPH_SETATTR_MTIME_NOW))
@@ -6763,6 +7232,7 @@ out:
   return r;
 }
 
+// 把打开标志转换成访问需求，再核对文件类型和调用身份。
 int Client::may_open(const InodeRef& in, int flags, const UserPerm& perms)
 {
   ldout(cct, 20) << __func__ << " " << *in << "; " << perms << dendl;
@@ -6779,6 +7249,7 @@ int Client::may_open(const InodeRef& in, int flags, const UserPerm& perms)
     want = CLIENT_MAY_READ | CLIENT_MAY_WRITE;
   else if ((flags & O_ACCMODE) == O_RDONLY)
     want = CLIENT_MAY_READ;
+  // 即使访问模式只读，截断也额外要求写权限。
   if (flags & O_TRUNC)
     want |= CLIENT_MAY_WRITE;
 
@@ -6792,6 +7263,7 @@ int Client::may_open(const InodeRef& in, int flags, const UserPerm& perms)
       r = -ELOOP;
       goto out;
     case S_IFDIR:
+      // 不能按普通可写文件打开目录。
       if (want & CLIENT_MAY_WRITE) {
 	r = -EISDIR;
 	goto out;
@@ -6809,6 +7281,7 @@ out:
   return r;
 }
 
+// 遍历目录要求搜索权限，先取得判断所需的最新属性。
 int Client::may_lookup(const InodeRef& dir, const UserPerm& perms)
 {
   ldout(cct, 20) << __func__ << " " << *dir << "; " << perms << dendl;
@@ -6823,6 +7296,7 @@ out:
   return r;
 }
 
+// 创建名字同时要求父目录可搜索且可写。
 int Client::may_create(const InodeRef& dir, const UserPerm& perms)
 {
   ldout(cct, 20) << __func__ << " " << *dir << "; " << perms << dendl;
@@ -6840,6 +7314,7 @@ out:
   return r;
 }
 
+// 由父目录和末级名字重建路径，供后续名字空间操作使用。
 filepath Client::walk_dentry_result::getpath() const
 {
   ceph_assert(diri);
@@ -6869,6 +7344,7 @@ void Client::walk_dentry_result::print(std::ostream& os) const
   os << ")";
 }
 
+// 删除先检查父目录，受限目录还需检查目录和目标的所有者。
 int Client::may_delete(const walk_dentry_result& wdr, const UserPerm& perms, bool check_perms)
 {
   ldout(cct, 20) << __func__ << " " << wdr << "; " << perms << dendl;
@@ -6882,6 +7358,7 @@ int Client::may_delete(const walk_dentry_result& wdr, const UserPerm& perms, boo
   if (r < 0)
     goto out;
 
+  // 只有已找到目标且启用附加检查时才核对粘滞位限制。
   if (in && check_perms && perms.uid() != 0 && (diri->mode & S_ISVTX)) {
     if (diri->uid != perms.uid() && in->uid != perms.uid())
       r = -EPERM;
@@ -6891,6 +7368,7 @@ out:
   return r;
 }
 
+// 查找待删除的链接本身，避免沿符号链接误检查目标文件。
 int Client::may_delete(const char *relpath, const UserPerm& perms) {
   ldout(cct, 20) << __func__ << " " << relpath << "; " << perms << dendl;
 
@@ -6914,6 +7392,7 @@ int Client::may_delete(const char *relpath, const UserPerm& perms) {
   return 0;
 }
 
+// 非属主建立硬链接还要排除特殊文件和可能提升权限的模式。
 int Client::may_hardlink(const InodeRef& in, const UserPerm& perms)
 {
   ldout(cct, 20) << __func__ << " " << *in << "; " << perms << dendl;
@@ -6942,17 +7421,20 @@ out:
   return r;
 }
 
+// 权限判断需要模式位，启用访问控制列表时还要取得扩展属性。
 int Client::_getattr_for_perm(const InodeRef& in, const UserPerm& perms)
 {
   int mask = CEPH_STAT_CAP_MODE;
   bool force = false;
   if (acl_type != NO_ACL) {
     mask |= CEPH_STAT_CAP_XATTR;
+    // 从未取得扩展属性版本时强制查询，不能把未知当成没有列表。
     force = in->xattr_version == 0;
   }
   return _getattr(in, mask, perms, force);
 }
 
+// 在调用方持锁期间取得包含快照号的完整缓存键。
 vinodeno_t Client::_get_vino(Inode *in)
 {
   /* The caller must hold the client lock */
@@ -7047,6 +7529,7 @@ int Client::resolve_mds(
 /**
  * Authenticate with mon and establish global ID
  */
+// 复用已有认证，否则向监视器申请客户端全局身份。
 int Client::authenticate()
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
@@ -7055,6 +7538,7 @@ int Client::authenticate()
     return 0;
   }
 
+  // 网络认证期间释放客户端锁，返回后再发布客户端编号和消息身份。
   client_lock.unlock();
   int r = monclient->authenticate(std::chrono::duration<double>(mount_timeout).count());
   client_lock.lock();
@@ -7068,6 +7552,7 @@ int Client::authenticate()
   return 0;
 }
 
+// 先查询最新地图版本，再按调用方所需视图订阅缺失的地图。
 int Client::fetch_fsmap(bool user)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
@@ -7092,6 +7577,7 @@ int Client::fetch_fsmap(bool user)
   ldout(cct, 10) << __func__ << " learned FSMap version " << fsmap_latest << dendl;
 
   if (user) {
+    // 本地用户视图落后时等待消息分发路径安装新地图。
     if (!fsmap_user || fsmap_user->get_epoch() < fsmap_latest) {
       monclient->sub_want("fsmap.user", fsmap_latest, CEPH_SUBSCRIBE_ONETIME);
       monclient->renew_subs();
@@ -7273,6 +7759,7 @@ bool Client::handle_command_reply(const MConstRef<MCommandReply>& m)
 // -------------------
 // MOUNT
 
+// 完成认证并把文件系统选择转换为监视器订阅名。
 int Client::subscribe_mdsmap(const std::string &fs_name)
 {
   int r = authenticate();
@@ -7282,6 +7769,7 @@ int Client::subscribe_mdsmap(const std::string &fs_name)
   }
 
   std::string resolved_fs_name;
+  // 未显式指定名称时依次尝试当前配置和兼容配置。
   if (fs_name.empty()) {
     resolved_fs_name = cct->_conf.get_val<std::string>("client_fs");
     if (resolved_fs_name.empty())
@@ -7293,6 +7781,7 @@ int Client::subscribe_mdsmap(const std::string &fs_name)
 
   std::string want = "mdsmap";
   if (!resolved_fs_name.empty()) {
+    // 命名挂载先从用户可见地图解析编号，找不到就返回文件系统不存在。
     r = fetch_fsmap(true);
     if (r < 0)
       return r;
@@ -7307,12 +7796,14 @@ int Client::subscribe_mdsmap(const std::string &fs_name)
   }
   ldout(cct, 10) << "Subscribing to map '" << want << "'" << dendl;
 
+  // 从零版本订阅，实际地图由异步分发路径安装。
   monclient->sub_want(want, 0, 0);
   monclient->renew_subs();
 
   return 0;
 }
 
+// 挂载写者负责订阅地图、取得挂载根并发布可用状态。
 int Client::mount(const std::string &mount_root, const UserPerm& perms,
 		  bool require_mds, const std::string &fs_name)
 {
@@ -7322,6 +7813,7 @@ int Client::mount(const std::string &mount_root, const UserPerm& perms,
    * To make sure that the _unmount() must wait until the mount()
    * is done.
    */
+  // 挂载状态写引用跨越后续让锁等待，防止卸载并发拆除正在建立的根。
   RWRef_t mref_writer(mount_state, CLIENT_MOUNTING, false);
   if (!mref_writer.is_first_writer()) // already mounting or mounted
     return 0;
@@ -7337,8 +7829,10 @@ int Client::mount(const std::string &mount_root, const UserPerm& perms,
     return r;
   }
 
+  // 在发起根查询前启动维护线程，使挂载请求也受超时检查。
   start_tick_thread(); // start tick thread
 
+  // 只有要求预检可用性时才在这里等待，后面的属性请求仍然依赖 MDS。
   if (require_mds) {
     while (1) {
       auto availability = mdsmap->is_cluster_available();
@@ -7352,6 +7846,7 @@ int Client::mount(const std::string &mount_root, const UserPerm& perms,
       } else if (availability == MDSMap::TRANSIENT_UNAVAILABLE) {
         // Else, wait.  MDSMonitor will update the map to bring
         // us to a conclusion eventually.
+        // 暂时不可用时等待新地图，长期不可用直接结束挂载。
         wait_on_list(waiting_for_mdsmap);
       } else {
         // Unexpected value!
@@ -7360,6 +7855,7 @@ int Client::mount(const std::string &mount_root, const UserPerm& perms,
     }
   }
 
+  // 集群明确拒绝客户端会话时无需继续请求根属性。
   if(mdsmap->test_flag(CEPH_MDSMAP_REFUSE_CLIENT_SESSION)) {
     lderr(cct) << "connections cannot be made while" 
                   " the flag refuse_client_session is set" << dendl;
@@ -7372,13 +7868,16 @@ int Client::mount(const std::string &mount_root, const UserPerm& perms,
    * "."/"..". The MDS does not understand a path ending with a "/" or
    * including a ".".
    */
+  // 从文件系统根解释挂载路径，去掉协议无法处理的末尾分隔符。
   auto fp = filepath(mount_root, CEPH_INO_ROOT, {.drop_trailing = true});
   while (true) {
+    // 先查挂载点再逐级向上查祖先，回复路径负责建立根和配额相关缓存。
     MetaRequest *req = new MetaRequest(CEPH_MDS_OP_GETATTR);
     req->set_filepath(fp);
     req->head.args.getattr.mask = CEPH_STAT_CAP_INODE_ALL;
     int res = make_request(req, perms);
     if (res < 0) {
+      // 已取得挂载根才可容忍祖先访问被拒，此时祖先配额可能不完整。
       if (res == -EACCES && root) {
 	ldout(cct, 1) << __func__ << " EACCES on parent of mount point; quotas may not work" << dendl;
 	break;
@@ -7393,6 +7892,7 @@ int Client::mount(const std::string &mount_root, const UserPerm& perms,
   }
 
   ceph_assert(root);
+  // 用低层引用固定挂载根，卸载时统一解除。
   _ll_get(root.get());
 
   // trace?
@@ -7429,12 +7929,14 @@ int Client::mount(const std::string &mount_root, const UserPerm& perms,
   ldout(cct, 3) << "op: int fd;" << dendl;
   */
 
+  // 根和必要的挂载状态就绪后才放行需要已挂载状态的接口。
   mref_writer.update_state(CLIENT_MOUNTED);
   return 0;
 }
 
 // UNMOUNT
 
+// 排除已拒绝的会话，再向仍存活的会话请求关闭。
 void Client::_close_sessions()
 {
   for (auto it = mds_sessions.begin(); it != mds_sessions.end(); ) {
@@ -7462,6 +7964,7 @@ void Client::_close_sessions()
       mount_cond.wait(l);
     } else if (!mount_cond.wait_for(l, ceph::make_timespan(timo), [this] { return mds_ranks_closing.empty(); })) {
       ldout(cct, 1) << mds_ranks_closing.size() << " mds(s) did not respond to session close -- timing out." << dendl;
+      // 配置了超时时，逾期未确认的会话在本地以超时错误结束。
       while (!mds_ranks_closing.empty()) {
         auto session = mds_sessions.at(*mds_ranks_closing.begin());
         // this prunes entry from mds_sessions and mds_ranks_closing
@@ -7474,6 +7977,7 @@ void Client::_close_sessions()
   }
 }
 
+// 针对文件仍未安全确认的操作请求相关 MDS 推进日志提交。
 void Client::flush_mdlog_sync(Inode *in)
 {
   if (in->unsafe_ops.empty()) {
@@ -7494,6 +7998,7 @@ void Client::flush_mdlog_sync(Inode *in)
   }
 }
 
+// 全局同步时向各会话催促提交尚未确认的元数据操作。
 void Client::flush_mdlog_sync()
 {
   if (mds_requests.empty())
@@ -7503,6 +8008,7 @@ void Client::flush_mdlog_sync()
   }
 }
 
+// 只向支持日志刷回请求的服务端发送消息。
 void Client::flush_mdlog(MetaSession *session)
 {
   // Only send this to Luminous or newer MDS daemons, older daemons
@@ -7515,6 +8021,7 @@ void Client::flush_mdlog(MetaSession *session)
 }
 
 
+// 中止尚在等待首次回复的事务，已返回的事务交给会话关闭路径收尾。
 void Client::_abort_mds_sessions(int err)
 {
   for (auto p = mds_requests.begin(); p != mds_requests.end(); ) {
@@ -7534,6 +8041,7 @@ void Client::_abort_mds_sessions(int err)
   // Process aborts on any requests that were on this waitlist.
   // Any requests that were on a waiting_for_open session waitlist
   // will get kicked during close session below.
+  // 同时唤醒尚未选定会话的地图等待者。
   signal_cond_list(waiting_for_mdsmap);
 
   // Force-close all sessions
@@ -7543,6 +8051,7 @@ void Client::_abort_mds_sessions(int err)
   }
 }
 
+// 先关闭新操作入口，再排空写请求、文件引用、缓存和会话。
 void Client::_unmount(bool abort)
 {
   /*
@@ -7555,6 +8064,7 @@ void Client::_unmount(bool abort)
   RWRef_t mref_writer(mount_state, CLIENT_UNMOUNTING, false);
   if (!mref_writer.is_first_writer())
     return;
+  // 取得客户端锁之前等在途读引用退出，避免阻塞它们的收尾。
   mref_writer.wait_readers_done();
 
   std::unique_lock lock{client_lock};
@@ -7567,6 +8077,7 @@ void Client::_unmount(bool abort)
 
   deleg_timeout = 0;
 
+  // 强制断开时中止元数据请求并取消对象写入。
   if (abort) {
     mount_aborted = true;
     // Abort all mds sessions
@@ -7575,9 +8086,11 @@ void Client::_unmount(bool abort)
     objecter->op_cancel_writes(-ENOTCONN);
   } else {
     // flush the mdlog for pending requests, if any
+    // 正常卸载先催促日志提交，以便已返回的写事务取得安全确认。
     flush_mdlog_sync();
   }
 
+  // 等待时释放锁让回复线程注销写事务，读请求不在这个等待条件内。
   mount_cond.wait(lock, [this] {
     // Only wait for write OPs
     for (auto& [tid, req] : mds_requests) {
@@ -7604,6 +8117,7 @@ void Client::_unmount(bool abort)
     _release_fh(fh);
   }
 
+  // 低层接口直接持有的句柄不在描述符表中，需单独回收。
   while (!ll_unclosed_fh_set.empty()) {
     set<Fh*>::iterator it = ll_unclosed_fh_set.begin();
     Fh *fh = *it;
@@ -7618,6 +8132,7 @@ void Client::_unmount(bool abort)
     _closedir(dirp);
   }
 
+  // 放下低层查找引用后再尝试淘汰目录和文件缓存。
   _ll_drop_pins();
 
   if (cct->_conf->client_oc) {
@@ -7633,6 +8148,7 @@ void Client::_unmount(bool abort)
       // prevent inode from getting freed
       anchor.emplace_back(in);
 
+      // 强制断开或被阻止时丢弃缓存，正常路径则发起剩余数据刷回。
       if (abort || blocklisted) {
         objectcacher->purge_set(&in->oset);
       } else if (!in->caps.empty()) {
@@ -7656,6 +8172,7 @@ void Client::_unmount(bool abort)
       }
     }
   } else {
+    // 数据刷回已启动，再提交脏属性并等至当前刷回编号。
     flush_caps_sync();
     wait_sync_caps(last_flush_tid);
   }
@@ -7665,6 +8182,7 @@ void Client::_unmount(bool abort)
 
   delay_put_inodes();
 
+  // 继续等待引用释放和缓存清空，期间允许异步回调取得客户端锁。
   while (lru.lru_get_size() > 0 ||
          !inode_map.empty()) {
     ldout(cct, 2) << "cache still has " << lru.lru_get_size()
@@ -7690,6 +8208,7 @@ void Client::_unmount(bool abort)
   tick_thread_stopped = true;
   upkeep_cond.notify_one();
 
+  // 文件状态排空后才关闭仍可承载刷回消息的会话。
   _close_sessions();
 
   // release the global snapshot realm
@@ -7705,6 +8224,7 @@ void Client::_unmount(bool abort)
    * Stop the remount_queue before clearing the mountpoint memory
    * to avoid possible use-after-free bug.
    */
+  // 清空重新挂载回调队列后才允许外层释放挂载点内存。
   if (remount_cb) {
     ldout(cct, 10) << "unmount stopping remount finisher" << dendl;
     remount_finisher.wait_for_empty();
@@ -7715,12 +8235,14 @@ void Client::_unmount(bool abort)
   ldout(cct, 2) << "unmounted." << dendl;
 }
 
+// 普通卸载保留等待写入完成的路径。
 void Client::unmount()
 {
   ldout(cct, 2) << __func__ << dendl;
   _unmount(false);
 }
 
+// 主动断连通过中止分支解除在途操作。
 void Client::abort_conn()
 {
   ldout(cct, 2) << __func__ << dendl;
@@ -7773,6 +8295,7 @@ int Client::fscrypt_dummy_encryption() {
     return r;
 }
 #endif
+// 只向恢复阶段允许接收的会话发送积攒的授权释放记录。
 void Client::flush_cap_releases()
 {
   uint64_t nr_caps = 0;
@@ -7802,6 +8325,7 @@ void Client::flush_cap_releases()
   }
 }
 
+// 按会话超时的三分之一检查续租时机，并发送暂存的释放消息。
 void Client::renew_and_flush_cap_releases()
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
@@ -7816,6 +8340,7 @@ void Client::renew_and_flush_cap_releases()
   }
 }
 
+// 周期检查挂载超时、授权归还和缓存回收。
 void Client::tick()
 {
   ldout(cct, 20) << "tick" << dendl;
@@ -7826,14 +8351,17 @@ void Client::tick()
    * If the mount() is not finished
    */
   if (is_mounting() && !mds_requests.empty()) {
+    // 挂载阶段只检查在途表中事务号最小的请求。
     MetaRequest *req = mds_requests.begin()->second;
 
+    // 从请求创建时间计时，转发不会重新获得一整段挂载超时。
     if (req->created + mount_timeout < now) {
       req->abort(-ETIMEDOUT);
       if (req->caller_cond) {
         req->kick = true;
         req->caller_cond->notify_all();
       }
+      // 超时操作可能还在等地图或握手，需一并解除这些等待。
       signal_cond_list(waiting_for_mdsmap);
       for (auto &p : mds_sessions) {
         signal_context_list(p.second->waiting_for_open);
@@ -7848,6 +8376,7 @@ void Client::tick()
   while (!p.end()) {
     Inode *in = *p;
     ++p;
+    // 延迟队列中尚未到期的授权留给后续维护周期。
     if (!mount_aborted && in->hold_caps_until > now)
       break;
     delayed_list.pop_front();
@@ -7870,6 +8399,7 @@ void Client::tick()
     logger->set(l_c_caps_dirty, caps_dirty);
   }
 
+  // 先消化延迟释放的引用，再尝试淘汰刚变为空闲的缓存。
   delay_put_inodes(is_unmounting());
   trim_cache(true);
 
@@ -7886,6 +8416,7 @@ void Client::tick()
   }
 }
 
+// 维护线程在客户端锁内读取会话和缓存，定时等待期间释放锁。
 void Client::start_tick_thread()
 {
   upkeeper = std::thread([this]() {
@@ -7910,6 +8441,7 @@ void Client::start_tick_thread()
       }
 
       ldout(cct, 20) << "upkeep thread waiting interval " << interval << dendl;
+      // 停止标记与条件通知配合，让关闭路径无需等满下一个周期。
       if (!tick_thread_stopped)
         upkeep_cond.wait_for(cl, interval);
     }
@@ -8052,6 +8584,7 @@ void Client::collect_and_send_global_metrics() {
   session->con->send_message2(make_message<MClientMetrics>(std::move(message)));
 }
 
+// 对已经进入重新加入阶段的会话发起续租。
 void Client::renew_caps()
 {
   ldout(cct, 10) << "renew_caps()" << dendl;
@@ -8064,6 +8597,7 @@ void Client::renew_caps()
   }
 }
 
+// 每次续租带新序号，回复据此排除过期确认。
 void Client::renew_caps(MetaSession *session)
 {
   ldout(cct, 10) << "renew_caps mds." << session->mds_num << dendl;
@@ -8078,9 +8612,11 @@ void Client::renew_caps(MetaSession *session)
 // ===============================================================
 // high level (POSIXy) interface
 
+// 缓存无法证明名字有效时向 MDS 查询，并要求返回可缓存的目录项。
 int Client::_do_lookup(const InodeRef& dir, const string& name, int mask,
 		       InodeRef *target, const UserPerm& perms)
 {
+  // 在虚拟快照目录中按快照名查询，普通目录使用常规查找操作。
   int op = dir->snapid == CEPH_SNAPDIR ? CEPH_MDS_OP_LOOKUPSNAP : CEPH_MDS_OP_LOOKUP;
   MetaRequest *req = new MetaRequest(op);
   filepath path;
@@ -8093,6 +8629,7 @@ int Client::_do_lookup(const InodeRef& dir, const string& name, int mask,
   req->head.args.getattr.mask = mask;
   // ask for the dentry back even on ENOENT, so that a negative result can be
   // cached locally instead of re-issuing a LOOKUP on every stat
+  // 即使目标不存在也请求目录项信息，让带租约的负结果可以复用。
   req->set_dentry_wanted();
 
   ldout(cct, 10) << __func__ << " on " << path << dendl;
@@ -8102,6 +8639,7 @@ int Client::_do_lookup(const InodeRef& dir, const string& name, int mask,
   return r;
 }
 
+// 在客户端锁内同时检查名字租约和颁发它的会话。
 bool Client::_dentry_valid(const Dentry *dn)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
@@ -8111,6 +8649,7 @@ bool Client::_dentry_valid(const Dentry *dn)
   if (dn->lease_mds >= 0 && dn->lease_ttl > now) {
     if (auto it = mds_sessions.find(dn->lease_mds); it != mds_sessions.end()) {
       auto s = it->second;
+      // 名字尚未到期也要求会话授权未过期且代次相符。
       if (s->cap_ttl > now && s->cap_gen == dn->lease_gen) {
         dlease_hit();
         return true;
@@ -8125,6 +8664,7 @@ bool Client::_dentry_valid(const Dentry *dn)
   return false;
 }
 
+// 在本地特殊名字、租约、目录共享授权和远端查询之间选择查找路径。
 int Client::_lookup(const InodeRef& dir, const std::string& name, std::string& alternate_name, int mask, InodeRef *target, const UserPerm& perms, bool is_rename)
 {
   int r = 0;
@@ -8139,6 +8679,7 @@ int Client::_lookup(const InodeRef& dir, const std::string& name, std::string& a
     goto done;
   }
 
+  // 父目录可能没有缓存的父链接，不能一律按普通名字查询。
   if (dname == ".."sv) {
     if (dir->dentries.empty()) {
       MetaRequest *req = new MetaRequest(CEPH_MDS_OP_LOOKUPPARENT);
@@ -8170,6 +8711,7 @@ int Client::_lookup(const InodeRef& dir, const std::string& name, std::string& a
     goto done;
   }
 
+  // 活动目录下的快照入口由客户端构造，还受子卷可见性限制。
   if (dname == cct->_conf->client_snapdir &&
       dir->snapid == CEPH_NOSNAP) {
     if (respect_subvolume_snapshot_visibility &&
@@ -8193,6 +8735,7 @@ relookup:
     ldout(cct, 20) << __func__ << " have " << *dn << " from mds." << dn->lease_mds
         << " ttl " << dn->lease_ttl << " seq " << dn->lease_seq << dendl;
 
+    // 正目录项还需具备调用方所求的属性授权，负目录项只需证明名字有效。
     if (!dn->inode || dn->inode->caps_issued_mask(mask, true)) {
       ldout(cct, 25) << __func__ << " no inode or have caps" << dendl;
 
@@ -8206,6 +8749,7 @@ relookup:
       // dir shared caps?
       if (dir->caps_issued_mask(CEPH_CAP_FILE_SHARED, true)) {
         ldout(cct, 25) << __func__ << " dir has Fs" << dendl;
+	// 目录共享授权可替代单项租约，但条目必须属于当前共享代次。
 	if (dn->cap_shared_gen == dir->shared_gen) {
           ldout(cct, 25) << __func__ << " valid shared_gen match" << dendl;
 	  goto hit_dn;
@@ -8226,6 +8770,7 @@ relookup:
     // that both src dentry and dst dentry will link to the same
     // inode at the same time.
     // Will wait the rename to finish and try it again.
+    // 避免普通查找在改名途中观察到新旧名字同时指向同一目标。
     if (!is_rename && dn->is_renaming) {
       ldout(cct, 1) << __func__ << " dir " << *dir
                     << " rename is on the way, will wait for dn '"
@@ -8238,6 +8783,7 @@ relookup:
     // For snapped directories, I_COMPLETE only covers the head view;
     // snap dentries may not be in the local cache.  Skip the local
     // ENOENT shortcut and ask the MDS instead.
+    // 完整标记只覆盖活动视图，快照中缺项仍需向 MDS 求证。
     if (dir->caps_issued_mask(CEPH_CAP_FILE_SHARED, true) &&
 	(dir->flags & I_COMPLETE) &&
 	dir->snapid == CEPH_NOSNAP) {
@@ -8246,6 +8792,7 @@ relookup:
     }
   }
 
+  // 已经补查过一次就使用该结果，避免为取得备用名字反复发请求。
   if (did_lookup_request) {
     r = 0;
     goto done;
@@ -8277,6 +8824,7 @@ relookup:
   return r;
 }
 
+// 以父目录和名字为键复用已有目录项，缺失时建立占位。
 Dentry *Client::get_or_create(Inode *dir, const std::string& name)
 {
   // lookup
@@ -8289,6 +8837,7 @@ Dentry *Client::get_or_create(Inode *dir, const std::string& name)
     return link(dir->dir, name, NULL, NULL);
 }
 
+// 对外路径遍历先取得挂载读引用，卸载开始后拒绝新操作。
 int Client::walk(std::string_view path, walk_dentry_result* wdr, const UserPerm& perms, bool followsym)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -8305,6 +8854,7 @@ int Client::walk(std::string_view path, walk_dentry_result* wdr, const UserPerm&
   return r;
 }
 
+// 只需要目标文件的调用者复用完整路径解析并取出最终引用。
 int Client::path_walk(InodeRef dirinode, const filepath& origpath, InodeRef *end, const UserPerm& perms, const PathWalk_ExtraOptions& extra_options)
 {
   walk_dentry_result wdr;
@@ -8313,6 +8863,7 @@ int Client::path_walk(InodeRef dirinode, const filepath& origpath, InodeRef *end
   return rc;
 }
 
+// 逐段解析父目录、末级名字和目标，按调用选项处理缺项与符号链接。
 int Client::path_walk(InodeRef dirinode, const filepath& origpath,
 		      walk_dentry_result* result, const UserPerm& perms,
 		      const PathWalk_ExtraOptions& extra_options,
@@ -8326,6 +8877,7 @@ int Client::path_walk(InodeRef dirinode, const filepath& origpath,
   auto& alternate_name = result->alternate_name;
   auto& target = result->target;
   dn = DentryRef();
+  // 绝对路径从挂载根重新开始，相对路径才依赖传入目录。
   if (origpath.absolute())
     diri = root;
   else if (!dirinode)
@@ -8365,6 +8917,7 @@ int Client::path_walk(InodeRef dirinode, const filepath& origpath,
       rc = -ENOTDIR;
       goto out;
     }
+    // 每经过一级目录都检查搜索权限，末级文件权限由具体操作另查。
     if (should_check_perms()) {
       int r = may_lookup(diri.get(), perms);
       if (r < 0) {
@@ -8376,6 +8929,7 @@ int Client::path_walk(InodeRef dirinode, const filepath& origpath,
 
     // N.B.: we don't validate alternate_name we generate during wrapping
     // matches the dentry. We probably should!
+    // 使用当前父目录的规则转换名字，避免用显示名直接索引缓存。
     if (!_wrap_name(*diri, dname, alternate_name)) {
       rc = -EACCES;
       goto out;
@@ -8384,11 +8938,13 @@ int Client::path_walk(InodeRef dirinode, const filepath& origpath,
     dn = get_or_create(diri.get(), dname.c_str());
 
     /* Get extra requested caps on the last component */
+    // 只有最后一段需要满足调用者指定的目标属性掩码。
     if (i == (path.depth() - 1)) {
       caps |= extra_options.mask;
     }
 
     int r = _lookup(diri, dname, alternate_name, caps, &next, perms, extra_options.is_rename);
+    // 创建类操作允许末级不存在，但不能跳过缺失的中间目录。
     if (r == -ENOENT && i == (path.depth()-1) && !extra_options.require_target) {
       target = InodeRef();
       rc = 0;
@@ -8402,6 +8958,7 @@ int Client::path_walk(InodeRef dirinode, const filepath& origpath,
     if (next && next->is_symlink()) {
       symlinks++;
       ldout(cct, 20) << " symlink count " << symlinks << ", value is '" << next->symlink << "'" << dendl;
+      // 限制整个解析过程跟随符号链接的次数，防止循环展开。
       if (symlinks > MAXSYMLINKS) {
         rc = -ELOOP;
         goto out;
@@ -8423,6 +8980,7 @@ int Client::path_walk(InodeRef dirinode, const filepath& origpath,
 #endif
         symlink = next->symlink;
 
+      // 中间链接展开后还需拼回未处理的后缀。
       if (i < path.depth() - 1) {
 	// dir symlink
 	// replace consumed components of path with symlink dir target
@@ -8432,6 +8990,7 @@ int Client::path_walk(InodeRef dirinode, const filepath& origpath,
         }
         path = std::move(resolved);
 	i = 0;
+	// 绝对链接切换回挂载根，相对链接仍以链接所在目录为起点。
 	if (path.absolute()) {
 	  diri = root;
 	}
@@ -8452,6 +9011,7 @@ int Client::path_walk(InodeRef dirinode, const filepath& origpath,
 	continue;
       }
     }
+    // 到末级时保留父目录，供创建、删除和改名使用。
     if (i == (path.depth() - 1)) {
       target = next;
       break;
@@ -8471,6 +9031,7 @@ out:
 
 // namespace ops
 
+// 在挂载有效期间将源路径与新名字交给硬链接实现。
 int Client::do_link(const char *relexisting, const char *relpath, const UserPerm& perm, std::string alternate_name)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -8485,11 +9046,13 @@ int Client::do_link(const char *relexisting, const char *relpath, const UserPerm
   return _link(cwd.get(), relexisting, cwd.get(), relpath, perm, std::move(alternate_name));
 }
 
+// 删除普通名字时使用当前工作目录作为相对路径起点。
 int Client::unlink(const char *relpath, const UserPerm& perm)
 {
   return unlinkat(CEPHFS_AT_FDCWD, relpath, 0, perm);
 }
 
+// 从目录描述符解析待删除名字，并按标志选择删除目录或普通链接。
 int Client::unlinkat(int dirfd, const char *relpath, int flags, const UserPerm& perm)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -8518,6 +9081,7 @@ int Client::unlinkat(int dirfd, const char *relpath, int flags, const UserPerm& 
   return r;
 }
 
+// 在同一客户端锁保护下解析改名涉及的两个路径。
 int Client::do_rename(const char *relfrom, const char *relto, const UserPerm& perm, std::string alternate_name)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -8534,6 +9098,7 @@ int Client::do_rename(const char *relfrom, const char *relto, const UserPerm& pe
 
 // dirs
 
+// 创建目录时保留最后一级的父目录，即使目标尚不存在。
 int Client::do_mkdirat(int dirfd, const char *relpath, mode_t mode, const UserPerm& perm,
                     std::string alternate_name, FSCrypt_Options fscrypt_options)
 {
@@ -8564,6 +9129,7 @@ int Client::do_mkdirat(int dirfd, const char *relpath, mode_t mode, const UserPe
   return _mkdir(wdr, mode, perm, 0, {}, std::move(alternate_name), fscrypt_options);
 }
 
+// 逐级确认目录存在，仅对缺失的路径分量发起创建。
 int Client::mkdirs(const char *relpath, mode_t mode, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -8593,6 +9159,7 @@ int Client::mkdirs(const char *relpath, mode_t mode, const UserPerm& perms)
         }
       }
     } else {
+      // 已存在的中间分量必须是目录，否则不能继续向下创建。
       if (!wdr.target->is_dir()) {
         return -ENOTDIR;
       }
@@ -8601,11 +9168,13 @@ int Client::mkdirs(const char *relpath, mode_t mode, const UserPerm& perms)
   }
 }
 
+// 通过目录删除标志复用相对路径删除入口。
 int Client::rmdir(const char *relpath, const UserPerm& perms)
 {
   return unlinkat(CEPHFS_AT_FDCWD, relpath, AT_REMOVEDIR, perms);
 }
 
+// 以当前目录为起点创建指定类型的文件节点。
 int Client::mknod(const char *relpath, mode_t mode, const UserPerm& perms, dev_t rdev) 
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -8623,6 +9192,7 @@ int Client::mknod(const char *relpath, mode_t mode, const UserPerm& perms, dev_t
 
 // symlinks
   
+// 新链接的名字相对目录描述符解析，链接内容留到访问时再解释。
 int Client::do_symlinkat(const char *target, int dirfd, const char *relpath, const UserPerm& perms,
                       std::string alternate_name, FSCrypt_Options fscrypt_options)
 {
@@ -8645,11 +9215,13 @@ int Client::do_symlinkat(const char *target, int dirfd, const char *relpath, con
   return _symlink(dirinode.get(), relpath, target, perms, std::move(alternate_name), 0, fscrypt_options);
 }
 
+// 使用当前工作目录查找符号链接本身。
 int Client::readlink(const char *relpath, char *buf, loff_t size, const UserPerm& perms)
 {
   return readlinkat(CEPHFS_AT_FDCWD, relpath, buf, size, perms);
 }
 
+// 取得相对路径起点后读取链接中保存的目标文本。
 int Client::readlinkat(int dirfd, const char *relpath, char *buf, loff_t size, const UserPerm& perms) {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
   if (!mref_reader.is_state_satisfied()) {
@@ -8671,6 +9243,7 @@ int Client::readlinkat(int dirfd, const char *relpath, char *buf, loff_t size, c
   return _readlink(dirinode, relpath, buf, size, perms);
 }
 
+// 禁止跟随末级链接，按调用方提供的字节容量返回链接内容。
 int Client::_readlink(const InodeRef& diri, const char* relpath, char *buf, size_t size, const UserPerm& perms)
 {
   ldout(cct, 10) << __func__ << ": " << *diri << " " << relpath << " " << perms << dendl;
@@ -8717,8 +9290,10 @@ int Client::_readlink(const InodeRef& diri, const char* relpath, char *buf, size
 
 // inode stuff
 
+// 依据属性掩码和强制刷新标志决定是否向 MDS 查询。
 int Client::_getattr(const InodeRef& in, int mask, const UserPerm& perms, bool force)
 {
+  // 虚拟快照目录的属性从父目录刷新，不单独向服务端查询。
   if (in->snapid == CEPH_SNAPDIR) {
     if (in->snapdir_parent) {
       int r = _getattr(in->snapdir_parent, mask, perms, force);
@@ -8732,6 +9307,7 @@ int Client::_getattr(const InodeRef& in, int mask, const UserPerm& perms, bool f
   bool yes = in->caps_issued_mask(mask, true);
 
   ldout(cct, 10) << __func__ << " mask " << ccap_string(mask) << " issued=" << yes << dendl;
+  // 当前授权已覆盖所需属性且未要求强制同步时直接使用缓存。
   if (yes && !force)
     return 0;
 
@@ -8747,6 +9323,7 @@ int Client::_getattr(const InodeRef& in, int mask, const UserPerm& perms, bool f
   return res;
 }
 
+// 请求由 MDS 提供的虚拟扩展属性，并支持只查询返回长度。
 int Client::_getvxattr(
   Inode *in,
   const UserPerm& perms,
@@ -8755,6 +9332,7 @@ int Client::_getvxattr(
   void *value,
   mds_rank_t rank)
 {
+  // 空名字和超过协议长度限制的名字在本地按无数据处理。
   if (!xattr_name || strlen(xattr_name) <= 0 || strlen(xattr_name) > 255) {
     return -ENODATA;
   }
@@ -8772,6 +9350,7 @@ int Client::_getvxattr(
   ldout(cct, 10) << __func__ << " result=" << res << dendl;
 
   if (res < 0) {
+    // 对端未支持虚拟属性查询时转成无数据，让外层有机会查普通属性。
     if (res == -EOPNOTSUPP) {
       return -ENODATA;
     }
@@ -8789,6 +9368,7 @@ int Client::_getvxattr(
 
   res = len; // refer to man getxattr(2) for output buffer size == 0
 
+  // 非零容量才复制值，空间不足时拒绝截断输出。
   if (size > 0) {
     if (len > size) {
       res = -ERANGE; // insufficient output buffer space
@@ -8799,6 +9379,7 @@ int Client::_getvxattr(
   return res;
 }
 
+// 将缓存中的相对路径与挂载根拼接，供本地检查 MDS 路径授权。
 bool Client::make_absolute_path_string(const InodeRef& in, std::string& path)
 {
   auto it = metadata.find("root");
@@ -8819,6 +9400,7 @@ bool Client::make_absolute_path_string(const InodeRef& in, std::string& path)
   return true;
 }
 
+// 逐项消化可由独占授权完成的属性修改，把剩余掩码交给 MDS。
 int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
 			const UserPerm& perms, InodeRef *inp,
 			std::vector<uint8_t>* aux)
@@ -8841,9 +9423,11 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
   ldout(cct, 10) << __func__ << " mask " << mask << " issued " <<
     ccap_string(issued) <<  " aux size " << auxsize << " perms " << perms << dendl;
 
+  // 快照属性只读，不能进入本地置脏路径。
   if (in->snapid != CEPH_NOSNAP) {
     return -EROFS;
   }
+  // 配额只计文件增长的逻辑字节数，缩短文件不增加用量。
   if ((mask & CEPH_SETATTR_SIZE) &&
       (uint64_t)stx->stx_size > in->effective_size() &&
       is_quota_bytes_exceeded(in, (uint64_t)stx->stx_size - in->effective_size(),
@@ -8865,6 +9449,7 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
   int res;
   {
     std::string path;
+    // 能恢复绝对路径并通过授权检查时才允许本地异步修改。
     if (make_absolute_path_string(in, path)) {
       ldout(cct, 20) << " absolute path: " << path << dendl;
       res = mds_check_access(path, perms, MAY_WRITE);
@@ -8875,6 +9460,7 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
     }
   }
 
+  // 空掩码也要推进状态变更时间，优先借已有独占位携带更新。
   if (!mask) {
     // caller just needs us to bump the ctime
     in->ctime = ceph_clock_now();
@@ -8895,6 +9481,7 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
   if (mask & CEPH_SETATTR_UID) {
     ldout(cct,10) << "changing uid to " << stx->stx_uid << dendl;
 
+    // 本地修改所有者后记录脏授权，避免再次提交同一字段。
     if (!do_sync && in->caps_issued_mask(CEPH_CAP_AUTH_EXCL)) {
       in->ctime = ceph_clock_now();
       in->uid = stx->stx_uid;
@@ -8913,6 +9500,7 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
   if (mask & CEPH_SETATTR_GID) {
     ldout(cct,10) << "changing gid to " << stx->stx_gid << dendl;
 
+    // 修改组号与修改用户号受同一类独占授权保护。
     if (!do_sync && in->caps_issued_mask(CEPH_CAP_AUTH_EXCL)) {
       in->ctime = ceph_clock_now();
       in->gid = stx->stx_gid;
@@ -8931,6 +9519,7 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
   if (mask & CEPH_SETATTR_MODE) {
     ldout(cct,10) << "changing mode to " << std::oct << stx->stx_mode << dendl;
 
+    // 有权本地修改模式时保留原文件类型。
     if (!do_sync && in->caps_issued_mask(CEPH_CAP_AUTH_EXCL)) {
       in->ctime = ceph_clock_now();
       in->mode = (in->mode & ~07777) | (stx->stx_mode & 07777);
@@ -8944,6 +9533,7 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
       mask &= ~CEPH_SETATTR_MODE;
     }
   } else if (!do_sync && in->caps_issued_mask(CEPH_CAP_AUTH_EXCL) && S_ISREG(in->mode)) {
+    // 属主变化涉及可执行文件时还需处理设置身份位。
     if (kill_sguid && (in->mode & (S_IXUSR|S_IXGRP|S_IXOTH))) {
       in->mode &= ~(S_ISUID|S_ISGID);
     } else {
@@ -8958,6 +9548,7 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
     in->mark_caps_dirty(CEPH_CAP_AUTH_EXCL);
   }
 
+  // 创建时间属于权限属性，由相应独占授权保护。
   if (mask & CEPH_SETATTR_BTIME) {
     ldout(cct,10) << "changing btime to " << in->btime << dendl;
 
@@ -8995,6 +9586,7 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
     }
   }
 
+  // 按逻辑长度处理截断，必要时另携带加密文件的真实长度。
   if (mask & CEPH_SETATTR_SIZE) {
     auto stx_size = stx->stx_size;
 
@@ -9015,6 +9607,7 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
     }
 #endif
 
+    // 在提交长度变更前检查文件系统允许的最大字节数。
     if ((uint64_t)stx_size >= mdsmap->get_max_filesize()) {
       //too big!
       ldout(cct,10) << "unable to set size to " << stx_size << ". Too large!" << dendl;
@@ -9121,6 +9714,7 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
       setting_smaller = 1;
     }
 #endif
+    // 文件独占授权只允许这里本地扩展或保持长度，缩短仍需服务端协调。
     if (!do_sync && in->caps_issued_mask(CEPH_CAP_FILE_EXCL) &&
         !(mask & CEPH_SETATTR_KILL_SGUID) &&
         stx_size >= in->effective_size()) {
@@ -9181,6 +9775,7 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
     }
   }
 
+  // 独占授权可显式调整修改时间，普通写授权仅可向前推进。
   if (mask & CEPH_SETATTR_MTIME) {
     if (!do_sync && in->caps_issued_mask(CEPH_CAP_FILE_EXCL)) {
       in->mtime = utime_t(stx->stx_mtime);
@@ -9204,6 +9799,7 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
     }
   }
 
+  // 访问时间同样要区分显式调整与单调增长。
   if (mask & CEPH_SETATTR_ATIME) {
     if (!do_sync && in->caps_issued_mask(CEPH_CAP_FILE_EXCL)) {
       in->atime = utime_t(stx->stx_atime);
@@ -9229,6 +9825,7 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
     }
   }
 
+  // 所有修改均已在本地消化时无需再发请求，目录还要刷新快照入口。
   if (!mask) {
     in->change_attr++;
     if (in->is_dir() && in->snapid == CEPH_NOSNAP) {
@@ -9247,6 +9844,7 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
   req->set_filepath(path); // why not filepath(ino=in->ino) FIXME ??
   req->set_inode(in);
 
+  // 缩短加密文件时随请求交付准备好的末块内容。
   if(setting_smaller) {
     req->set_data(lastblockbl);
   }
@@ -9258,6 +9856,7 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
   } else if (mask & CEPH_SETATTR_FSCRYPT_FILE && paux) {
     req->fscrypt_file = *paux;
   }
+  // 仅将尚未在本地完成的字段交给服务端。
   req->head.args.setattr.mask = mask;
   req->regetattr_mask = mask;
 
@@ -9269,6 +9868,7 @@ out:
 }
 
 /* Note that we only care about attrs that setattr cares about */
+// 只转换属性修改接口会读取的长度、模式、身份和时间字段。
 void Client::stat_to_statx(struct stat *st, struct ceph_statx *stx)
 {
   stx->stx_size = st->st_size;
@@ -9289,6 +9889,7 @@ void Client::stat_to_statx(struct stat *st, struct ceph_statx *stx)
 #endif
 }
 
+// 长度变化先计算应清除的身份位，模式修改成功后再同步访问控制列表。
 int Client::__setattrx(Inode *in, struct ceph_statx *stx, int mask,
 		       const UserPerm& perms, InodeRef *inp)
 {
@@ -9299,11 +9900,13 @@ int Client::__setattrx(Inode *in, struct ceph_statx *stx, int mask,
   int ret = _do_setattr(in, stx, mask, perms, inp);
   if (ret < 0)
    return ret;
+  // 列表更新也可能失败，此时前面的属性修改已经成功。
   if (mask & CEPH_SETATTR_MODE)
     ret = _posix_acl_chmod(in, stx->stx_mode, perms);
   return ret;
 }
 
+// 启用客户端鉴权时在修改任何字段前验证本次掩码。
 int Client::_setattrx(const InodeRef &in, struct ceph_statx *stx, int mask,
 		      const UserPerm& perms)
 {
@@ -9319,6 +9922,7 @@ int Client::_setattrx(const InodeRef &in, struct ceph_statx *stx, int mask,
   return __setattrx(in.get(), stx, mask, perms);
 }
 
+// 将传统属性转换为扩展属性格式，排除要求保持不变的用户号和组号。
 int Client::_setattr(const InodeRef &in, struct stat *attr, int mask,
 		     const UserPerm& perms)
 {
@@ -9337,6 +9941,7 @@ int Client::_setattr(const InodeRef &in, struct stat *attr, int mask,
   return _setattrx(in, &stx, mask, perms);
 }
 
+// 解析路径后通过传统属性适配层提交变更。
 int Client::setattr(const char *relpath, struct stat *attr, int mask,
 		    const UserPerm& perms)
 {
@@ -9356,6 +9961,7 @@ int Client::setattr(const char *relpath, struct stat *attr, int mask,
   return _setattr(in, attr, mask, perms);
 }
 
+// 根据调用标志决定修改符号链接本身还是其目标。
 int Client::setattrx(const char *relpath, struct ceph_statx *stx, int mask,
 		     const UserPerm& perms, int flags)
 {
@@ -9377,6 +9983,7 @@ int Client::setattrx(const char *relpath, struct ceph_statx *stx, int mask,
   return _setattrx(in, stx, mask, perms);
 }
 
+// 通过已打开文件定位目标，描述符失效时不再提交修改。
 int Client::fsetattr(int fd, struct stat *attr, int mask, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -9398,6 +10005,7 @@ int Client::fsetattr(int fd, struct stat *attr, int mask, const UserPerm& perms)
   return _setattr(f->inode, attr, mask, perms);
 }
 
+// 将句柄指向的文件和扩展属性掩码交给统一鉴权入口。
 int Client::fsetattrx(int fd, struct ceph_statx *stx, int mask, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -9419,6 +10027,7 @@ int Client::fsetattrx(int fd, struct ceph_statx *stx, int mask, const UserPerm& 
   return _setattrx(f->inode, stx, mask, perms);
 }
 
+// 查找时携带所需授权，取得完整属性后再填充传统结构。
 int Client::stat(const char *relpath, struct stat *stbuf, const UserPerm& perms,
 		 frag_info_t *dirstat, int mask)
 {
@@ -9446,11 +10055,13 @@ int Client::stat(const char *relpath, struct stat *stbuf, const UserPerm& perms,
   return 0;
 }
 
+// 将用户请求的字段组合转换为能保证这些字段有效的授权集合。
 unsigned Client::statx_to_mask(unsigned int flags, unsigned int want)
 {
   unsigned mask = 0;
 
   /* The AT_STATX_FORCE_SYNC is always in higher priority than AT_STATX_DONT_SYNC. */
+  // 禁止同步时返回零掩码，填充阶段直接使用本地值。
   if ((flags & AT_STATX_SYNC_TYPE) == AT_STATX_DONT_SYNC)
     goto out;
 
@@ -9468,6 +10079,7 @@ out:
   return mask;
 }
 
+// 使用当前目录作为扩展属性查询的相对路径基准。
 int Client::statx(const char *relpath, struct ceph_statx *stx,
 		  const UserPerm& perms,
 		  unsigned int want, unsigned int flags)
@@ -9475,6 +10087,7 @@ int Client::statx(const char *relpath, struct ceph_statx *stx,
   return statxat(CEPHFS_AT_FDCWD, relpath, stx, perms, want, flags);
 }
 
+// 查询末级链接自身属性，避免把链接目标的信息返回给调用者。
 int Client::lstat(const char *relpath, struct stat *stbuf,
 		  const UserPerm& perms, frag_info_t *dirstat, int mask)
 {
@@ -9503,6 +10116,7 @@ int Client::lstat(const char *relpath, struct stat *stbuf,
   return 0;
 }
 
+// 把缓存属性转换为系统结构，按配置选择对外编号和目录大小语义。
 int Client::fill_stat(Inode *in, struct stat *st, frag_info_t *dirstat, nest_info_t *rstat)
 {
   ldout(cct, 10) << __func__ << " on " << *in << dendl;
@@ -9532,6 +10146,7 @@ int Client::fill_stat(Inode *in, struct stat *st, frag_info_t *dirstat, nest_inf
   }
   st->st_uid = in->uid;
   st->st_gid = in->gid;
+  // 对外状态变更时间取两者中较晚者，避免早于内容修改时间。
   if (in->ctime > in->mtime) {
     stat_set_ctime_sec(st, in->ctime.sec());
     stat_set_ctime_nsec(st, in->ctime.nsec());
@@ -9578,6 +10193,7 @@ int Client::fill_stat(Inode *in, struct stat *st, frag_info_t *dirstat, nest_inf
   return in->caps_issued();
 }
 
+// 按已取得的授权填写可用字段，并通过结果掩码说明哪些值有效。
 void Client::fill_statx(Inode *in, unsigned int mask, struct ceph_statx *stx)
 {
   ldout(cct, 10) << __func__ << " on " << *in << dendl;
@@ -9587,6 +10203,7 @@ void Client::fill_statx(Inode *in, unsigned int mask, struct ceph_statx *stx)
    * If mask is 0, then the caller set AT_STATX_DONT_SYNC. Reset the mask
    * so that all bits are set.
    */
+  // 零掩码表示允许使用全部缓存字段，无需为此重新获取授权。
   if (!mask)
     mask = ~0;
 
@@ -9655,6 +10272,7 @@ void Client::fill_statx(Inode *in, unsigned int mask, struct ceph_statx *stx)
   }
 
   /* Change time and change_attr both require all shared caps to view */
+  // 只有覆盖所有相关属性时才返回跨属性计算的版本和变更时间。
   if ((mask & CEPH_STAT_CAP_INODE_ALL) == CEPH_STAT_CAP_INODE_ALL) {
     stx->stx_version = in->change_attr;
     if (in->ctime > in->mtime)
@@ -9666,16 +10284,19 @@ void Client::fill_statx(Inode *in, unsigned int mask, struct ceph_statx *stx)
 
 }
 
+// 将刚命中的目录项移到缓存的活跃端。
 void Client::touch_dn(Dentry *dn)
 {
   lru.lru_touch(dn);
 }
 
+// 默认跟随末级符号链接修改权限位。
 int Client::chmod(const char *relpath, mode_t mode, const UserPerm& perms)
 {
   return chmodat(CEPHFS_AT_FDCWD, relpath, mode, 0, perms);
 }
 
+// 按描述符定位文件，使用本次传入的调用身份检查修改模式的权限。
 int Client::fchmod(int fd, mode_t mode, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -9699,6 +10320,7 @@ int Client::fchmod(int fd, mode_t mode, const UserPerm& perms)
   return _setattr(f->inode, &attr, CEPH_SETATTR_MODE, perms);
 }
 
+// 从指定目录解析路径，按标志选择链接自身或目标。
 int Client::chmodat(int dirfd, const char *relpath, mode_t mode, int flags,
                     const UserPerm& perms) {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -9729,17 +10351,20 @@ int Client::chmodat(int dirfd, const char *relpath, mode_t mode, int flags,
   return _setattr(in, &attr, CEPH_SETATTR_MODE, perms);
 }
 
+// 修改链接自身的模式时向公共入口传递禁止跟随标志。
 int Client::lchmod(const char *relpath, mode_t mode, const UserPerm& perms)
 {
   return chmodat(CEPHFS_AT_FDCWD, relpath, mode, AT_SYMLINK_NOFOLLOW, perms);
 }
 
+// 以当前目录为基准修改路径目标的所有权。
 int Client::chown(const char *relpath, uid_t new_uid, gid_t new_gid,
 		  const UserPerm& perms)
 {
   return chownat(CEPHFS_AT_FDCWD, relpath, new_uid, new_gid, 0, perms);
 }
 
+// 通过句柄修改所有权，对未指定的身份字段保留原值。
 int Client::fchown(int fd, uid_t new_uid, gid_t new_gid, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -9768,12 +10393,14 @@ int Client::fchown(int fd, uid_t new_uid, gid_t new_gid, const UserPerm& perms)
   return _setattr(f->inode, &attr, mask, perms);
 }
 
+// 对符号链接本身设置用户号和组号。
 int Client::lchown(const char *relpath, uid_t new_uid, gid_t new_gid,
 		   const UserPerm& perms)
 {
   return chownat(CEPHFS_AT_FDCWD, relpath, new_uid, new_gid, AT_SYMLINK_NOFOLLOW, perms);
 }
 
+// 先解析目标，再按传入的身份字段生成修改掩码。
 int Client::chownat(int dirfd, const char *relpath, uid_t new_uid, gid_t new_gid,
                     int flags, const UserPerm& perms) {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -9809,6 +10436,7 @@ int Client::chownat(int dirfd, const char *relpath, uid_t new_uid, gid_t new_gid
 // for [l]utime() invoke the timeval variant as the timespec
 // variant are not yet implemented. for futime[s](), invoke
 // the timespec variant.
+// 将秒精度时间转换为路径时间修改接口的输入。
 int Client::utime(const char *relpath, struct utimbuf *buf,
 		  const UserPerm& perms)
 {
@@ -9821,6 +10449,7 @@ int Client::utime(const char *relpath, struct utimbuf *buf,
   return utimes(relpath, tv, perms);
 }
 
+// 将秒精度时间交给不跟随末级链接的修改路径。
 int Client::lutime(const char *relpath, struct utimbuf *buf,
 		   const UserPerm& perms)
 {
@@ -9833,6 +10462,7 @@ int Client::lutime(const char *relpath, struct utimbuf *buf,
   return lutimes(relpath, tv, perms);
 }
 
+// 把秒精度的访问和修改时间转换为句柄接口所需格式。
 int Client::futime(int fd, struct utimbuf *buf, const UserPerm& perms)
 {
   struct timespec ts[2];
@@ -9844,6 +10474,7 @@ int Client::futime(int fd, struct utimbuf *buf, const UserPerm& perms)
   return futimens(fd, ts, perms);
 }
 
+// 跟随路径取得目标，把两个时间值分别写入访问和修改字段。
 int Client::utimes(const char *relpath, struct timeval times[2],
                    const UserPerm& perms)
 {
@@ -9872,6 +10503,7 @@ int Client::utimes(const char *relpath, struct timeval times[2],
   return _setattrx(in, &attr, CEPH_SETATTR_MTIME|CEPH_SETATTR_ATIME, perms);
 }
 
+// 保留末级链接作为时间修改目标。
 int Client::lutimes(const char *relpath, struct timeval times[2],
                     const UserPerm& perms)
 {
@@ -9900,6 +10532,7 @@ int Client::lutimes(const char *relpath, struct timeval times[2],
   return _setattrx(in, &attr, CEPH_SETATTR_MTIME|CEPH_SETATTR_ATIME, perms);
 }
 
+// 将微秒精度的时间对转换后交给句柄时间接口。
 int Client::futimes(int fd, struct timeval times[2], const UserPerm& perms)
 {
   struct timespec ts[2];
@@ -9911,6 +10544,7 @@ int Client::futimes(int fd, struct timeval times[2], const UserPerm& perms)
   return futimens(fd, ts, perms);
 }
 
+// 按打开句柄更新纳秒精度的访问时间和修改时间。
 int Client::futimens(int fd, struct timespec times[2], const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -9939,6 +10573,7 @@ int Client::futimens(int fd, struct timespec times[2], const UserPerm& perms)
   return _setattrx(f->inode, &attr, CEPH_SETATTR_MTIME|CEPH_SETATTR_ATIME, perms);
 }
 
+// 从目录描述符定位目标，按链接跟随选项设置两项时间。
 int Client::utimensat(int dirfd, const char *relpath, struct timespec times[2], int flags,
                       const UserPerm& perms) {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -9980,6 +10615,7 @@ int Client::utimensat(int dirfd, const char *relpath, struct timespec times[2], 
   return _setattrx(in, &attr, CEPH_SETATTR_MTIME|CEPH_SETATTR_ATIME, perms);
 }
 
+// 校验挂载和描述符后提交整文件锁操作。
 int Client::flock(int fd, int operation, uint64_t owner)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -9999,6 +10635,7 @@ int Client::flock(int fd, int operation, uint64_t owner)
   return _flock(f, operation, owner);
 }
 
+// 通过打开句柄查询冲突锁，结果写回调用方的锁结构。
 int Client::getlk(int fd, struct flock *fl, uint64_t owner)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -10017,6 +10654,7 @@ int Client::getlk(int fd, struct flock *fl, uint64_t owner)
   return _getlk(fh, fl, owner);
 }
 
+// 把锁范围、所有者和是否允许等待交给文件锁实现。
 int Client::setlk(int fd, struct flock *fl, uint64_t owner, int sleep)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -10036,6 +10674,7 @@ int Client::setlk(int fd, struct flock *fl, uint64_t owner, int sleep)
   return _setlk(fh, fl, owner, sleep);
 }
 
+// 按路径打开目录流，启用本地检查时先验证读权限。
 int Client::opendir(const char *relpath, dir_result_t **dirpp, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -10063,6 +10702,7 @@ int Client::opendir(const char *relpath, dir_result_t **dirpp, const UserPerm& p
   return r;
 }
 
+// 复用已有描述符建立目录流，关闭目录流时一并关闭该描述符。
 int Client::fdopendir(int dirfd, dir_result_t **dirpp, const UserPerm &perms) {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
   if (!mref_reader.is_state_satisfied()) {
@@ -10095,6 +10735,7 @@ int Client::fdopendir(int dirfd, dir_result_t **dirpp, const UserPerm &perms) {
   return r;
 }
 
+// 仅对目录建立遍历状态，并记录到打开目录集合。
 int Client::_opendir(Inode *in, dir_result_t **dirpp, const UserPerm& perms, int fd)
 {
   if (!in->is_dir())
@@ -10106,6 +10747,7 @@ int Client::_opendir(Inode *in, dir_result_t **dirpp, const UserPerm& perms, int
 }
 
 
+// 在客户端锁下移除目录流及其缓存引用。
 int Client::closedir(dir_result_t *dir) 
 {
   tout(cct) << __func__ << std::endl;
@@ -10117,6 +10759,7 @@ int Client::closedir(dir_result_t *dir)
   return 0;
 }
 
+// 先解除目录和当前批次引用，再处理随目录流接管的描述符。
 void Client::_closedir(dir_result_t *dirp)
 {
   ldout(cct, 10) << __func__ << "(" << dirp << ")" << dendl;
@@ -10136,6 +10779,7 @@ void Client::_closedir(dir_result_t *dirp)
   delete dirp;
 }
 
+// 重置续读位置并丢弃旧批次，让下一次读取从目录开头开始。
 void Client::rewinddir(dir_result_t *dirp)
 {
   ldout(cct, 3) << __func__ << "(" << dirp << ")" << dendl;
@@ -10150,6 +10794,7 @@ void Client::rewinddir(dir_result_t *dirp)
   d->reset();
 }
  
+// 返回目录流的续读位置，供后续定位使用。
 loff_t Client::telldir(dir_result_t *dirp)
 {
   dir_result_t *d = static_cast<dir_result_t*>(dirp);
@@ -10157,6 +10802,7 @@ loff_t Client::telldir(dir_result_t *dirp)
   return d->offset;
 }
 
+// 根据新旧位置和排序方式判断当前分片缓冲能否继续使用。
 void Client::seekdir(dir_result_t *dirp, loff_t offset)
 {
   ldout(cct, 3) << __func__ << "(" << dirp << ", " << offset << ")" << dendl;
@@ -10176,6 +10822,7 @@ void Client::seekdir(dir_result_t *dirp, loff_t offset)
     dirp->ordered_count = 0;   // disable filling readdir cache
 
   if (dirp->hash_order()) {
+    // 哈希顺序向后回跳时丢弃不再覆盖目标位置的批次。
     if (dirp->offset > offset) {
       _readdir_drop_dirp_buffer(dirp);
       dirp->reset();
@@ -10200,6 +10847,7 @@ void Client::seekdir(dir_result_t *dirp, loff_t offset)
 //  unsigned char  d_type;      /* type of file */
 //  char           d_name[256]; /* filename */
 //};
+// 将名字、文件类型和下一位置转换为系统目录项。
 void Client::fill_dirent(struct dirent *de, const char *name, int type, uint64_t ino, loff_t next_off)
 {
   size_t len = strlen(name);
@@ -10221,6 +10869,7 @@ void Client::fill_dirent(struct dirent *de, const char *name, int type, uint64_t
 #endif
 }
 
+// 当前分片读尽时推进至下一叶分片，最右分片结束整个遍历。
 void Client::_readdir_next_frag(dir_result_t *dirp)
 {
   frag_t fg = dirp->buffer_frag;
@@ -10247,6 +10896,7 @@ void Client::_readdir_next_frag(dir_result_t *dirp)
   }
 }
 
+// 目录拆分或合并后，按当前续读位置重新选择叶分片。
 void Client::_readdir_rechoose_frag(dir_result_t *dirp)
 {
   ceph_assert(dirp->inode);
@@ -10264,12 +10914,14 @@ void Client::_readdir_rechoose_frag(dir_result_t *dirp)
   }
 }
 
+// 清空目录流独占的这一批结果，解除它持有的引用。
 void Client::_readdir_drop_dirp_buffer(dir_result_t *dirp)
 {
   ldout(cct, 10) << __func__ << " " << dirp << dendl;
   dirp->buffer.clear();
 }
 
+// 按续读位置构造分片请求，允许普通枚举和快照差异填入不同参数。
 int Client::_readdir_get_frag(int op, dir_result_t* dirp,
   fill_readdir_args_cb_t fill_req_cb)
 {
@@ -10294,6 +10946,7 @@ int Client::_readdir_get_frag(int op, dir_result_t* dirp,
   bufferlist dirbl;
   int res = make_request(req, dirp->perms, NULL, NULL, -1, &dirbl);
   
+  // 分片路由发生变化时重新选择分片再试。
   if (res == -EAGAIN) {
     ldout(cct, 10) << __func__ << " got EAGAIN, retrying" << dendl;
     _readdir_rechoose_frag(dirp);
@@ -10311,12 +10964,14 @@ int Client::_readdir_get_frag(int op, dir_result_t* dirp,
   return res;
 }
 
+// 使用目录位置的专用比较规则在有序缓存中定位续读起点。
 struct dentry_off_lt {
   bool operator()(const Dentry* dn, int64_t off) const {
     return dir_result_t::fpos_cmp(dn->offset, off) < 0;
   }
 };
 
+// 从完整有序缓存交付条目，失去一致性时返回重试标志切换到远端读取。
 int Client::_readdir_cache_cb(dir_result_t *dirp, add_dirent_cb_t cb, void *p,
 			      int caps, bool getref)
 {
@@ -10350,6 +11005,7 @@ int Client::_readdir_cache_cb(dir_result_t *dirp, add_dirent_cb_t cb, void *p,
       ldout(cct, 15) << " skipping null '" << dn->name << "'" << dendl;
       continue;
     }
+    // 共享代次不符说明该名字未在当前目录授权下得到验证。
     if (dn->cap_shared_gen != dir->parent_inode->shared_gen) {
       ldout(cct, 15) << " skipping mismatch shared gen '" << dn->name << "'" << dendl;
       continue;
@@ -10359,6 +11015,7 @@ int Client::_readdir_cache_cb(dir_result_t *dirp, add_dirent_cb_t cb, void *p,
       mask |= CEPH_STAT_RSTAT;
     }
     int r = _getattr(dn->inode, mask, dirp->perms);
+    // 隔离导致访问被拒时仍用已缓存的属性展示目录项。
     if (r == -EACCES && dn->inode->is_under_quarantine()) {
       ldout(cct, 10) << __func__ << " quarantined entry '"
 		     << dn->name << "', using cached stat" << dendl;
@@ -10373,6 +11030,7 @@ int Client::_readdir_cache_cb(dir_result_t *dirp, add_dirent_cb_t cb, void *p,
     }
     
     // the content of readdir_cache may change after _getattr()
+    // 获取属性期间可能让锁，必须复查原索引仍指向同一个条目。
     if (idx >= dir->readdir_cache.size() || dir->readdir_cache[idx] != dn)
       return -EAGAIN;
 
@@ -10387,6 +11045,7 @@ int Client::_readdir_cache_cb(dir_result_t *dirp, add_dirent_cb_t cb, void *p,
       next_off = dir_result_t::END;
 
     Inode *in = NULL;
+    // 需要向低层交付 inode 时先增加由对方归还的查找引用。
     if (getref) {
       in = dn->inode.get();
       _ll_get(in);
@@ -10395,6 +11054,7 @@ int Client::_readdir_cache_cb(dir_result_t *dirp, add_dirent_cb_t cb, void *p,
     dn_name = dn->name; // fill in name while we have lock
 
     // the content of readdir_cache may change after unlocking
+    // 外部回调在锁外运行，名字要在解锁前单独保存。
     client_lock.unlock();
     r = cb(p, &de, &stx, next_off, in);  // _next_ offset
     client_lock.lock();
@@ -10404,6 +11064,7 @@ int Client::_readdir_cache_cb(dir_result_t *dirp, add_dirent_cb_t cb, void *p,
       return r;
     }
 
+    // 只有回调接受本项后才把续读位置推进到下一项。
     dirp->offset = next_off;
     if (dirp->at_end())
       dirp->next_offset = 2;
@@ -10420,6 +11081,7 @@ int Client::_readdir_cache_cb(dir_result_t *dirp, add_dirent_cb_t cb, void *p,
   return 0;
 }
 
+// 为普通目录和虚拟快照目录选择不同的枚举操作码。
 int Client::readdir_r_cb(dir_result_t* d,
   add_dirent_cb_t cb,
   void* p,
@@ -10462,6 +11124,7 @@ int Client::readdir_r_cb(dir_result_t* d,
 // NB: this is used for both readdir and readdir_snapdiff results processing
 // hence it should be request type agnostic
 //
+// 先生成两个特殊目录项，再从有序缓存或逐批远端结果继续枚举。
 int Client::_readdir_r_cb(int op,
   dir_result_t *d,
   add_dirent_cb_t cb,
@@ -10497,6 +11160,7 @@ int Client::_readdir_r_cb(int op,
   if (dirp->at_end())
     return 0;
 
+  // 位置零保留给当前目录，回调收到的是成功消费后的下一位置。
   if (dirp->offset == 0) {
     ldout(cct, 15) << " including ." << dendl;
     ceph_assert(diri->dentries.size() < 2); // can't have multiple hard-links to a dir
@@ -10526,6 +11190,7 @@ int Client::_readdir_r_cb(int op,
     if (r > 0)
       return r;
   }
+  // 位置一表示父目录，挂载根缺少父链接时需单独处理。
   if (dirp->offset == 1) {
     ldout(cct, 15) << " including .." << dendl;
     uint64_t next_off = 2;
@@ -10573,11 +11238,13 @@ int Client::_readdir_r_cb(int op,
     clear_dir_complete_and_ordered(dirp->inode.get(), true);
   }
 #endif
+  // 只有共享授权仍有效且目录完整有序时才尝试本地枚举。
   if (!bypass_cache &&
       dirp->inode->snapid != CEPH_SNAPDIR &&
       dirp->inode->is_complete_and_ordered() &&
       dirp->inode->caps_issued_mask(CEPH_CAP_FILE_SHARED, true)) {
     int retval = _readdir_cache_cb(dirp, cb, p, caps, getref);
+    // 缓存失效才回退到远端，其余返回值保留回调的停止或错误语义。
     if (retval != -EAGAIN)
       return retval;
   }
@@ -10636,6 +11303,7 @@ int Client::_readdir_r_cb(int op,
 	_ll_get(inode);
       }
 
+      // 释放客户端锁执行外部回调，允许回调再次进入客户端。
       cl.unlock();
       r = cb(p, &de, &stx, next_off, inode);  // _next_ offset
       cl.lock();
@@ -10644,6 +11312,7 @@ int Client::_readdir_r_cb(int op,
                      << " de " << de.d_name << " off " << hex << next_off - 1 << dec
                      << " snap " << entry.inode->snapid
 		     << " = " << r << dendl;
+      // 负值不消费本项，正值消费本项后提前停止。
       if (r < 0)
 	return r;
 
@@ -10652,6 +11321,7 @@ int Client::_readdir_r_cb(int op,
 	return r;
     }
 
+    // 分片内还有下一批时沿用当前分片和续读名字。
     if (dirp->next_offset > 2) {
       ldout(cct, 10) << " fetching next chunk of this frag" << dendl;
       _readdir_drop_dirp_buffer(dirp);
@@ -10664,9 +11334,11 @@ int Client::_readdir_r_cb(int op,
       continue;
     }
 
+    // 读到最右端还要核对全程共享代次及淘汰计数，才能声明目录完整。
     if (!bypass_cache &&
 	diri->shared_gen == dirp->start_shared_gen &&
 	diri->dir_release_count == dirp->release_count) {
+      // 未发生乱序才额外标记有序，并裁掉旧缓存尾部。
       if (diri->dir_ordered_count == dirp->ordered_count) {
 	ldout(cct, 10) << " marking (I_COMPLETE|I_DIR_ORDERED) on " << *diri << dendl;
 	if (diri->dir) {
@@ -10688,6 +11360,7 @@ int Client::_readdir_r_cb(int op,
 }
 
 
+// 把单项目录读取接口适配到通用枚举回调。
 int Client::readdir_r(dir_result_t *d, struct dirent *de)
 {  
   return readdirplus_r(d, de, 0, 0, 0, NULL);
@@ -10702,13 +11375,17 @@ int Client::readdir_r(dir_result_t *d, struct dirent *de)
  * <0 on error
  */
 
+// 用一个结果槽把批量目录回调适配为每次返回一项。
 struct single_readdir {
   struct dirent *de;
+  // 调用者可省略扩展属性缓冲区，只接收目录项。
   struct ceph_statx *stx;
   Inode *inode;
+  // 标记是否已消费一项，以便区分流结束和成功读取。
   bool full;
 };
 
+// 已填满单项结果时以停止信号保留下一项供后续读取。
 static int _readdir_single_dirent_cb(void *p, struct dirent *de,
 				     struct ceph_statx *stx, off_t off,
 				     Inode *in)
@@ -10726,6 +11403,7 @@ static int _readdir_single_dirent_cb(void *p, struct dirent *de,
   return 1;
 }
 
+// 将单项枚举结果转换成目录项指针或流结束标记。
 struct dirent *Client::readdir(dir_result_t *d)
 {
   int ret;
@@ -10749,6 +11427,7 @@ struct dirent *Client::readdir(dir_result_t *d)
   return (dirent *) NULL;
 }
 
+// 同时返回目录项和对应属性，按需转交低层引用。
 int Client::readdirplus_r(dir_result_t *d, struct dirent *de,
 			  struct ceph_statx *stx, unsigned want,
 			  unsigned flags, Inode **out)
@@ -10771,6 +11450,7 @@ int Client::readdirplus_r(dir_result_t *d, struct dirent *de,
   return 0;
 }
 
+// 初始化差异扫描失败时只关闭已经成功打开的描述符。
 static void cleanup_state(Client *client, struct scan_state_t *sst)
 {
   if (sst->fd1 != -1) {
@@ -10782,6 +11462,7 @@ static void cleanup_state(Client *client, struct scan_state_t *sst)
   delete sst;
 }
 
+// 分别打开两个版本，并核对它们属于同一个文件。
 int Client::file_blockdiff_init_state(const char* path1, const char* path2,
 				      const UserPerm &perms, struct scan_state_t **state)
 {
@@ -10826,6 +11507,7 @@ int Client::file_blockdiff_init_state(const char* path1, const char* path2,
 		 << inode1->size <<")" << " (snapid2, ino2, size)=("
 		 << inode2->snapid << "," << std::hex << inode2->ino << std::dec
 		 << "," << inode2->size << ")" << dendl;
+  // 编号不一致表示同名文件已被替换，不能直接比较两个版本。
   if (inode1->ino != inode2->ino) {
     cleanup_state(this, sst);
     return -EINVAL;
@@ -10836,6 +11518,7 @@ int Client::file_blockdiff_init_state(const char* path1, const char* path2,
   return 0;
 }
 
+// 扫描结束后关闭两侧文件并释放扫描状态。
 int Client::file_blockdiff_finish(struct scan_state_t *state)
 {
   std::unique_lock lock(client_lock);
@@ -10846,6 +11529,7 @@ int Client::file_blockdiff_finish(struct scan_state_t *state)
   return 0;
 }
 
+// 从上轮位置继续请求文件块差异，将本批变化追加到调用方集合。
 int Client::file_blockdiff(struct scan_state_t *state, const UserPerm &perms,
 			   std::vector<std::pair<uint64_t,uint64_t>> *blocks)
 {
@@ -10887,6 +11571,7 @@ int Client::file_blockdiff(struct scan_state_t *state, const UserPerm &perms,
     cct->_conf.get_val<uint64_t>("client_file_blockdiff_max_concurrent_object_scans");
 
   bufferlist bl;
+  // 要求会话支持块差异协议，额外回复载荷携带扫描结果。
   r = make_request(req, perms, nullptr, nullptr, -1, &bl, CEPHFS_FEATURE_BLOCKDIFF);
   ldout(cct, 10) << __func__ << ": result=" << r << dendl;
 
@@ -10905,10 +11590,12 @@ int Client::file_blockdiff(struct scan_state_t *state, const UserPerm &perms,
     }
   }
 
+  // 保存服务端返回的下一扫描位置，供下一批调用继续。
   state->index = block_diff.scan_idx;
   return block_diff.rval;
 }
 
+// 以一个快照的目录流为起点，枚举相对另一个快照变化的名字。
 int Client::readdir_snapdiff(dir_result_t* d1, snapid_t snap2,
                              unsigned diff_mask,
                              struct dirent* out_de,
@@ -10988,13 +11675,17 @@ int Client::readdir_snapdiff(dir_result_t* d1, snapid_t snap2,
 }
 
 /* getdents */
+// 批量目录回调维护输出容量、已用字节和记录格式。
 struct getdents_result {
   char *buf;
   int buflen;
+  // 已写字节同时是下一条记录在缓冲区内的起点。
   int pos;
+  // 此标志决定复制完整目录项还是只复制名字。
   bool fullent;
 };
 
+// 按输出格式计算本项所需空间，放不下时让上层保留当前位置。
 static int _readdir_getdent_cb(void *p, struct dirent *de,
 			       struct ceph_statx *stx, off_t off, Inode *in)
 {
@@ -11018,6 +11709,7 @@ static int _readdir_getdent_cb(void *p, struct dirent *de,
   return 0;
 }
 
+// 将目录流批量复制到调用方缓冲区，已取得部分结果时优先返回字节数。
 int Client::_getdents(dir_result_t *dir, char *buf, int buflen, bool fullent)
 {
   getdents_result gr;
@@ -11043,11 +11735,13 @@ int Client::_getdents(dir_result_t *dir, char *buf, int buflen, bool fullent)
 
 
 /* getdir */
+// 保存调用方的名字列表和本轮已追加的条目数。
 struct getdir_result {
   list<string> *contents;
   int num;
 };
 
+// 把每个已交付名字追加到结果列表，返回零继续下一项。
 static int _getdir_cb(void *p, struct dirent *de, struct ceph_statx *stx, off_t off, Inode *in)
 {
   getdir_result *r = static_cast<getdir_result *>(p);
@@ -11057,6 +11751,7 @@ static int _getdir_cb(void *p, struct dirent *de, struct ceph_statx *stx, off_t 
   return 0;
 }
 
+// 打开并遍历目录收集名字，遍历失败也需关闭目录流。
 int Client::getdir(const char *relpath, list<string>& contents,
 		   const UserPerm& perms)
 {
@@ -11085,6 +11780,7 @@ int Client::getdir(const char *relpath, list<string>& contents,
 /****** file i/o **********/
 
 // common parts for open and openat. call with client_lock locked.
+// 合并创建和打开流程，只有获得有效句柄后才分配整数描述符。
 int Client::create_and_open(int dirfd, const char *relpath, int flags,
                             const UserPerm& perms, mode_t mode, int stripe_unit,
                             int stripe_count, int object_size, const char *data_pool,
@@ -11106,16 +11802,19 @@ int Client::create_and_open(int dirfd, const char *relpath, int flags,
   filepath path(relpath);
   bool created = false;
   /* O_CREATE with O_EXCL enforces O_NOFOLLOW. */
+  // 独占创建隐含不跟随末级链接，以免沿已有链接创建目标。
   bool followsym = !((flags & O_NOFOLLOW) || ((flags & O_CREAT) && (flags & O_EXCL)));
   int mask = ceph_caps_for_mode(ceph_flags_to_mode(cflags));
 
   InodeRef dirinode = nullptr;
+  // 目录描述符无效时立即返回，尚未提交任何创建请求。
   int r = get_fd_inode(dirfd, &dirinode);
   if (r < 0) {
     return r;
   }
 
   walk_dentry_result wdr;
+  // 只有允许创建时，遍历才可在最后一级缺失的情况下成功。
   bool require_target = !(flags & O_CREAT);
   r = path_walk(dirinode, path, &wdr, perms, {.followsym = followsym, .mask = (unsigned)mask, .require_target = require_target});
   if (r < 0)
@@ -11123,6 +11822,7 @@ int Client::create_and_open(int dirfd, const char *relpath, int flags,
 
   auto& in = wdr.target;
 
+  // 独占创建遇到已存在的目标立即返回冲突。
   if (in && (flags & O_CREAT) && (flags & O_EXCL))
     return -EEXIST;
 
@@ -11133,6 +11833,7 @@ int Client::create_and_open(int dirfd, const char *relpath, int flags,
 #endif
     return -ELOOP;
 
+  // 只有末级缺失且允许创建时才检查父目录并提交布局参数。
   if (!in && (flags & O_CREAT)) {
     if (should_check_perms()) {
       r = may_create(wdr.diri, perms);
@@ -11149,6 +11850,7 @@ int Client::create_and_open(int dirfd, const char *relpath, int flags,
       goto out;
   }
 
+  // 并发创建可能使服务端返回已有文件，此时仍需验证打开权限。
   if (!created) {
     // posix says we can only check permissions of existing files
     if (should_check_perms()) {
@@ -11158,11 +11860,13 @@ int Client::create_and_open(int dirfd, const char *relpath, int flags,
     }
   }
 
+  // 创建已返回句柄时跳过第二次打开。
   if (!fh)
     r = _open(in, flags, mode, &fh, perms);
   if (r >= 0) {
     // allocate a integer file descriptor
     ceph_assert(fh);
+    // 在客户端锁内分配描述符并建立到句柄的映射。
     r = get_fd();
     auto [it, b] = fd_map.try_emplace(r, fh);
     ceph_assert(b);
@@ -11172,6 +11876,7 @@ int Client::create_and_open(int dirfd, const char *relpath, int flags,
   return r;
 }
 
+// 持有挂载读引用后才允许以目录描述符为起点打开文件。
 int Client::do_openat(int dirfd, const char *relpath, int flags, const UserPerm& perms,
                    mode_t mode, int stripe_unit, int stripe_count, int object_size,
                    const char *data_pool, std::string alternate_name,
@@ -11197,6 +11902,7 @@ int Client::do_openat(int dirfd, const char *relpath, int flags, const UserPerm&
   return r;
 }
 
+// 以文件号、父目录号和名字哈希构造反查请求，供 MDS 定位目标。
 int Client::lookup_hash(inodeno_t ino, inodeno_t dirino, const char *name,
 			const UserPerm& perms)
 {
@@ -11231,6 +11937,7 @@ int Client::lookup_hash(inodeno_t ino, inodeno_t dirino, const char *name,
  * the resulting Inode object in one operation, so that caller
  * can safely assume inode will still be there after return.
  */
+// 按文件号和快照号请求目标，先排除内部保留编号。
 int Client::_lookup_vino(vinodeno_t vino, const UserPerm& perms, Inode **inode)
 {
   ldout(cct, 8) << __func__ << " enter(" << vino << ")" << dendl;
@@ -11258,12 +11965,14 @@ int Client::_lookup_vino(vinodeno_t vino, const UserPerm& perms, Inode **inode)
     auto p = inode_map.find(vino);
     ceph_assert(p != inode_map.end());
     *inode = p->second;
+    // 向低层交付裸指针前固定一次查找引用。
     _ll_get(*inode);
   }
   ldout(cct, 8) << __func__ << " exit(" << vino << ") = " << r << dendl;
   return r;
 }
 
+// 以活动版本的文件编号进入完整标识查询。
 int Client::lookup_ino(inodeno_t ino, const UserPerm& perms, Inode **inode)
 {
   vinodeno_t vino(ino, CEPH_NOSNAP);
@@ -11276,6 +11985,7 @@ int Client::lookup_ino(inodeno_t ino, const UserPerm& perms, Inode **inode)
  * our cache.  Conditionally also set `parent` to a referenced
  * Inode* if caller provides non-NULL value.
  */
+// 请求服务端解析父目录，成功时为返回的父目录增加低层引用。
 int Client::_lookup_parent(Inode *ino, const UserPerm& perms, Inode **parent)
 {
   ldout(cct, 8) << __func__ << " enter(" << ino->ino << ")" << dendl;
@@ -11303,6 +12013,7 @@ int Client::_lookup_parent(Inode *ino, const UserPerm& perms, Inode **parent)
  * Populate the parent dentry for `ino`, provided it is
  * a child of `parent`.
  */
+// 让服务端解析指定父子关系下的名字。
 int Client::_lookup_name(Inode *ino, Inode *parent, const UserPerm& perms)
 {
   ceph_assert(parent->is_dir());
@@ -11322,12 +12033,14 @@ int Client::_lookup_name(Inode *ino, Inode *parent, const UserPerm& perms)
   return r;
 }
 
+// 在客户端锁下复用按父子编号反查名字的路径。
 int Client::lookup_name(Inode *ino, Inode *parent, const UserPerm& perms)
 {
   std::scoped_lock lock(client_lock);
   return _lookup_name(ino, parent, perms);
 }
 
+// 建立打开句柄，并按文件布局和配置限制预读范围。
 Fh *Client::_create_fh(Inode *in, int flags, int cmode, const UserPerm& perms)
 {
   ceph_assert(in);
@@ -11335,6 +12048,7 @@ Fh *Client::_create_fh(Inode *in, int flags, int cmode, const UserPerm& perms)
 
   ldout(cct, 10) << __func__ << " " << in->ino << " mode " << cmode << dendl;
 
+  // 快照句柄单独固定快照授权，关闭时按对应路径归还。
   if (in->snapid != CEPH_NOSNAP) {
     in->snap_cap_refs++;
     ldout(cct, 5) << "open success, fh is " << f << " combined IMMUTABLE SNAP caps " 
@@ -11346,6 +12060,7 @@ Fh *Client::_create_fh(Inode *in, int flags, int cmode, const UserPerm& perms)
   f->readahead.set_trigger_requests(1);
   f->readahead.set_min_readahead_size(conf->client_readahead_min);
   uint64_t max_readahead = Readahead::NO_LIMIT;
+  // 字节上限和布局周期上限都有效时取较小值。
   if (conf->client_readahead_max_bytes) {
     max_readahead = std::min(max_readahead, (uint64_t)conf->client_readahead_max_bytes);
   }
@@ -11354,6 +12069,7 @@ Fh *Client::_create_fh(Inode *in, int flags, int cmode, const UserPerm& perms)
   }
   f->readahead.set_max_readahead_size(max_readahead);
   vector<uint64_t> alignments;
+  // 用布局周期和条带单元作为预读对齐候选，减少边界拆分。
   alignments.push_back(in->layout.get_period());
   alignments.push_back(in->layout.stripe_unit);
   f->readahead.set_alignments(alignments);
@@ -11361,6 +12077,7 @@ Fh *Client::_create_fh(Inode *in, int flags, int cmode, const UserPerm& perms)
   return f;
 }
 
+// 结束打开模式的占用并回收文件锁，未报告的异步错误可从关闭返回。
 int Client::_release_fh(Fh *f)
 {
   //ldout(cct, 3) << "op: client->close(open_files[ " << fh << " ]);" << dendl;
@@ -11381,6 +12098,7 @@ int Client::_release_fh(Fh *f)
       }
     }
 #endif
+    // 最后一个同类打开引用消失时发起后台刷回并重新评估授权需求。
     if (in->put_open_ref(f->mode)) {
       _flush(in, new C_Client_FlushComplete(this, in));
       check_caps(in, 0);
@@ -11390,6 +12108,7 @@ int Client::_release_fh(Fh *f)
     in->snap_cap_refs--;
   }
 
+  // 关闭句柄还需释放该句柄记录的锁。
   _release_filelocks(f);
 
   // Finally, read any async err (i.e. from flushes)
@@ -11406,6 +12125,7 @@ int Client::_release_fh(Fh *f)
   return err;
 }
 
+// 异步操作仍可能持有句柄，最后一个引用退出后才删除。
 void Client::_put_fh(Fh *f)
 {
   int left = f->put();
@@ -11414,9 +12134,11 @@ void Client::_put_fh(Fh *f)
   }
 }
 
+// 根据打开模式和现有授权决定是否需要同步向 MDS 打开文件。
 int Client::_open(const InodeRef& in, int flags, mode_t mode, Fh **fhp,
 		  const UserPerm& perms)
 {
+  // 快照不能以会修改文件的方式打开。
   if (in->snapid != CEPH_NOSNAP &&
       (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND))) {
     return -EROFS;
@@ -11442,9 +12164,11 @@ int Client::_open(const InodeRef& in, int flags, mode_t mode, Fh **fhp,
     }
   }
 #endif
+  // 等待远端打开之前先登记打开需求，使并发授权计算能看到正在打开的模式。
   in->get_open_ref(cmode);  // make note of pending open, since it effects _wanted_ caps.
 
   int do_sync = true;
+  // 截断必须由服务端协调，即使当前授权已经满足普通打开需求。
   if ((flags & O_TRUNC) == 0 && in->caps_issued_mask(want)) {
     int mask = MAY_READ;
 
@@ -11453,10 +12177,12 @@ int Client::_open(const InodeRef& in, int flags, mode_t mode, Fh **fhp,
     }
 
     std::string path;
+    // 只有能恢复绝对路径并通过本地路径授权检查才跳过远端打开。
     if (make_absolute_path_string(in, path)) {
       ldout(cct, 20) << __func__ << " absolute path: " << path << dendl;
       result = mds_check_access(path, perms, mask);
       if (result) {
+        // 本地授权拒绝会在这里直接返回，未经过函数末尾的打开引用回滚分支。
         return result;
       }
       // update wanted?
@@ -11465,6 +12191,7 @@ int Client::_open(const InodeRef& in, int flags, mode_t mode, Fh **fhp,
     }
   }
 
+  // 无法安全复用授权时构造打开请求，去掉已经处理过的创建标志。
   if (do_sync) {
     MetaRequest *req = new MetaRequest(CEPH_MDS_OP_OPEN);
     filepath path;
@@ -11477,6 +12204,7 @@ int Client::_open(const InodeRef& in, int flags, mode_t mode, Fh **fhp,
       req->head.args.open.mask = DEBUG_GETATTR_CAPS;
     else
       req->head.args.open.mask = 0;
+    // 附带旧逻辑长度供服务端处理截断。
     req->head.args.open.old_size = in->effective_size();   // for O_TRUNC
     req->set_inode(in);
     result = make_request(req, perms);
@@ -11490,6 +12218,7 @@ int Client::_open(const InodeRef& in, int flags, mode_t mode, Fh **fhp,
      * caps during open, just to ensure that other clients holding delegations
      * return theirs first.
      */
+    // 启用委托时在打开阶段就等待最低授权，使冲突委托及时撤回。
     if (deleg_timeout && result == 0) {
       int need = 0, have;
 
@@ -11499,12 +12228,14 @@ int Client::_open(const InodeRef& in, int flags, mode_t mode, Fh **fhp,
         need |= CEPH_CAP_FILE_RD;
 
       Fh fh(in, flags, cmode, fd_gen, perms);
+      // 按最低需求短暂取得授权，以等待其他客户端的冲突委托撤回。
       result = get_caps(&fh, need, want, &have, -1);
       if (result < 0) {
 	ldout(cct, 8) << "Unable to get caps after open of inode " << *in <<
 			  " . Denying open: " <<
 			  cpp_strerror(result) << dendl;
       } else {
+	// 这里取得授权只为确认冲突已解除，实际读写会重新固定所需位。
 	put_cap_ref(in.get(), need);
       }
     }
@@ -11518,6 +12249,7 @@ int Client::_open(const InodeRef& in, int flags, mode_t mode, Fh **fhp,
       // into CEPH_FILE_MODE_PIN mode. Although this mode is used at server size
       // we [ab]use it here to determine whether we should pin inode to prevent from
       // undesired cache eviction.
+      // 仅固定模式用低层查找引用防止句柄存活期间缓存被淘汰。
       if (cmode == CEPH_FILE_MODE_PIN) {
         ldout(cct, 20) << " pinning ll_get() call for " << *in << dendl;
         _ll_get(in.get());
@@ -11534,6 +12266,7 @@ int Client::_open(const InodeRef& in, int flags, mode_t mode, Fh **fhp,
       }
     }
 #endif
+    // 进入此失败分支时撤销前面登记的打开模式引用。
     in->put_open_ref(cmode);
   }
 
@@ -11542,9 +12275,11 @@ int Client::_open(const InodeRef& in, int flags, mode_t mode, Fh **fhp,
   return result;
 }
 
+// 授权丢失后按当前打开需求重新申请，必要时重新发送打开请求。
 int Client::_renew_caps(Inode *in)
 {
   int wanted = in->caps_file_wanted();
+  // 仍有可用授权且写需求有权威端承接时直接更新需求即可。
   if (in->is_any_caps() &&
       ((wanted & CEPH_CAP_ANY_WR) == 0 || in->auth_cap)) {
     check_caps(in, CHECK_CAPS_NODELAY);
@@ -11572,6 +12307,7 @@ int Client::_renew_caps(Inode *in)
   req->set_inode(in);
 
   // duplicate in case Cap goes away; not sure if that race is a concern?
+  // 在请求让锁前复制可用凭据，避免授权被回收后继续引用它。
   const UserPerm *pperm = in->get_best_perms();
   UserPerm perms;
   if (pperm != NULL)
@@ -11580,6 +12316,7 @@ int Client::_renew_caps(Inode *in)
   return ret;
 }
 
+// 从描述符表摘除句柄，归还仅固定模式额外取得的低层引用。
 int Client::_close(int fd)
 {
   ldout(cct, 3) << "close enter(" << fd << ")" << dendl;
@@ -11600,6 +12337,7 @@ int Client::_close(int fd)
   return err;
 }
 
+// 在挂载仍有效时串行执行描述符关闭。
 int Client::close(int fd) {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
   if (!mref_reader.is_state_satisfied())
@@ -11612,6 +12350,7 @@ int Client::close(int fd) {
 // ------------
 // read, write
 
+// 校验句柄后按指定基准调整共享文件位置。
 loff_t Client::lseek(int fd, loff_t offset, int whence)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -11634,6 +12373,7 @@ loff_t Client::lseek(int fd, loff_t offset, int whence)
   return _lseek(f, offset, whence);
 }
 
+// 文件尾相关定位先刷新长度，计算后拒绝负位置。
 loff_t Client::_lseek(Fh *f, loff_t offset, int whence)
 {
   Inode *in = f->inode.get();
@@ -11709,6 +12449,7 @@ loff_t Client::_lseek(Fh *f, loff_t offset, int whence)
 }
 
 
+// 为共享句柄的隐式偏移排队，跨越读写让锁区间保持位置独占。
 void Client::lock_fh_pos(Fh *f)
 {
   ldout(cct, 10) << __func__ << " " << f << dendl;
@@ -11718,6 +12459,7 @@ void Client::lock_fh_pos(Fh *f)
     f->pos_waiters.push_back(&cond);
     ldout(cct, 10) << __func__ << " BLOCKING on " << f << dendl;
     std::unique_lock l{client_lock, std::adopt_lock};
+    // 等待者必须同时满足位置空闲且自己位于队首。
     cond.wait(l, [f, me=&cond] {
       return !f->pos_locked && f->pos_waiters.front() == me;
     });
@@ -11730,6 +12472,7 @@ void Client::lock_fh_pos(Fh *f)
   f->pos_locked = true;
 }
 
+// 放开位置占用并只通知队首，避免后来的操作越过已有等待者。
 void Client::unlock_fh_pos(Fh *f)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
@@ -11743,8 +12486,10 @@ void Client::unlock_fh_pos(Fh *f)
   }
 }
 
+// 将内联内容迁到第零个对象，用对象属性版本保护并发迁移。
 int Client::uninline_data(Inode *in, Context *onfinish)
 {
+  // 没有内联字节时就在调用栈内完成，无需发对象请求。
   if (!in->inline_data.length()) {
     onfinish->complete(0);
     return 0;
@@ -11757,6 +12502,7 @@ int Client::uninline_data(Inode *in, Context *onfinish)
   ObjectOperation create_ops;
   create_ops.create(false);
 
+  // 先非独占创建目标对象，使并发迁移可以共用同一对象。
   objecter->mutate(oid,
 		   OSDMap::file_to_object_locator(in->layout),
 		   create_ops,
@@ -11769,6 +12515,7 @@ int Client::uninline_data(Inode *in, Context *onfinish)
   encode(in->inline_version, inline_version_bl);
 
   ObjectOperation uninline_ops;
+  // 版本比较、内容写入和版本更新放在同一次对象修改中。
   uninline_ops.cmpxattr("inline_version",
                         CEPH_OSD_CMPXATTR_OP_GT,
                         CEPH_OSD_CMPXATTR_MODE_U64,
@@ -11777,6 +12524,7 @@ int Client::uninline_data(Inode *in, Context *onfinish)
   uninline_ops.write(0, inline_data, in->truncate_size, in->truncate_seq);
   uninline_ops.setxattr("inline_version", stringify(in->inline_version));
 
+  // 完成回调挂在带版本条件的修改上，函数返回零仅表示已发起。
   objecter->mutate(oid,
 		   OSDMap::file_to_object_locator(in->layout),
 		   uninline_ops,
@@ -11792,6 +12540,7 @@ int Client::uninline_data(Inode *in, Context *onfinish)
 
 // blocking osd interface
 
+// 由整数描述符取得句柄，把内部缓冲链中的实际读取结果交给调用方。
 int Client::read(int fd, char *buf, loff_t size, loff_t offset)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -11806,6 +12555,7 @@ int Client::read(int fd, char *buf, loff_t size, loff_t offset)
   tout(cct) << size << std::endl;
   tout(cct) << offset << std::endl;
 
+  // 客户端锁保护描述符表，避免取句柄时并发关闭修改映射。
   std::unique_lock lock(client_lock);
   Fh *f = get_filehandle(fd);
   if (!f) {
@@ -11835,9 +12585,11 @@ int Client::read(int fd, char *buf, loff_t size, loff_t offset)
 #else
   size = std::min(size, (loff_t)INT_MAX);
 #endif
+  // 读取长度已受返回类型和平台限制，内部路径可在等待时临时让锁。
   int r = _read(f, offset, size, &bl);
   ldout(cct, 3) << "read(" << fd << ", " << (void*)buf << ", " << size << ", " << offset << ") = " << r << dendl;
   if (r >= 0) {
+    // 缓冲链已由本次调用持有，复制给用户期间无需占用客户端锁。
     lock.unlock();
     bl.begin().copy(bl.length(), buf);
     r = bl.length();
@@ -11848,11 +12600,13 @@ int Client::read(int fd, char *buf, loff_t size, loff_t offset)
   return r;
 }
 
+// 向量读与向量写共用长度核算和描述符校验入口。
 int Client::preadv(int fd, const struct iovec *iov, int iovcnt, loff_t offset)
 {
   return _preadv_pwritev(fd, iov, iovcnt, offset, false);
 }
 
+// 非阻塞读取结束时在客户端锁内更新位置并归还读引用。
 void Client::C_Read_Finisher::finish_io(int r)
 {
   utime_t lat;
@@ -11866,6 +12620,7 @@ void Client::C_Read_Finisher::finish_io(int r)
     }
 
     clnt->update_read_io_size(size);
+    // 显式偏移读取不会改变共享位置，隐式读取只前进实际返回的字节数。
     if (movepos) {
       // adjust fd pos
       f->pos = offset + r;
@@ -11880,6 +12635,7 @@ void Client::C_Read_Finisher::finish_io(int r)
 
   iofinished = true;
 
+  // 失败也必须释放读授权和位置占用，否则后续操作会一直等待。
   if (have_caps) {
     clnt->put_cap_ref(in, CEPH_CAP_FILE_RD);
   }
@@ -11890,9 +12646,11 @@ void Client::C_Read_Finisher::finish_io(int r)
 
   clnt->logger->inc(l_c_aio_completions);
   clnt->dec_aio_in_flight();
+  // 向外层交付结果后销毁本次读取的完成对象。
   onfinish->complete(r);
   delete this;
 }
+// 先确定实际对象读取范围，再启动第一轮非阻塞直读。
 void Client::C_Read_Sync_NonBlocking::start()
 {
 #if defined(__linux__)
@@ -11911,6 +12669,7 @@ void Client::C_Read_Sync_NonBlocking::start()
 #endif
   retry();
 }
+// 对剩余字节发起带截断信息的条带读，短读另交专用队列核实文件尾。
 void Client::C_Read_Sync_NonBlocking::retry()
 {
   // finish() may have to ask the MDS for the file size (a short read
@@ -11926,9 +12685,11 @@ void Client::C_Read_Sync_NonBlocking::retry()
   // references the MDS is waiting for (it may have to revoke Fr from this
   // client before it can answer). Nothing in the dispatch blocks:
   // client_lock is not held across a wait for the MDS.
+  // 文件布局决定对象范围，截断序列使对象端能识别并发缩短。
   filer->read_trunc(in->ino, &in->layout, in->snapid, pos, left, &tbl, 0,
                     in->truncate_size, in->truncate_seq,
                     new LambdaContext([this](int r) {
+                      // 对象回复后先在锁内归还读引用，避免补查长度时阻塞 MDS 召回。
                       if (have_caps) {
                         std::scoped_lock l(clnt->client_lock);
                         clnt->put_cap_ref(in, CEPH_CAP_FILE_RD);
@@ -11936,11 +12697,13 @@ void Client::C_Read_Sync_NonBlocking::retry()
                       // Only a short read (or ENOENT) can get to the getattr
                       // in finish(): anything else completes here, and does
                       // not wait behind a completion that waits for the MDS.
+                      // 读满或明确失败无需访问 MDS，可直接完成本轮。
                       if ((r >= 0 && tbl.length() >= (unsigned)wanted) ||
                           (r < 0 && r != -ENOENT)) {
                         complete(r);
                         return;
                       }
+                      // 可能补查属性的工作不能占住接收 MDS 回复或推进写完成的线程。
                       clnt->nonblocking_read_finisher.queue(
                         new LambdaContext([this](int r) { complete(r); }), r);
                     }));
@@ -11950,6 +12713,7 @@ void Client::C_Read_Sync_NonBlocking::retry()
  * The following method implements most of what _read_sync does, but in a
  * way that works with the non-blocking read path.
  */
+// 合并本轮对象数据，在已知长度内补洞，必要时复查文件是否增长。
 void Client::C_Read_Sync_NonBlocking::finish(int r)
 {
   clnt->client_lock.lock();
@@ -11963,6 +12727,7 @@ void Client::C_Read_Sync_NonBlocking::finish(int r)
 #else
   bufferlist *pbl = bl;
 #endif
+  // 对象缺失可表示稀疏区，不能直接把对象不存在作为文件不存在上报。
   if (r == -ENOENT) {
     // if we get ENOENT from OSD, assume 0 bytes returned
     r = 0;
@@ -11971,6 +12736,7 @@ void Client::C_Read_Sync_NonBlocking::finish(int r)
     goto error;
   }
 
+  // 本轮读取的字节只拼接一次，同步推进对象读取位置并减少剩余长度。
   if (tbl.length()) {
     r = tbl.length();
 
@@ -11982,6 +12748,7 @@ void Client::C_Read_Sync_NonBlocking::finish(int r)
 
   // short read?
   if (r >= 0 && r < wanted) {
+    // 补零上限同时受已知文件尾和未满足的请求长度约束。
     if (pos < effective_size) {
       // zero up to known EOF
       int64_t some = effective_size - pos;
@@ -12001,6 +12768,7 @@ void Client::C_Read_Sync_NonBlocking::finish(int r)
     {
       // As in the blocking path (_read), the Fr reference is not held
       // while waiting for the MDS (retry() put it when the OSD replied).
+      // 不持有本轮读引用去等属性回复，允许权威端完成授权调整。
       r = clnt->_getattr(in, CEPH_STAT_CAP_SIZE, f->actor_perms);
       if (r < 0)
         goto error;
@@ -12008,6 +12776,7 @@ void Client::C_Read_Sync_NonBlocking::finish(int r)
 
     // The size may have grown: read on, as _read() does.  Only while Fr
     // is still issued: getting it back through get_caps() may wait.
+    // 文件已增长且读授权仍有效才续读，避免在完成线程阻塞申请新授权。
     if ((uint64_t)pos < in->effective_size() && have_caps &&
         in->caps_issued_mask(CEPH_CAP_FILE_RD)) {
       in->get_cap_ref(CEPH_CAP_FILE_RD);  // put by retry() on the OSD reply
@@ -12056,6 +12825,7 @@ error:
 
   // onfinish puts the Fr reference it was created with, before client_lock
   // is released: give it one to put.
+  // 补回外层收尾将要释放的读引用，平衡对象回复时的提前释放。
   if (have_caps)
     in->get_cap_ref(CEPH_CAP_FILE_RD);
   onfinish->complete(r);
@@ -12064,6 +12834,7 @@ error:
   clnt->client_lock.unlock();
 }
 
+// 根据内联状态、缓存授权和回调选择读取方式，负偏移使用句柄位置。
 int64_t Client::_read(Fh *f, int64_t offset, uint64_t size, bufferlist *bl,
                       Context *onfinish, bool read_for_write)
 {
@@ -12072,10 +12843,12 @@ int64_t Client::_read(Fh *f, int64_t offset, uint64_t size, bufferlist *bl,
   ldout(cct, 10) << __func__ << " " << f->inode.get() << " " << offset << "~"
                  << size << dendl;
 
+  // 写入前保留原块的内部读取可使用只写句柄，普通读取仍要求读模式。
   if ((f->mode & CEPH_FILE_MODE_RD) == 0 && !read_for_write)
     return -EBADF;
 
   // zero bytes read is not supported by osd
+  // 零长度读取无需访问对象，异步调用者也在此立即收到完成通知。
   if (size == 0) {
     if (onfinish) {
       onfinish->complete(0);
@@ -12096,6 +12869,7 @@ int64_t Client::_read(Fh *f, int64_t offset, uint64_t size, bufferlist *bl,
 
   //bool lazy = f->mode == CEPH_FILE_MODE_LAZY;
 
+  // 先独占共享位置再取偏移，结束或失败时由对应收尾路径解锁。
   if (offset < 0) {
     lock_fh_pos(f);
     offset = f->pos;
@@ -12103,6 +12877,7 @@ int64_t Client::_read(Fh *f, int64_t offset, uint64_t size, bufferlist *bl,
   }
   loff_t start_pos = offset;
 
+  // 内联版本为零表示状态未知，强制刷新后才能选择数据来源。
   if (in->inline_version == 0) {
     auto r = _getattr(in, CEPH_STAT_CAP_INLINE_DATA, f->actor_perms, true);
     if (r < 0) {
@@ -12118,15 +12893,18 @@ retry:
   else
     want = CEPH_CAP_FILE_CACHE;
   {
+    // 读授权是必需位，缓存和延迟读写能力只决定可用的优化路径。
     auto r = get_caps(f, CEPH_CAP_FILE_RD, want, &have, -1);
     if (r < 0) {
       rc = r;
       goto done;
     }
   }
+  // 直接读屏蔽可选缓存位，仍保留本轮必需的读授权。
   if (f->flags & O_DIRECT)
     have &= ~(CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_LAZYIO);
 
+  // 内联内容优先从 inode 取出，按逻辑文件尾裁剪返回范围。
   if (in->inline_version < CEPH_INLINE_NONE) {
     uint32_t len = in->inline_data.length();
     uint64_t endoff = offset + size;
@@ -12134,14 +12912,17 @@ retry:
       endoff = in->effective_size();
 
     if (offset < len) {
+      // 请求完全落在内联副本内时直接截取缓冲链片段。
       if (endoff <= len) {
         bl->substr_of(in->inline_data, offset, endoff - offset);
       } else {
         bl->substr_of(in->inline_data, offset, len - offset);
+        // 内联内容与文件尾之间的空洞只补到本次请求终点。
         bl->append_zero(endoff - len);
       }
       rc = endoff - offset;
     } else if ((uint64_t)offset < endoff) {
+      // 起点已越过内联副本但未到逻辑文件尾时，整个有效区间补零。
       bl->append_zero(endoff - offset);
       rc = endoff - offset;
     } else {
@@ -12150,6 +12931,7 @@ retry:
     goto success;
   }
 
+  // 对于走对象层的非阻塞读取，另建完成对象接管位置和读引用的最终释放。
   if (onfinish) {
      crf_iofinish = new CRF_iofinish();
      iofinish.reset(crf_iofinish);
@@ -12180,24 +12962,29 @@ retry:
   //
   // CASE 3 - blocking call by the caller
 
+  // 配置允许且实际持有缓存或延迟读写授权时才能走对象缓存。
   if (!conf->client_debug_force_sync_read &&
       conf->client_oc &&
       (have & (CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_LAZYIO))) {
     // CAES 1 - blocking or non-blocking caller with the client holding Fc caps
     //          and client_debug_force_sync_read being default (`false)
 
+    // 要求读前同步时先刷出重叠的文件字节范围。
     if (f->flags & O_RSYNC) {
       _flush_range(in, offset, size);
     }
+    // 缓存读取既支持阻塞等待，也支持把结果交给上层完成对象。
     rc = _read_async(f, offset, size, bl, iofinish.get());
 
     if (onfinish) {
       // handle non-blocking caller (onfinish != nullptr), we can now safely
       // release all the managed pointers, but we might need to do something
       // with iofinisher.
+      // 释放本地智能指针的所有权，后续由完成链负责销毁。
       Context *iof = iofinish.release();
       crf.release();
 
+      // 提交立即失败时主动补发通知，避免外层一直等待。
       if (rc < 0)
         iof->complete(rc);
 
@@ -12217,6 +13004,7 @@ retry:
     // is duplicated and modified and exists in
     // C_Read_Sync_NonBlocking::finish().
 
+    // 无缓存授权的非阻塞读取由独立状态对象接管剩余范围与回调。
     C_Read_Sync_NonBlocking *crsa =
       new C_Read_Sync_NonBlocking(this, iofinish.release(), f, in, f->pos,
                                   offset, size, bl, filer.get(), have);
@@ -12231,6 +13019,7 @@ retry:
   } else {
     // CASE 3 - blocking call by the caller
 
+    // 阻塞直接读先刷重叠的脏缓存，避免从对象读取旧内容。
     if (f->flags & O_DIRECT)
       _flush_range(in, offset, size);
 
@@ -12238,10 +13027,12 @@ retry:
     rc = _read_sync(f, offset, size, bl, &checkeof);
     if (rc < 0)
       goto done;
+    // 短读仅推进已消费的区间，剩余长度留给复查后的下一轮。
     if (checkeof) {
       offset += rc;
       size -= rc;
 
+      // 等待 MDS 核对长度之前放下读引用，并清空标志避免重复归还。
       put_cap_ref(in, CEPH_CAP_FILE_RD);
       have = 0;
       // reverify size
@@ -12254,6 +13045,7 @@ retry:
       }
 
       // eof?  short read.
+      // 文件尾已经向后移动时重新取得授权并读取剩余部分。
       if ((uint64_t)offset < in->effective_size())
 	goto retry;
     }
@@ -12262,6 +13054,7 @@ retry:
 success:
   ceph_assert(rc >= 0);
   update_read_io_size(bl->length());
+  // 显式偏移读不改变句柄位置，隐式读按本次结果更新。
   if (movepos) {
     // adjust fd pos
     f->pos = start_pos + rc;
@@ -12275,6 +13068,7 @@ success:
 
 done:
   // done!
+  // 成功和错误共用收尾，只归还当前仍持有的引用。
   if (have) {
     put_cap_ref(in, CEPH_CAP_FILE_RD);
   }
@@ -12284,17 +13078,20 @@ done:
   return rc;
 }
 
+// 预读在前台读取返回后仍可能运行，构造时固定句柄。
 Client::C_Readahead::C_Readahead(Client *c, Fh *f) :
     client(c), f(f), start_time(mono_clock_now()) {
   f->get();
   f->readahead.inc_pending();
 }
 
+// 预读上下文销毁时归还它额外持有的句柄引用。
 Client::C_Readahead::~C_Readahead() {
   f->readahead.dec_pending();
   client->_put_fh(f);
 }
 
+// 对象预读结束后归还为异步读固定的两类授权。
 void Client::C_Readahead::finish(int r) {
   lgeneric_subdout(client->cct, client, 20) << "client." << client->get_nodeid() << " " << "C_Readahead on " << f->inode << dendl;
   client->put_cap_ref(f->inode.get(), CEPH_CAP_FILE_RD | CEPH_CAP_FILE_CACHE);
@@ -12304,14 +13101,17 @@ void Client::C_Readahead::finish(int r) {
   }
 }
 
+// 按句柄的访问历史计算下一段预读范围，预读数据只进入缓存。
 void Client::do_readahead(Fh *f, Inode *in, uint64_t off, uint64_t len)
 {
   if(f->readahead.get_min_readahead_size() > 0) {
     pair<uint64_t, uint64_t> readahead_extent = f->readahead.update(off, len, in->effective_size());
+    // 预读策略返回非空范围才分配后台完成对象。
     if (readahead_extent.second > 0) {
       ldout(cct, 20) << "readahead " << readahead_extent.first << "~" << readahead_extent.second
 		     << " (caller wants " << off << "~" << len << ")" << dendl;
       Context *onfinish2 = new C_Readahead(this, f);
+      // 不提供输出缓冲链，避免为预读向调用方额外复制数据。
       int r2 = objectcacher->file_read(&in->oset, &in->layout, in->snapid,
 				       readahead_extent.first, readahead_extent.second,
 				       NULL, 0, onfinish2);
@@ -12321,17 +13121,20 @@ void Client::do_readahead(Fh *f, Inode *in, uint64_t off, uint64_t len)
 	logger->inc(l_c_osdc_miss);
       }
 
+      // 只有返回零代表仍有异步工作，需要保留授权等回调。
       if (r2 == 0) {
 	ldout(cct, 20) << "readahead initiated, c " << onfinish2 << dendl;
 	get_cap_ref(in, CEPH_CAP_FILE_RD | CEPH_CAP_FILE_CACHE);
       } else {
 	ldout(cct, 20) << "readahead was no-op, already cached" << dendl;
+	// 同步命中或立即失败不会再收到缓存回调，直接销毁预读上下文。
 	delete onfinish2;
       }
     }
   }
 }
 
+// 缓存读回调完成必要的内容转换后再将实际结果交给上层。
 void Client::C_Read_Async_Finisher::finish(int r)
 {
 #if defined(__linux__)
@@ -12354,6 +13157,7 @@ void Client::C_Read_Async_Finisher::finish(int r)
   }
 #endif
   // Do read ahead as long as we aren't completing with 0 bytes
+  // 这里以结果非零为预读条件，负错误码也会进入预读判断。
   if (r != 0)
     clnt->do_readahead(f, in, off, len);
 
@@ -12361,6 +13165,7 @@ void Client::C_Read_Async_Finisher::finish(int r)
   onfinish->complete(r);
 }
 
+// 以文件逻辑长度裁剪缓存读，按调用者是否提供回调选择完成方式。
 int Client::_read_async(Fh *f, uint64_t off, uint64_t len, bufferlist *bl,
 			Context *onfinish)
 {
@@ -12394,6 +13199,7 @@ int Client::_read_async(Fh *f, uint64_t off, uint64_t len, bufferlist *bl,
 #endif
 
   // get Fc cap ref before commencing read
+  // 在访问对象集合期间固定缓存授权，防止同时被召回清空。
   get_cap_ref(in, CEPH_CAP_FILE_CACHE);
 
   if (onfinish != nullptr) {
@@ -12407,6 +13213,7 @@ int Client::_read_async(Fh *f, uint64_t off, uint64_t len, bufferlist *bl,
   }
 
   // trim read based on file size?
+  // 空范围或已到文件尾时释放引用，按阻塞或回调约定返回零字节。
   if ((off >= effective_size) || (len == 0)) {
     // read is requested at the EOF or the read len is zero, therefore release
     // Fc cap first before proceeding further
@@ -12422,6 +13229,7 @@ int Client::_read_async(Fh *f, uint64_t off, uint64_t len, bufferlist *bl,
     // abandoned.
 
     // Complete the crf immediately with 0 bytes
+    // 非阻塞空读也要通过完成对象通知并释放外层资源。
     io_finish.release()->complete(0);
 
     // Signal async completion
@@ -12437,6 +13245,7 @@ int Client::_read_async(Fh *f, uint64_t off, uint64_t len, bufferlist *bl,
   // read (and possibly block)
   //
   int r = 0;
+  // 阻塞调用用条件对象接收未命中后的异步结果。
   if (onfinish == nullptr) {
     io_finish_cond = new C_SaferCond("Client::_read_async flock");
     io_finish.reset(io_finish_cond);
@@ -12445,6 +13254,7 @@ int Client::_read_async(Fh *f, uint64_t off, uint64_t len, bufferlist *bl,
   auto start_time = mono_clock_now();
 
   std::vector<ObjectCacher::ObjHole> holes;
+  // 对象缓存按布局拆分文件范围，并返回用于区分稀疏区的空洞信息。
   r = objectcacher->file_read_ex(&in->oset, &in->layout, in->snapid,
                                  read_start, read_len, bl, 0, &holes, io_finish.get());
   if (r > 0) {
@@ -12453,6 +13263,7 @@ int Client::_read_async(Fh *f, uint64_t off, uint64_t len, bufferlist *bl,
     logger->inc(l_c_osdc_miss);
   }
 
+  // 非阻塞分支在这里归还缓存引用，外层完成对象仍负责读引用。
   if (onfinish != nullptr) {
     // put the cap ref since we're releasing C_Read_Async_Finisher
     put_cap_ref(in, CEPH_CAP_FILE_CACHE);
@@ -12461,6 +13272,7 @@ int Client::_read_async(Fh *f, uint64_t off, uint64_t len, bufferlist *bl,
     // immediately. In either case, the C_Read_Async_Finisher is safely
     // handled and won't be abandoned.
     Context *crf = io_finish.release();
+    // 非零表示已命中或立即出错，需自己驱动回调，零则由缓存稍后完成。
     if (r != 0) {
       // need to do readahead, so complete the crf
       crf->complete(r);
@@ -12470,6 +13282,7 @@ int Client::_read_async(Fh *f, uint64_t off, uint64_t len, bufferlist *bl,
 
   // Wait for the blocking read to complete and then do readahead
   if (r == 0) {
+    // 等待缓存填充时让出客户端锁，完成线程需要同一把锁。
     client_lock.unlock();
     r = io_finish_cond->wait();
 
@@ -12498,6 +13311,7 @@ int Client::_read_async(Fh *f, uint64_t off, uint64_t len, bufferlist *bl,
       logger->tinc(l_c_fscrypt_rd_lat, mono_clock_now() - start_time);
     }
 #endif
+    // 按变换后的缓冲链长度向调用方报告结果。
     r = bl->length();
 
     update_read_io_size(bl->length());
@@ -12511,6 +13325,7 @@ int Client::_read_async(Fh *f, uint64_t off, uint64_t len, bufferlist *bl,
   return r;
 }
 
+// 绕过对象缓存读取条带，向上层单独报告是否还需核实文件尾。
 int Client::_read_sync(Fh *f, uint64_t off, uint64_t len, bufferlist *bl,
 		       bool *checkeof)
 {
@@ -12556,6 +13371,7 @@ uint64_t read_start;
     int r = onfinish.wait();
 
     // if we get ENOENT from OSD, assume 0 bytes returned
+    // 缺少对象视作本轮没有读到数据，其余对象错误直接传播。
     if (r == -ENOENT)
       r = 0;
     if (r < 0)
@@ -12572,6 +13388,7 @@ uint64_t read_start;
 
     // short read?
     if (r >= 0 && r < wanted) {
+      // 仅在已知长度以内用零填补未返回的区间。
       if (pos < effective_size) {
 	// zero up to known EOF
 	int64_t some = effective_size - pos;
@@ -12587,6 +13404,7 @@ uint64_t read_start;
           return 0;
       }
 
+      // 补到已知文件尾仍有剩余时让调用方刷新长度，不能直接断定到达最终文件尾。
       *checkeof = true;
       return 0;
     }
@@ -12602,10 +13420,12 @@ uint64_t read_start;
     int wanted = left;
 
     // TODO: Incorporate holes into the read
+    // 将文件范围和截断边界交给 Filer，后者拆成对象区间交由 Objecter 聚合。
     filer->read_trunc(in->ino, &in->layout, in->snapid,
 		      pos, left, &tbl, 0,
 		      in->truncate_size, in->truncate_seq,
 		      &onfinish);
+    // 在锁外等待读取并拼接本轮结果，回到文件状态判断前重新持锁。
     client_lock.unlock();
     r = wait_and_copy(onfinish, tbl, wanted);
     client_lock.lock();
@@ -12642,6 +13462,7 @@ uint64_t read_start;
   return read;
 }
 
+// 校验打开句柄并限制单次长度后，把用户数据交给统一写入路径。
 int Client::write(int fd, const char *buf, loff_t size, loff_t offset) 
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -12686,6 +13507,7 @@ int Client::write(int fd, const char *buf, loff_t size, loff_t offset)
 #endif
   bufferlist bl;
   bl.append(buf, size);
+  // 把独立缓冲链移交内部写路径，后续异步提交不依赖原始用户指针。
   int r = _write(fh, offset, size, std::move(bl));
   ldout(cct, 3) << "write(" << fd << ", \"...\", " << size << ", " << offset << ") = " << r << dendl;
   if (logger) {
@@ -12694,11 +13516,13 @@ int Client::write(int fd, const char *buf, loff_t size, loff_t offset)
   return r;
 }
 
+// 向量写通过公共入口保留调用者给出的文件偏移。
 int Client::pwritev(int fd, const struct iovec *iov, int iovcnt, int64_t offset)
 {
   return _preadv_pwritev(fd, iov, iovcnt, offset, true);
 }
 
+// 在已持锁的句柄上核算向量总字节数，并区分读写缓冲区所有权。
 int64_t Client::_preadv_pwritev_locked(Fh *fh, const struct iovec *iov,
                                        int iovcnt, int64_t offset,
                                        bool write, bool clamp_to_int,
@@ -12711,10 +13535,12 @@ int64_t Client::_preadv_pwritev_locked(Fh *fh, const struct iovec *iov,
     if (fh->flags & O_PATH)
         return -EBADF;
 #endif
+    // 负的向量个数不能用于后续长度累计。
     if(iovcnt < 0) {
       return -EINVAL;
     }
     size_t totallen = 0;
+    // 各向量段合成一次连续的文件区间，后面再应用接口长度限制。
     for (int i = 0; i < iovcnt; i++) {
         totallen += iov[i].iov_len;
     }
@@ -12741,6 +13567,7 @@ int64_t Client::_preadv_pwritev_locked(Fh *fh, const struct iovec *iov,
       size_t total_appended = 0;
       for (int i = 0; i < iovcnt; i++) {
         if (iov[i].iov_len > 0) {
+          // 最后一段只取本次允许的剩余字节，避免超过返回长度上限。
           if (total_appended + iov[i].iov_len >= totallen) {
             data.append((const char *)iov[i].iov_base, totallen - total_appended);
             break;
@@ -12757,6 +13584,7 @@ int64_t Client::_preadv_pwritev_locked(Fh *fh, const struct iovec *iov,
     }
 
     if (write) {
+        // 移交聚合后的写缓冲链，并传递可选的写后同步要求。
         int64_t w = _write(fh, offset, totallen, std::move(data), onfinish, do_fsync, syncdataonly);
         ldout(cct, 3) << "pwritev(" << fh << ", \"...\", " << totallen << ", " << offset << ") = " << w << dendl;
         return w;
@@ -12765,10 +13593,12 @@ int64_t Client::_preadv_pwritev_locked(Fh *fh, const struct iovec *iov,
         int64_t r = _read(fh, offset, totallen, blp ? blp : &bl,
                           onfinish);
         ldout(cct, 3) << "preadv(" << fh << ", " <<  offset << ") = " << r << dendl;
+        // 异步排队或立即失败都没有可在这里分散复制的正字节数。
         if (r <= 0) {
           return r;
         }
 
+        // 在锁外把已读数据按向量边界分发给调用方。
         client_lock.unlock();
         copy_bufferlist_to_iovec(iov, iovcnt, blp ? blp : &bl, r);
         client_lock.lock();
@@ -12776,6 +13606,7 @@ int64_t Client::_preadv_pwritev_locked(Fh *fh, const struct iovec *iov,
     }
 }
 
+// 按描述符定位句柄，向量接口的同步和异步请求共用锁内实现。
 int Client::_preadv_pwritev(int fd, const struct iovec *iov, int iovcnt,
                             int64_t offset, bool write, Context *onfinish,
                             bufferlist *blp)
@@ -12806,6 +13637,7 @@ int Client::_preadv_pwritev(int fd, const struct iovec *iov, int iovcnt,
     return r;
 }
 
+// 写入成功后用原请求长度计算用户结果，用实际写入范围更新对象侧长度。
 int64_t Client::_write_success(Fh *f, utime_t start, uint64_t fpos,
                                int64_t request_offset, uint64_t request_size,
                                int64_t offset, uint64_t size, Inode *in,
@@ -12824,6 +13656,7 @@ int64_t Client::_write_success(Fh *f, utime_t start, uint64_t fpos,
   ++nr_write_request;
   update_io_stat_write(lat);
 
+  // 仅隐式位置写入保存了待发布的新位置，更新时重新取得位置锁。
   if (fpos) {
     lock_fh_pos(f);
     f->pos = fpos;
@@ -12833,6 +13666,7 @@ int64_t Client::_write_success(Fh *f, utime_t start, uint64_t fpos,
   r = (int64_t)request_size;
 
   // extend file?
+  // 覆盖已有范围不扩展文件，加密写的逻辑长度与对齐长度分开记录。
   if (request_size + request_offset > in->effective_size()) {
     if (encrypted) {
       in->set_effective_size(request_size + request_offset);
@@ -12842,6 +13676,7 @@ int64_t Client::_write_success(Fh *f, utime_t start, uint64_t fpos,
     in->size = totalwritten + offset;
     in->mark_caps_dirty(CEPH_CAP_FILE_WR);
 
+    // 接近配额时立刻上报，否则按可写范围余量决定是否提前申请扩展。
     if (is_quota_bytes_approaching(in, f->actor_perms)) {
       check_caps(in, CHECK_CAPS_NODELAY);
     } else if (is_max_size_approaching(in)) {
@@ -12854,6 +13689,7 @@ int64_t Client::_write_success(Fh *f, utime_t start, uint64_t fpos,
   }
 
   // mtime
+  // 即使没有扩展文件，内容变化也要推进时间和变更序号。
   in->mtime = in->ctime = ceph_clock_now();
   in->change_attr++;
   in->mark_caps_dirty(CEPH_CAP_FILE_WR);
@@ -12861,22 +13697,26 @@ int64_t Client::_write_success(Fh *f, utime_t start, uint64_t fpos,
   return r;
 }
 
+// 在完成队列重新取得客户端锁后才进入修改文件状态的写回调。
 void Client::C_Lock_Client_Finisher::finish(int r)
 {
   std::scoped_lock lock(clnt->client_lock);
   onfinish->complete(r);
 }
 
+// 汇合数据写入结果，成功时更新元数据并检查是否还要等待其他阶段。
 void Client::C_Write_Finisher::finish_io(int r)
 {
   bool fini;
 
   ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
 
+  // 归还这次写操作的缓冲引用，脏对象集合另有独立引用。
   clnt->put_cap_ref(in, CEPH_CAP_FILE_BUFFER);
 
   if (r >= 0) {
     if (is_file_write) {
+      // 缓存写要求同步语义时先刷出相应范围，再报告本次写入成功。
       if ((f->flags & O_SYNC) || (f->flags & O_DSYNC)) {
         clnt->_flush_range(in, offset, size);
       }
@@ -12885,6 +13725,7 @@ void Client::C_Write_Finisher::finish_io(int r)
     r = clnt->_write_success(f, start, fpos, req_ofs, req_size, offset, size, in, encrypted);
   }
 
+  // 记录数据阶段结果，只有最后一个完成条件满足时才能销毁本对象。
   iofinished = true;
   iofinished_r = r;
   fini = try_complete();
@@ -12893,6 +13734,7 @@ void Client::C_Write_Finisher::finish_io(int r)
     delete this;
 }
 
+// 内联迁移和数据写可分别结束，后到的一方继续推进最终完成。
 void Client::C_Write_Finisher::finish_onuninline(int r)
 {
   // Called by _write with client_lock held.
@@ -12903,6 +13745,7 @@ void Client::C_Write_Finisher::finish_onuninline(int r)
     delete this;
 }
 
+// 保存可选同步阶段的结果，交给统一收尾逻辑决定上报值。
 void Client::C_Write_Finisher::finish_fsync(int r)
 {
   bool fini;
@@ -12920,6 +13763,7 @@ void Client::C_Write_Finisher::finish_fsync(int r)
     delete this;
 }
 
+// 只有数据与内联迁移都已结束才推进同步或交付最终回调。
 bool Client::C_Write_Finisher::try_complete()
 {
   client_t const whoami = clnt->whoami;  // For the benefit of ldout prefix
@@ -12931,6 +13775,7 @@ bool Client::C_Write_Finisher::try_complete()
                        << " fsync_finished " << fsync_finished
                        << dendl;
 
+  // 写成功且还有同步要求时移交给非阻塞同步状态机。
   if (onuninlinefinished && iofinished && !fsync_finished && iofinished_r >= 0) {
     // Done with I/O AND uninline, but we want to do fsync
     CWF_fsync_finish *fsync_f = new CWF_fsync_finish(this);
@@ -12941,8 +13786,10 @@ bool Client::C_Write_Finisher::try_complete()
     state->advance();
   } else if (onuninlinefinished && iofinished) {
     // Now we are REALLY done...
+    // 数据和迁移都已收尾，最终通知前归还写授权。
     clnt->put_cap_ref(in, CEPH_CAP_FILE_WR);
 
+    // 最终收尾优先报告同步错误，其次报告未被版本竞争抵消的迁移错误。
     if (fsync_r < 0) {
       ldout(clnt->cct, 19) << " complete with fsync_r " << fsync_r << dendl;
       onfinish->complete(fsync_r);
@@ -12965,6 +13812,7 @@ bool Client::C_Write_Finisher::try_complete()
   return false;
 }
 
+// 写入管理对象保存原请求范围与缓冲链，供块对齐和异步回调共用。
 Client::WriteEncMgr::WriteEncMgr(Client *clnt,
                                  Fh *f, int64_t offset, uint64_t size,
                                  bufferlist& bl,
@@ -12984,10 +13832,12 @@ Client::WriteEncMgr::WriteEncMgr(Client *clnt,
   pbl = &bl;
 }
 
+// 写入管理对象的成员随最后一个引用一起释放。
 Client::WriteEncMgr::~WriteEncMgr()
 {
 }
 
+// 初始化写入所需的文件加密上下文。
 int Client::WriteEncMgr::init()
 {
 #if defined(__linux__)
@@ -13007,17 +13857,20 @@ int Client::WriteEncMgr::init()
   return 0;
 }
 
+// 为未覆盖的块边界读取旧内容，用额外引用跨越异步完成。
 int Client::WriteEncMgr::read(uint64_t off, uint64_t len, bufferlist *bl,
                                      iofinish_method_ctx<WriteEncMgr> *ioctx)
 {
   ldout(cct, 20) << __func__ << " off=" << off << " len=" << len << " bl=" << bl << " ioctx=" << ioctx << dendl;
   get();
 
+  // 已在文件尾之外的部分没有旧字节需要保留。
   if (off >= in->size) {
     ioctx->finish(0);
     return 0;
   }
 
+  // 标明这是写入前的内部读取，允许只写句柄读取要保留的字节。
   int r = clnt->_read(f, off, len, bl, ioctx->ctx(), true);
   if (r < 0) {
     ioctx->cancel(r);
@@ -13029,6 +13882,7 @@ int Client::WriteEncMgr::read(uint64_t off, uint64_t len, bufferlist *bl,
   return r;
 }
 
+// 通过完成回调归还管理对象引用，无需加密时直接调用具体写实现。
 int Client::WriteEncMgr::read_modify_write(Context *_iofinish)
 {
   get();
@@ -13222,6 +14076,7 @@ bool Client::WriteEncMgr::do_try_finish(int r)
 }
 #endif
 
+// 缓存写的实际范围可能因块对齐扩大，需同步给后续刷回操作。
 void Client::WriteEncMgr_Buffered::update_write_params()
 {
   if (iofinish) {
@@ -13229,21 +14084,26 @@ void Client::WriteEncMgr_Buffered::update_write_params()
   }
 }
 
+// 把文件字节交给对象缓存，区分单次写入和整个脏集合两种引用寿命。
 int Client::WriteEncMgr_Buffered::do_write()
 {
   ldout(cct, 10) << __func__ << dendl;
   int r =  0;
 
   // do buffered write
+  // 集合由干净转为有待写数据时才成对固定授权，由集合刷清回调归还。
   if (!in->oset.dirty_or_tx)
     clnt->get_cap_ref(in, CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_BUFFER);
 
+  // 每笔写另取缓冲引用，由本笔阻塞收尾或异步写回调归还。
   clnt->get_cap_ref(in, CEPH_CAP_FILE_BUFFER);
 
   // async, caching, non-blocking.
+  // 对象缓存按文件布局拆分字节范围，用当前快照上下文标识这批脏数据所属的版本。
   r = clnt->objectcacher->file_write(&in->oset, &in->layout,
                                      in->snaprealm->get_snap_context(),
                                      offset, size, *pbl, ceph::real_clock::now(),
+                                     // 回调在写回模式下等待缓存空间，在直写模式下等待本轮区间刷出。
                                      0, iofinish,
                                      !async
                                      ? clnt->objectcacher->CFG_block_writes_upfront()
@@ -13252,11 +14112,13 @@ int Client::WriteEncMgr_Buffered::do_write()
   return r;
 }
 
+// 非缓存写直接交给条带层，直到写完成才归还本笔缓冲引用。
 int Client::WriteEncMgr_NotBuffered::do_write()
 {
   ldout(cct, 10) << __func__ << dendl;
   clnt->get_cap_ref(in, CEPH_CAP_FILE_BUFFER);
 
+  // 同时传入截断长度和序号，让对象操作遵守当前截断边界。
   clnt->filer->write_trunc(in->ino, &in->layout, in->snaprealm->get_snap_context(),
                            offset, size, *pbl, ceph::real_clock::now(), 0,
                            in->truncate_size, in->truncate_seq,
@@ -13265,6 +14127,7 @@ int Client::WriteEncMgr_NotBuffered::do_write()
   return 0;
 }
 
+// 校验句柄、长度和配额后，按内联状态与授权选择数据写入路径。
 int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
 	               Context *onfinish, bool do_fsync, bool syncdataonly)
 {
@@ -13276,16 +14139,19 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
   CWF_iofinish *cwf_iofinish = NULL;
   C_SaferCond *cond_iofinish = NULL;
 
+  // 此内部入口拒绝零字节写，不下发空对象操作。
   if (size < 1) { // zero bytes write is not supported by osd
     return -EINVAL;
   }
 
+  // 只有同时越过配置上限和现有文件尾才在这里拒绝写入。
   if ( (uint64_t)(offset+size) > mdsmap->get_max_filesize() && //exceeds config
        (uint64_t)(offset+size) > in->size ) { //exceeds filesize 
       return -EFBIG;              
 	}
   ldout(cct, 7) << "_write fh " << f << " size " << size << " offset " << offset << dendl;
 
+  // 在取得写授权之前先检查布局所在存储池是否已满。
   if (objecter->osdmap_pool_full(in->layout.pool_id)) {
     return -ENOSPC;
   }
@@ -13297,12 +14163,14 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
     return -EBADF;
 
   // use/adjust fd pos?
+  // 负偏移才使用句柄当前位置，显式偏移不经过这里的追加定位。
   if (offset < 0) {
     lock_fh_pos(f);
     /*
      * FIXME: this is racy in that we may block _after_ this point waiting for caps, and size may
      * change out from under us.
      */
+    // 追加时先查当前文件尾，等待授权期间文件大小仍可能变化。
     if (f->flags & O_APPEND) {
       auto r = _lseek(f, 0, SEEK_END);
       if (r < 0) {
@@ -13312,11 +14180,13 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
     }
     offset = f->pos;
     fpos = offset+size;
+    // 在获取授权之前就释放位置锁，成功后再发布算出的新位置。
     unlock_fh_pos(f);
   }
 
   // check quota
   uint64_t endoff = offset + size;
+  // 配额检查只增加超出现有文件尾的那部分字节。
   if (endoff > in->size && is_quota_bytes_exceeded(in, endoff - in->size,
 						   f->actor_perms)) {
     return -EDQUOT;
@@ -13329,6 +14199,7 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
   // time it.
   utime_t start = mono_clock_now();
 
+  // 内联状态未知时先取回属性，以免覆盖原来保存在 inode 中的内容。
   if (in->inline_version == 0) {
     int r = _getattr(in, CEPH_STAT_CAP_INLINE_DATA, f->actor_perms, true);
     if (r < 0)
@@ -13341,12 +14212,15 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
     want = CEPH_CAP_FILE_BUFFER | CEPH_CAP_FILE_LAZYIO;
   else
     want = CEPH_CAP_FILE_BUFFER;
+  // 以写入末端申请必需的写和权限属性授权，缓冲能力只作为可选项。
   int r = get_caps(f, CEPH_CAP_FILE_WR|CEPH_CAP_AUTH_SHARED, want, &have, endoff);
   if (r < 0)
     return r;
 
+  // 归还权限属性引用，写引用一直保留到失败退出或最终完成。
   put_cap_ref(in, CEPH_CAP_AUTH_SHARED);
   if (size > 0) {
+    // 修改数据前按调用身份清除不应继续保留的设置身份位。
     r = clear_suid_sgid(in, f->actor_perms);
     if (r < 0) {
       put_cap_ref(in, CEPH_CAP_FILE_WR);
@@ -13354,15 +14228,18 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
     }
   }
 
+  // 保存用户请求的原始范围，避免后续加密对齐改变返回字节数。
   uint64_t request_offset = offset;
   uint64_t request_size = size;
 
+  // 直接写禁用缓冲和延迟读写路径。
   if (f->flags & O_DIRECT)
     have &= ~(CEPH_CAP_FILE_BUFFER | CEPH_CAP_FILE_LAZYIO);
 
   bool buffered_write = (cct->_conf->client_oc && (have & (CEPH_CAP_FILE_BUFFER | CEPH_CAP_FILE_LAZYIO)));
   ceph::ref_t<WriteEncMgr> enc_mgr;
 
+  // 依据缓存开关和实得授权选择读改写完成后的提交方式。
   if (buffered_write) {
     enc_mgr = ceph::make_ref<WriteEncMgr_Buffered>(this, f,
 						   offset, size, bl,
@@ -13375,6 +14252,7 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
 
 
   r = enc_mgr->init();
+  // 管理对象初始化失败时还未移交完成责任，需就地归还写引用。
   if (r < 0) {
     ldout(cct, 0) << __func__ << "(): enc_mgr init failed (r=" << r << ")" << dendl;
     put_cap_ref(in, CEPH_CAP_FILE_WR);
@@ -13390,6 +14268,7 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
   std::unique_ptr<Context> filer_iofinish = nullptr;
   
   if (in->inline_version < CEPH_INLINE_NONE) {
+    // 超过任一内联限制或缺少缓冲授权时，先发起旧内容迁移。
     if (endoff > cct->_conf->client_max_inline_size ||
         endoff > CEPH_INLINE_MAX_SIZE ||
         !(have & CEPH_CAP_FILE_BUFFER)) {
@@ -13400,6 +14279,7 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
 
       uint32_t len = in->inline_data.length();
 
+      // 覆盖中间区间时保留旧尾部，跨过原内容末端写入时补零。
       if (endoff < len)
         in->inline_data.begin(endoff).copy(len - endoff, bl); // XXX
 
@@ -13408,6 +14288,7 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
       else if (offset > len)
         in->inline_data.append_zero(offset - len);
 
+      // 把新内容及保留的尾部重新拼入内联副本，并推进内联版本。
       in->inline_data.append(bl);
       in->inline_version++;
 
@@ -13417,6 +14298,7 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
     }
   }
 
+  // 非阻塞写将原始范围、实际范围和同步要求保存在完成对象中。
   if (onfinish) {
      cwf_iofinish = new CWF_iofinish();
      iofinish.reset(cwf_iofinish);
@@ -13443,6 +14325,7 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
 
     // async, caching, non-blocking.
     ldout(cct, 10) << " _write_oc " << dendl;
+    // 缓存路径先保留需要的旧块字节，再把合成的数据交给对象缓存。
     r = enc_mgr->read_modify_write(iofinish.get());
     if (r < 0) {
       ldout(cct, 0) << __func__ << "(): enc_mgr read failed (r=" << r << ")" << dendl;
@@ -13462,11 +14345,13 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
         iof->complete(r);
       }
 
+      // 即使调用者提供了回调，这条路径也会让锁等待已发起的内联迁移。
       if (nullptr != onuninline) {
         client_lock.unlock();
         int uninline_ret = onuninline->wait();
         client_lock.lock();
 
+        // 版本比较被取消也可结束内联状态，避免用旧副本覆盖较新对象。
         if (uninline_ret >= 0 || uninline_ret == -ECANCELED) {
           in->inline_data.clear();
           in->inline_version = CEPH_INLINE_NONE;
@@ -13474,6 +14359,7 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
           check_caps(in, 0);
         }
 
+        // 迁移结果交给完成对象，与可能已经返回的数据写结果汇合。
         cwfp->finish_onuninline(uninline_ret);
       }
 
@@ -13482,6 +14368,7 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
       return 0;
     }
 
+    // 阻塞缓存写归还单次引用，集合引用继续保护尚未刷清的数据。
     put_cap_ref(in, CEPH_CAP_FILE_BUFFER);
 
     if (r < 0)
@@ -13490,10 +14377,12 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
     // flush cached write if O_SYNC is set on file fh
     // O_DSYNC == O_SYNC on linux < 2.6.33
     // O_SYNC = __O_SYNC | O_DSYNC on linux >= 2.6.33
+    // 同步标志要求在缓存接受数据后进一步刷出本次范围。
     if ((f->flags & O_SYNC) || (f->flags & O_DSYNC)) {
       _flush_range(in, offset, size);
     }
   } else {
+    // 直接写先排空重叠的缓存写，避免旧数据之后反向覆盖。
     if (f->flags & O_DIRECT)
       _flush_range(in, offset, size);
 
@@ -13508,6 +14397,7 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
       //the callback registered here needs to take it. This would cause incorrect lock order i.e., objecter->rwlock
       //taken by objecter's op_cancel and then 'client_lock' taken by callback. To fix the lock order, queue
       //the callback using the finisher
+      // 先排入完成队列再取客户端锁，避免取消对象写时反向获取两把锁。
       filer_iofinish.reset(new C_OnFinisher(new C_Lock_Client_Finisher(this, iofinish.get()), &objecter_finisher));
     }
 
@@ -13520,13 +14410,17 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
     }
 
     ldout(cct, 10) << " _write_filer" << dendl;
+    // 非缓存路径最终由 Filer 按布局提交带截断信息的对象写。
     enc_mgr->read_modify_write(filer_iofinish.get());
 
+    // 异步提交后转交本地持有的完成对象，零返回值不代表写入已提交。
     if (onfinish) {
       // handle non-blocking caller (onfinish != nullptr), we can now safely
       // release all the managed pointers
       filer_iofinish.release();
+      // 将数据写完成对象交给回调链，本地退出时不再销毁它。
       iofinish.release();
+      // 此处释放迁移等待对象的本地所有权，当前分支没有显式调用迁移完成函数。
       onuninline.release();
       cwf.release();
 
@@ -13535,6 +14429,7 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
       return 0;
     }
 
+    // 阻塞调用在锁外等对象结果，重新持锁后再释放缓冲引用。
     client_lock.unlock();
     r = cond_iofinish->wait();
     client_lock.lock();
@@ -13548,11 +14443,13 @@ success:
 
   // do not get here if non-blocking caller (onfinish != nullptr)
   ldout(cct, 10) << " _write_filer_succeess" << dendl;
+  // 成功后才更新文件长度、时间和隐式位置。
   r = _write_success(f, start, fpos, request_offset, request_size, enc_mgr->get_ofs(), enc_mgr->get_size(), in, enc_mgr->encrypted());
   if (enc_mgr->encrypted()) {
     logger->tinc(l_c_fscrypt_wr_lat, mono_clock_now() - start);
   }
 
+  // 额外同步失败时以同步错误替代写入字节数，这里固定请求完整同步。
   if (r >= 0 && do_fsync) {
     int64_t r1;
     client_lock.unlock();
@@ -13566,11 +14463,13 @@ done:
 
   // can not get here if non-blocking caller (onfinish != nullptr)
 
+  // 写入路径即使失败，也要收取已经启动的迁移结果。
   if (nullptr != onuninline) {
     client_lock.unlock();
     int uninline_ret = onuninline->wait();
     client_lock.lock();
 
+    // 迁移结束后清除旧副本并置脏写授权，促使 MDS 更新内联状态。
     if (uninline_ret >= 0 || uninline_ret == -ECANCELED) {
       in->inline_data.clear();
       in->inline_version = CEPH_INLINE_NONE;
@@ -13580,10 +14479,12 @@ done:
       r = uninline_ret;
   }
 
+  // 同步路径在全部收尾完成后归还写授权。
   put_cap_ref(in, CEPH_CAP_FILE_WR);
   return r;
 }
 
+// 句柄重载只领取暂存的异步错误，不会主动刷新对象集合。
 int Client::_flush(Fh *f)
 {
   Inode *in = f->inode.get();
@@ -13598,6 +14499,7 @@ int Client::_flush(Fh *f)
   return err;
 }
 
+// 通过属性修改路径提交按字节指定的新文件长度。
 int Client::truncate(const char *relpath, loff_t length, const UserPerm& perms) 
 {
   struct ceph_statx stx;
@@ -13605,6 +14507,7 @@ int Client::truncate(const char *relpath, loff_t length, const UserPerm& perms)
   return setattrx(relpath, &stx, CEPH_SETATTR_SIZE, perms);
 }
 
+// 描述符截断还要求句柄以可写模式打开。
 int Client::ftruncate(int fd, loff_t length, const UserPerm& perms) 
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -13630,6 +14533,7 @@ int Client::ftruncate(int fd, loff_t length, const UserPerm& perms)
   return _setattr(f->inode, &attr, CEPH_SETATTR_SIZE, perms);
 }
 
+// 先执行所需同步，再合并该句柄历史上尚未领取的异步错误。
 int Client::fsync(int fd, bool syncdataonly) 
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -13649,6 +14553,7 @@ int Client::fsync(int fd, bool syncdataonly)
     return -EBADF;
 #endif
   int r = _fsync(f, syncdataonly);
+  // 本次同步成功才用历史错误替换返回值，失败时保留本次错误。
   if (r == 0) {
     // The IOs in this fsync were okay, but maybe something happened
     // in the background that we shoudl be reporting?
@@ -13667,6 +14572,7 @@ int Client::fsync(int fd, bool syncdataonly)
   return r;
 }
 
+// 将日志确认、数据提交和授权刷回拆为可由回调继续推进的等待阶段。
 void Client::C_nonblocking_fsync_state::advance()
 {
   Context *advancer;
@@ -13686,16 +14592,19 @@ void Client::C_nonblocking_fsync_state::advance()
   switch (progress) {
   case 0:
     ldout(clnt->cct, 15) << "Client::C_nonblocking_fsync_state::advance - case 0" << dendl;
+    // 发起可能同步回调的工作之前先推进状态，防止回调重复启动刷回。
     progress = 1;
 
     if (clnt->cct->_conf->client_oc) {
       Context *finisher = new C_nonblocking_fsync_flush_finisher(clnt, this);
       flush_wait = true;
+      // 临时引用保证对象集合异步刷回期间文件仍存在。
       tmp_ref = in; // take a reference; C_SaferCond doesn't and _flush won't either
       clnt->_flush(in, finisher);
       ldout(clnt->cct, 15) << "using return-valued form of _fsync" << dendl;
     }
 
+    // 完整同步还要发出脏属性，并记录本轮应等到的事务编号。
     if (!syncdataonly && in->dirty_caps) {
       clnt->check_caps(in, CHECK_CAPS_NODELAY|CHECK_CAPS_SYNCHRONOUS);
       if (in->flushing_caps)
@@ -13706,6 +14615,7 @@ void Client::C_nonblocking_fsync_state::advance()
 
     ldout(clnt->cct, 10) << __func__ <<": in->unsafe_ops=" << in->unsafe_ops.size() << dendl;
 
+    // 存在已交付但尚未安全的修改时先催促 MDS 提交日志。
     if (!syncdataonly && !in->unsafe_ops.empty()) {
       waitfor_safe = true;
       clnt->flush_mdlog_sync(in);
@@ -13714,6 +14624,7 @@ void Client::C_nonblocking_fsync_state::advance()
       req = in->unsafe_ops.back();
       ldout(clnt->cct, 15) << "waiting on unsafe requests, last tid " << req->get_tid() <<  dendl;
 
+      // 持有队尾事务引用，并把续接对象挂入它的安全确认队列。
       req->get();
       req->waitfor_safe.push_back(advancer);
       // ------------  here is a state machine break point
@@ -13726,11 +14637,13 @@ void Client::C_nonblocking_fsync_state::advance()
     ldout(clnt->cct, 15) << "Client::C_nonblocking_fsync_state::advance - case 1" << dendl;
     progress = 2;
 
+    // 从安全确认恢复后归还跨等待持有的事务引用。
     if (waitfor_safe) {
       clnt->put_request(req);
       waitfor_safe = false;
     }
 
+    // 尚未取得对象刷回结果时停在数据阶段，由刷回回调重新驱动。
     if (flush_wait && !flush_completed) {
       // wait on a real reply instead of guessing
       ldout(clnt->cct, 15) << "waiting on data to flush" << dendl;
@@ -13738,6 +14651,7 @@ void Client::C_nonblocking_fsync_state::advance()
       return;
     } else {
       // FIXME: this can starve
+      // 没有待等的刷回回调时仍需检查写缓冲引用，唤醒后再检查一次。
       if (in->cap_refs[CEPH_CAP_FILE_BUFFER] > 0) {
         ldout(clnt->cct, 10) << "ino " << in->ino << " has " << in->cap_refs[CEPH_CAP_FILE_BUFFER]
                              << " uncommitted, waiting" << dendl;
@@ -13760,12 +14674,14 @@ void Client::C_nonblocking_fsync_state::advance()
       ldout(clnt->cct, 15) << "got " << result << " from flush writeback" << dendl;
     }
 
+    // 数据刷回失败时保留错误，跳过后续成功路径。
     if (result != 0) {
       // ERROR!
       ldout(clnt->cct, 15) << "Client::C_nonblocking_fsync_state::advance - ERROR!" << dendl;
       break;
     }
 
+    // 没有本轮元数据等待边界时可以结束同步。
     if (flush_tid <= 0) {
       // DONE!
       ldout(clnt->cct, 15) << "Client::C_nonblocking_fsync_state::advance - DONE!" << dendl;
@@ -13791,6 +14707,7 @@ void Client::C_nonblocking_fsync_state::advance()
                            << " it->first " << it->first
                            << " flush_tid " << flush_tid
                            << dendl;
+      // 只等待不晚于本轮边界的刷回，后续新修改不应延长此次同步。
       if (it->first <= flush_tid) {
         ldout(clnt->cct, 10) << __func__ << " on " << *in << " flushing "
                              << ccap_string(it->second) << " flush_tid " << flush_tid
@@ -13799,6 +14716,7 @@ void Client::C_nonblocking_fsync_state::advance()
         ldout(clnt->cct, 10) << "Adding onfinish " << onfinish
                              << " for C_nonblocking_fsync_state " << this
                              << dendl;
+        // 同一轮唤醒中再次等待时进入待处理队列，避免立即重复消费。
         if (progress == 3)
           in->waitfor_caps.push_back(advancer);
         else
@@ -13827,12 +14745,14 @@ void Client::C_nonblocking_fsync_state::advance()
   lat -= start;
   clnt->logger->tinc(l_c_fsync, lat);
 
+  // 交付最终结果后状态对象自行结束生命周期。
   onfinish->complete(result);
 
   // we're done
   delete this;
 }
 
+// 先记下刷回结果，只有状态机正等数据时才从此回调推进。
 void Client::C_nonblocking_fsync_state::complete_flush(int r)
 {
   client_t const whoami = clnt->whoami;  // For the benefit of ldout prefix
@@ -13844,10 +14764,12 @@ void Client::C_nonblocking_fsync_state::complete_flush(int r)
 
   flush_completed = true;
   result = r;
+  // 刷回可能在发起时内联完成，此时只记录结果，避免递归推进。
   if (progress == 2)
     advance();
 }
 
+// 授权或安全确认等待结束后在客户端锁内恢复同步状态机。
 void Client::C_nonblocking_fsync_state_advancer::finish(int r)
 {
   client_t const whoami = clnt->whoami;  // For the benefit of ldout prefix
@@ -13860,6 +14782,7 @@ void Client::C_nonblocking_fsync_state_advancer::finish(int r)
   state->advance();
 }
 
+// 启动非阻塞同步，实际结果由调用方提供的完成上下文接收。
 int64_t Client::nonblocking_fsync(Inode *in, bool syncdataonly, Context *onfinish)
 {
   C_nonblocking_fsync_state *state = new C_nonblocking_fsync_state(this, in, syncdataonly, onfinish);
@@ -13872,6 +14795,7 @@ int64_t Client::nonblocking_fsync(Inode *in, bool syncdataonly, Context *onfinis
   return 0;
 }
 
+// 阻塞同步先并行发起数据与必要的属性刷回，再分别等待相应确认。
 int Client::_fsync(Inode *in, bool syncdataonly)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
@@ -13887,11 +14811,13 @@ int Client::_fsync(Inode *in, bool syncdataonly)
   
   if (cct->_conf->client_oc) {
     object_cacher_completion.reset(new C_SaferCond("Client::_fsync::lock"));
+    // 条件对象不持有文件引用，另用强引用保护让锁期间的 inode。
     tmp_ref = in; // take a reference; C_SaferCond doesn't and _flush won't either
     _flush(in, object_cacher_completion.get());
     ldout(cct, 15) << "using return-valued form of _fsync" << dendl;
   }
   
+  // 仅同步数据时跳过这里的脏属性刷回和后面的元数据日志等待。
   if (!syncdataonly && in->dirty_caps) {
     check_caps(in, CHECK_CAPS_NODELAY|CHECK_CAPS_SYNCHRONOUS);
     if (in->flushing_caps)
@@ -13899,16 +14825,20 @@ int Client::_fsync(Inode *in, bool syncdataonly)
   } else ldout(cct, 10) << "no metadata needs to commit" << dendl;
 
   if (!syncdataonly && !in->unsafe_ops.empty()) {
+    // 催促相关会话提交日志，再等该文件队尾事务安全确认。
     flush_mdlog_sync(in);
 
     MetaRequest *req = in->unsafe_ops.back();
     ldout(cct, 15) << "waiting on unsafe requests, last tid " << req->get_tid() <<  dendl;
 
     req->get();
+    // 先固定请求再等安全确认，确认期间它可能已从全局在途表移除。
     wait_on_context_list(req->waitfor_safe);
+    // 安全确认的等待结束后，归还为跨越等待而额外持有的请求引用。
     put_request(req);
   }
 
+  // 有对象缓存完成条件时直接领取真实刷回结果。
   if (nullptr != object_cacher_completion) { // wait on a real reply instead of guessing
     client_lock.unlock();
     ldout(cct, 15) << "waiting on data to flush" << dendl;
@@ -13917,6 +14847,7 @@ int Client::_fsync(Inode *in, bool syncdataonly)
     ldout(cct, 15) << "got " << r << " from flush writeback" << dendl;
   } else {
     // FIXME: this can starve
+    // 无缓存完成条件时等普通写缓冲引用退出，写委托自身保留的引用除外。
     while (!in->is_last_cap_ref(CEPH_CAP_FILE_BUFFER)) {
       ldout(cct, 10) << "ino " << in->ino << " has " << in->cap_refs[CEPH_CAP_FILE_BUFFER]
 		     << " uncommitted, waiting" << dendl;
@@ -13924,6 +14855,7 @@ int Client::_fsync(Inode *in, bool syncdataonly)
     }
   }
 
+  // 数据提交成功后才等待本轮对应的元数据刷回边界。
   if (!r) {
     if (flush_tid > 0)
       wait_sync_caps(in, flush_tid);
@@ -13941,12 +14873,14 @@ int Client::_fsync(Inode *in, bool syncdataonly)
   return r;
 }
 
+// 句柄重载将同步范围限定在该句柄引用的文件上。
 int Client::_fsync(Fh *f, bool syncdataonly)
 {
   ldout(cct, 8) << "_fsync(" << f << ", " << (syncdataonly ? "dataonly)":"data+metadata)") << dendl;
   return _fsync(f->inode.get(), syncdataonly);
 }
 
+// 从句柄指向的 inode 取得所需属性，成功后填充传统结果。
 int Client::fstat(int fd, struct stat *stbuf, const UserPerm& perms, int mask)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -13968,6 +14902,7 @@ int Client::fstat(int fd, struct stat *stbuf, const UserPerm& perms, int mask)
   return r;
 }
 
+// 将查询字段换算成授权掩码，允许只读取本地缓存。
 int Client::fstatx(int fd, struct ceph_statx *stx, const UserPerm& perms,
 		   unsigned int want, unsigned int flags)
 {
@@ -13986,6 +14921,7 @@ int Client::fstatx(int fd, struct ceph_statx *stx, const UserPerm& perms,
   unsigned mask = statx_to_mask(flags, want);
 
   int r = 0;
+  // 掩码为零时跳过远端刷新，仍可填充已知属性。
   if (mask) {
     r = _getattr(f->inode, mask, perms);
     if (r < 0) {
@@ -13999,6 +14935,7 @@ int Client::fstatx(int fd, struct ceph_statx *stx, const UserPerm& perms,
   return r;
 }
 
+// 相对目录描述符查找目标，沿用调用者指定的链接和同步语义。
 int Client::statxat(int dirfd, const char *relpath,
                     struct ceph_statx *stx, const UserPerm& perms,
                     unsigned int want, unsigned int flags) {
@@ -14036,6 +14973,7 @@ int Client::statxat(int dirfd, const char *relpath,
   return r;
 }
 
+// 路径解析成功且目标为目录后才替换当前工作目录引用。
 int Client::chdir(const char *relpath, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -14062,6 +15000,7 @@ int Client::chdir(const char *relpath, const UserPerm& perms)
   return 0;
 }
 
+// 从当前目录沿父链接回溯到挂载根，逐级拼出可见路径。
 int Client::_getcwd(string& dir, const UserPerm& perms)
 {
   filepath path;
@@ -14072,6 +15011,7 @@ int Client::_getcwd(string& dir, const UserPerm& perms)
     ceph_assert(in->dentries.size() < 2); // dirs can't be hard-linked
 
     // A cwd or ancester is unlinked
+    // 父链接缺失时需要补查，不能把缓存断点当作根。
     if (in->dentries.empty()) {
       return -ENOENT;
     }
@@ -14104,6 +15044,7 @@ int Client::_getcwd(string& dir, const UserPerm& perms)
   return 0;
 }
 
+// 对外查询工作目录时先确保挂载尚可访问。
 int Client::getcwd(string& dir, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -14114,6 +15055,7 @@ int Client::getcwd(string& dir, const UserPerm& perms)
   return _getcwd(dir, perms);
 }
 
+// 将对象层容量和目录配额合并成文件系统统计。
 int Client::_statfs(Inode *in, struct statvfs *stbuf,
 		   const UserPerm& perms)
 {
@@ -14127,12 +15069,14 @@ int Client::_statfs(Inode *in, struct statvfs *stbuf,
   C_SaferCond cond;
 
   const vector<int64_t> &data_pools = mdsmap->get_data_pools();
+  // 单数据池可直接查该池，多池布局改取整体统计。
   if (data_pools.size() == 1) {
     objecter->get_fs_stats(stats, data_pools[0], &cond);
   } else {
     objecter->get_fs_stats(stats, std::optional<int64_t>(), &cond);
   }
 
+  // 放开客户端锁等待对象层统计，再重新持锁读取配额与目录信息。
   client_lock.unlock();
   int rval = cond.wait();
   client_lock.lock();
@@ -14141,6 +15085,7 @@ int Client::_statfs(Inode *in, struct statvfs *stbuf,
   // Usually quota_root will == root_ancestor, but if the mount root has no
   // quota but we can see a parent of it that does have a quota, we'll
   // respect that one instead.
+  // 文件数和字节限制可能分别来自不同祖先，需独立寻找配额根。
   InodeRef qr_bytes = in->quota.is_enabled(QUOTA_MAX_BYTES) ? in : get_quota_root(in, perms, QUOTA_MAX_BYTES);
   InodeRef qr_files = in->quota.is_enabled(QUOTA_MAX_FILES) ? in : get_quota_root(in, perms, QUOTA_MAX_FILES);
 
@@ -14162,6 +15107,7 @@ int Client::_statfs(Inode *in, struct statvfs *stbuf,
    * blocks.  We use 4MB only because it is big enough, and because it
    * actually *is* the (ceph) default block size.
    */
+  // 以四兆字节为统计块大小，配额字节和对象层的千字节统计分别换算。
   const int CEPH_BLOCK_SHIFT = 22;
   stbuf->f_frsize = 1 << CEPH_BLOCK_SHIFT;
   stbuf->f_bsize = 1 << CEPH_BLOCK_SHIFT;
@@ -14184,6 +15130,7 @@ int Client::_statfs(Inode *in, struct statvfs *stbuf,
     // Skip the getattr if any sessions are stale, as we don't want to
     // block `df` if this client has e.g. been evicted, or if the MDS cluster
     // is unhealthy.
+    // 存在失效会话时跳过强制刷新，避免容量查询卡在不可用的 MDS 上。
     if (!_any_stale_sessions()) {
       int r = _getattr(qr_bytes, 0, perms, true);
       if (r != 0) {
@@ -14219,6 +15166,7 @@ int Client::_statfs(Inode *in, struct statvfs *stbuf,
   return rval;
 }
 
+// 将锁类型、字节范围和所有者编码为元数据请求，成功后同步本地记录。
 int Client::_do_filelock(Inode *in, Fh *fh, int lock_type, int op, int sleep,
 			 struct flock *fl, uint64_t owner, bool removing)
 {
@@ -14227,6 +15175,7 @@ int Client::_do_filelock(Inode *in, Fh *fh, int lock_type, int op, int sleep,
 		 << " type " << fl->l_type << " owner " << owner
 		 << " " << fl->l_start << "~" << fl->l_len << dendl;
 
+  // 已丢失锁状态的文件不能继续按原记录申请新锁。
   if (in->flags & I_ERROR_FILELOCK)
     return -EIO;
 
@@ -14240,6 +15189,7 @@ int Client::_do_filelock(Inode *in, Fh *fh, int lock_type, int op, int sleep,
   else
     return -EIO;
 
+  // 查询冲突与解锁都不应等待另一个所有者释放锁。
   if (op != CEPH_MDS_OP_SETFILELOCK || lock_cmd == CEPH_LOCK_UNLOCK)
     sleep = 0;
 
@@ -14248,6 +15198,7 @@ int Client::_do_filelock(Inode *in, Fh *fh, int lock_type, int op, int sleep,
    * is sufficient to identify the owner of lock. (old code uses
    * both 'owner' and 'pid')
    */
+  // 最高位告知服务端仅凭所有者标识即可区分锁的归属。
   owner |= (1ULL << 63);
 
   MetaRequest *req = new MetaRequest(op);
@@ -14267,12 +15218,14 @@ int Client::_do_filelock(Inode *in, Fh *fh, int lock_type, int op, int sleep,
   int ret;
   bufferlist bl;
 
+  // 可阻塞请求额外持有引用，使外部中断回调能定位原事务。
   if (sleep && switch_interrupt_cb) {
     // enable interrupt
     switch_interrupt_cb(callback_handle, req->get());
     ret = make_request(req, fh->actor_perms, NULL, NULL, -1, &bl);
     // disable interrupt
     switch_interrupt_cb(callback_handle, NULL);
+    // 加锁成功与中断可能交错，锁效果已撤销时向调用方返回中止原因。
     if (ret == 0 && req->aborted()) {
       // effect of this lock request has been revoked by the 'lock intr' request
       ret = req->get_abort_code();
@@ -14283,6 +15236,7 @@ int Client::_do_filelock(Inode *in, Fh *fh, int lock_type, int op, int sleep,
   }
 
   if (ret == 0) {
+    // 查询结果从额外载荷解码，不改变本地持锁集合。
     if (op == CEPH_MDS_OP_GETFILELOCK) {
       ceph_filelock filelock;
       auto p = bl.cbegin();
@@ -14313,8 +15267,10 @@ int Client::_do_filelock(Inode *in, Fh *fh, int lock_type, int op, int sleep,
 	ceph_abort();
 	return -EINVAL;
       }
+      // 文件级记录供重连恢复，句柄级记录供关闭时查找应解锁的范围。
       _update_lock_state(fl, owner, lock_state);
 
+      // 正在批量释放句柄时不再把锁写回该句柄。
       if (!removing) {
 	if (lock_type == CEPH_LOCK_FCNTL) {
 	  if (!fh->fcntl_locks)
@@ -14333,11 +15289,14 @@ int Client::_do_filelock(Inode *in, Fh *fh, int lock_type, int op, int sleep,
   return ret;
 }
 
+// 对已发往 MDS 的阻塞锁请求发送匹配锁规则的中断请求。
 int Client::_interrupt_filelock(MetaRequest *req)
 {
   // Set abort code, but do not kick. The abort code prevents the request
   // from being re-sent.
+  // 先标记原请求已中断，避免它在会话恢复或转发后再次提交。
   req->abort(-EINTR);
+  // 尚未选定接收方时无需另发远端解锁请求。
   if (req->mds < 0)
     return 0; // haven't sent the request
 
@@ -14358,6 +15317,7 @@ int Client::_interrupt_filelock(MetaRequest *req)
   in->make_nosnap_relative_path(path);
   intr_req->set_filepath(path); // why not filepath(ino=in->ino) FIXME ??
   intr_req->set_inode(in);
+  // 沿用原锁请求的所有者与字节范围，只替换中断规则和解锁类型。
   intr_req->head.args.filelock_change = req->head.args.filelock_change;
   intr_req->head.args.filelock_change.rule = lock_type;
   intr_req->head.args.filelock_change.type = CEPH_LOCK_UNLOCK;
@@ -14366,6 +15326,7 @@ int Client::_interrupt_filelock(MetaRequest *req)
   return make_request(intr_req, perms, NULL, NULL, -1);
 }
 
+// 重连时分别编码记录锁和整文件锁的数量及各自持有范围。
 void Client::_encode_filelocks(Inode *in, bufferlist& bl)
 {
   if (!in->fcntl_locks && !in->flock_locks)
@@ -14395,6 +15356,7 @@ void Client::_encode_filelocks(Inode *in, bufferlist& bl)
 		 << " fcntl locks, " << nr_flock_locks << " flock locks" <<  dendl;
 }
 
+// 关闭句柄时先收集待释放范围，再逐项向服务端解锁。
 void Client::_release_filelocks(Fh *fh)
 {
   if (!fh->fcntl_locks && !fh->flock_locks)
@@ -14409,6 +15371,7 @@ void Client::_release_filelocks(Fh *fh)
     auto &lock_state = fh->fcntl_locks;
     for(auto p = lock_state->held_locks.begin(); p != lock_state->held_locks.end(); ) {
       auto q = p++;
+      // 会话已丢失锁时只清除本地记录，避免对新会话发送旧解锁请求。
       if (in->flags & I_ERROR_FILELOCK) {
 	lock_state->remove_lock(q->second);
       } else {
@@ -14430,6 +15393,7 @@ void Client::_release_filelocks(Fh *fh)
     lock_state.reset();
   }
 
+  // 只有最后一把失效锁被清理后才解除文件锁错误状态。
   if ((in->flags & I_ERROR_FILELOCK) && !in->has_any_filelocks())
     in->flags &= ~I_ERROR_FILELOCK;
 
@@ -14452,6 +15416,7 @@ void Client::_release_filelocks(Fh *fh)
   }
 }
 
+// 用统一范围表示维护本地锁集合，区分加锁与解锁。
 void Client::_update_lock_state(struct flock *fl, uint64_t owner,
 				ceph_lock_state_t *lock_state)
 {
@@ -14480,6 +15445,7 @@ void Client::_update_lock_state(struct flock *fl, uint64_t owner,
   }
 }
 
+// 查询记录锁冲突，把服务端返回的持有者与范围写回输入结构。
 int Client::_getlk(Fh *fh, struct flock *fl, uint64_t owner)
 {
   Inode *in = fh->inode.get();
@@ -14488,6 +15454,7 @@ int Client::_getlk(Fh *fh, struct flock *fl, uint64_t owner)
   return ret;
 }
 
+// 记录锁是否等待冲突解除由调用者指定。
 int Client::_setlk(Fh *fh, struct flock *fl, uint64_t owner, int sleep)
 {
   Inode *in = fh->inode.get();
@@ -14497,6 +15464,7 @@ int Client::_setlk(Fh *fh, struct flock *fl, uint64_t owner, int sleep)
   return ret;
 }
 
+// 把整文件锁选项转换成覆盖整个文件的锁请求。
 int Client::_flock(Fh *fh, int cmd, uint64_t owner)
 {
   Inode *in = fh->inode.get();
@@ -14530,6 +15498,7 @@ int Client::_flock(Fh *fh, int cmd, uint64_t owner)
   return ret;
 }
 
+// 解析快照路径并排除活动视图，取回对应快照信息。
 int Client::get_snap_info(const char *path, const UserPerm &perms, SnapInfo *snap_info) {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
   if (!mref_reader.is_state_satisfied()) {
@@ -14551,6 +15520,7 @@ int Client::get_snap_info(const char *path, const UserPerm &perms, SnapInfo *sna
   return 0;
 }
 
+// 从低层提供的文件节点开始计算所在文件系统的容量。
 int Client::ll_statfs(Inode *in, struct statvfs *stbuf, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -14561,6 +15531,7 @@ int Client::ll_statfs(Inode *in, struct statvfs *stbuf, const UserPerm& perms)
   return _statfs(in, stbuf, perms);
 }
 
+// 先解析路径以便将该位置适用的目录配额计入结果。
 int Client::statfs(const char *path, struct statvfs *stbuf, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -14578,6 +15549,7 @@ int Client::statfs(const char *path, struct statvfs *stbuf, const UserPerm& perm
   return _statfs(in, stbuf, perms);
 }
 
+// 根据外部实际提供的回调启动对应的异步执行队列。
 void Client::_ll_register_callbacks(struct ceph_client_callback_args *args)
 {
   if (!args)
@@ -14615,6 +15587,7 @@ void Client::_ll_register_callbacks(struct ceph_client_callback_args *args)
 }
 
 // This is deprecated, use ll_register_callbacks2() instead.
+// 在挂载生命周期允许的阶段安装低层回调，避免运行中更换回调目标。
 void Client::ll_register_callbacks(struct ceph_client_callback_args *args)
 {
   ceph_assert(!is_mounting() && !is_mounted() && !is_unmounting());
@@ -14622,6 +15595,7 @@ void Client::ll_register_callbacks(struct ceph_client_callback_args *args)
   _ll_register_callbacks(args);
 }
 
+// 带返回值的注册接口在挂载状态不允许替换回调时返回忙。
 int Client::ll_register_callbacks2(struct ceph_client_callback_args *args)
 {
   if (is_mounting() || is_mounted() || is_unmounting())
@@ -14664,6 +15638,7 @@ std::pair<int, bool> Client::test_dentry_handling(bool can_invalidate)
   return r;
 }
 
+// 发起全局数据与授权刷回，并以本轮事务号为边界等待元数据确认。
 int Client::_sync_fs()
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
@@ -14674,14 +15649,17 @@ int Client::_sync_fs()
   std::unique_ptr<C_SaferCond> cond = nullptr; 
   if (cct->_conf->client_oc) {
     cond.reset(new C_SaferCond("Client::_sync_fs:lock"));
+    // 先让所有对象集合开始刷写，使数据提交和元数据同步可以重叠。
     objectcacher->flush_all(cond.get());
   }
 
   // flush caps
   flush_caps_sync();
+  // 固定本次同步边界，后续产生的新刷回事务无需一并等完。
   ceph_tid_t flush_tid = last_flush_tid;
 
   // flush the mdlog before waiting for unsafe requests.
+  // 在等待非安全请求之前催促服务端提交相应日志。
   flush_mdlog_sync();
 
   flush_cap_releases();
@@ -14692,6 +15670,7 @@ int Client::_sync_fs()
   wait_sync_caps(flush_tid);
 
   if (nullptr != cond) {
+    // 等待对象层期间释放客户端锁，此路径未把等待返回值传给调用者。
     client_lock.unlock();
     ldout(cct, 15) << __func__ << " waiting on data to flush" << dendl;
     cond->wait();
@@ -14702,6 +15681,7 @@ int Client::_sync_fs()
   return 0;
 }
 
+// 只为仍处于有效挂载状态的实例执行全局同步。
 int Client::sync_fs()
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -14713,17 +15693,20 @@ int Client::sync_fs()
   return _sync_fs();
 }
 
+// 在客户端锁内触发本地缓存回收。
 int64_t Client::drop_caches()
 {
   std::scoped_lock l(client_lock);
   return objectcacher->release_all();
 }
 
+// 通过改变句柄模式和打开引用调整延迟读写授权需求。
 int Client::_lazyio(Fh *fh, int enable)
 {
   Inode *in = fh->inode.get();
   ldout(cct, 20) << __func__ << " " << *in << " " << !!enable << dendl;
 
+  // 模式没有变化时直接返回，避免重复增减打开计数。
   if (!!(fh->mode & CEPH_FILE_MODE_LAZY) == !!enable)
     return 0;
 
@@ -14743,6 +15726,7 @@ int Client::_lazyio(Fh *fh, int enable)
   return 0;
 }
 
+// 按描述符定位需要切换延迟读写模式的句柄。
 int Client::lazyio(int fd, int enable)
 {
   std::scoped_lock l(client_lock);
@@ -14753,6 +15737,7 @@ int Client::lazyio(int fd, int enable)
   return _lazyio(f, enable);
 }
 
+// 低层接口直接使用传入句柄切换延迟读写模式。
 int Client::ll_lazyio(Fh *fh, int enable)
 {
   ldout(cct, 3) << __func__ << " " << fh << " " << fh->inode->ino << " " << !!enable << dendl;
@@ -14762,6 +15747,7 @@ int Client::ll_lazyio(Fh *fh, int enable)
   return _lazyio(fh, enable);
 }
 
+// 当前按整个文件同步数据，不按传入区间裁剪，也未转发同步返回码。
 int Client::lazyio_propagate(int fd, loff_t offset, size_t count)
 {
   std::scoped_lock l(client_lock);
@@ -14778,6 +15764,7 @@ int Client::lazyio_propagate(int fd, loff_t offset, size_t count)
   return 0;
 }
 
+// 数据同步后尝试释放缓存，成功释放时再查询文件大小。
 int Client::lazyio_synchronize(int fd, loff_t offset, size_t count)
 {
   std::scoped_lock l(client_lock);
@@ -14802,6 +15789,7 @@ int Client::lazyio_synchronize(int fd, loff_t offset, size_t count)
 // =============================
 // snaps
 
+// 从目标目录进入虚拟快照目录，用创建目录路径提交快照和附加信息。
 int Client::mksnap(const char *relpath, const char *name, const UserPerm& perm,
                    mode_t mode, const std::map<std::string, std::string> &metadata)
 {
@@ -14814,6 +15802,7 @@ int Client::mksnap(const char *relpath, const char *name, const UserPerm& perm,
   if (int rc = path_walk(cwd, filepath(relpath), &wdr, perm, {}); rc < 0) {
     return rc;
   }
+  // 尊重子卷快照可见性设置时先检查当前入口是否可见。
   if (respect_subvolume_snapshot_visibility &&
       !wdr.target->snaprealm->is_snapdir_visible) {
       return -EPERM;
@@ -14825,6 +15814,7 @@ int Client::mksnap(const char *relpath, const char *name, const UserPerm& perm,
   return _mkdir(wdr, mode, perm, nullptr, metadata);
 }
 
+// 在虚拟快照目录内按名字删除指定快照。
 int Client::rmsnap(const char *relpath, const char *name, const UserPerm& perms, bool check_perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -14844,6 +15834,7 @@ int Client::rmsnap(const char *relpath, const char *name, const UserPerm& perms,
   return _rmdir(snapdir.get(), name, perms, check_perms);
 }
 
+// 校验快照元数据操作类型和目标视图，再把键值及操作标志编码给 MDS。
 int Client::do_snap_md_op(const char* path, const string& md_key,
                           const string& md_val, const unsigned int op_flag,
                           const UserPerm &perms)
@@ -14866,6 +15857,7 @@ int Client::do_snap_md_op(const char* path, const string& md_key,
     return rc;
   }
 
+  // 活动文件没有对应的快照元数据可供修改。
   if (wdr.target->snapid == CEPH_NOSNAP) {
     return -EINVAL;
   }
@@ -14898,6 +15890,7 @@ int Client::do_snap_md_op(const char* path, const string& md_key,
 // =============================
 // expose caps
 
+// 通过打开文件取得当前已颁发的授权掩码。
 int Client::get_caps_issued(int fd)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -14913,6 +15906,7 @@ int Client::get_caps_issued(int fd)
   return f->inode->caps_issued();
 }
 
+// 通过路径查询目标当前持有的授权位。
 int Client::get_caps_issued(const char *path, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -14931,6 +15925,7 @@ int Client::get_caps_issued(const char *path, const UserPerm& perms)
 // =========================================
 // low level
 
+// 虚拟快照目录沿用父目录身份，变更时间和版本取自快照域。
 void Client::refresh_snapdir_attrs(Inode *in, Inode *diri) {
   ldout(cct, 10) << __func__ << ": snapdir inode=" << *in
                  << ", inode=" << *diri << dendl;
@@ -14952,12 +15947,14 @@ void Client::refresh_snapdir_attrs(Inode *in, Inode *diri) {
   // copy posix acls to snapshotted inode
   in->xattrs.clear();
   for (auto &[xattr_key, xattr_value] : diri->xattrs) {
+    // 只复制系统命名空间中的属性，使快照入口沿用父目录访问控制。
     if (xattr_key.rfind("system.", 0) == 0) {
       in->xattrs[xattr_key] = xattr_value;
     }
   }
 }
 
+// 以原目录编号和特殊快照号缓存虚拟目录，首次创建时补齐属性。
 InodeRef Client::open_snapdir(const InodeRef& diri)
 {
   Inode *in;
@@ -14978,6 +15975,7 @@ InodeRef Client::open_snapdir(const InodeRef& diri)
   return in;
 }
 
+// 在指定父目录中查找名字，成功时同时返回属性和低层引用。
 int Client::ll_lookup(Inode *parent, const char *name, struct stat *attr,
 		      Inode **out, const UserPerm& perms)
 {
@@ -14994,6 +15992,7 @@ int Client::ll_lookup(Inode *parent, const char *name, struct stat *attr,
 
   int r = 0;
   if (should_check_perms()) {
+    // 普通名字需要检查父目录搜索权，两个特殊名字走单独规则。
     if (strcmp(name, ".") && strcmp(name, "..")) {
       r = may_lookup(parent, perms);
       if (r < 0)
@@ -15029,6 +16028,7 @@ int Client::ll_lookup(Inode *parent, const char *name, struct stat *attr,
 
   ceph_assert(in);
   fill_stat(in, attr);
+  // 交给低层的裸指针必须由后续遗忘操作归还引用。
   _ll_get(in.get());
 
  out:
@@ -15039,6 +16039,7 @@ int Client::ll_lookup(Inode *parent, const char *name, struct stat *attr,
   return r;
 }
 
+// 按完整文件标识查缓存，未命中时按快照类型选择远端查询或本地构造。
 int Client::ll_lookup_vino(
     vinodeno_t vino,
     const UserPerm& perms,
@@ -15066,6 +16067,7 @@ int Client::ll_lookup_vino(
   uint64_t snapid = vino.snapid;
 
   // for snapdir, find the non-snapped dir inode
+  // 虚拟快照目录要先取得活动目录，再从它派生快照入口。
   if (snapid == CEPH_SNAPDIR)
     vino.snapid = CEPH_NOSNAP;
 
@@ -15080,12 +16082,14 @@ int Client::ll_lookup_vino(
     // open the snapdir and put the inode ref
     auto snapdir = open_snapdir(tmp);
     *inode = snapdir.get();
+    // 将临时取得的父目录引用换成对外返回的快照目录引用。
     _ll_forget(tmp, 1);
     _ll_get(*inode);
   }
   return 0;
 }
 
+// 用活动视图补全仅包含文件号的低层查询。
 int Client::ll_lookup_inode(
     struct inodeno_t ino,
     const UserPerm& perms,
@@ -15095,6 +16099,7 @@ int Client::ll_lookup_inode(
   return ll_lookup_vino(vino, perms, inode);
 }
 
+// 按请求字段选择查找授权，并把结果作为扩展属性结构交付。
 int Client::ll_lookupx(Inode *parent, const char *name, Inode **out,
 		       struct ceph_statx *stx, unsigned want, unsigned flags,
 		       const UserPerm& perms)
@@ -15136,6 +16141,7 @@ int Client::ll_lookupx(Inode *parent, const char *name, Inode **out,
   return r;
 }
 
+// 对整条路径执行低层查询，成功后固定返回的目标。
 int Client::ll_walk(const char* name, Inode **out, struct ceph_statx *stx,
 		    unsigned int want, unsigned int flags, const UserPerm& perms)
 {
@@ -15166,10 +16172,12 @@ int Client::ll_walk(const char* name, Inode **out, struct ceph_statx *stx,
   }
 }
 
+// 第一次低层查找把计数转换为实际 inode 引用，并记录快照占用。
 void Client::_ll_get(Inode *in)
 {
   if (in->ll_ref == 0) {
     in->iget();
+    // 低层持有目录期间还要固定父目录项，保留回溯所需的链接。
     if (in->is_dir() && !in->dentries.empty()) {
       ceph_assert(in->dentries.size() == 1); // dirs can't be hard-linked
       in->get_first_parent()->get(); // pin dentry
@@ -15181,6 +16189,7 @@ void Client::_ll_get(Inode *in)
   ldout(cct, 20) << __func__ << " " << in << " " << in->ino << " -> " << in->ll_ref << dendl;
 }
 
+// 批量归还查找计数，仅归零时解除目录项、快照和文件引用。
 int Client::_ll_put(Inode *in, uint64_t num)
 {
   in->ll_put(num);
@@ -15194,6 +16203,7 @@ int Client::_ll_put(Inode *in, uint64_t num)
       auto p = ll_snap_ref.find(in->snapid);
       ceph_assert(p != ll_snap_ref.end());
       ceph_assert(p->second > 0);
+      // 同一快照的最后一个文件不再被低层持有时移除快照计数。
       if (--p->second == 0)
 	ll_snap_ref.erase(p);
     }
@@ -15204,6 +16214,7 @@ int Client::_ll_put(Inode *in, uint64_t num)
   }
 }
 
+// 卸载时遍历所有仍被低层固定的文件，集中归还查找引用。
 void Client::_ll_drop_pins()
 {
   ldout(cct, 10) << __func__ << dendl;
@@ -15220,6 +16231,7 @@ void Client::_ll_drop_pins()
   }
 }
 
+// 按低层通知减少查找引用，根目录保留到卸载阶段。
 bool Client::_ll_forget(Inode *in, uint64_t count)
 {
   inodeno_t ino = in->ino;
@@ -15237,6 +16249,7 @@ bool Client::_ll_forget(Inode *in, uint64_t count)
   if (ino == 1) return true;  // ignore forget on root.
 
   bool last = false;
+  // 请求归还数超过现存计数时只释放剩余数量，防止下溢。
   if (in->ll_ref < count) {
     ldout(cct, 1) << "WARNING: ll_forget on " << ino << " " << count
 		  << ", which only has ll_ref=" << in->ll_ref << dendl;
@@ -15250,24 +16263,28 @@ bool Client::_ll_forget(Inode *in, uint64_t count)
   return last;
 }
 
+// 在客户端锁下增加低层持有计数。
 void Client::ll_get(Inode *in)
 {
   std::scoped_lock lock(client_lock);
   _ll_get(in);
 }
 
+// 将批量遗忘请求串行交给低层引用回收路径。
 bool Client::ll_forget(Inode *in, uint64_t count)
 {
   std::scoped_lock lock(client_lock);
   return _ll_forget(in, count);
 }
 
+// 单次归还低层查找时取得的一个引用。
 bool Client::ll_put(Inode *in)
 {
   /* ll_forget already takes the lock */
   return ll_forget(in, 1);
 }
 
+// 查询指定快照当前仍被低层固定的文件数量。
 int Client::ll_get_snap_ref(snapid_t snap)
 {
   std::scoped_lock lock(client_lock);
@@ -15277,12 +16294,14 @@ int Client::ll_get_snap_ref(snapid_t snap)
   return 0;
 }
 
+// 取得该低层文件所属的快照标识。
 snapid_t Client::ll_get_snapid(Inode *in)
 {
   std::scoped_lock lock(client_lock);
   return in->snapid;
 }
 
+// 先反查对外短编号对应的文件和快照，再到缓存中取得低层引用。
 Inode *Client::ll_get_inode(ino_t ino)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -15300,6 +16319,7 @@ Inode *Client::ll_get_inode(ino_t ino)
   return in;
 }
 
+// 按包含快照号的键查询缓存，拒绝暴露内部保留编号。
 Inode *Client::ll_get_inode(vinodeno_t vino)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -15319,6 +16339,7 @@ Inode *Client::ll_get_inode(vinodeno_t vino)
   return in;
 }
 
+// 历史快照直接使用已有属性，其他视图按所需授权刷新。
 int Client::_ll_getattr(Inode *in, int caps, const UserPerm& perms)
 {
   vinodeno_t vino = _get_vino(in);
@@ -15333,6 +16354,7 @@ int Client::_ll_getattr(Inode *in, int caps, const UserPerm& perms)
     return _getattr(in, caps, perms);
 }
 
+// 低层属性获取成功后才填写传统结果结构。
 int Client::ll_getattr(Inode *in, struct stat *attr, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -15349,6 +16371,7 @@ int Client::ll_getattr(Inode *in, struct stat *attr, const UserPerm& perms)
   return res;
 }
 
+// 仅在所需授权未被覆盖时才刷新扩展查询依赖的属性。
 int Client::ll_getattrx(Inode *in, struct ceph_statx *stx, unsigned int want,
 			unsigned int flags, const UserPerm& perms)
 {
@@ -15370,6 +16393,7 @@ int Client::ll_getattrx(Inode *in, struct ceph_statx *stx, unsigned int want,
   return res;
 }
 
+// 为低层属性修改统一检查权限并提交选择的字段。
 int Client::_ll_setattrx(Inode *in, struct ceph_statx *stx, int mask,
 			 const UserPerm& perms, InodeRef *inp)
 {
@@ -15394,11 +16418,13 @@ int Client::_ll_setattrx(Inode *in, struct ceph_statx *stx, int mask,
       return res;
   }
 
+  // 当前时间标志供权限判断使用，提交时只保留实际要改动的属性位。
   mask &= ~(CEPH_SETATTR_MTIME_NOW | CEPH_SETATTR_ATIME_NOW);
 
   return __setattrx(in, stx, mask, perms, inp);
 }
 
+// 修改成功后按当前持有的授权返回更新后的字段。
 int Client::ll_setattrx(Inode *in, struct ceph_statx *stx, int mask,
 			const UserPerm& perms)
 {
@@ -15419,6 +16445,7 @@ int Client::ll_setattrx(Inode *in, struct ceph_statx *stx, int mask,
   return res;
 }
 
+// 将传统输入转换为扩展属性，成功后再回填传统结果。
 int Client::ll_setattr(Inode *in, struct stat *attr, int mask,
 		       const UserPerm& perms)
 {
@@ -15446,6 +16473,7 @@ int Client::ll_setattr(Inode *in, struct stat *attr, int mask,
 // ----------
 // xattrs
 
+// 跟随路径查找目标，并保留目录项以区分同一文件的多个名字。
 int Client::getxattr(const char *path, const char *name, void *value, size_t size,
 		     const UserPerm& perms)
 {
@@ -15462,6 +16490,7 @@ int Client::getxattr(const char *path, const char *name, void *value, size_t siz
   return _getxattr(wdr.target.get(), name, value, size, perms, wdr.dn.get());
 }
 
+// 不跟随末级链接，读取链接自身的扩展属性。
 int Client::lgetxattr(const char *path, const char *name, void *value, size_t size,
 		      const UserPerm& perms)
 {
@@ -15479,6 +16508,7 @@ int Client::lgetxattr(const char *path, const char *name, void *value, size_t si
   return _getxattr(wdr.target.get(), name, value, size, perms, wdr.dn.get());
 }
 
+// 直接按打开句柄读取扩展属性，缺少路径时无法指定某个硬链接。
 int Client::fgetxattr(int fd, const char *name, void *value, size_t size,
 		      const UserPerm& perms)
 {
@@ -15494,6 +16524,7 @@ int Client::fgetxattr(int fd, const char *name, void *value, size_t size,
   return _getxattr(f->inode, name, value, size, perms);
 }
 
+// 解析路径目标后列出允许公开的扩展属性名。
 int Client::listxattr(const char *path, char *list, size_t size,
 		      const UserPerm& perms)
 {
@@ -15510,6 +16541,7 @@ int Client::listxattr(const char *path, char *list, size_t size,
   return Client::_listxattr(in.get(), list, size, perms);
 }
 
+// 列举链接本身的扩展属性，避免透传目标的属性名。
 int Client::llistxattr(const char *path, char *list, size_t size,
 		       const UserPerm& perms)
 {
@@ -15526,6 +16558,7 @@ int Client::llistxattr(const char *path, char *list, size_t size,
   return Client::_listxattr(in.get(), list, size, perms);
 }
 
+// 由描述符确定要枚举属性的文件。
 int Client::flistxattr(int fd, char *list, size_t size, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -15540,6 +16573,7 @@ int Client::flistxattr(int fd, char *list, size_t size, const UserPerm& perms)
   return Client::_listxattr(f->inode.get(), list, size, perms);
 }
 
+// 跟随末级链接后移除目标的指定扩展属性。
 int Client::removexattr(const char *path, const char *name,
 			const UserPerm& perms)
 {
@@ -15556,6 +16590,7 @@ int Client::removexattr(const char *path, const char *name,
   return _removexattr(in.get(), name, perms);
 }
 
+// 禁止跟随最后的链接，只移除链接自身的属性。
 int Client::lremovexattr(const char *path, const char *name,
 			 const UserPerm& perms)
 {
@@ -15572,6 +16607,7 @@ int Client::lremovexattr(const char *path, const char *name,
   return _removexattr(in.get(), name, perms);
 }
 
+// 通过现存文件句柄删除扩展属性。
 int Client::fremovexattr(int fd, const char *name, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -15586,6 +16622,7 @@ int Client::fremovexattr(int fd, const char *name, const UserPerm& perms)
   return _removexattr(f->inode.get(), name, perms);
 }
 
+// 设置路径属性前先检查布局指定的池是否需要更新地图。
 int Client::setxattr(const char *path, const char *name, const void *value,
 		     size_t size, int flags, const UserPerm& perms)
 {
@@ -15604,6 +16641,7 @@ int Client::setxattr(const char *path, const char *name, const void *value,
   return _setxattr(wdr.target, name, value, size, flags, perms, wdr.dn.get());
 }
 
+// 写链接自身的属性时也要提前处理布局所需的地图版本。
 int Client::lsetxattr(const char *path, const char *name, const void *value,
 		      size_t size, int flags, const UserPerm& perms)
 {
@@ -15622,6 +16660,7 @@ int Client::lsetxattr(const char *path, const char *name, const void *value,
   return _setxattr(wdr.target, name, value, size, flags, perms, wdr.dn.get());
 }
 
+// 按句柄写入扩展属性，可能阻塞的地图等待放在查句柄之前。
 int Client::fsetxattr(int fd, const char *name, const void *value, size_t size,
 		      int flags, const UserPerm& perms)
 {
@@ -15639,6 +16678,7 @@ int Client::fsetxattr(int fd, const char *name, const void *value, size_t size,
   return _setxattr(f->inode, name, value, size, flags, perms);
 }
 
+// 依次处理本地虚拟属性、服务端虚拟属性和普通缓存属性。
 int Client::_getxattr(Inode *in, const char *name, void *value, size_t size,
 		      const UserPerm& perms, Dentry *dn)
 {
@@ -15652,6 +16692,7 @@ int Client::_getxattr(Inode *in, const char *name, void *value, size_t size,
     // Do a force getattr to get the latest quota before returning
     // a value to userspace.
     int flags = 0;
+    // 递归统计和本层目录统计需要不同的刷新掩码。
     if (vxattr->flags & VXATTR_RSTAT) {
       flags |= CEPH_STAT_RSTAT;
     }
@@ -15666,6 +16707,7 @@ int Client::_getxattr(Inode *in, const char *name, void *value, size_t size,
 
     // call pointer-to-member function
     char buf[256];
+    // 备用名属于具体目录项，同一 inode 的不同硬链接可以有不同值。
     if (vxattr->flags & VXATTR_ALTNAME) {
       r = _get_alternate_name(in, dn, buf, sizeof(buf));
     } else if (!(vxattr->exists_cb && !(this->*(vxattr->exists_cb))(in))) {
@@ -15674,6 +16716,7 @@ int Client::_getxattr(Inode *in, const char *name, void *value, size_t size,
       r = -ENODATA;
     }
 
+    // 容量为零只查询所需字节数，非零但不足时报范围错误。
     if (size != 0) {
       if (r > (int)size) {
 	r = -ERANGE;
@@ -15684,6 +16727,7 @@ int Client::_getxattr(Inode *in, const char *name, void *value, size_t size,
     goto out;
   }
 
+  // 本地未识别的保留名字先询问 MDS，只有无数据时才继续查找。
   if (!strncmp(name, "ceph.", 5)) {
     r = _getvxattr(in, perms, name, size, value, MDS_RANK_NONE);
     if (r != -ENODATA) {
@@ -15716,6 +16760,7 @@ int Client::_getxattr(Inode *in, const char *name, void *value, size_t size,
   return r;
 }
 
+// 开启本地权限检查时先验证读取属性的资格，再进入取值路径。
 int Client::_getxattr(const InodeRef &in, const char *name, void *value, size_t size,
 		      const UserPerm& perms)
 {
@@ -15727,6 +16772,7 @@ int Client::_getxattr(const InodeRef &in, const char *name, void *value, size_t 
   return _getxattr(in.get(), name, value, size, perms);
 }
 
+// 低层读取直接使用调用方给出的 inode 和缓冲区容量。
 int Client::ll_getxattr(Inode *in, const char *name, void *value,
 			size_t size, const UserPerm& perms)
 {
@@ -15745,6 +16791,7 @@ int Client::ll_getxattr(Inode *in, const char *name, void *value,
   return _getxattr(in, name, value, size, perms);
 }
 
+// 逐个统计或复制以空字符结尾的属性名，跳过保留命名空间。
 int Client::_listxattr(Inode *in, char *name, size_t size,
 		       const UserPerm& perms)
 {
@@ -15765,6 +16812,7 @@ int Client::_listxattr(Inode *in, char *name, size_t size,
     if (len_only)
       continue;
 
+    // 剩余容量不足以容纳完整名字时不写半个名字。
     if (this_len > size) {
       r = -ERANGE;
       goto out;
@@ -15779,6 +16827,7 @@ out:
   return r;
 }
 
+// 在有效挂载下执行低层属性名枚举。
 int Client::ll_listxattr(Inode *in, char *names, size_t size,
 			 const UserPerm& perms)
 {
@@ -15797,6 +16846,7 @@ int Client::ll_listxattr(Inode *in, char *names, size_t size,
   return _listxattr(in, names, size, perms);
 }
 
+// 把创建、替换或删除语义编码成设置扩展属性的元数据请求。
 int Client::_do_setxattr(Inode *in, const char *name, const void *value,
 		       size_t size, int flags, const UserPerm& perms,
 		       Dentry *dn)
@@ -15814,6 +16864,7 @@ int Client::_do_setxattr(Inode *in, const char *name, const void *value,
   filepath path;
   in->make_nosnap_relative_path(path);
 
+  // 备用名修改必须指向具体链接，优先使用本次路径遍历取得的目录项。
   if (flags & VXATTR_ALTNAME) {
     // alternate_name belongs to one dentry. Name the link the caller
     // walked: parent directory inode plus that dentry's name. An
@@ -15845,6 +16896,7 @@ int Client::_do_setxattr(Inode *in, const char *name, const void *value,
   return res;
 }
 
+// 在提交前核实写权限、命名空间、访问控制列表以及虚拟属性规则。
 int Client::_setxattr(const InodeRef& in, const char *name, const void *value,
 		      size_t size, int flags, const UserPerm& perms, Dentry *dn)
 {
@@ -15858,6 +16910,7 @@ int Client::_setxattr(const InodeRef& in, const char *name, const void *value,
     return -EROFS;
   }
 
+  // 区分空值和空指针，避免把合法的零长度属性误作删除。
   if (size == 0) {
     value = "";
   } else if (value == NULL) {
@@ -15889,6 +16942,7 @@ int Client::_setxattr(const InodeRef& in, const char *name, const void *value,
 	  value = NULL;
 	  size = 0;
 	}
+	// 访问控制列表改变模式时先同步模式位，后续属性写仍可能失败。
 	if (new_mode != in->mode) {
 	  struct ceph_statx stx;
 	  stx.stx_mode = new_mode;
@@ -15899,6 +16953,7 @@ int Client::_setxattr(const InodeRef& in, const char *name, const void *value,
       }
     } else if (!strcmp(name, ACL_EA_DEFAULT)) {
       if (value) {
+	// 默认访问控制列表只能附着在目录上。
 	if (!S_ISDIR(in->mode))
 	  return -EACCES;
 	int ret = posix_acl_check(value, size);
@@ -15914,6 +16969,7 @@ int Client::_setxattr(const InodeRef& in, const char *name, const void *value,
     }
   } else {
     const VXattr *vxattr = _match_vxattr(in.get(), name);
+    // 虚拟属性可声明只读或自定义写入口，不能全按普通属性提交。
     if (vxattr) {
       if (vxattr->readonly)
 	return -EOPNOTSUPP;
@@ -15927,6 +16983,7 @@ int Client::_setxattr(const InodeRef& in, const char *name, const void *value,
   }
 
   int ret = _do_setxattr(in.get(), name, value, size, flags, perms);
+  // 设置配额成功后仍要确认服务端为配额根建立了独立快照域。
   if (ret >= 0 && check_realm) {
     // check if snaprealm was created for quota inode
     if (in->quota.is_enabled() &&
@@ -15942,6 +16999,7 @@ int Client::_setxattr(const InodeRef& in, const char *name, const void *value,
   return ret;
 }
 
+// 从完整布局或单独的池字段解析池名或编号，并在当前对象地图中核对。
 int Client::_setxattr_check_data_pool(string& name, string& value, const OSDMap *osdmap)
 {
   string tmp;
@@ -15982,6 +17040,7 @@ int Client::_setxattr_check_data_pool(string& name, string& value, const OSDMap 
   return 0;
 }
 
+// 新建池可能尚未进入本地地图，仅布局类属性需要提前处理这一情况。
 void Client::_setxattr_maybe_wait_for_osdmap(const char *name, const void *value, size_t size)
 {
   // For setting pool of layout, MetaRequest need osdmap epoch.
@@ -15996,6 +17055,7 @@ void Client::_setxattr_maybe_wait_for_osdmap(const char *name, const void *value
       return _setxattr_check_data_pool(rest, v, &o);
     });
 
+    // 当前地图找不到目标池时等待最新地图，再由后续属性请求处理结果。
     if (r == -ENOENT) {
       bs::error_code ec;
       ldout(cct, 20) << __func__ << ": waiting for latest osdmap" << dendl;
@@ -16005,6 +17065,7 @@ void Client::_setxattr_maybe_wait_for_osdmap(const char *name, const void *value
   }
 }
 
+// 低层设置属性同样先处理数据池地图滞后的情况。
 int Client::ll_setxattr(Inode *in, const char *name, const void *value,
 			size_t size, int flags, const UserPerm& perms)
 {
@@ -16025,6 +17086,7 @@ int Client::ll_setxattr(Inode *in, const char *name, const void *value,
   return _setxattr(in, name, value, size, flags, perms);
 }
 
+// 先排除快照和只读虚拟属性，再按命名空间许可提交删除请求。
 int Client::_removexattr(Inode *in, const char *name, const UserPerm& perms)
 {
   if (in->snapid != CEPH_NOSNAP) {
@@ -16059,6 +17121,7 @@ int Client::_removexattr(Inode *in, const char *name, const UserPerm& perms)
  
   int res = make_request(req, perms);
 
+  // 已经不存在的访问控制列表按删除目标已满足处理。
   if ((!strcmp(name, ACL_EA_ACCESS) ||
       !strcmp(name, ACL_EA_DEFAULT)) &&
       res == -ENODATA)
@@ -16069,6 +17132,7 @@ int Client::_removexattr(Inode *in, const char *name, const UserPerm& perms)
   return res;
 }
 
+// 低层接口在挂载有效时按文件引用移除指定属性。
 int Client::ll_removexattr(Inode *in, const char *name, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -16086,6 +17150,7 @@ int Client::ll_removexattr(Inode *in, const char *name, const UserPerm& perms)
   return _removexattr(in, name, perms);
 }
 
+// 只有保存了加密认证信息才暴露对应虚拟属性。
 bool Client::_vxattrcb_fscrypt_auth_exists(Inode *in)
 {
   bool exists = !in->fscrypt_auth.empty();
@@ -16094,6 +17159,7 @@ bool Client::_vxattrcb_fscrypt_auth_exists(Inode *in)
   return exists;
 }
 
+// 按二进制长度返回认证信息，缓冲足够时才复制。
 size_t Client::_vxattrcb_fscrypt_auth(Inode *in, char *val, size_t size)
 {
   size_t count = in->fscrypt_auth.size();
@@ -16103,6 +17169,7 @@ size_t Client::_vxattrcb_fscrypt_auth(Inode *in, char *val, size_t size)
   return count;
 }
 
+// 把认证内容作为属性修改的附加载荷传递。
 int Client::_vxattrcb_fscrypt_auth_set(Inode *in, const void *val, size_t size,
 				       const UserPerm& perms)
 {
@@ -16115,11 +17182,13 @@ int Client::_vxattrcb_fscrypt_auth_set(Inode *in, const void *val, size_t size,
   return _do_setattr(in, &stx, CEPH_SETATTR_FSCRYPT_AUTH, perms, nullptr, &aux);
 }
 
+// 用文件加密元数据是否为空决定虚拟属性是否存在。
 bool Client::_vxattrcb_fscrypt_file_exists(Inode *in)
 {
   return !in->fscrypt_file.empty();
 }
 
+// 读取文件加密信息时保留原始字节，不依赖字符串终止符。
 size_t Client::_vxattrcb_fscrypt_file(Inode *in, char *val, size_t size)
 {
   size_t count = in->fscrypt_file.size();
@@ -16129,6 +17198,7 @@ size_t Client::_vxattrcb_fscrypt_file(Inode *in, char *val, size_t size)
   return count;
 }
 
+// 同时准备逻辑长度和小端附加载荷，交由文件长度修改路径处理。
 int Client::_vxattrcb_fscrypt_file_set(Inode *in, const void *val, size_t size,
 				       const UserPerm& perms)
 {
@@ -16146,12 +17216,14 @@ int Client::_vxattrcb_fscrypt_file_set(Inode *in, const void *val, size_t size,
   return _do_setattr(in, &stx, CEPH_SETATTR_SIZE, perms, nullptr, &aux);
 }
 
+// 活动目录还需是自身快照域的根，才能对外展示已启用的配额。
 bool Client::_vxattrcb_quota_exists(Inode *in)
 {
   return in->quota.is_enabled() &&
    (in->snapid != CEPH_NOSNAP ||
     (in->snaprealm && in->snaprealm->ino == in->ino));
 }
+// 将字节上限和文件数上限合并为一个配额属性。
 size_t Client::_vxattrcb_quota(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size,
@@ -16159,19 +17231,23 @@ size_t Client::_vxattrcb_quota(Inode *in, char *val, size_t size)
                   (long long int)in->quota.max_bytes,
                   (long long int)in->quota.max_files);
 }
+// 单独返回配额允许的最大字节数。
 size_t Client::_vxattrcb_quota_max_bytes(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "%lld", (long long int)in->quota.max_bytes);
 }
+// 单独返回配额允许的最大文件数。
 size_t Client::_vxattrcb_quota_max_files(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "%lld", (long long int)in->quota.max_files);
 }
 
+// 默认构造的空布局不对外声明布局属性。
 bool Client::_vxattrcb_layout_exists(Inode *in)
 {
   return in->layout != file_layout_t();
 }
+// 将条带单元、并行对象数、对象容量及存储池组织成布局属性。
 size_t Client::_vxattrcb_layout(Inode *in, char *val, size_t size)
 {
   int r = snprintf(val, size,
@@ -16192,18 +17268,22 @@ size_t Client::_vxattrcb_layout(Inode *in, char *val, size_t size)
 		  in->layout.pool_ns.c_str());
   return r;
 }
+// 条带单元按字节表示一次切换到下一对象前的连续数据量。
 size_t Client::_vxattrcb_layout_stripe_unit(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "%llu", (unsigned long long)in->layout.stripe_unit);
 }
+// 条带数表示一轮条带横跨的对象数。
 size_t Client::_vxattrcb_layout_stripe_count(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "%llu", (unsigned long long)in->layout.stripe_count);
 }
+// 对象大小以字节表示单个对象容纳多轮条带的容量。
 size_t Client::_vxattrcb_layout_object_size(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "%llu", (unsigned long long)in->layout.object_size);
 }
+// 优先返回地图中的池名，池已不可见时保留数字编号。
 size_t Client::_vxattrcb_layout_pool(Inode *in, char *val, size_t size)
 {
   size_t r;
@@ -16216,61 +17296,75 @@ size_t Client::_vxattrcb_layout_pool(Inode *in, char *val, size_t size)
     });
   return r;
 }
+// 池内命名空间独立于池名，用于区分对象定位范围。
 size_t Client::_vxattrcb_layout_pool_namespace(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "%s", in->layout.pool_ns.c_str());
 }
+// 当前目录条目总数由直接文件数和直接子目录数相加得到。
 size_t Client::_vxattrcb_dir_entries(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "%llu", (unsigned long long)(in->dirstat.nfiles + in->dirstat.nsubdirs));
 }
+// 仅读取当前层的文件计数。
 size_t Client::_vxattrcb_dir_files(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "%llu", (unsigned long long)in->dirstat.nfiles);
 }
+// 仅读取当前层的子目录数。
 size_t Client::_vxattrcb_dir_subdirs(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "%llu", (unsigned long long)in->dirstat.nsubdirs);
 }
+// 用递归统计合并整棵子树的文件与目录数。
 size_t Client::_vxattrcb_dir_rentries(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "%llu", (unsigned long long)(in->rstat.rfiles + in->rstat.rsubdirs));
 }
+// 返回目录树下递归累计的文件数。
 size_t Client::_vxattrcb_dir_rfiles(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "%llu", (unsigned long long)in->rstat.rfiles);
 }
+// 从子树聚合统计中取目录数。
 size_t Client::_vxattrcb_dir_rsubdirs(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "%llu", (unsigned long long)in->rstat.rsubdirs);
 }
+// 从递归统计读取快照数量。
 size_t Client::_vxattrcb_dir_rsnaps(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "%llu", (unsigned long long)in->rstat.rsnaps);
 }
+// 返回目录树累计的文件字节数，配额判断也使用该用量。
 size_t Client::_vxattrcb_dir_rbytes(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "%llu", (unsigned long long)in->rstat.rbytes);
 }
+// 将递归变更时间输出为秒和九位纳秒小数。
 size_t Client::_vxattrcb_dir_rctime(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "%ld.%09ld", (long)in->rstat.rctime.sec(),
       (long)in->rstat.rctime.nsec());
 }
+// 用无数据哨兵区分未设置与有效的目录固定策略。
 bool Client::_vxattrcb_dir_pin_exists(Inode *in)
 {
   return in->dir_pin != -ENODATA;
 }
+// 返回目录关联的 MDS 固定策略值。
 size_t Client::_vxattrcb_dir_pin(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "%ld", (long)in->dir_pin);
 }
 
+// 创建时间为零时不暴露快照创建时间属性。
 bool Client::_vxattrcb_snap_btime_exists(Inode *in)
 {
   return !in->snap_btime.is_zero();
 }
 
+// 按秒和纳秒返回快照创建时刻。
 size_t Client::_vxattrcb_snap_btime(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "%llu.%09lu",
@@ -16286,6 +17380,7 @@ size_t Client::_vxattrcb_caps(Inode *in, char *val, size_t size)
   return snprintf(val, size, "%s/0x%x", ccap_string(issued).c_str(), issued);
 }
 
+// 备用名未向调用方开放或由加密路径管理时拒绝直接修改。
 int Client::_set_alternate_name(Inode *in, const void *val, size_t size,
 			       const UserPerm& perms, Dentry *dn)
 {
@@ -16295,6 +17390,7 @@ int Client::_set_alternate_name(Inode *in, const void *val, size_t size,
   return _do_setxattr(in, "ceph.alternate_name", val, size, VXATTR_ALTNAME, perms, dn);
 }
 
+// 多个硬链接且没有指定目录项时不能唯一确定要返回的备用名。
 int Client::_get_alternate_name(Inode *in, Dentry *dn, char *buf, int buflen)
 {
   int r = 0;
@@ -16319,12 +17415,14 @@ int Client::_get_alternate_name(Inode *in, Dentry *dn, char *buf, int buflen)
   return r;
 }
 
+// 用已缓存的镜像集群标识判断是否存在镜像属性。
 bool Client::_vxattrcb_mirror_info_exists(Inode *in)
 {
   // checking one of the xattrs would suffice
   return in->xattrs.count("ceph.mirror.info.cluster_id") != 0;
 }
 
+// 将镜像来源集群和文件系统标识组合为对外属性值。
 size_t Client::_vxattrcb_mirror_info(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "cluster_id=%.*s fs_id=%.*s",
@@ -16334,11 +17432,13 @@ size_t Client::_vxattrcb_mirror_info(Inode *in, char *val, size_t size)
                   in->xattrs["ceph.mirror.info.fs_id"].c_str());
 }
 
+// 从监视器连接取得当前集群的唯一标识。
 size_t Client::_vxattrcb_cluster_fsid(Inode *in, char *val, size_t size)
 {
   return snprintf(val, size, "%s", monclient->get_fsid().to_string().c_str());
 }
 
+// 使用消息实体类型和编号构造对外客户端标识。
 size_t Client::_vxattrcb_client_id(Inode *in, char *val, size_t size)
 {
   auto name = messenger->get_myname();
@@ -16373,6 +17473,7 @@ size_t Client::_vxattrcb_client_id(Inode *in, char *val, size_t size)
   flags: 0,                                                     \
 }
 
+// 目录专用虚拟属性表把属性名关联到取值方式、存在条件和刷新需求。
 const Client::VXattr Client::_dir_vxattrs[] = {
   {
     name: "ceph.dir.layout",
@@ -16439,6 +17540,7 @@ const Client::VXattr Client::_dir_vxattrs[] = {
   { name: "" }     /* Required table terminator */
 };
 
+// 普通文件按此表暴露文件布局和文件专用属性。
 const Client::VXattr Client::_file_vxattrs[] = {
   {
     name: "ceph.file.layout",
@@ -16469,6 +17571,7 @@ const Client::VXattr Client::_file_vxattrs[] = {
   { name: "" }     /* Required table terminator */
 };
 
+// 目录和文件还可共用这组虚拟属性。
 const Client::VXattr Client::_common_vxattrs[] = {
   {
     name: "ceph.cluster_fsid",
@@ -16508,6 +17611,7 @@ const Client::VXattr Client::_common_vxattrs[] = {
   { name: "" }     /* Required table terminator */
 };
 
+// 先按文件类型选择专用属性表。
 const Client::VXattr *Client::_get_vxattrs(Inode *in)
 {
   if (in->is_dir())
@@ -16517,6 +17621,7 @@ const Client::VXattr *Client::_get_vxattrs(Inode *in)
   return NULL;
 }
 
+// 只在保留命名空间内匹配虚拟属性，专用表未命中再查公共表。
 const Client::VXattr *Client::_match_vxattr(Inode *in, const char *name)
 {
   if (strncmp(name, "ceph.", 5) == 0) {
@@ -16541,6 +17646,7 @@ const Client::VXattr *Client::_match_vxattr(Inode *in, const char *name)
   return NULL;
 }
 
+// 低层按现有 inode 读取链接内容，先刷新关联目录项的活跃位置。
 int Client::ll_readlink(Inode *in, char *buf, size_t buflen, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -16563,6 +17669,7 @@ int Client::ll_readlink(Inode *in, char *buf, size_t buflen, const UserPerm& per
   return r;
 }
 
+// 创建节点前解析末级名字并检查父目录权限、快照和文件数配额。
 int Client::_mknod(Inode *dir, const char *name, mode_t mode, dev_t rdev,
 		   const UserPerm& perms, InodeRef *inp)
 {
@@ -16574,6 +17681,7 @@ int Client::_mknod(Inode *dir, const char *name, mode_t mode, dev_t rdev,
   if (int rc = path_walk(dir, filepath(name), &wdr, perms, {.followsym = false, .require_target = false}); rc < 0) {
     return rc;
   } else if (rc == 0 && wdr.target) {
+    // 已有目标时拒绝覆盖，只有末级缺失才可继续。
     return -EEXIST;
   }
 
@@ -16608,6 +17716,7 @@ int Client::_mknod(Inode *dir, const char *name, mode_t mode, dev_t rdev,
 
   bufferlist xattrs_bl;
   int res = _posix_acl_create(wdr.diri, &mode, xattrs_bl, perms);
+  // 继承访问控制列表失败时请求尚未登记，直接释放本地引用。
   if (res < 0) {
     put_request(req);
     return res;
@@ -16626,6 +17735,7 @@ int Client::_mknod(Inode *dir, const char *name, mode_t mode, dev_t rdev,
   return res;
 }
 
+// 创建成功后填写传统属性并把查找引用转交低层。
 int Client::ll_mknod(Inode *parent, const char *name, mode_t mode,
 		     dev_t rdev, struct stat *attr, Inode **out,
 		     const UserPerm& perms)
@@ -16657,6 +17767,7 @@ int Client::ll_mknod(Inode *parent, const char *name, mode_t mode,
   return r;
 }
 
+// 按调用者所需的字段取得新节点属性和低层引用。
 int Client::ll_mknodx(Inode *parent, const char *name, mode_t mode,
 		      dev_t rdev, Inode **out,
 		      struct ceph_statx *stx, unsigned want, unsigned flags,
@@ -16691,6 +17802,7 @@ int Client::ll_mknodx(Inode *parent, const char *name, mode_t mode,
   return r;
 }
 
+// 将创建身份、名字、条带布局和继承属性合入一次创建并打开请求。
 int Client::_create(const walk_dentry_result& wdr, int flags, mode_t mode,
 		    InodeRef *inp, Fh **fhp, int stripe_unit, int stripe_count,
 		    int object_size, const char *data_pool, bool *created,
@@ -16702,6 +17814,7 @@ int Client::_create(const walk_dentry_result& wdr, int flags, mode_t mode,
 
   auto& dir = wdr.diri;
 
+  // 快照不允许创建普通文件，活动目录还要检查文件数上限。
   if (dir->snapid != CEPH_NOSNAP) {
     return -EROFS;
   }
@@ -16718,17 +17831,20 @@ int Client::_create(const walk_dentry_result& wdr, int flags, mode_t mode,
   int cmode = ceph_flags_to_mode(cflags);
 
   int64_t pool_id = -1;
+  // 仅在显式指定数据池时查对象地图，未指定时保留默认选择。
   if (data_pool && *data_pool) {
     pool_id = objecter->with_osdmap(
       std::mem_fn(&OSDMap::lookup_pg_pool_name), data_pool);
     if (pool_id < 0)
       return -EINVAL;
+    // 协议字段只能容纳三十二位池编号，过大的编号不能直接截断。
     if (pool_id > 0xffffffffll)
       return -ERANGE;  // bummer!
   }
 
   MetaRequest *req = new MetaRequest(CEPH_MDS_OP_CREATE);
 
+  // 新文件的所有者取自本次调用身份。
   req->set_inode_owner_uid_gid(perms.uid(), perms.gid());
 
   req->set_filepath(wdr.getpath());
@@ -16746,6 +17862,7 @@ int Client::_create(const walk_dentry_result& wdr, int flags, mode_t mode,
   }
   req->head.args.open.flags = cflags | CEPH_O_CREAT;
 
+  // 将条带单元字节数、条带宽度和对象字节容量交给 MDS 确定新布局。
   req->head.args.open.stripe_unit = stripe_unit;
   req->head.args.open.stripe_count = stripe_count;
   req->head.args.open.object_size = object_size;
@@ -16754,12 +17871,14 @@ int Client::_create(const walk_dentry_result& wdr, int flags, mode_t mode,
   else
     req->head.args.open.mask = 0;
   req->head.args.open.pool = pool_id;
+  // 目录共享授权可能因创建失效，持有独占授权时保留它。
   req->set_dentry(wdr.dn);
   req->dentry_drop = CEPH_CAP_FILE_SHARED;
   req->dentry_unless = CEPH_CAP_FILE_EXCL;
 
   mode |= S_IFREG;
   bufferlist xattrs_bl;
+  // 从父目录继承访问控制列表，并用调整后的模式构造创建请求。
   int res = _posix_acl_create(wdr.diri.get(), &mode, xattrs_bl, perms);
   if (res < 0) {
     put_request(req);
@@ -16769,12 +17888,14 @@ int Client::_create(const walk_dentry_result& wdr, int flags, mode_t mode,
   if (xattrs_bl.length() > 0)
     req->set_data(xattrs_bl);
 
+  // 同时取回实际目标和是否新建的结果，供调用方处理并发创建。
   res = make_request(req, perms, inp, created);
   if (res < 0) {
     goto reply_error;
   }
 
   /* If the caller passed a value in fhp, do the open */
+  // 仅需要返回打开句柄时才为目标建立打开状态。
   if(fhp) {
 #if defined(__linux__)
     FSCryptKeyHandlerRef kh;
@@ -16787,6 +17908,7 @@ int Client::_create(const walk_dentry_result& wdr, int flags, mode_t mode,
     }
 #endif
 
+    // 新句柄创建前先登记打开模式，供后续授权协商计算需求。
     (*inp)->get_open_ref(cmode);
     *fhp = _create_fh(inp->get(), flags, cmode, perms);
   }
@@ -16802,6 +17924,7 @@ int Client::_create(const walk_dentry_result& wdr, int flags, mode_t mode,
   return res;
 }
 
+// 通过父目录的快照标识区分普通建目录和创建快照。
 int Client::_mkdir(const walk_dentry_result& wdr, mode_t mode, const UserPerm& perm,
 		   InodeRef *inp, const std::map<std::string, std::string> &metadata,
                    std::string alternate_name, FSCrypt_Options fscrypt_options)
@@ -16810,6 +17933,7 @@ int Client::_mkdir(const walk_dentry_result& wdr, mode_t mode, const UserPerm& p
 		<< ", uid " << perm.uid()
 		<< ", gid " << perm.gid() << ")" << dendl;
 
+  // 不覆盖已有名字，确保后续请求对应新目录项。
   if (wdr.target) {
     return -EEXIST;
   }
@@ -16819,6 +17943,7 @@ int Client::_mkdir(const walk_dentry_result& wdr, mode_t mode, const UserPerm& p
       return rc;
     }
   }
+  // 历史快照不可写，虚拟快照目录允许作为创建快照的入口。
   if (wdr.diri->snapid != CEPH_NOSNAP && wdr.diri->snapid != CEPH_SNAPDIR) {
     return -EROFS;
   }
@@ -16826,6 +17951,7 @@ int Client::_mkdir(const walk_dentry_result& wdr, mode_t mode, const UserPerm& p
     return -EDQUOT;
   }
 
+  // 普通目录和快照采用不同操作码，后者不按普通目录设置属主。
   bool is_snap_op = wdr.diri->snapid == CEPH_SNAPDIR;
   MetaRequest *req = new MetaRequest(is_snap_op ?
 				     CEPH_MDS_OP_MKSNAP : CEPH_MDS_OP_MKDIR);
@@ -16856,6 +17982,7 @@ int Client::_mkdir(const walk_dentry_result& wdr, mode_t mode, const UserPerm& p
     return res;
   }
   req->head.args.mkdir.mode = mode;
+  // 快照请求复用数据载荷传递快照元数据，先清掉普通目录继承的属性。
   if (is_snap_op) {
     SnapPayload payload;
     // clear the bufferlist that may have been populated by the call
@@ -16872,6 +17999,7 @@ int Client::_mkdir(const walk_dentry_result& wdr, mode_t mode, const UserPerm& p
   req->set_dentry(wdr.dn);
 
   ldout(cct, 10) << "_mkdir: making request" << dendl;
+  // 交给元数据请求路径取得新目标并更新目录缓存。
   res = make_request(req, perm, inp);
   ldout(cct, 10) << "_mkdir result is " << res << dendl;
 
@@ -16881,6 +18009,7 @@ int Client::_mkdir(const walk_dentry_result& wdr, mode_t mode, const UserPerm& p
   return res;
 }
 
+// 从低层父目录解析待建名字，成功后返回目录属性和查找引用。
 int Client::ll_mkdir(Inode *parent, const char *name, mode_t mode,
 		     struct stat *attr, Inode **out, const UserPerm& perm)
 {
@@ -16916,6 +18045,7 @@ int Client::ll_mkdir(Inode *parent, const char *name, mode_t mode,
   return r;
 }
 
+// 创建目录并按查询掩码填充扩展结果，失败时不转交目标引用。
 int Client::ll_mkdirx(Inode *parent, const char *name, mode_t mode, Inode **out,
 		      struct ceph_statx *stx, unsigned want, unsigned flags,
 		      const UserPerm& perms)
@@ -16955,6 +18085,7 @@ int Client::ll_mkdirx(Inode *parent, const char *name, mode_t mode, Inode **out,
   return r;
 }
 
+// 以不跟随末级链接的方式确认新名字空闲，再保存链接目标内容。
 int Client::_symlink(Inode *dir, const char *name, const char *target,
 		     const UserPerm& perms, std::string alternate_name, InodeRef *inp,
 		     FSCrypt_Options fscrypt_options)
@@ -16976,6 +18107,7 @@ int Client::_symlink(Inode *dir, const char *name, const char *target,
       return r;
     }
   }
+  // 拒绝在快照中建立链接，活动目录还要核对名称配额。
   if (wdr.diri->snapid != CEPH_NOSNAP) {
     return -EROFS;
   }
@@ -17028,6 +18160,7 @@ int Client::_symlink(Inode *dir, const char *name, const char *target,
   return res;
 }
 
+// 建立符号链接后为低层固定链接自身的 inode。
 int Client::ll_symlink(Inode *parent, const char *name, const char *value,
 		       struct stat *attr, Inode **out, const UserPerm& perms)
 {
@@ -17059,6 +18192,7 @@ int Client::ll_symlink(Inode *parent, const char *name, const char *value,
   return r;
 }
 
+// 按所需字段返回新符号链接属性，保留一次低层查找引用。
 int Client::ll_symlinkx(Inode *parent, const char *name, const char *value,
 			Inode **out, struct ceph_statx *stx, unsigned want,
 			unsigned flags, const UserPerm& perms)
@@ -17091,6 +18225,7 @@ int Client::ll_symlinkx(Inode *parent, const char *name, const char *value,
   return r;
 }
 
+// 按链接本身解析待删名字，校验父目录权限后提交解除链接请求。
 int Client::_unlink(Inode *dir, const char *name, const UserPerm& perm)
 {
   ldout(cct, 8) << "_unlink(" << dir->ino << " " << name
@@ -17108,6 +18243,7 @@ int Client::_unlink(Inode *dir, const char *name, const UserPerm& perm)
     }
   }
 
+  // 只允许从活动目录中移除普通链接。
   if (wdr.diri->snapid != CEPH_NOSNAP) {
     return -EROFS;
   }
@@ -17133,6 +18269,7 @@ int Client::_unlink(Inode *dir, const char *name, const UserPerm& perm)
   return res;
 }
 
+// 低层以父目录和单个名字发起删除。
 int Client::ll_unlink(Inode *in, const char *name, const UserPerm& perm)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -17150,6 +18287,7 @@ int Client::ll_unlink(Inode *in, const char *name, const UserPerm& perm)
   return _unlink(in, name, perm);
 }
 
+// 从父目录视图决定删除普通目录还是删除快照。
 int Client::_rmdir(Inode *dir, const char *name, const UserPerm& perms, bool check_perms)
 {
   const auto path = filepath(name, {.drop_trailing = true});
@@ -17173,9 +18311,11 @@ int Client::_rmdir(Inode *dir, const char *name, const UserPerm& perms, bool che
     return -EROFS;
   }
 
+  // 虚拟快照目录中的名字使用删除快照操作码。
   int op = wdr.diri->snapid == CEPH_SNAPDIR ? CEPH_MDS_OP_RMSNAP : CEPH_MDS_OP_RMDIR;
   MetaRequest *req = new MetaRequest(op);
 
+  // 普通删除随请求交还目录共享授权和目标链接授权。
   if (op == CEPH_MDS_OP_RMDIR) {
     req->set_dentry(wdr.dn);
     req->dentry_drop = CEPH_CAP_FILE_SHARED;
@@ -17186,6 +18326,7 @@ int Client::_rmdir(Inode *dir, const char *name, const UserPerm& perms, bool che
   req->set_inode(wdr.diri);
   req->set_filepath(wdr.getpath());
 
+  // 删除快照前主动解除本地绑定，遍历结果仍固定目录项供请求使用。
   if (op == CEPH_MDS_OP_RMSNAP) {
     /* note: wdr.dn anchors the dentry ref */
     unlink(wdr.dn.get(), true, true);
@@ -17199,6 +18340,7 @@ int Client::_rmdir(Inode *dir, const char *name, const UserPerm& perms, bool che
   return res;
 }
 
+// 从低层目录引用进入统一的目录删除检查。
 int Client::ll_rmdir(Inode *in, const char *name, const UserPerm& perms)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -17245,6 +18387,7 @@ bool Client::is_inode_locked(const InodeRef& to_check)
   return false;
 }
 #endif
+// 先固定改名两端的路径状态，再协调授权释放和并发查找。
 int Client::_rename(Inode *fromdir, const char *fromname, Inode *todir, const char *toname, const UserPerm& perm, std::string alternate_name)
 {
   ldout(cct, 8) << "_rename(" << fromdir->ino << " " << fromname << " to "
@@ -17262,6 +18405,7 @@ int Client::_rename(Inode *fromdir, const char *fromname, Inode *todir, const ch
    */
 
   walk_dentry_result wdr_from;
+  // 源必须存在，标记为改名查找可避免等待本次操作自身。
   if (int rc = path_walk(fromdir, filepath(fromname), &wdr_from, perm, {.followsym = false, .is_rename = true}); rc < 0) {
     return rc;
   }
@@ -17272,6 +18416,7 @@ int Client::_rename(Inode *fromdir, const char *fromname, Inode *todir, const ch
   }
 
   walk_dentry_result wdr_to;
+  // 目标可以不存在，也可能需要替换同名文件。
   if (int rc = path_walk(todir, filepath(toname), &wdr_to, perm, {.followsym = false, .is_rename = true, .require_target = false}); rc < 0) {
     return rc;
   }
@@ -17287,11 +18432,13 @@ int Client::_rename(Inode *fromdir, const char *fromname, Inode *todir, const ch
   if (source_locked || dest_locked)
     return -ENOKEY;
 #endif
+  // 两端必须属于同一快照视图，不能跨活动目录与快照移动。
   if (wdr_from.diri->snapid != wdr_to.diri->snapid)
     return -EXDEV;
 
   int op = CEPH_MDS_OP_RENAME;
   if (wdr_from.diri->snapid != CEPH_NOSNAP) {
+    // 只有同一虚拟快照目录中的名字可进入快照改名路径。
     if (wdr_from.diri == wdr_to.diri && wdr_from.diri->snapid == CEPH_SNAPDIR)
       op = CEPH_MDS_OP_RENAMESNAP;
     else
@@ -17299,6 +18446,7 @@ int Client::_rename(Inode *fromdir, const char *fromname, Inode *todir, const ch
   }
 
 
+  // 分别检查源目录的删除权限和目标目录的覆盖权限。
   if (should_check_perms()) {
     if (int rc = may_delete(wdr_from, perm); rc < 0) {
       return rc;
@@ -17309,6 +18457,7 @@ int Client::_rename(Inode *fromdir, const char *fromname, Inode *todir, const ch
   }
 
   // don't allow cross-quota renames
+  // 启用配额且父目录变化时还要比较两端的配额根。
   if (cct->_conf.get_val<bool>("client_quota") && wdr_from.diri != wdr_to.diri) {
     Inode *fromdir_root =
       wdr_from.diri->quota.is_enabled() ? wdr_from.diri.get() : get_quota_root(wdr_from.diri.get(), perm);
@@ -17335,15 +18484,18 @@ int Client::_rename(Inode *fromdir, const char *fromname, Inode *todir, const ch
     req->old_dentry_drop = CEPH_CAP_FILE_SHARED;
     req->old_dentry_unless = CEPH_CAP_FILE_EXCL;
 
+    // 标记目标正在改名，让并发普通查找等到新绑定确定。
     wdr_to.dn->is_renaming = true;
     req->set_dentry(wdr_to.dn);
     req->dentry_drop = CEPH_CAP_FILE_SHARED;
     req->dentry_unless = CEPH_CAP_FILE_EXCL;
 
+    // 源链接即将变化，先撤回依赖原文件状态的委托。
     wdr_from.target->break_all_delegs();
     req->set_old_inode(wdr_from.target);
     req->old_inode_drop = CEPH_CAP_LINK_SHARED;
 
+    // 覆盖现存目标时也要解除其委托并交还链接授权。
     if (wdr_to.target) {
       wdr_to.target->break_all_delegs();
       req->set_other_inode(wdr_to.target);
@@ -17352,6 +18504,7 @@ int Client::_rename(Inode *fromdir, const char *fromname, Inode *todir, const ch
   } else {
     // renamesnap reply contains no tracedn, so we need to invalidate
     // dentry manually
+    // 快照改名回复不带目录项记录，提前让两个旧缓存绑定失效。
     unlink(wdr_from.dn.get(), true, true);
     unlink(wdr_to.dn.get(), true, true);
 
@@ -17363,6 +18516,7 @@ int Client::_rename(Inode *fromdir, const char *fromname, Inode *todir, const ch
   ldout(cct, 10) << "rename result is " << res << dendl;
 
   // if rename fails it will miss waking up the waiters
+  // 回复未清除改名标记时在这里兜底唤醒等待者，失败也不能遗漏。
   if (op == CEPH_MDS_OP_RENAME && wdr_to.dn->is_renaming) {
     wdr_to.dn->is_renaming = false;
     signal_cond_list(waiting_for_rename);
@@ -17375,6 +18529,7 @@ int Client::_rename(Inode *fromdir, const char *fromname, Inode *todir, const ch
   return res;
 }
 
+// 以两个低层父目录引用作为改名起点。
 int Client::ll_rename(Inode *parent, const char *name, Inode *newparent,
 		      const char *newname, const UserPerm& perm)
 {
@@ -17397,6 +18552,7 @@ int Client::ll_rename(Inode *parent, const char *name, Inode *newparent,
   return _rename(parent, name, newparent, newname, perm, "");
 }
 
+// 校验现有文件与新目录项后向 MDS 请求增加硬链接。
 int Client::_link(Inode *diri_from, const char* path_from, Inode* diri_to, const char* path_to, const UserPerm& perm, std::string alternate_name)
 {
   ldout(cct, 8) << "_link(" << diri_from->ino << " to " << diri_to->ino << " " << path_to << " " << perm << dendl;
@@ -17407,6 +18563,7 @@ int Client::_link(Inode *diri_from, const char* path_from, Inode* diri_to, const
   }
 
   walk_dentry_result wdr_to;
+  // 只有目标名字确实不存在时才继续，其他查找错误原样传播。
   if (int rc = path_walk(diri_to, filepath(path_to), &wdr_to, perm, {.followsym = false}); rc == 0) {
     return -EEXIST;
   } else if (rc != -ENOENT) {
@@ -17417,6 +18574,7 @@ int Client::_link(Inode *diri_from, const char* path_from, Inode* diri_to, const
     if (S_ISDIR(wdr_from.target->mode)) {
       return -EPERM;
     }
+    // 除源文件允许建立硬链接外，还要有权在目标目录创建名字。
     if (int rc = may_hardlink(wdr_from.target.get(), perm); rc < 0) {
       return rc;
     }
@@ -17426,6 +18584,7 @@ int Client::_link(Inode *diri_from, const char* path_from, Inode* diri_to, const
   }
 
   auto* in = wdr_from.target.get();
+  // 任一端属于快照都不能增加链接。
   if (in->snapid != CEPH_NOSNAP || wdr_to.diri->snapid != CEPH_NOSNAP) {
     return -EROFS;
   }
@@ -17458,6 +18617,7 @@ int Client::_link(Inode *diri_from, const char* path_from, Inode* diri_to, const
   return res;
 }
 
+// 低层调用用已知文件和目标父目录建立新名字。
 int Client::ll_link(Inode *in, Inode *newparent, const char *newname,
 		    const UserPerm& perm)
 {
@@ -17479,12 +18639,14 @@ int Client::ll_link(Inode *in, Inode *newparent, const char *newname,
   return _link(in, "", newparent, newname, perm, "");
 }
 
+// 从当前对象地图取得 OSD 数量。
 int Client::ll_num_osds(void)
 {
   std::scoped_lock lock(client_lock);
   return objecter->with_osdmap(std::mem_fn(&OSDMap::get_num_osds));
 }
 
+// 校验 OSD 存在后取首个地址，并将 IPv4 数值转换为主机字节序。
 int Client::ll_osdaddr(int osd, uint32_t *addr)
 {
   std::scoped_lock lock(client_lock);
@@ -17503,18 +18665,21 @@ int Client::ll_osdaddr(int osd, uint32_t *addr)
   return 0;
 }
 
+// 持锁读取文件布局中单个条带单元的字节数。
 uint32_t Client::ll_stripe_unit(Inode *in)
 {
   std::scoped_lock lock(client_lock);
   return in->layout.stripe_unit;
 }
 
+// 返回文件所属快照域的序列号，供低层块写构造上下文。
 uint64_t Client::ll_snap_seq(Inode *in)
 {
   std::scoped_lock lock(client_lock);
   return in->snaprealm->seq;
 }
 
+// 在客户端锁内复制完整布局，避免调用者长期引用可变的 inode 字段。
 int Client::ll_file_layout(Inode *in, file_layout_t *layout)
 {
   std::scoped_lock lock(client_lock);
@@ -17522,6 +18687,7 @@ int Client::ll_file_layout(Inode *in, file_layout_t *layout)
   return 0;
 }
 
+// 句柄查询复用 inode 对应的布局读取接口。
 int Client::ll_file_layout(Fh *fh, file_layout_t *layout)
 {
   return ll_file_layout(fh->inode.get(), layout);
@@ -17534,6 +18700,7 @@ int Client::ll_file_layout(Fh *fh, file_layout_t *layout)
    then index into that.  An array with one entry per OSD is much more
    tractable and works for demonstration purposes. */
 
+// 将条带单元编号换算成对象编号，再查询当前负责该对象的主 OSD。
 int Client::ll_get_stripe_osd(Inode *in, uint64_t blockno,
 			      file_layout_t* layout)
 {
@@ -17543,17 +18710,21 @@ int Client::ll_get_stripe_osd(Inode *in, uint64_t blockno,
   uint32_t object_size = layout->object_size;
   uint32_t su = layout->stripe_unit;
   uint32_t stripe_count = layout->stripe_count;
+  // 单个对象可容纳的条带轮数等于对象容量除以条带单元字节数。
   uint64_t stripes_per_object = object_size / su;
   uint64_t stripeno = 0, stripepos = 0;
 
+  // 对条带宽度做整除和取余，分别得到轮次与对象组内的位置。
   if(stripe_count) {
       stripeno = blockno / stripe_count;    // which horizontal stripe        (Y)
       stripepos = blockno % stripe_count;   // which object in the object set (X)
   }
+  // 每填满一组对象才切换对象组，组内位置决定具体对象。
   uint64_t objectsetno = stripeno / stripes_per_object;       // which object set
   uint64_t objectno = objectsetno * stripe_count + stripepos;  // object id
 
   object_t oid = file_object_t(ino, objectno);
+  // 用文件号和对象编号生成对象名，放置组映射还取决于布局和当前地图。
   return objecter->with_osdmap([&](const OSDMap& o) {
       ceph_object_layout olayout =
 	o.file_to_object_layout(oid, *layout);
@@ -17567,6 +18738,7 @@ int Client::ll_get_stripe_osd(Inode *in, uint64_t blockno,
 
 /* Return the offset of the block, internal to the object */
 
+// 按对象可容纳的单元数取模，将传入块号换算为对象内字节偏移。
 uint64_t Client::ll_get_internal_offset(Inode *in, uint64_t blockno)
 {
   std::scoped_lock lock(client_lock);
@@ -17578,6 +18750,7 @@ uint64_t Client::ll_get_internal_offset(Inode *in, uint64_t blockno)
   return (blockno % stripes_per_object) * su;
 }
 
+// 校验目录访问权限后为低层创建独立目录流。
 int Client::ll_opendir(Inode *in, int flags, dir_result_t** dirpp,
 		       const UserPerm& perms)
 {
@@ -17607,6 +18780,7 @@ int Client::ll_opendir(Inode *in, int flags, dir_result_t** dirpp,
   return r;
 }
 
+// 在挂载有效时释放低层目录流及其持有的遍历状态。
 int Client::ll_releasedir(dir_result_t *dirp)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -17623,6 +18797,7 @@ int Client::ll_releasedir(dir_result_t *dirp)
   return 0;
 }
 
+// 目录同步要求包含元数据，以等待目录修改的安全确认。
 int Client::ll_fsyncdir(dir_result_t *dirp)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -17637,6 +18812,7 @@ int Client::ll_fsyncdir(dir_result_t *dirp)
   return _fsync(dirp->inode.get(), false);
 }
 
+// 低层打开按需返回句柄，并独立跟踪未关闭的句柄。
 int Client::ll_open(Inode *in, int flags, Fh **fhp, const UserPerm& perms)
 {
   ceph_assert(!(flags & O_CREAT));
@@ -17665,6 +18841,7 @@ int Client::ll_open(Inode *in, int flags, Fh **fhp, const UserPerm& perms)
 
  out:
   Fh *fhptr = fhp ? *fhp : NULL;
+  // 低层句柄没有整数描述符，卸载要从专门的集合找到它。
   if (fhptr) {
     ll_unclosed_fh_set.insert(fhptr);
   }
@@ -17674,6 +18851,7 @@ int Client::ll_open(Inode *in, int flags, Fh **fhp, const UserPerm& perms)
   return r;
 }
 
+// 合并低层查找、独占创建与打开现有文件三种结果。
 int Client::_ll_create(Inode *parent, const char *name, mode_t mode,
 		      int flags, InodeRef *in, int caps, Fh **fhp,
 		      const UserPerm& perms)
@@ -17697,6 +18875,7 @@ int Client::_ll_create(Inode *parent, const char *name, mode_t mode,
   if (r < 0) {
     goto out;
   } else if (wdr.target && (flags & O_CREAT) && (flags & O_EXCL)) {
+    // 目标已存在时独占创建直接失败，不能退回普通打开。
     return -EEXIST;
   } else if (!wdr.target) {
     if (flags & O_CREAT) {
@@ -17719,10 +18898,12 @@ int Client::_ll_create(Inode *parent, const char *name, mode_t mode,
   ceph_assert(*in);
 
   ldout(cct, 20) << "_ll_create created = " << created << dendl;
+  // 实际未创建新文件时按现有文件的访问规则重新检查。
   if (!created) {
     if (should_check_perms()) {
       r = may_open(*in, flags, perms);
       if (r < 0) {
+	// 权限检查失败也要释放并发创建路径已取得的句柄。
 	if (*fhp) {
 	  int release_r = _release_fh(*fhp);
 	  ceph_assert(release_r == 0);  // during create, no async data ops should have happened
@@ -17730,6 +18911,7 @@ int Client::_ll_create(Inode *parent, const char *name, mode_t mode,
 	goto out;
       }
     }
+    // 若前一步没有生成句柄，再单独执行打开。
     if (*fhp == NULL) {
       r = _open(*in, flags, mode, fhp, perms);
       if (r < 0)
@@ -17764,6 +18946,7 @@ out:
   return r;
 }
 
+// 创建成功后按需向调用方转交查找引用和传统属性。
 int Client::ll_create(Inode *parent, const char *name, mode_t mode,
 		      int flags, struct stat *attr, Inode **outp, Fh **fhp,
 		      const UserPerm& perms)
@@ -17793,6 +18976,7 @@ int Client::ll_create(Inode *parent, const char *name, mode_t mode,
   return r;
 }
 
+// 将所需扩展属性掩码传入低层创建，再按相同范围填写返回值。
 int Client::ll_createx(Inode *parent, const char *name, mode_t mode,
 			int oflags, Inode **outp, Fh **fhp,
 			struct ceph_statx *stx, unsigned want, unsigned lflags,
@@ -17824,6 +19008,7 @@ int Client::ll_createx(Inode *parent, const char *name, mode_t mode,
   return r;
 }
 
+// 通过低层句柄调整共享文件偏移。
 loff_t Client::ll_lseek(Fh *fh, loff_t offset, int whence)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -17838,6 +19023,7 @@ loff_t Client::ll_lseek(Fh *fh, loff_t offset, int whence)
   return _lseek(fh, offset, whence);
 }
 
+// 低层读取先确认句柄仍由客户端跟踪，再进入统一的文件读路径。
 int Client::ll_read(Fh *fh, loff_t off, loff_t len, bufferlist *bl)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -17885,6 +19071,7 @@ int Client::ll_read(Fh *fh, loff_t off, loff_t len, bufferlist *bl)
   return r;
 }
 
+// 以给定块号直接组成对象名，偏移相对于该对象，绕过文件条带换算。
 int Client::ll_read_block(Inode *in, uint64_t blockid,
 			  char *buf,
 			  uint64_t offset,
@@ -17900,6 +19087,7 @@ int Client::ll_read_block(Inode *in, uint64_t blockid,
   C_SaferCond onfinish;
   bufferlist bl;
 
+  // 对象读取使用文件快照号，访问给定布局的数据池。
   objecter->read(oid,
 		 object_locator_t(layout->pool_id),
 		 offset,
@@ -17909,6 +19097,7 @@ int Client::ll_read_block(Inode *in, uint64_t blockid,
 		 CEPH_OSD_FLAG_READ,
                  &onfinish);
 
+  // 等待对象回复后按实际取得的字节数复制，错误原样返回。
   int r = onfinish.wait();
   if (r >= 0) {
       bl.begin().copy(bl.length(), buf);
@@ -17921,6 +19110,7 @@ int Client::ll_read_block(Inode *in, uint64_t blockid,
 /* It appears that the OSD doesn't return success unless the entire
    buffer was written, return the write length on success. */
 
+// 直接向指定对象写入块内容，使用调用方提供的快照序列。
 int Client::ll_write_block(Inode *in, uint64_t blockid,
 			   char* buf, uint64_t offset,
 			   uint64_t length, file_layout_t* layout,
@@ -17937,6 +19127,7 @@ int Client::ll_write_block(Inode *in, uint64_t blockid,
   if (length == 0) {
     return -EINVAL;
   }
+  // 条件恒真，即使调用方未要求同步也会创建等待对象。
   if (true || sync) {
     /* if write is stable, the epilogue is waiting on
      * flock */
@@ -17965,6 +19156,7 @@ int Client::ll_write_block(Inode *in, uint64_t blockid,
 		  0,
 		  onsafe.get());
 
+  // 等对象写回调结束才返回，成功时用请求长度作为写入字节数。
   if (nullptr != onsafe) {
     r = onsafe->wait();
   }
@@ -17976,6 +19168,7 @@ int Client::ll_write_block(Inode *in, uint64_t blockid,
   }
 }
 
+// 当前块提交入口直接返回零，下面的区间屏障代码未启用。
 int Client::ll_commit_blocks(Inode *in,
 			     uint64_t offset,
 			     uint64_t length)
@@ -18002,6 +19195,7 @@ int Client::ll_commit_blocks(Inode *in,
     return 0;
 }
 
+// 低层写验证句柄归属后把数据和文件偏移交给公共写路径。
 int Client::ll_write(Fh *fh, loff_t off, loff_t len, const char *data)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18051,6 +19245,7 @@ int Client::ll_write(Fh *fh, loff_t off, loff_t len, const char *data)
   return r;
 }
 
+// 按已登记的低层句柄执行阻塞向量写。
 int64_t Client::ll_writev(struct Fh *fh, const struct iovec *iov, int iovcnt, int64_t off)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18076,6 +19271,7 @@ int64_t Client::ll_writev(struct Fh *fh, const struct iovec *iov, int iovcnt, in
   return r;
 }
 
+// 通过低层句柄读取并把结果分散到调用者的向量。
 int64_t Client::ll_readv(struct Fh *fh, const struct iovec *iov, int iovcnt, int64_t off)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18101,6 +19297,7 @@ int64_t Client::ll_readv(struct Fh *fh, const struct iovec *iov, int iovcnt, int
   return r;
 }
 
+// 统一低层向量读写的同步返回与异步回调错误约定。
 int64_t Client::ll_preadv_pwritev(struct Fh *fh, const struct iovec *iov,
                                   int iovcnt, int64_t offset, bool write,
                                   Context *onfinish, bufferlist *bl,
@@ -18112,6 +19309,7 @@ int64_t Client::ll_preadv_pwritev(struct Fh *fh, const struct iovec *iov,
     }
 
     RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
+    // 挂载不可用时异步调用也需要得到失败通知。
     if (!mref_reader.is_state_satisfied()) {
       retval = -ENOTCONN;
       if (onfinish != nullptr) {
@@ -18129,6 +19327,7 @@ int64_t Client::ll_preadv_pwritev(struct Fh *fh, const struct iovec *iov,
     retval = 0;
     std::unique_lock cl(client_lock);
 
+    // 拒绝空句柄和已从低层打开集合移除的句柄。
     if(fh == NULL || !_ll_fh_exists(fh)) {
       ldout(cct, 3) << "(fh)" << fh << " is invalid" << dendl;
       retval = -EBADF;
@@ -18147,6 +19346,7 @@ int64_t Client::ll_preadv_pwritev(struct Fh *fh, const struct iovec *iov,
       return retval;
     }
 
+    // 把可选完成上下文、读缓冲链和写后同步选项传给锁内实现。
     retval = _preadv_pwritev_locked(fh, iov, iovcnt, offset, write, true,
                                     onfinish, bl, do_fsync, syncdataonly);
     /* There are two scenarios with each having two cases to handle here
@@ -18167,6 +19367,7 @@ int64_t Client::ll_preadv_pwritev(struct Fh *fh, const struct iovec *iov,
     if (retval < 0) {
       if (onfinish != nullptr) {
         //async io failed
+        // 提交前失败时在锁外主动通知异步调用方，避免回调重入客户端锁。
         cl.unlock();
         onfinish->complete(retval);
         cl.lock();
@@ -18181,6 +19382,7 @@ int64_t Client::ll_preadv_pwritev(struct Fh *fh, const struct iovec *iov,
     return retval;
 }
 
+// 此低层刷新入口只取走句柄暂存的异步错误。
 int Client::ll_flush(Fh *fh)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18195,6 +19397,7 @@ int Client::ll_flush(Fh *fh)
   return _flush(fh);
 }
 
+// 等待文件同步，若本次已经报错则清除句柄中可能重复的错误。
 int Client::ll_fsync(Fh *fh, bool syncdataonly)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18214,6 +19417,7 @@ int Client::ll_fsync(Fh *fh, bool syncdataonly)
   return r;
 }
 
+// 直接同步指定 inode，无需通过文件描述符定位。
 int Client::ll_sync_inode(Inode *in, bool syncdataonly)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18228,6 +19432,7 @@ int Client::ll_sync_inode(Inode *in, bool syncdataonly)
   return _fsync(in, syncdataonly);
 }
 
+// 根据写入者身份和文件模式计算需要清除的设置身份位。
 int Client::clear_suid_sgid(Inode *in, const UserPerm& perms, bool defer)
 {
   ldout(cct, 20) << __func__ << " " << *in << "; " << perms << " defer "
@@ -18241,6 +19446,7 @@ int Client::clear_suid_sgid(Inode *in, const UserPerm& perms, bool defer)
     return 0;
   }
 
+  // 此路径对特权用户和文件属主保留原有身份位。
   if (perms.uid() == 0 || perms.uid() == in->uid) {
     return 0;
   }
@@ -18254,12 +19460,14 @@ int Client::clear_suid_sgid(Inode *in, const UserPerm& perms, bool defer)
 
   // remove the sgid if S_IXUGO is set or the inode is
   // is not in the caller's group list.
+  // 有执行位或调用者不属于文件所在组时清除设置组身份位。
   if ((in->mode & S_ISGID) &&
       ((in->mode & S_IXUGO) || !perms.gid_in_groups(in->gid))) {
     mask |= CEPH_SETATTR_KILL_SGID;
   }
 
   ldout(cct, 20) << __func__ << " mask " << mask << dendl;
+  // 延后模式只返回修改掩码，供截断请求合并提交。
   if (defer) {
     return mask;
   }
@@ -18268,6 +19476,7 @@ int Client::clear_suid_sgid(Inode *in, const UserPerm& perms, bool defer)
   return __setattrx(in, &stx, mask, perms);
 }
 
+// 校验文件范围和操作标志后，对内联数据或对象范围执行空间操作。
 int Client::_fallocate(Fh *fh, int mode, int64_t offset, int64_t length)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
@@ -18275,14 +19484,17 @@ int Client::_fallocate(Fh *fh, int mode, int64_t offset, int64_t length)
   if (offset < 0 || length <= 0)
     return -EINVAL;
 
+  // 当前入口拒绝零模式和未支持的标志组合。
   if (mode == 0 || (mode & ~(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE)))
     return -EOPNOTSUPP;
 
+  // 打洞必须保留逻辑文件大小。
   if ((mode & FALLOC_FL_PUNCH_HOLE) && !(mode & FALLOC_FL_KEEP_SIZE))
     return -EOPNOTSUPP;
 
   Inode *in = fh->inode.get();
 
+  // 池满检查给释放空间的打洞操作保留例外。
   if (objecter->osdmap_pool_full(in->layout.pool_id) &&
       !(mode & FALLOC_FL_PUNCH_HOLE)) {
     return -ENOSPC;
@@ -18308,12 +19520,14 @@ int Client::_fallocate(Fh *fh, int mode, int64_t offset, int64_t length)
 
   r = clear_suid_sgid(in, fh->actor_perms);
   if (r < 0) {
+    // 修改身份位失败也要归还刚取得的文件写引用。
     put_cap_ref(in, CEPH_CAP_FILE_WR);
     return r;
   }
 
   std::unique_ptr<C_SaferCond> onuninline = nullptr;
   if (mode & FALLOC_FL_PUNCH_HOLE) {
+    // 内联且具备相应授权时直接修改内联副本中的重叠区间。
     if (in->inline_version < CEPH_INLINE_NONE &&
         (have & CEPH_CAP_FILE_BUFFER)) {
       bufferlist bl;
@@ -18338,6 +19552,7 @@ int Client::_fallocate(Fh *fh, int mode, int64_t offset, int64_t length)
       in->change_attr++;
       in->mark_caps_dirty(CEPH_CAP_FILE_WR);
     } else {
+      // 无法就地打洞时先把旧内联数据迁往对象。
       if (in->inline_version < CEPH_INLINE_NONE) {
         onuninline.reset(new C_SaferCond("Client::_fallocate_uninline_data flock"));
         uninline_data(in, onuninline.get());
@@ -18347,7 +19562,9 @@ int Client::_fallocate(Fh *fh, int mode, int64_t offset, int64_t length)
 
       get_cap_ref(in, CEPH_CAP_FILE_BUFFER);
 
+      // 先使重叠缓存失效，防止迟到的缓存写重新填上刚打出的洞。
       _invalidate_inode_cache(in, offset, length);
+      // 将文件范围交给条带层，按布局对相应对象区间清零。
       filer->zero(in->ino, &in->layout,
 		  in->snaprealm->get_snap_context(),
 		  offset, length,
@@ -18357,6 +19574,7 @@ int Client::_fallocate(Fh *fh, int mode, int64_t offset, int64_t length)
       in->change_attr++;
       in->mark_caps_dirty(CEPH_CAP_FILE_WR);
 
+      // 让锁等清零完成后归还缓冲引用，此处没有接收等待返回码。
       client_lock.unlock();
       onfinish.wait();
       client_lock.lock();
@@ -18389,6 +19607,7 @@ int Client::_fallocate(Fh *fh, int mode, int64_t offset, int64_t length)
     int ret = onuninline->wait();
     client_lock.lock();
 
+    // 内联迁移成功或版本竞争取消后清除本地内联状态并上报。
     if (ret >= 0 || ret == -ECANCELED) {
       in->inline_data.clear();
       in->inline_version = CEPH_INLINE_NONE;
@@ -18402,6 +19621,7 @@ int Client::_fallocate(Fh *fh, int mode, int64_t offset, int64_t length)
   return r;
 }
 
+// 低层直接按打开句柄和字节范围申请空间操作。
 int Client::ll_fallocate(Fh *fh, int mode, int64_t offset, int64_t length)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18416,6 +19636,7 @@ int Client::ll_fallocate(Fh *fh, int mode, int64_t offset, int64_t length)
   return _fallocate(fh, mode, offset, length);
 }
 
+// 按描述符查找文件，排除无效句柄后复用空间操作实现。
 int Client::fallocate(int fd, int mode, loff_t offset, loff_t length)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18435,6 +19656,7 @@ int Client::fallocate(int fd, int mode, loff_t offset, loff_t length)
   return _fallocate(fh, mode, offset, length);
 }
 
+// 先从低层打开集合摘除句柄，再释放打开状态和文件锁。
 int Client::ll_release(Fh *fh)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18452,6 +19674,7 @@ int Client::ll_release(Fh *fh)
   return _release_fh(fh);
 }
 
+// 通过低层句柄和所有者查询记录锁冲突。
 int Client::ll_getlk(Fh *fh, struct flock *fl, uint64_t owner)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18465,6 +19688,7 @@ int Client::ll_getlk(Fh *fh, struct flock *fl, uint64_t owner)
   return _getlk(fh, fl, owner);
 }
 
+// 按传入的等待选项执行低层记录锁修改。
 int Client::ll_setlk(Fh *fh, struct flock *fl, uint64_t owner, int sleep)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18478,6 +19702,7 @@ int Client::ll_setlk(Fh *fh, struct flock *fl, uint64_t owner, int sleep)
   return _setlk(fh, fl, owner, sleep);
 }
 
+// 低层整文件锁复用同一所有者标识和远端锁协议。
 int Client::ll_flock(Fh *fh, int cmd, uint64_t owner)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18491,6 +19716,7 @@ int Client::ll_flock(Fh *fh, int cmd, uint64_t owner)
   return _flock(fh, cmd, owner);
 }
 
+// 委托超时必须短于 MDS 自动关闭会话的期限。
 int Client::set_deleg_timeout(uint32_t timeout)
 {
   std::scoped_lock lock(client_lock);
@@ -18506,6 +19732,7 @@ int Client::set_deleg_timeout(uint32_t timeout)
   return 0;
 }
 
+// 根据命令撤销或建立句柄委托，并保存冲突时使用的回调。
 int Client::ll_delegation(Fh *fh, unsigned cmd, ceph_deleg_cb_t cb, void *priv)
 {
   int ret = -EINVAL;
@@ -18524,6 +19751,7 @@ int Client::ll_delegation(Fh *fh, unsigned cmd, ceph_deleg_cb_t cb, void *priv)
     ret = 0;
     break;
   default:
+    // 创建委托记录时的内存分配失败转换为接口错误码。
     try {
       ret = inode->set_deleg(fh, cmd, cb, priv);
     } catch (std::bad_alloc&) {
@@ -18534,6 +19762,7 @@ int Client::ll_delegation(Fh *fh, unsigned cmd, ceph_deleg_cb_t cb, void *priv)
   return ret;
 }
 
+// 排队中断时额外持有原锁请求，避免请求先完成导致回调悬空。
 class C_Client_RequestInterrupt : public Context  {
 private:
   Client *client;
@@ -18550,6 +19779,7 @@ public:
   }
 };
 
+// 将可能重入客户端锁的中断工作移到专用完成队列。
 void Client::ll_interrupt(void *d)
 {
   MetaRequest *req = static_cast<MetaRequest*>(d);
@@ -18563,6 +19793,7 @@ void Client::ll_interrupt(void *d)
 
 // expose file layouts
 
+// 从路径取得目标文件，复制其包含存储池和条带参数的布局。
 int Client::describe_layout(const char *relpath, file_layout_t *lp,
 			    const UserPerm& perms)
 {
@@ -18583,6 +19814,7 @@ int Client::describe_layout(const char *relpath, file_layout_t *lp,
   return 0;
 }
 
+// 从打开句柄直接取得布局，省去重新解析名字。
 int Client::fdescribe_layout(int fd, file_layout_t *lp)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18602,6 +19834,7 @@ int Client::fdescribe_layout(int fd, file_layout_t *lp)
   return 0;
 }
 
+// 默认数据池来自 MDS 地图中的首个数据池。
 int64_t Client::get_default_pool_id()
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18616,6 +19849,7 @@ int64_t Client::get_default_pool_id()
 
 // expose osdmap
 
+// 在当前对象地图中把池名解析成数字编号。
 int64_t Client::get_pool_id(const char *pool_name)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18628,6 +19862,7 @@ int64_t Client::get_pool_id(const char *pool_name)
 			       pool_name);
 }
 
+// 未挂载或地图中没有该池时用空字符串表示无可用名称。
 string Client::get_pool_name(int64_t pool)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18641,6 +19876,7 @@ string Client::get_pool_name(int64_t pool)
     });
 }
 
+// 返回地图中的池大小配置，找不到池时返回不存在。
 int Client::get_pool_replication(int64_t pool)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18654,6 +19890,7 @@ int Client::get_pool_replication(int64_t pool)
     });
 }
 
+// 定位文件偏移所在的条带单元，返回承载对象的当前 OSD 集合。
 int Client::get_file_extent_osds(int fd, loff_t off, loff_t *len, vector<int>& osds)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18668,9 +19905,11 @@ int Client::get_file_extent_osds(int fd, loff_t off, loff_t *len, vector<int>& o
   Inode *in = f->inode.get();
 
   vector<ObjectExtent> extents;
+  // 只映射一个字节可确保不会跨条带得到多个对象区间。
   Striper::file_to_extents(cct, in->ino, &in->layout, off, 1, in->truncate_size, extents);
   ceph_assert(extents.size() == 1);
 
+  // 用对象名和定位信息确定放置组，查询当前实际服务的 OSD 集合。
   objecter->with_osdmap([&](const OSDMap& o) {
       pg_t pg = o.object_locator_to_pg(extents[0].oid, extents[0].oloc);
       o.pg_to_acting_osds(pg, osds);
@@ -18693,6 +19932,7 @@ int Client::get_file_extent_osds(int fd, loff_t off, loff_t *len, vector<int>& o
    * It seems simpler to stick with length = 1 and manually compute the
    * remainder.
    */
+  // 输出长度是到本条带单元末尾的剩余字节数，与映射探针的一字节长度不同。
   if (len) {
     uint64_t su = in->layout.stripe_unit;
     *len = su - (off % su);
@@ -18701,6 +19941,7 @@ int Client::get_file_extent_osds(int fd, loff_t off, loff_t *len, vector<int>& o
   return 0;
 }
 
+// 从当前对象地图查询指定 OSD 在放置层级中的位置。
 int Client::get_osd_crush_location(int id, vector<pair<string, string> >& path)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18716,6 +19957,7 @@ int Client::get_osd_crush_location(int id, vector<pair<string, string> >& path)
     });
 }
 
+// 先定位文件偏移对应的对象，再收集负责其放置组的 OSD 地址。
 int Client::get_file_stripe_address(int fd, loff_t offset,
 				    vector<entity_addr_t>& address)
 {
@@ -18741,6 +19983,7 @@ int Client::get_file_stripe_address(int fd, loff_t offset,
       pg_t pg = o.object_locator_to_pg(extents[0].oid, extents[0].oloc);
       vector<int> osds;
       o.pg_to_acting_osds(pg, osds);
+      // 当前没有可用的服务集合时无法返回条带地址。
       if (osds.empty())
 	return -EINVAL;
       for (unsigned i = 0; i < osds.size(); i++) {
@@ -18751,6 +19994,7 @@ int Client::get_file_stripe_address(int fd, loff_t offset,
     });
 }
 
+// 只有地图中存在该编号时才读取对应 OSD 地址。
 int Client::get_osd_addr(int osd, entity_addr_t& addr)
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18768,6 +20012,7 @@ int Client::get_osd_addr(int osd, entity_addr_t& addr)
     });
 }
 
+// 直接枚举给定文件字节范围对应的对象区间，供调用者检查布局。
 int Client::enumerate_layout(int fd, vector<ObjectExtent>& result,
 			     loff_t length, loff_t offset)
 {
@@ -18783,6 +20028,7 @@ int Client::enumerate_layout(int fd, vector<ObjectExtent>& result,
   Inode *in = f->inode.get();
 
   // map to a list of extents
+  // 映射时同时传入文件截断长度，转换为各对象对应的截断边界。
   Striper::file_to_extents(cct, in->ino, &in->layout, offset, length, in->truncate_size, result);
 
   ldout(cct, 3) << __func__ << "(" << fd << ", " << length << ", " << offset << ") = 0" << dendl;
@@ -18791,6 +20037,7 @@ int Client::enumerate_layout(int fd, vector<ObjectExtent>& result,
 
 
 /* find an osd with the same ip.  -ENXIO if none. */
+// 按对象地图版本缓存本机地址对应的 OSD 编号。
 int Client::get_local_osd()
 {
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
@@ -18800,6 +20047,7 @@ int Client::get_local_osd()
   std::scoped_lock lock(client_lock);
 
   objecter->with_osdmap([this](const OSDMap& o) {
+      // 地图版本改变后重新匹配地址，避免继续使用已经迁走的 OSD。
       if (o.get_epoch() != local_osd_epoch) {
 	local_osd = o.find_osd_on_ip(messenger->get_myaddrs().front());
 	local_osd_epoch = o.get_epoch();
@@ -18840,6 +20088,7 @@ bool Client::ms_handle_reset(Connection *con)
   return false;
 }
 
+// 远端重置后按会话所处阶段决定完成关闭、重开或标记过期。
 void Client::ms_handle_remote_reset(Connection *con)
 {
   ldout(cct, 0) << __func__ << " on " << con->get_peer_addr() << dendl;
@@ -18885,6 +20134,7 @@ void Client::ms_handle_remote_reset(Connection *con)
       if (mds >= 0) {
 	ceph_assert(s != NULL);
 	switch (s->state) {
+	// 正在关闭的连接收到重置，可直接进入本地关闭收尾。
 	case MetaSession::STATE_CLOSING:
 	  ldout(cct, 1) << "reset from mds we were closing; we'll call that closed" << dendl;
 	  _closed_mds_session(s.get());
@@ -18894,6 +20144,7 @@ void Client::ms_handle_remote_reset(Connection *con)
 	  {
 	    ldout(cct, 1) << "reset from mds we were opening; retrying" << dendl;
 	    std::vector<Context*> waiters;
+	    // 重开之前先转移等待队列，避免关闭旧会话时误唤醒握手等待者。
 	    waiters.swap(s->waiting_for_open);
 	    _closed_mds_session(s.get());
 	    auto news = _get_or_open_mds_session(mds);
@@ -18903,7 +20154,9 @@ void Client::ms_handle_remote_reset(Connection *con)
 
 	case MetaSession::STATE_OPEN:
 	  {
+	    // 已打开的会话被重置后请求新对象地图，以便检查是否被阻止。
 	    objecter->maybe_request_map(); /* to check if we are blocklisted */
+	    // 配置允许重连时关闭旧会话，否则保留过期标记交给后续维护。
 	    if (cct->_conf.get_val<bool>("client_reconnect_stale")) {
 	      ldout(cct, 1) << "reset from mds we were open; close mds session for reconnect" << dendl;
 	      _closed_mds_session(s.get());
@@ -18945,6 +20198,7 @@ bool Client::ms_handle_refused(Connection *con)
   return false;
 }
 
+// 沿快照域父链寻找最近的指定类型配额根，缺省退回挂载祖先。
 Inode *Client::get_quota_root(Inode *in, const UserPerm& perms, quota_max_t type)
 {
   Inode *quota_in = root_ancestor;
@@ -18955,8 +20209,10 @@ Inode *Client::get_quota_root(Inode *in, const UserPerm& perms, quota_max_t type
 
   while (realm) {
     ldout(cct, 10) << __func__ << " realm " << realm->ino << dendl;
+    // 跳过文件自身所在的同编号域，确保逐级检查能向上推进。
     if (realm->ino != in->ino) {
       auto p = inode_map.find(vinodeno_t(realm->ino, CEPH_NOSNAP));
+      // 祖先未缓存在本地时停止沿链查询，不能假定已取得所有祖先配额。
       if (p == inode_map.end())
 	break;
 
@@ -18975,6 +20231,7 @@ Inode *Client::get_quota_root(Inode *in, const UserPerm& perms, quota_max_t type
  * Traverse quota ancestors of the Inode, return true
  * if any of them passes the passed function
  */
+// 从当前文件向上逐个检查配额根，任一层命中即返回。
 bool Client::check_quota_condition(Inode *in, const UserPerm& perms,
 				   std::function<bool (const Inode &in)> test)
 {
@@ -18987,6 +20244,7 @@ bool Client::check_quota_condition(Inode *in, const UserPerm& perms,
       return true;
     }
 
+    // 到达挂载可见的最高祖先后停止，避免重复检查回退根。
     if (in == root_ancestor) {
       // We're done traversing, drop out
       return false;
@@ -18999,6 +20257,7 @@ bool Client::check_quota_condition(Inode *in, const UserPerm& perms,
   return false;
 }
 
+// 创建前现有递归条目数已经达到上限就不能再增加名字。
 bool Client::is_quota_files_exceeded(Inode *in, const UserPerm& perms)
 {
   return check_quota_condition(in, perms,
@@ -19007,6 +20266,7 @@ bool Client::is_quota_files_exceeded(Inode *in, const UserPerm& perms)
       });
 }
 
+// 字节配额比较的是当前递归用量加此次增长，恰好达到上限仍允许。
 bool Client::is_quota_bytes_exceeded(Inode *in, int64_t new_bytes,
 				     const UserPerm& perms)
 {
@@ -19017,6 +20277,7 @@ bool Client::is_quota_bytes_exceeded(Inode *in, int64_t new_bytes,
       });
 }
 
+// 用尚未向 MDS 上报的增长量判断是否需要提前同步用量。
 bool Client::is_quota_bytes_approaching(Inode *in, const UserPerm& perms)
 {
   ceph_assert(in->size >= in->reported_size);
@@ -19029,6 +20290,7 @@ bool Client::is_quota_bytes_approaching(Inode *in, const UserPerm& perms)
           }
 
           const uint64_t space = in.quota.max_bytes - in.rstat.rbytes;
+          // 未报告的增长超过剩余额度的十六分之一时触发提前上报。
           return (space >> 4) < size;
         } else {
           return false;
@@ -19036,17 +20298,24 @@ bool Client::is_quota_bytes_approaching(Inode *in, const UserPerm& perms)
       });
 }
 
+// 池权限缓存用状态位和许可位区分探测进度与实际可用权限。
 enum {
+  // 已检查标记可区分完全无权限和从未查询两种状态。
   POOL_CHECKED = 1,
+  // 正在探测的占位让同键请求共享一次对象查询。
   POOL_CHECKING = 2,
+  // 读许可来自首对象状态查询。
   POOL_READ = 4,
+  // 写许可由排他创建请求的响应确定。
   POOL_WRITE = 8,
 };
 
+// 按存储池和命名空间核实对象读写权限，供文件授权获取路径复用。
 int Client::check_pool_perm(Inode *in, int need)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
 
+  // 关闭池权限预检时跳过主动探测，实际对象请求仍由服务端鉴权。
   if (!cct->_conf->client_check_pool_perm)
     return 0;
 
@@ -19056,12 +20325,14 @@ int Client::check_pool_perm(Inode *in, int need)
 
   int64_t pool_id = in->layout.pool_id;
   std::string pool_ns = in->layout.pool_ns;
+  // 命名空间参与缓存键，同池不同命名空间不能直接共享探测结论。
   std::pair<int64_t, std::string> perm_key(pool_id, pool_ns);
   int have = 0;
   while (true) {
     auto it = pool_perms.find(perm_key);
     if (it == pool_perms.end())
       break;
+    // 同一键已有探测者时让锁等待，醒来后重新查表以处理探测失败。
     if (it->second == POOL_CHECKING) {
       // avoid concurrent checkings
       wait_on_list(waiting_for_pool_perm);
@@ -19073,6 +20344,7 @@ int Client::check_pool_perm(Inode *in, int need)
   }
 
   if (!have) {
+    // 快照没有已缓存结果时跳过主动创建，避免重建已删除的活动对象。
     if (in->snapid != CEPH_NOSNAP) {
       // pool permission check needs to write to the first object. But for snapshot,
       // head of the first object may have already been deleted. To avoid creating
@@ -19080,6 +20352,7 @@ int Client::check_pool_perm(Inode *in, int need)
       return 0;
     }
 
+    // 先登记探测中的状态，再发并行请求，防止等待期间重复探测。
     pool_perms[perm_key] = POOL_CHECKING;
 
     char oid_buf[32];
@@ -19092,16 +20365,19 @@ int Client::check_pool_perm(Inode *in, int need)
     ObjectOperation rd_op;
     rd_op.stat(nullptr, nullptr, nullptr);
 
+    // 对首个数据对象查状态，目标不存在也能证明查询获得许可。
     objecter->mutate(oid, OSDMap::file_to_object_locator(in->layout), rd_op,
 		     nullsnapc, ceph::real_clock::now(), 0, &rd_cond);
 
     C_SaferCond wr_cond;
     ObjectOperation wr_op;
+    // 用排他创建验证写权限，已有对象不会被覆盖。
     wr_op.create(true);
 
     objecter->mutate(oid, OSDMap::file_to_object_locator(in->layout), wr_op,
 		     nullsnapc, ceph::real_clock::now(), 0, &wr_cond);
 
+    // 两个请求发出后一起让锁等待，回到锁内才修改共享权限表。
     client_lock.unlock();
     int rd_ret = rd_cond.wait();
     int wr_ret = wr_cond.wait();
@@ -19109,6 +20385,7 @@ int Client::check_pool_perm(Inode *in, int need)
 
     bool errored = false;
 
+    // 读取获准但对象不存在时仍记作具备读能力。
     if (rd_ret == 0 || rd_ret == -ENOENT)
       have |= POOL_READ;
     else if (rd_ret != -EPERM) {
@@ -19117,6 +20394,7 @@ int Client::check_pool_perm(Inode *in, int need)
       errored = true;
     }
 
+    // 排他创建返回已存在也表明写请求通过权限检查。
     if (wr_ret == 0 || wr_ret == -EEXIST)
       have |= POOL_WRITE;
     else if (wr_ret != -EPERM) {
@@ -19125,6 +20403,7 @@ int Client::check_pool_perm(Inode *in, int need)
       errored = true;
     }
 
+    // 无法确定权限时删除探测占位并唤醒等待者，允许下一次重试。
     if (errored) {
       // Indeterminate: erase CHECKING state so that subsequent calls re-check.
       // Raise EIO because actual error code might be misleading for
@@ -19134,10 +20413,12 @@ int Client::check_pool_perm(Inode *in, int need)
       return -EIO;
     }
 
+    // 先发布带已检查标志的结果，再通知同一键上的等待者。
     pool_perms[perm_key] = have | POOL_CHECKED;
     signal_cond_list(waiting_for_pool_perm);
   }
 
+  // 按本轮必需授权逐位判断，只有读许可不能满足写请求。
   if ((need & CEPH_CAP_FILE_RD) && !(have & POOL_READ)) {
     ldout(cct, 10) << __func__ << " on pool " << pool_id << " ns " << pool_ns
 		   << " need " << ccap_string(need) << ", but no read perm" << dendl;
@@ -19152,6 +20433,7 @@ int Client::check_pool_perm(Inode *in, int need)
   return 0;
 }
 
+// 有有效访问控制列表时交给列表判定，否则让调用者退回模式位检查。
 int Client::_posix_acl_permission(const InodeRef& in, const UserPerm& perms, unsigned want)
 {
   if (acl_type == POSIX_ACL) {
@@ -19159,12 +20441,14 @@ int Client::_posix_acl_permission(const InodeRef& in, const UserPerm& perms, uns
     if (it != in->xattrs.end()) {
       const bufferptr& access_acl = it->second;
 
+      // 交给列表判定时同时传入文件属主、属组和调用者的附加组身份。
       return posix_acl_permits(access_acl, in->uid, in->gid, perms, want);
     }
   }
   return -EAGAIN;
 }
 
+// 模式变化后调整已有访问控制列表并写回扩展属性。
 int Client::_posix_acl_chmod(const InodeRef& in, mode_t mode, const UserPerm& perms)
 {
   if (acl_type == NO_ACL)
@@ -19192,12 +20476,14 @@ out:
   return r;
 }
 
+// 从父目录默认列表派生创建模式和新节点属性。
 int Client::_posix_acl_create(const InodeRef& dir, mode_t *mode, bufferlist& xattrs_bl,
 			      const UserPerm& perms)
 {
   if (acl_type == NO_ACL)
     return 0;
 
+  // 符号链接不通过这条路径继承访问控制列表。
   if (S_ISLNK(*mode))
     return 0;
 
@@ -19217,6 +20503,7 @@ int Client::_posix_acl_create(const InodeRef& dir, mode_t *mode, bufferlist& xat
 	goto out;
 
       if (r > 0) {
+	// 能由传统模式位完整表达时，无需再为新文件保存额外的访问列表。
 	r = posix_acl_equiv_mode(acl.c_str(), acl.length(), mode);
 	if (r < 0)
 	  goto out;
@@ -19224,6 +20511,7 @@ int Client::_posix_acl_create(const InodeRef& dir, mode_t *mode, bufferlist& xat
 	  xattrs[ACL_EA_ACCESS] = acl;
       }
 
+      // 新目录还需继承默认列表，供下一层创建时继续使用。
       if (S_ISDIR(*mode))
 	xattrs[ACL_EA_DEFAULT] = it->second;
 
@@ -19231,6 +20519,7 @@ int Client::_posix_acl_create(const InodeRef& dir, mode_t *mode, bufferlist& xat
       if (r > 0)
 	encode(xattrs, xattrs_bl);
     } else {
+      // 父目录没有默认列表时按外部提供的创建掩码限制模式。
       if (umask_cb)
 	*mode &= ~umask_cb(callback_handle);
       r = 0;
@@ -19241,6 +20530,7 @@ out:
   return r;
 }
 
+// 将本地化读取偏好安装到共享 Objecter 的全局操作标志。
 void Client::set_filer_flags(int flags)
 {
   std::scoped_lock l(client_lock);
@@ -19249,6 +20539,7 @@ void Client::set_filer_flags(int flags)
   objecter->add_global_op_flags(flags);
 }
 
+// 在客户端锁内撤销后续对象读的本地化偏好。
 void Client::clear_filer_flags(int flags)
 {
   std::scoped_lock l(client_lock);
@@ -19257,6 +20548,7 @@ void Client::clear_filer_flags(int flags)
 }
 
 // called before mount
+// 挂载前更换客户端标识时关闭旧会话，让新握手携带新标识。
 void Client::set_uuid(const std::string& uuid)
 {
   RWRef_t iref_reader(initialize_state, CLIENT_INITIALIZED);
@@ -19475,6 +20767,7 @@ out:
 }
 #endif
 // called before mount. 0 means infinite
+// 将会话超时时间写入下一次握手使用的元数据。
 void Client::set_session_timeout(unsigned timeout)
 {
   RWRef_t iref_reader(initialize_state, CLIENT_INITIALIZED);
@@ -19486,6 +20779,7 @@ void Client::set_session_timeout(unsigned timeout)
 }
 
 // called before mount
+// 挂载前按目标标识向各 MDS 申请接管已有客户端会话。
 int Client::start_reclaim(const std::string& uuid, unsigned flags,
 			  const std::string& fs_name)
 {
@@ -19512,6 +20806,7 @@ int Client::start_reclaim(const std::string& uuid, unsigned flags,
   if (metadata.empty())
     populate_metadata("");
 
+  // 先等首张地图，再逐个核实目标 MDS 是否可用。
   while (mdsmap->get_epoch() == 0)
     wait_on_list(waiting_for_mdsmap);
 
@@ -19526,6 +20821,7 @@ int Client::start_reclaim(const std::string& uuid, unsigned flags,
     MetaSessionRef session;
     if (!have_open_session(mds)) {
       session = _get_or_open_mds_session(mds);
+      // 握手被拒绝时终止接管，仍在握手时等待会话状态变化。
       if (session->state == MetaSession::STATE_REJECTED)
 	return -EPERM;
       if (session->state != MetaSession::STATE_OPENING) {
@@ -19538,6 +20834,7 @@ int Client::start_reclaim(const std::string& uuid, unsigned flags,
     }
 
     session = mds_sessions.at(mds);
+    // 每个参与接管的会话都必须支持该协议特性。
     if (!session->mds_features.test(CEPHFS_FEATURE_RECLAIM_CLIENT))
       return -EOPNOTSUPP;
 
@@ -19546,6 +20843,7 @@ int Client::start_reclaim(const std::string& uuid, unsigned flags,
       session->reclaim_state = MetaSession::RECLAIMING;
       auto m = make_message<MClientReclaim>(uuid, flags);
       session->con->send_message2(std::move(m));
+      // 放开客户端锁等待接管回复，再检查本轮会话的结果。
       wait_on_list(waiting_for_reclaim);
     } else if (session->reclaim_state == MetaSession::RECLAIM_FAIL) {
       return reclaim_errno ? : -ENOTRECOVERABLE;
@@ -19555,12 +20853,14 @@ int Client::start_reclaim(const std::string& uuid, unsigned flags,
   }
 
   // didn't find target session in any mds
+  // 未发现目标时，重置请求与普通接管返回不同错误。
   if (reclaim_target_addrs.empty()) {
     if (flags & CEPH_RECLAIM_RESET)
       return -ENOENT;
     return -ENOTRECOVERABLE;
   }
 
+  // 仅要求重置时无需进入后面的会话身份接管阶段。
   if (flags & CEPH_RECLAIM_RESET)
     return 0;
 
@@ -19568,6 +20868,7 @@ int Client::start_reclaim(const std::string& uuid, unsigned flags,
   // (config option mds_session_blocklist_on_evict needs to be true)
   ldout(cct, 10) << __func__ << ": waiting for OSD epoch " << reclaim_osd_epoch << dendl;
   bs::error_code ec;
+  // 在锁外等对象地图追到回复指定的版本，再核实目标地址是否已被阻止。
   l.unlock();
   objecter->wait_for_map(reclaim_osd_epoch, ca::use_blocked[ec]);
   l.lock();
@@ -19579,6 +20880,7 @@ int Client::start_reclaim(const std::string& uuid, unsigned flags,
       [this](const OSDMap &osd_map) -> bool {
 	return osd_map.is_blocklisted(reclaim_target_addrs);
       });
+  // 目标已被驱逐时不能恢复其会话身份。
   if (blocklisted)
     return -ENOTRECOVERABLE;
 
@@ -19586,9 +20888,11 @@ int Client::start_reclaim(const std::string& uuid, unsigned flags,
   return 0;
 }
 
+// 接管成功后通知各会话结束恢复，再正式替换客户端标识。
 void Client::finish_reclaim()
 {
   auto it = metadata.find("reclaiming_uuid");
+  // 没有待接管标识时只清理各会话的临时状态。
   if (it == metadata.end()) {
     for (auto &p : mds_sessions)
       p.second->reclaim_state = MetaSession::RECLAIM_NULL;
@@ -19605,6 +20909,7 @@ void Client::finish_reclaim()
   metadata.erase(it);
 }
 
+// 按来源会话汇总接管结果，记录检查驱逐状态所需的地图版本与地址。
 void Client::handle_client_reclaim_reply(const MConstRef<MClientReclaimReply>& reply)
 {
   mds_rank_t from = mds_rank_t(reply->get_source().num());
@@ -19619,6 +20924,7 @@ void Client::handle_client_reclaim_reply(const MConstRef<MClientReclaimReply>& r
 
   if (reply->get_result() >= 0) {
     session->reclaim_state = MetaSession::RECLAIM_OK;
+    // 多个服务端返回不同版本时保留最高的地图要求。
     if (reply->get_epoch() > reclaim_osd_epoch)
       reclaim_osd_epoch = reply->get_epoch();
     if (!reply->get_addrs().empty())
@@ -19628,6 +20934,7 @@ void Client::handle_client_reclaim_reply(const MConstRef<MClientReclaimReply>& r
     reclaim_errno = reply->get_result();
   }
 
+  // 结果与地址写入完毕后才唤醒发起接管的线程。
   signal_cond_list(waiting_for_reclaim);
 }
 
@@ -19638,6 +20945,7 @@ void Client::handle_client_reclaim_reply(const MConstRef<MClientReclaimReply>& r
  * nobody else tries to do IO to the same objects in
  * the same epoch as the cancelled ops.
  */
+// 记录后续授权消息需要携带的对象地图版本屏障。
 void Client::set_cap_epoch_barrier(epoch_t e)
 {
   ldout(cct, 5) << __func__ << " epoch = " << e << dendl;
@@ -19661,6 +20969,7 @@ int Client::get_perf_counters(bufferlist *outbl) {
   return cct->get_admin_socket()->execute_command(cmd, inbl, err, outbl);
 }
 
+// 声明需要动态更新的配置键，供配置观察者筛选变化。
 std::vector<std::string> Client::get_tracked_keys() const noexcept
 {
   static constexpr auto as_sv = std::to_array<std::string_view>({
@@ -19687,6 +20996,7 @@ std::vector<std::string> Client::get_tracked_keys() const noexcept
   return {begin(as_sv), end(as_sv)};
 }
 
+// 配置变化时更新客户端策略，并把缓存限制传递给现存对象缓存。
 void Client::handle_conf_change(const ConfigProxy& conf,
 				const std::set <std::string> &changed)
 {
@@ -19703,6 +21013,7 @@ void Client::handle_conf_change(const ConfigProxy& conf,
   if (changed.count("client_cache_mid")) {
     lru.lru_set_midpoint(cct->_conf->client_cache_mid);
   }
+  // 重新选择访问控制列表模式，防止关闭配置后继续沿用旧策略。
   if (changed.count("client_acl_type")) {
     acl_type = NO_ACL;
     if (cct->_conf->client_acl_type == "posix_acl")
@@ -19711,6 +21022,7 @@ void Client::handle_conf_change(const ConfigProxy& conf,
   if (changed.count("client_alternate_name_visible")) {
     alternate_name_visible = cct->_conf.get_val<bool>("client_alternate_name_visible");
   }
+  // 缓存容量和脏数据阈值分别更新，无需重建已缓存的对象。
   if (changed.count("client_oc_size")) {
     objectcacher->set_max_size(cct->_conf->client_oc_size);
   }
@@ -19730,6 +21042,7 @@ void Client::handle_conf_change(const ConfigProxy& conf,
     _collect_and_send_global_metrics = cct->_conf.get_val<bool>(
       "client_collect_and_send_global_metrics");
   }
+  // 授权延迟释放和挂载超时按秒读取。
   if (changed.count("client_caps_release_delay")) {
     caps_release_delay = cct->_conf.get_val<std::chrono::seconds>(
       "client_caps_release_delay");
@@ -19752,16 +21065,19 @@ void Client::handle_conf_change(const ConfigProxy& conf,
   }
 }
 
+// 智能指针复制时增加文件引用，避免缓存淘汰提前销毁文件。
 void intrusive_ptr_add_ref(Inode *in)
 {
   in->iget();
 }
 
+// 智能指针释放通过所属客户端回收，以便同时维护缓存索引和授权。
 void intrusive_ptr_release(Inode *in)
 {
   in->client->put_inode(in);
 }
 
+// 缺少权威路由时在当前在线 MDS 集合中随机选择一个入口。
 mds_rank_t Client::_get_random_up_mds() const
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
@@ -19769,6 +21085,7 @@ mds_rank_t Client::_get_random_up_mds() const
   std::set<mds_rank_t> up;
   mdsmap->get_up_mds_set(up);
 
+  // 在线集合为空时返回无目标哨兵，由请求路径等待地图变化。
   if (up.empty())
     return MDS_RANK_NONE;
   std::set<mds_rank_t>::const_iterator p = up.begin();
@@ -19884,6 +21201,7 @@ SubvolumeMetricTracker::aggregate(bool clean) {
 }
 // --- subvolume metrics tracking --- //
 
+// 按源节点类型复制链接、目录或普通内容，路径遍历本身不跟随末级链接。
 int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mode_t mode) {
   ldout(cct, 10) << "fcopyfile spath=" << spath << " dpath=" << dpath << " mode=" << mode << dendl;
 
@@ -19896,6 +21214,7 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
   std::string alt_name;
   FSCrypt_Options foptions;
   {
+    // 在客户端锁内复制后续需要的属性，使遍历结果也在锁内释放目录项引用。
     std::scoped_lock lock(client_lock);
     walk_dentry_result wdrsrc;
     if (int rc = path_walk(cwd, spath, &wdrsrc, perms, {.followsym = false}); rc < 0) {
@@ -19910,6 +21229,7 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
     foptions.fscrypt_file = srcin->fscrypt_file;
   }
 
+  // 符号链接复制其保存的路径文本，不读取目标文件内容。
   if (S_ISLNK(src_mode)) {
     char linkpath[4096];
 
@@ -19922,6 +21242,7 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
       return r;
     }
   } else if (S_ISDIR(src_mode)) {
+    // 目录分支只建立目标目录，本函数不递归遍历子项。
     int r = do_mkdirat(CEPHFS_AT_FDCWD, dpath, mode, perms, alt_name, foptions);
     if (r < 0) {
       ldout(cct, 10) << "fcopyfile could not create dest dir=" << dpath << " r=" << r << dendl;
@@ -19930,6 +21251,7 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
   } else if (S_ISREG(src_mode)) {
     int r = 0;
 
+    // 普通文件先创建或截断目标，之后打开源文件失败也需关闭目标。
     int dest = do_openat(CEPHFS_AT_FDCWD, dpath, O_CREAT | O_TRUNC | O_WRONLY, perms, mode, 0,0,0, NULL, alt_name, foptions);
     if (dest < 0) {
       ldout(cct, 10) << "fcopyfile could not open dest file=" << dpath << " ret=" << dest << dendl;
@@ -19937,6 +21259,7 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
     }
 
     bool need_read = true;
+    // 空文件完成目标创建后无需再打开源文件。
     if (size == 0)
       need_read = false;
 
@@ -19955,6 +21278,7 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
 
       len = std::min(size, len);
 
+      // 逐段以显式偏移复制，循环结束依据是开始遍历时记下的源长度。
       while (true) {
         // include fstat here to reverify size (statx)
         r = read(src, in_buf, len, off);
@@ -19965,6 +21289,7 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
 	  len = r;
 	}
 
+        // 本轮只写实际读取的字节数，读写错误共用关闭出口。
         r = write(dest, in_buf, len, off);
         if (r < 0) {
           ldout(cct, 10) << "fcopyfile: error writing copy data, r=" << r << dendl;
@@ -19984,6 +21309,7 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
       }
     }
     out:
+      // 无论哪一端失败都归还已打开的描述符。
       close(dest);
       if (need_read)
         close(src);
@@ -19992,6 +21318,7 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
   return 0;
 }
 
+// 独立客户端自行分配 Objecter，并为监视器连接设置共用的消息通道。
 StandaloneClient::StandaloneClient(Messenger *m, MonClient *mc,
 				   boost::asio::io_context& ictx)
   : Client(m, mc, new Objecter(m->cct, m, mc, ictx))
@@ -20000,12 +21327,14 @@ StandaloneClient::StandaloneClient(Messenger *m, MonClient *mc,
   objecter->set_client_incarnation(0);
 }
 
+// 独立实例负责销毁自己创建的对象请求器。
 StandaloneClient::~StandaloneClient()
 {
   delete objecter;
   objecter = nullptr;
 }
 
+// 依次启动通用缓存、对象请求器和监视器认证，再发布初始化完成状态。
 int StandaloneClient::init()
 {
   RWRef_t iref_writer(initialize_state, CLIENT_INITIALIZING, false);
@@ -20016,11 +21345,14 @@ int StandaloneClient::init()
 
   client_lock.lock();
 
+  // 先安装对象分发器，再安装客户端分发器，使两条回复路径都可用。
   messenger->add_dispatcher_tail(objecter);
   messenger->add_dispatcher_tail(this);
 
+  // 同时请求元数据和对象访问所需的服务密钥。
   monclient->set_want_keys(CEPH_ENTITY_TYPE_MDS | CEPH_ENTITY_TYPE_OSD);
   int r = monclient->init();
+  // 初始化中途失败时先停定时器，再让出客户端锁关闭对象和监视器组件。
   if (r < 0) {
     // need to do cleanup because we're in an intermediate init state
     {
@@ -20036,6 +21368,7 @@ int StandaloneClient::init()
   }
 
   r = authenticate();
+  // 认证失败也要撤销已经启动的组件，不能发布可用状态。
   if (r < 0) {
     // need to do cleanup because we're in an intermediate init state
     {
@@ -20050,6 +21383,7 @@ int StandaloneClient::init()
     return r;
   }
 
+  // 取得客户端身份后才启动对象请求发送。
   objecter->start();
 
   client_lock.unlock();
@@ -20059,6 +21393,7 @@ int StandaloneClient::init()
   return 0;
 }
 
+// 先结束客户端缓存和会话，再关闭其依赖的对象请求器与监视器。
 void StandaloneClient::shutdown()
 {
   Client::shutdown();
