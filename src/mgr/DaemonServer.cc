@@ -171,7 +171,7 @@ public:
   }
 };
 
-// Mgr 显式关闭与析构共用此入口，只有首次调用承担资源回收。
+// Mgr 显式关闭时先排空并停止自己的 Finisher，析构也会调用此入口。
 void DaemonServer::shutdown()
 {
   bool expected = false;
@@ -217,7 +217,7 @@ DaemonServer::~DaemonServer() {
   shutdown();
 }
 
-// Mgr 等到所需 OSDMap 后以本机全局编号启动面向守护进程的服务。
+// Mgr 等到 last_failure_osd_epoch 所指的 OSDMap 后启动监听，此时尚未启动活跃模块。
 int DaemonServer::init(uint64_t gid, entity_addrvec_t client_addrs)
 {
   // Initialize Messenger
@@ -462,7 +462,7 @@ Dispatcher::dispatch_result_t DaemonServer::ms_dispatch2(const ref_t<Message>& m
     // PG 统计先进入集群增量路径，再按消息来源计入首报集合。
     case MSG_PGSTATS:
       cluster_state.ingest_pgstats(ref_cast<MPGStats>(m));
-      // 接收函数没有返回采纳结果，首报计数不能证明每条 PG 统计均有效。
+      // 即使原始来源已从 OSDMap 移除而整报被忽略，仍按消息来源检查首报进度。
       maybe_ready(m->get_source().num());
       return true;
     // 常规守护进程报告更新计数器和健康信息，不参与首轮 PG 收齐判断。
@@ -503,7 +503,7 @@ void DaemonServer::maybe_ready(int32_t osd_id)
     // Fast path: we don't need to take lock because pgmap_ready
     // is already set
   } else {
-    // 锁内串行更新首报集合并与定时超时路径协调。
+    // 取锁后不复查就绪标志，等锁期间若已超时放行，本次仍可能更新首报集合。
     std::lock_guard l(lock);
 
     // 同一来源的重复报告不会触发在线集合重算。
@@ -681,7 +681,7 @@ void DaemonServer::fetch_missing_metadata(const DaemonKey& key,
   if (!daemon_state.is_updating(key) &&
       (key.type == "osd" || key.type == "mds" || key.type == "mon")) {
     std::ostringstream oss;
-    // 回调保存目标键和输出缓冲区，完成时由 MetadataUpdate 校验并更新索引。
+    // MetadataUpdate 构造时登记在途键，完成时先清除标记，再校验返回的元数据。
     auto c = new MetadataUpdate(daemon_state, cluster_state, key);
     // OSD 编号作为数值传给 MON。
     if (key.type == "osd") {
@@ -699,7 +699,7 @@ void DaemonServer::fetch_missing_metadata(const DaemonKey& key,
     } else {
       ceph_abort();
     }
-    // 命令完成前不阻塞收包线程，失败或缺主机名时仍可能需要后续重连补取。
+    // MonClient 填好回调内的输出再通知完成，命令失败或缺 hostname 时由后续请求重新触发补查。
     monc->start_mon_command({oss.str()}, {}, &c->outbl, &c->outs, c);
   }
 }
@@ -745,7 +745,7 @@ bool DaemonServer::handle_open(const ref_t<MMgrOpen>& m)
       // 主动断开以促使对端重开，在锁外发起补查后结束本次打开。
       con->mark_down();
       l.unlock();
-      // 元数据回调只更新索引，重新打开由对端发现重置后发起。
+      // 对端 MgrClient 发现当前连接重置后按可用性和重试间隔重连，补查回调不会重开会话。
       fetch_missing_metadata(key, m->get_source_addr());
       return true;
     }
@@ -959,7 +959,7 @@ bool DaemonServer::handle_report(const ref_t<MMgrReport>& m)
       // issue metadata request in background
       fetch_missing_metadata(key, m->get_source_addr());
 
-      // 重取锁后清理原连接，不重放本次报告。
+      // 重取锁后不再查索引，即使补查已经成功也不会重放本次报告。
       locker.lock();
 
       // kill session
@@ -1237,7 +1237,7 @@ public:
     : cmdctx(cmdctx_),
       op(op_)
     {}
-  // MonClient 完成时把最终返回码传回原请求。
+  // MonClient 收到应答或判定超时后异步通知完成，Context::complete 在此函数返回后释放回调。
   void finish(int r) override {
     if (op) {
       op->mark_finish_mon_command();
@@ -1667,7 +1667,7 @@ void DaemonServer::_maximize_ok_to_upgrade_set(
   // 先生成完整分类，使提前退出也能说明原因。
   _update_upgraded_osds(orig_osds, to_upgrade, upgraded,
     version_unknown, out_osd_report);
-  // 任一版本未知就暂停整批判断，等待元数据补齐。
+  // 任一版本未知就结束本次检查，保留已分类的候选，尚未验证它们能否同时停机。
   if (!out_osd_report->bad_no_version.empty()) {
     dout(20) << "'ceph_version_short' on osds couldn't be determined" << dendl;
     return;
@@ -1976,7 +1976,7 @@ bool DaemonServer::_handle_command(
   } else if (!mgr_cmd) {
     // Resolve the command to the name of the module that will
     // handle it (if the command exists)
-    // 从注册表复制当前模块命令列表，匹配结果留给后续异步分派。
+    // 汇总各模块加载时登记的命令描述，匹配到前缀后仍须另查模块是否启用和激活。
     auto py_commands = py_modules.get_py_commands();
     for (const auto &pyc : py_commands) {
       // 从带参数说明的描述提取命令前缀，模块命令要求精确相等。
@@ -3655,7 +3655,7 @@ bool DaemonServer::_handle_command(
 
   // Validate that the module is active
   auto& mod_name = py_command.module_name;
-  // 已启用仍可能未完成激活，此时回复初始化超时。
+  // 活跃模块表中找不到该名称就立即回复超时，这里不等待初始化。
   if (!py_modules.is_module_active(mod_name)) {
     ss << "Module '" << mod_name << "' did not initialize in time (required by "
           "command '" << prefix << "'): see https://docs.ceph.com/en/latest/rados/operations/health-checks/#mgr-module-error "
@@ -3671,7 +3671,7 @@ bool DaemonServer::_handle_command(
   // 选取目标模块的完成队列，把执行移出当前消息处理栈。
   Finisher& mod_finisher = py_modules.get_active_module_finisher(mod_name);
 
-  // 回调按值保存请求上下文和模块引用，会话变量捕获的是原指针。
+  // 队列持有请求上下文和模块引用，session 只捕获裸指针，依赖连接仍持有原会话。
   mod_finisher.queue(new LambdaContext([this, cmdctx, session, py_command, prefix, op, py_handler_name, module]
                                        (int r_) mutable {
     std::stringstream ss;
@@ -3718,7 +3718,7 @@ bool DaemonServer::_handle_command(
     // 为模块准备独立的输入缓冲区视图，输出与状态说明分开收集。
     bufferlist inbl = cmdctx->data;
     op->mark_reached(py_command.module_name.c_str());
-    // 将原会话及结构化参数交给注册表转发至活跃模块。
+    // 注册表缺少活跃模块集合时返回 -EAGAIN，集合存在但已找不到目标模块时返回 -ENOENT。
     int r = py_modules.handle_command(py_command, *session, cmdctx->cmdmap,
                                       inbl, &ds, &ss);
     // 模块内部仍可拒绝请求，此时补记访问审计。
@@ -3816,7 +3816,7 @@ void DaemonServer::send_report()
   }
 
   auto m = ceph::make_message<MMonMgrReport>();
-  // 携带当前全局编号，MON 可据此丢弃已失去活跃身份的实例报告。
+  // MON 只在报告的 gid 非零且与当前活跃编号不符时按身份丢弃报告。
   m->gid = monc->get_global_id();
   // 从模块注册表取得健康检查和进度事件，随后再合并集群检查。
   py_modules.get_health_checks(&m->health_checks);
@@ -3838,7 +3838,7 @@ void DaemonServer::send_report()
 	  encode(pending_service_map, m->service_map_bl, CEPH_FEATURES_ALL);
 	  dout(10) << "sending service_map e" << pending_service_map.epoch
 		   << dendl;
-	  // 本地先转到下一待发版本，此时尚未发送或确认持久化。
+	  // 编码后就推进待发版本，若没有新改动，下一轮不会因缺少确认而重发服务图。
 	  pending_service_map.epoch++;
 	}
       }
@@ -3904,7 +3904,7 @@ void DaemonServer::send_report()
   // TODO? We currently do not notify the PyModules
   // TODO: respect needs_send, so we send the report only if we are asked to do
   //       so, or the state is updated.
-  // 移交给 MonClient 发送，MON 对这种报告不单独回包。
+  // MonClient 暂无活动连接时先排队，MON 对这种报告不单独回包。
   monc->send_mon_message(std::move(m));
 }
 
@@ -4224,7 +4224,7 @@ void DaemonServer::adjust_pgs()
 		// this avoids moving lots of unmerged pgs onto a
 		// small number of OSDs where we might blow out the
 		// per-osd pg max.
-		// 允许差距按当前数量和错位阈值估计，至少留八个 PG。
+		// 允许放置数领先合并的最大差距取八与当前 PG 数乘错位阈值的较大值。
 		unsigned max_outpace_merges =
 		  std::max<unsigned>(8, p.get_pg_num() * max_misplaced);
 		// 如果放置数下降过快就抬高下一步下界，避免未合并 PG 过度集中。
@@ -4262,7 +4262,7 @@ void DaemonServer::adjust_pgs()
       "\"var\": \"pg_num_actual\", "
       "\"val\": \"" + stringify(i.second) + "\""
       "}";
-    // 不安装完成回调，MON 仍可拒绝请求，后续轮次依靠新图重新判断。
+    // 不接收 MON 执行结果，后续 tick 依据届时的图重算，图未更新时可能再次提交相同值。
     monc->start_mon_command({cmd}, {}, nullptr, nullptr, nullptr);
   }
   // 再提交放置数调整，两组命令之间没有等待前一组完成。

@@ -140,10 +140,10 @@ struct offline_pg_report {
 struct upgrade_osd_report {
   // 保留整个 CRUSH 范围内按负载排列的原始 OSD 编号。
   std::vector<int> osds;
-  // 分别保存建议升级的子集、已匹配版本的实例和缺少版本的实例。
+  // ok_upgrade 初存版本不符的候选，另两组记录已匹配和缺失版本的实例。
   std::vector<int> ok_upgrade, ok_upgraded, bad_no_version;
 
-  // 至少选出一个候选且没有未知版本才有可执行批次。
+  // 缺版本时会跳过停机检查，即使候选非空也不能据此建议升级。
   bool ok_to_upgrade() const {
     return !ok_upgrade.empty() && bad_no_version.empty();
   }
@@ -210,7 +210,7 @@ protected:
   // 待发送的服务图，版本零表示尚未从 MON 订阅结果建立基线。
   ServiceMap pending_service_map;  // uncommitted
 
-  // 最近一次修改所属版本，发送后靠待发版本递增区分新旧修改。
+  // 记录最近修改所属的版本，编码后只递增待发版本，不能用此字段判断 MON 是否已确认。
   epoch_t pending_service_map_dirty = 0;
 
   // 串行保护连接索引、待发图、首报集合和定时事件，实例数据另有锁。
@@ -290,7 +290,7 @@ private:
 
   // 服务启动时刻，用于计算等待首轮 PG 统计的超时。
   utime_t started_at;
-  // 原子标志允许收包路径快速跳过启动检查，超时也会置位。
+  // 在线 OSD 首报收齐或等待超时就放行报告，置位不保证每个 PG 都有有效统计。
   std::atomic<bool> pgmap_ready;
   // 启动期已收到统计的来源编号集合，在服务端锁下去重。
   std::set<int32_t> reported_osds;
@@ -303,11 +303,11 @@ private:
   Context *tick_event;
   // 定期上报并推进池调整，在本轮末尾续排。
   void tick();
-  // 根据分发队列积压调整本进程的统计上报周期。
+  // 根据本机分发队列积压调整下发给对端的统计周期，tick 仍按 mgr_tick_period 调度。
   void maybe_adjust_stats_period();
   // 调用者已持锁，以秒为单位替换下一次执行时间。
   void schedule_tick_locked(double delay_sec);
-  // 仅首次从假切换为真的调用者执行关闭流程。
+  // 仅首次置位者执行关闭，置位只表示已开始收尾。
   std::atomic<bool> shutting_down = false;
 
   // 将 OSD 收集器的查询变动转交服务端安排异步广播。
@@ -429,11 +429,11 @@ public:
 
   // 异步补查受支持的原生进程元数据，地址用作 MDS 缺省值。
   void fetch_missing_metadata(const DaemonKey& key, const entity_addr_t& addr);
-  // 发送初始统计策略，原生进程缺元数据时断开等待重连。
+  // 先发初始策略，未登记且未声明服务身份时断开连接，等待对端重开。
   bool handle_open(const ceph::ref_t<MMgrOpen>& m);
   // 仅用明确携带的更新刷新已有实例的元数据。
   bool handle_update(const ceph::ref_t<MMgrUpdate>& m);
-  // 删除实例状态并回送原关闭消息作为确认。
+  // 按键移除已有实例并回送原消息，确认不依赖服务图在 MON 生效。
   bool handle_close(const ceph::ref_t<MMgrClose>& m);
   // 接收周期统计和服务心跳，并分发指标载荷。
   bool handle_report(const ceph::ref_t<MMgrReport>& m);
@@ -443,13 +443,13 @@ public:
   bool handle_command(const ceph::ref_t<MMgrCommand>& m);
   // 调用方持服务端锁，接手请求后可同步回复或移交完成回调。
   bool _handle_command(std::shared_ptr<CommandContext>& cmdctx);
-  // 首报收齐或超时后合并本地统计并向 MON 发送。
+  // 持服务端锁调用，首报收齐或超时后合并本地统计并交给 MonClient。
   void send_report();
   // 在上层安装订阅的服务图后同步待发版本和实例名单。
   void got_service_map();
   // 上层更新管理器图后补查新成员并剔除离开的实例。
   void got_mgr_map();
-  // 从当前图计算实际数量和放置数的下一步，异步请求 MON 修改。
+  // tick 即使尚未发出首报也会据当前图计算 PG 数和放置数，异步请求 MON 修改。
   void adjust_pgs();
 
   // 持锁按对端类型组合上报策略与指标查询。
