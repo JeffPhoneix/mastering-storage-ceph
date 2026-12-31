@@ -18,7 +18,9 @@
 #define CEPH_COMMON_DETAIL_CONSTRUCT_SUSPENDED_H
 
 namespace ceph {
+  // 这个空标签让 timer 选中只设置挂起状态、暂不启动工作线程的构造重载。
   struct construct_suspended_t { };
+  // 用此常量构造的定时器仍可排入事件，首次调用 resume() 才启动线程处理到期事件。
   inline constexpr construct_suspended_t construct_suspended { };
 }
 
