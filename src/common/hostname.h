@@ -18,6 +18,8 @@
 
 #include <string>
 
+// 按值返回节点名，环境变量 NODE_NAME 存在时优先于系统主机名。
 extern std::string ceph_get_hostname();
+// 按首个点号截取短名，供只记录主机标签的调用方使用。
 extern std::string ceph_get_short_hostname();
 #endif
