@@ -298,7 +298,7 @@ int lua_execute(lua_State* L, const DoutPrefixProvider* dpp, const LuaCodeType& 
   // 由变体当前持有的类型选择加载方式。
   return std::visit(overloads {
         [L, dpp](const std::string& script) -> int {
-          // 源码调用合并加载和执行，成功时保留脚本返回值。
+          // 源码执行成功后保留结果，请求层从栈顶读取整数，识别 RGW_ABORT_REQUEST。
           if (luaL_dostring(L, script.c_str()) != LUA_OK) {
             // 取出解释器栈顶的失败原因再清理错误对象。
             const std::string err(lua_tostring(L, -1));
@@ -318,7 +318,7 @@ int lua_execute(lua_State* L, const DoutPrefixProvider* dpp, const LuaCodeType& 
             lua_pop(L, 1);
             return -1;
           }
-          // 受保护调用不传参数且要求零个结果，脚本返回值不会保留在栈上。
+          // 字节码调用要求零个结果，即使脚本返回 RGW_ABORT_REQUEST，请求层也取不到该返回值。
           if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
             const std::string err(lua_tostring(L, -1));
             ldpp_dout(dpp, 1) << "Lua ERROR: failed to execute bytecode : " << err << dendl;

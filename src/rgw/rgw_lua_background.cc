@@ -113,7 +113,7 @@ void Background::shutdown(){
   // 先设置退出标志，再通知两类等待者检查谓词。
   stopped = true;
   cond.notify_all();
-  // 仅对仍可汇合的线程等待，通知本身不代表执行已经结束。
+  // 等待线程退出，循环可能在下一批出队前停止，汇合不保证队列已排空。
   if (runner.joinable()) {
     runner.join();
   }
@@ -134,7 +134,7 @@ void Background::start() {
   runner = std::thread(&Background::run, this);
 }
 
-// 重载时阻止新的后台源码读取，正在执行的脚本不会被强制中断。
+// 暂停只与周期脚本的读取互斥，已开始的脚本执行和缓存刷新仍可继续。
 void Background::pause() {
   {
     // 与读取函数共用暂停锁，等已进入临界区的读取结束。
@@ -244,7 +244,7 @@ void Background::run() {
     }
     // 每轮新建解释器，跨轮共享数据保存在宿主表中。
     std::unique_ptr<lua_state_guard> lguard = initialize_lguard_state();
-    // 初始化失败直接结束后台线程，不进入周期重试。
+    // 初始化失败直接退出，started 仍为真，需先 shutdown 才能重新启动。
     if (!lguard) {
       return;
     }
@@ -316,7 +316,7 @@ void Background::process_script_add(std::string script_oid) {
   if (processing_q.push(script_ptr.get())) {
     script_ptr.release();
   }
-  // 无论入队结果如何都会通知，调用方收不到编译完成信号。
+  // 无论入队是否成功都唤醒等待者，RADOS 对更新通知的应答不会等到缓存替换。
   awaken();
 }
 
@@ -350,7 +350,7 @@ void Background::process_scripts() {
   std::string script;
   // 按去重后的对象名逐个刷新，单项失败不阻止其他项。
   for (const auto& key: updated_scripts) {
-    // 读取当前存储内容，通知中没有携带版本或源码快照。
+    // 按名称重读源码，通知不带版本快照，这次读取也不经过周期脚本的暂停锁。
     int r = lua_manager->get_script(&dp, null_yield, key, script);
     // 即使读取失败原因不是对象消失，也要清掉旧缓存。
     if (r < 0 && r != -ENOENT) {

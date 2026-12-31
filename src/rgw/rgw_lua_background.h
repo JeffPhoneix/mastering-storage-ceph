@@ -181,7 +181,7 @@ struct RGWTable : EmptyMetaTable {
     return NO_RETURNVAL;
   }
 
-  // 通用遍历只捕获表名和容器，不持有逐键访问使用的表锁。
+  // 遍历入口虽捕获表锁，Pairs 只把表名和容器传给下一项回调，遍历期间没有锁保护。
   static int PairsClosure(lua_State* L) {
     return Pairs<BackgroundMap>(L);
   }

@@ -195,7 +195,7 @@ namespace rgw {
     // 保留处理器基类的初始化重载。
     using RGWHandler::init;
 
-    // 将调用方提供的状态接到两个基类，再按文件操作解析目标。
+    // 绑定两个基类并移交用户，路径解析失败也不会把用户交换回来。
     int init(const RGWEnv& rgw_env, rgw::sal::Driver* _driver,
 	     RGWLibIO* io, req_state* _s) {
 

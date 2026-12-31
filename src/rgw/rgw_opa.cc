@@ -103,7 +103,7 @@ int rgw_opa_authorize(RGWOp *& op,
   try {
     // 从响应缓冲区解析策略决策对象。
     const auto response = ceph_json::parse(bl);
-    // 要求能解出布尔决策，明确拒绝时向上返回权限错误。
+    // 明确拒绝时返回 -EPERM，调用方立即退出，后面的管理员例外只适用于本地权限检查。
     if (!ceph_json::require<bool>(response, "result")) {
       ldpp_dout(op, 2) << "OPA rejecting request" << dendl;
       return -EPERM;

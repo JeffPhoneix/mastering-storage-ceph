@@ -108,13 +108,13 @@ struct Item {
 using Exec = std::function<void(const Item& item,
                                 bool skip_update_olh,
                                 boost::asio::yield_context yield)>;
-// 对有延后更新的组，按不带版本的键补做逻辑头更新。
+// 对每个多项组按无版本的键尝试补做逻辑头更新，回调不向调度层返回更新结果。
 using ApplyOlh = std::function<void(const rgw_obj_key& key,
                                     boost::asio::yield_context yield)>;
 // 每次派发后可刷新已产生的响应片段，不能据此判定单项完成。
 using OnDispatch = std::function<void()>;
 
-// 按桶版本状态选择调度方式，限制并发协程数并等待所有阶段结束。
+// 批量删除按桶版本状态选择调度方式，生命周期清理也用版本分组路径并把并发上限设为一。
 void dispatch(const std::vector<Item>& items,
               bool bucket_versioned,
               uint32_t max_aio,

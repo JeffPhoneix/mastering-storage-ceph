@@ -69,7 +69,7 @@ RGWMultiXMLParser::~RGWMultiXMLParser() {}
 XMLObj *RGWMultiXMLParser::alloc_obj(const char *el) {
   XMLObj *obj = NULL;
   // CompletedMultipartUpload is incorrect but some versions of some libraries use it, see PR #41700
-  // 三种名称可创建同类节点，操作层查找根节点时另有限制。
+  // 三种名称都能建清单节点，但完成操作只查前两种，单用 MultipartUpload 会被判为 XML 格式错误。
   if (strcmp(el, "CompleteMultipartUpload") == 0 ||
       strcmp(el, "CompletedMultipartUpload") == 0 ||
       strcmp(el, "MultipartUpload") == 0) {
@@ -90,7 +90,7 @@ XMLObj *RGWMultiXMLParser::alloc_obj(const char *el) {
   return obj;
 }
 
-// 存储层据此前缀判断是否可尝试按有序分段键列举。
+// RADOS 据此前缀尝试按有序键列举，发现段号不连续时改用全量读取重试。
 bool is_v2_upload_id(const string& upload_id)
 {
   const char *uid = upload_id.c_str();

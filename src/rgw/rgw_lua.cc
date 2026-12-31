@@ -113,7 +113,7 @@ std::string script_oid(context ctx, const std::string& tenant) {
 // 读取指定租户和阶段的源码到调用方字符串。
 int read_script(const DoutPrefixProvider *dpp, sal::LuaManager* manager, const std::string& tenant, optional_yield y, context ctx, std::string& script)
 {
-  // 未配置管理器与未找到脚本使用相同的错误码。
+  // 无管理器时返回不存在，RADOS 未配置脚本池时则返回零且不改写输出。
   return manager ? manager->get_script(dpp, y, script_oid(ctx, tenant), script) : -ENOENT;
 }
 
@@ -121,21 +121,21 @@ int read_script(const DoutPrefixProvider *dpp, sal::LuaManager* manager, const s
 std::tuple<LuaCodeType, int> read_script_or_bytecode(const DoutPrefixProvider *dpp, sal::LuaManager* manager,
                                                      const std::string& tenant, optional_yield y, context ctx)
 {
-  // 管理器缺失时载荷为空，调用者应先检查元组中的负值。
+  // RADOS 可命中字节码或读取源码，POSIX 和 DBStore 的实现与缺少管理器时一样返回 -ENOENT。
   return manager ? manager->get_script_or_bytecode(dpp, y, script_oid(ctx, tenant)) : std::make_tuple("", -ENOENT);
 }
 
 // 把源码交给存储管理器，本层不执行语法校验。
 int write_script(const DoutPrefixProvider *dpp, sal::LuaManager* manager, const std::string& tenant, optional_yield y, context ctx, const std::string& script)
 {
-  // 使用统一对象名提交写入，无管理器时报告不存在。
+  // RADOS 先写对象再通知订阅者，通知失败返回负值时源码可能已经更新。
   return manager ? manager->put_script(dpp, y, script_oid(ctx, tenant), script) : -ENOENT;
 }
 
 // 仅删除指定租户在该阶段的脚本。
 int delete_script(const DoutPrefixProvider *dpp, sal::LuaManager* manager, const std::string& tenant, optional_yield y, context ctx)
 {
-  // 将存储删除结果直接交给调用方，缺少管理器时不发起操作。
+  // RADOS 将对象已不存在视为删除成功，此处没有同步清除后台字节码缓存。
   return manager ? manager->del_script(dpp, y, script_oid(ctx, tenant)) : -ENOENT;
 }
 

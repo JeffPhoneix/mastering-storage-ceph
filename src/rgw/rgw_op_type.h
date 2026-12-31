@@ -87,7 +87,7 @@ enum RGWOpType {
   RGW_OP_LIST_MULTIPART,
   // 枚举桶内尚未完成的上传会话。
   RGW_OP_LIST_BUCKET_MULTIPARTS,
-  // 同桶多对象删除跳过通用请求脚本入口，改由单项路径处理。
+  // 同桶批量删除跳过通用请求脚本，单项路径只接入 postAuth 和 postRequest。
   RGW_OP_DELETE_MULTI_OBJ,
   // 批量路径删除可涉及不同桶，使用独立的权限检查流程。
   RGW_OP_BULK_DELETE,
@@ -258,7 +258,7 @@ enum RGWOpType {
   RGW_OP_DEL_BUCKET_META_SEARCH,
   // 通知同步端有数据日志需要处理。
   RGW_OP_SYNC_DATALOG_NOTIFY,
-  // 区分第二种数据日志通知操作。
+  // 按分片解码带代数的变更键，唤醒来源区域对应的数据同步任务。
   RGW_OP_SYNC_DATALOG_NOTIFY2,
   // 将元数据日志变更通知同步端。
   RGW_OP_SYNC_MDLOG_NOTIFY,

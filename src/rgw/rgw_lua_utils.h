@@ -618,7 +618,7 @@ typename MapType::iterator* create_iterator_metadata(lua_State* L, const std::st
   // 保留元表副本，待回调注册完毕再绑定用户数据。
   lua_pushvalue(L, metatable_pos);
   // store the iterator pointer in the metatable
-  // 记录当前位置的地址，供删除条目时查找和调整。
+  // 元表只保存轻量指针，单凭这个地址不能阻止解释器回收首次分配的用户数据。
   lua_pushliteral(L, "__iterator");
   lua_pushlightuserdata(L, new_it);
   lua_rawset(L, metatable_pos); 
@@ -786,7 +786,7 @@ int next(lua_State* L) {
   } else {
     // 后续调用把上轮返回的用户数据解释为迭代器地址。
     next_it = reinterpret_cast<Iterator*>(lua_touserdata(L, 2));
-    // 原地推进一次，同一用户数据继续充当下一轮控制变量。
+    // 即使删除回调已把位置改为后继，这里仍会再前进一步。
     *next_it = std::next(*next_it);
   }
   ceph_assert(next_it);
@@ -995,7 +995,7 @@ private:
   }
 };
 
-// 按源码或字节码分派，零表示解释器调用成功，负值表示加载或执行失败。
+// 返回码描述加载和执行结果，只有源码路径会把脚本自身的返回值留在栈上。
 int lua_execute(lua_State* L, const DoutPrefixProvider* dpp, const rgw::lua::LuaCodeType& code);
 
 } // namespace rgw::lua

@@ -158,7 +158,7 @@ namespace rgw {
       dout(20) << "process_request() returned " << ret << dendl;
 
     }
-    // 无论执行结果如何都回收队列交付的请求。
+    // 先销毁队列交付的请求，返回后由 RGWWQ::_process 归还一个限流名额。
     delete req;
   } /* handle_request */
 
@@ -340,7 +340,7 @@ namespace rgw {
       ldpp_dout(s, 2) << "verifying op permissions" << dendl;
       // 由具体操作结合目标资源和身份判定访问权限。
       ret = op->verify_permission(null_yield);
-      // 此处对权限方法返回的所有负值都检查管理员身份。
+      // 库路径对权限方法的所有负值都查管理员身份，REST 路径只对三类授权错误这样做。
       if (ret < 0) {
 	// 管理员可继续进入参数检查，后者会重新赋值给返回码。
 	if (s->auth.identity->is_admin()) {
@@ -362,7 +362,7 @@ namespace rgw {
       }
 
       ldpp_dout(s, 2) << "executing" << dendl;
-      // 权限和参数均已通过，先执行操作的前置钩子。
+      // 参数校验通过后执行前置钩子，此前的资源权限错误可能已由管理员身份覆盖。
       op->pre_exec();
       // 同步调用实际操作，操作自身的结果还可由调用者查询。
       op->execute(null_yield);
@@ -533,7 +533,7 @@ namespace rgw {
 
     // 开始分段执行前调用一次操作前置钩子。
     op->pre_exec();
-    // 此处未接收启动钩子的整数结果，返回表达式只读取流程和状态。
+    // 写入器准备失败会记入 op_ret，此处忽略 exec_start 的返回值，文件层只凭 start_req 的返回值判断能否续写。
     req->exec_start();
 
   done:
@@ -552,7 +552,7 @@ namespace rgw {
       return -EINVAL;
     }
 
-    // 由具体请求结束写入并给出本阶段结果。
+    // RGWWriteRequest 在此提交对象，若写入器完成失败则恢复文件句柄上的时间和大小。
     int ret = req->exec_finish();
     // 操作状态另行读取，文件层在结束调用成功后还会检查它。
     int op_ret = op->get_ret();

@@ -213,7 +213,7 @@ void rgw::multi_delete::dispatch(const std::vector<Item>& items,
       // 末次删除走正常更新路径，单项结果由执行回调自行报告。
       exec(items[index], false, y);
       // the last delete may fail before it applies the olh updates skipped above
-      // 只要之前有跳过更新的条目就补做，不依赖末项是否成功。
+      // 多项组即使末项已报告删除失败也尝试补做，分组大小不能说明前面的删除是否成功。
       if (skipped) {
         // 保留名称和命名空间，清空版本以更新对象逻辑头。
         apply_olh(rgw_obj_key(items[index].key.name, "", items[index].key.ns), y);
@@ -224,6 +224,6 @@ void rgw::multi_delete::dispatch(const std::vector<Item>& items,
       on_dispatch();
     }
   }
-  // 返回前等待末项和对应的补做更新全部结束。
+  // 等待末项及补做回调返回，单项错误已由回调处理，调度层不汇总结果或重试删除。
   group.wait();
 }
