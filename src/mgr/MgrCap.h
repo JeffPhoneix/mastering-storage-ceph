@@ -210,7 +210,7 @@ struct MgrCap {
     return text;
   }
 
-  // 检查列表中有无通配条目，实际地址授权仍需逐请求检查。
+  // 只检查有无全权条目，服务端的管理套接字命令分支直接使用此结果，不传对端地址。
   bool is_allow_all() const;
   // 清除已有规则并同步写入全权条目及原文。
   void set_allow_all();

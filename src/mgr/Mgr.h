@@ -74,7 +74,7 @@ protected:
   // 审计事件使用独立的日志通道。
   LogChannelRef audit_clog;
 
-  // 初始化期间按完整键暂存订阅数据，也可由旧版监视器查询填充。
+  // 活动模块构造时复制这份暂存表，之后到 initialized 置位前的更新仍写在这里。
   std::map<std::string, std::string> pre_init_store;
 
   // 批量读取三类进程资料，调用时持锁，等待命令时短暂解锁。
@@ -88,7 +88,7 @@ protected:
   bool initialized;
   // 在初始化排队前置位，完成回调或超时路径清除。
   bool initializing;
-  // 用单调时钟计算加载耗时，零值表示没有计时。
+  // 从初始化排队前计时，正常完成不清零，信标看到 initialized 后会跳过超时检查。
   ceph::coarse_mono_time initialization_start_time;
 
 public:

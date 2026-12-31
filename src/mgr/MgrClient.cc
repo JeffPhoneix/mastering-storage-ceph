@@ -106,7 +106,7 @@ void MgrClient::shutdown()
 
   // forget about in-flight commands if we are prematurely shut down
   // (e.g., by control-C)
-  // 直接清空命令表，此路径不会逐个调用完成上下文。
+  // 清表只销毁请求记录，既不调用完成回调，也不释放记录中的裸指针所指对象。
   command_table.clear();
   // 仅已注册服务、有连接且对端支持注销协议时发送关闭消息。
   if (service_daemon &&
@@ -280,7 +280,7 @@ void MgrClient::reconnect()
       if (op.name.size() && op.name != map.active_name) {
 	ldout(cct, 10) << "active mgr " << map.active_name << " != target "
 		       << op.name << dendl;
-	// 有完成上下文时用目标不可达错误结束该请求。
+	// 目标不符时不回填输出，若有回调则在客户端锁内以 -ENXIO 通知它。
 	if (op.on_finish) {
 	  op.on_finish->complete(-ENXIO);
 	}
@@ -674,7 +674,7 @@ int MgrClient::start_command(vector<string>&& cmd, bufferlist&& inbl,
   auto &op = command_table.start_command();
   op.cmd = std::move(cmd);
   op.inbl = std::move(inbl);
-  // 输出缓冲和完成对象由调用方提供，回包时才会访问。
+  // 表项只保存输出和回调的裸指针，调用方等待超时不会自动撤销这笔事务。
   op.outbl = outbl;
   op.outs = outs;
   op.on_finish = onfinish;
@@ -761,7 +761,7 @@ bool MgrClient::handle_command_reply(
     return true;
   }
 
-  // 找到提交时保存的输出位置和完成上下文。
+  // 按事务号取回输出和回调，分派入口只筛选来源类型，此处不比较回复连接与当前会话。
   auto &op = command_table.get_command(tid);
   // 需要二进制输出时转移回包数据，避免再复制一份。
   if (op.outbl) {
@@ -773,7 +773,7 @@ bool MgrClient::handle_command_reply(
     *(op.outs) = rs;
   }
 
-  // 在客户端锁内以服务端结果码完成，回调此时可读取两类输出。
+  // 按需回填输出后在客户端锁内调用回调，回调不能同步重入需要这把锁的接口。
   if (op.on_finish) {
     op.on_finish->complete(r);
   }

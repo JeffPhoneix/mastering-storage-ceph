@@ -66,7 +66,7 @@ class DaemonState
   std::map<std::string,std::string> devices_bypath;
 
   // TODO: this can be generalized to other daemons
-  // OSD 退出且离线或被销毁时，地图更新路径可清空旧健康指标。
+  // OSD 和 MON 的报告会替换整组指标，OSD 同时为 out 和 down 或已销毁时可由地图更新清空。
   std::vector<DaemonHealthMetric> daemon_health_metrics;
 
   // Ephemeral state
@@ -177,7 +177,7 @@ private:
   mutable ceph::shared_mutex lock =
     ceph::make_shared_mutex("DaemonStateIndex", true, true, true);
 
-  // 主机名为空的进程只进入主表，避免查询到虚构的主机。
+  // 主机名为空时跳过主机分组，仍可登记进程及其设备关联。
   std::map<std::string, DaemonStateCollection> by_server;
   // 按类型和实例名排序，允许按类型连续扫描。
   DaemonStateCollection all;
@@ -264,7 +264,7 @@ public:
     if (p == devices.end()) {
       return false;
     }
-    // 传入原设备引用，接口本身未强制回调只读。
+    // 磨损更新也通过此引用写设备属性，其他持共享锁的回调仍可同时访问。
     std::forward<Callback>(cb)(*p->second, std::forward<Args>(args)...);
     return true;
   }

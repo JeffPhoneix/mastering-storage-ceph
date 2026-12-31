@@ -86,7 +86,7 @@ protected:
   // 关闭开始后分派入口拒绝后到的消息。
   bool dead = false;
 
-  // 无活动地址或等待重试时可以没有会话，命令表仍可保留请求。
+  // 重连时地图未标为可用或尚在等待重试，命令可留在表中而没有对应会话。
   std::unique_ptr<MgrSessionState> session;
 
   // 将连接切换、定时回调、报告打包和命令完成串行化。
@@ -218,7 +218,7 @@ public:
     pgstats_cb = std::move(cb_);
   }
 
-  // 零返回表示请求已登记，调用方须为异步回填保留输出及完成对象。
+  // 返回零只表示已登记，输出和回调须保持有效直至完成或关闭清表，清表不会通知等待者。
   int start_command(
     std::vector<std::string>&& cmd, ceph::buffer::list&& inbl,
     ceph::buffer::list *outbl, std::string *outs,

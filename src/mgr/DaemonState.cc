@@ -108,7 +108,7 @@ void DeviceState::set_life_expectancy(utime_t from, utime_t to, utime_t now)
   }
 }
 
-// 撤销预测时同时清理内存时间和持久属性，防止重载后恢复旧预测。
+// 先在内存中撤销预测，调用方按剩余属性是否为空决定删除还是改写监视器中的记录。
 void DeviceState::rm_life_expectancy()
 {
   // 两端归零后寿命查询不再给出剩余时间。
@@ -120,7 +120,7 @@ void DeviceState::rm_life_expectancy()
   metadata.erase("life_expectancy_stamp");
 }
 
-// 模块更新磨损后可直接复制属性表，另行向监视器提交。
+// 活动模块在回调内更新磨损并复制属性表，退出回调后才向监视器写回。
 void DeviceState::set_wear_level(float wear)
 {
   wear_level = wear;
@@ -335,7 +335,7 @@ void DaemonStateIndex::_erase(const DaemonKey& dmk)
     ceph_assert(d->daemons.count(dmk));
     d->daemons.erase(dmk);
     auto p = dm->devices_bypath.find(i.first);
-    // 以旧路径重建完整三元组，集合按三项共同匹配。
+    // 挂载集合不按进程计数，多个进程共用的同一三元组也会在此移除。
     if (p != dm->devices_bypath.end()) {
       d->attachments.erase(make_tuple(dm->hostname, i.second, p->second));
     } else {

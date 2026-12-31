@@ -134,7 +134,7 @@ void MetadataUpdate::finish(int r)
 {
   // 先允许后续事件重查，因此标记消失并不代表元数据已写入。
   daemon_state.clear_updating(key);
-  // 非零结果只记录失败，本次不替换已有资料。
+  // 命令失败时保留旧资料，等后续地图触发刷新或服务端发现报告对应的进程尚未建档。
   if (r == 0) {
     // 仅接受这四类进程的成功回包，其他类型会触发中止。
     if (key.type == "mds" || key.type == "osd" ||
@@ -219,7 +219,7 @@ void MetadataUpdate::finish(int r)
 	// 外层进程锁已释放，按索引锁再到进程锁的顺序重建关联。
 	daemon_state.update_metadata(state, m);
       } else {
-        // 回调时仍无对象，先在索引外构造完整状态。
+        // 查不到对象就新建，此处没有复核请求发出后该实例是否已被地图移除。
         auto state = std::make_shared<DaemonState>(daemon_state.types);
         state->key = key;
         std::string reported_hostname = ceph_json::decode_value<std::string>(
@@ -288,7 +288,7 @@ void Mgr::background_init(Context *completion)
   finisher.queue(new LambdaContext([this, completion](int r){
     // 建立服务、准备初始状态并发起活动模块启动。
     init();
-    // 没有待启动模块时完成上下文直接入队，加载失败的模块也会移出待启动集合。
+    // 待启动集合为空就排入完成回调，否则由最后一个结束加载的任务排入，失败也会移出集合。
     py_module_registry->check_all_modules_started(
 	new LambdaContext([this, completion](int){
 	  {
@@ -437,7 +437,7 @@ void Mgr::init()
   /* wait for any blocklists to be applied to previous mgr instance */
   dout(4) << "Waiting for new OSDMap (e=" << e
           << ") that may blocklist prior active." << dendl;
-  // 等待本地地图达到该版本，使对前任的隔离更新先可见。
+  // 本地版本达到门槛即可继续，门槛为零时无需等新图，也不单独检查前任的隔离条目。
   objecter->wait_for_osd_map(e);
   lock.lock();
 
@@ -487,7 +487,7 @@ void Mgr::init()
   // Note: we only have to do this during startup because once we are
   // active the only changes to this state will originate from one of our
   // own modules.
-  // 从有序表中首个可能的设备键起连续扫描，离开前缀即结束。
+  // 只扫描此刻已暂存的设备键，启动路径没有单独等待首批设备订阅数据。
   for (auto p = pre_init_store.lower_bound("device/");
        p != pre_init_store.end() && p->first.find("device/") == 0;
        ++p) {
@@ -1054,7 +1054,7 @@ bool Mgr::exceeded_initialization_expiration()
   auto expiration = g_conf().get_val<std::chrono::milliseconds>("mgr_module_load_expiration");
   bool exceeded_expiration = time_elapsed > expiration;
   if (exceeded_expiration) {
-    // 持锁改写阶段标志，后台已排队的完成回调并未取消。
+    // 超时只改通告和分派所用的标志，后台初始化仍可继续并触发原完成回调。
     std::lock_guard l(lock);
     initialization_start_time = ceph::coarse_mono_clock::zero();
     initializing = false;

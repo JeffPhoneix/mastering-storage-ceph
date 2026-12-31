@@ -288,7 +288,7 @@ mgr_rwxa_t MgrCapGrant::get_allowed(
     }
 
     // don't test module arguments when validating a specific command
-    // 命令前缀为空时才校验模块参数，活动模块自查使用这一入口。
+    // 服务端按非空命令前缀检查时跳过模块参数，模块调用 is_authorized 时才传空前缀核对资源。
     if (c.empty() && !validate_arguments(args)) {
       return mgr_rwxa_t{};
     }
@@ -509,7 +509,7 @@ struct MgrCapParser : qi::grammar<Iterator, MgrCap()> {
     kv_map %= kv_pair >> *(spaces >> kv_pair);
 
     // command := command[=]cmd [k1=v1 k2=v2 ...]
-    // 命令规则依次留空前三个目标字段，命中后无需另写权限位。
+    // 命令规则留空服务、模块和组合名，语法不接受额外的权限位，匹配时直接授予全部位。
     command_match = -spaces >> lit("allow") >> spaces >> lit("command") >> (lit('=') | spaces)
                             >> qi::attr(std::string())
                             >> qi::attr(std::string())
