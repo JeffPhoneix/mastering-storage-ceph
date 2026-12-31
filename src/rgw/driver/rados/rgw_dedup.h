@@ -37,7 +37,7 @@ namespace rgw::dedup {
     }
     // 线程退出并回收后可清除本次运行留下的请求和应答。
     void reset();
-    // 本地关闭或重载请求可以打断远端等待应答的过程。
+    // 本地关闭或尚未确认的重载暂停请求可打断远端等待。
     inline bool local_urgent_req() const {
       return (shutdown_req || local_pause_req);
     }
@@ -73,7 +73,7 @@ namespace rgw::dedup {
     bool remote_pause_req   = false;
     // 远端暂停已生效，恢复本地驱动不会清除此标志。
     bool remote_paused      = false;
-    // 收到重启通知后置位，获准扫描时才消费。
+    // 多次待处理的重启共用一个标志，获准扫描时才清除。
     bool remote_restart_req = false;
     // 按桶索引列举请求次数限速，每页申请一次。
     Throttle bucket_index_throttle;
@@ -96,7 +96,7 @@ namespace rgw::dedup {
   //Interval between each execution of the script is set to 5 seconds
   // 此处单位为秒，后台主循环实际等待控制通知唤醒。
   static inline constexpr int INIT_EXECUTE_INTERVAL = 5;
-  // 网关启动时创建后台扫描器，并通过暂停接口配合域重载。
+  // 网关允许去重线程且驱动名为 rados 时创建扫描器，通过暂停接口配合域重载。
   class Background : public RGWRealmReloader::Pauser {
     // 将控制对象的监听事件转交给持有当前订阅的扫描器。
     class DedupWatcher : public librados::WatchCtx2 {
@@ -117,7 +117,7 @@ namespace rgw::dedup {
   public:
     // 构造时检查驱动类型，去重池留待执行扫描时打开。
     Background(rgw::sal::Driver* _driver, CephContext* _cct);
-    // 订阅控制对象并保存用于甄别回调的句柄。
+    // 订阅控制对象并保存用于甄别回调的句柄，watch2 失败时句柄归零。
     int  watch_reload(const DoutPrefixProvider* dpp);
     // 没有有效句柄时可直接返回成功。
     int  unwatch_reload(const DoutPrefixProvider* dpp);
@@ -125,7 +125,7 @@ namespace rgw::dedup {
     void handle_notify(uint64_t notify_id, uint64_t cookie, bufferlist &bl);
     // 启动等待指令的线程，首次扫描仍需收到启动请求。
     void start();
-    // 请求退出并等待线程确认后再回收线程资源。
+    // 请求退出，等工作线程确认后再回收线程，监听由调用方另行注销。
     void shutdown();
     // 重载前等待本地暂停确认，注销监听并关闭去重池上下文。
     void pause() override;
@@ -204,7 +204,7 @@ namespace rgw::dedup {
                                            worker_stats_t *p_worker_stats,
                                            uint8_t *raw_mem,
                                            uint64_t raw_mem_size);
-    // 索引收集成功后将统计随工作令牌一起提交。
+    // 索引收集返回成功才尝试标记令牌完成，返回值不含标记写入结果。
     int  f_ingress_work_shard(unsigned shard_id,
                               uint8_t *raw_mem,
                               uint64_t raw_mem_size,
@@ -264,7 +264,7 @@ namespace rgw::dedup {
 
     // 完整去重接口先核验头属性和正文摘要，再按清单管理尾对象引用。
     // 拆头路径先写出头内数据，源头切换和目标头切换各自执行条件写。
-    // 目标切换失败时撤销新增引用，成功后才释放目标旧清单的尾引用。
+    // 目标切换失败时尝试撤销新增引用，成功后才尝试释放旧尾引用，两者都不改变目标写结果。
 #ifdef FULL_DEDUP_SUPPORT
     int calc_object_blake3(const RGWObjManifest &manifest,
                            disk_record_t *p_rec,
@@ -360,7 +360,7 @@ namespace rgw::dedup {
     bool     d_split_head             = true;
     // 为真时在属性复核阶段排除带压缩信息的对象。
     bool     d_skip_compressed        = false;
-    // 初值为假，当前对齐探测只会写入假值。
+    // 默认标准池探测成功后，不要求对齐才允许截断，实际拆头还需配置和清单都支持。
     bool     d_pool_supports_truncate = false;
     // 从最大块配置取得的头部字节上限，用于筛选与估算。
     uint32_t d_head_object_size       = (4ULL * 1024 * 1024);

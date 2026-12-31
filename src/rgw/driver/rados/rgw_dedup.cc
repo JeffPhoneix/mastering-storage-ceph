@@ -158,7 +158,7 @@ namespace rgw::dedup {
   // 监听错误只触发当前订阅的重建。
   void Background::DedupWatcher::handle_error(uint64_t cookie, int err)
   {
-    // 旧订阅的错误不能撤销后来建立的监听。
+    // 入口只核对一次句柄，已失配的错误不触发重订阅。
     if (parent->d_watch_handle != cookie) {
       ldpp_dout(parent->dpp, 1) << __func__ << "::ERR: wrong cookie=" << cookie
                                 << "::d_watch_handle=" << parent->d_watch_handle
@@ -447,6 +447,7 @@ namespace rgw::dedup {
   {
     auto p_rados_handle = store->getRados()->get_rados_handle();
 
+    // 每次探测先假定可截断，调用方只在探测成功后用这个结果筛选对象。
     *p_pool_supports_truncate = true;
     const auto& zone_params = store->svc()->zone->get_zone_params();
     const auto& zonegroup = store->svc()->zone->get_zonegroup();
@@ -475,7 +476,7 @@ namespace rgw::dedup {
           return ret;
         }
 
-        // 要求对齐时禁用拆头，未要求对齐时此函数保留传入值。
+        // 要求对齐时禁用拆头，否则沿用本次探测开头设置的真值。
         if (requires_alignment) {
           *p_pool_supports_truncate = false;
           ldpp_dout(dpp, 5) << __func__ << "::default data pool " << data_pool.name
@@ -620,7 +621,7 @@ namespace rgw::dedup {
                                             md5_stats_t *p_stats,
                                             remapper_t *remapper)
   {
-    // 原始字节数向上折合为4 KiB 块数，精确长度留到配对时核对。
+    // 记账字节数向上折合为 4 KiB 块数，精确长度留到配对时核对。
     uint32_t size_4k_units = byte_size_to_disk_blocks(p_rec->s.obj_bytes_size);
     // 同类字符串在本分片各次扫描中必须取得同一编号。
     storage_class_idx_t sc_idx = remapper->remap(p_rec->stor_class, dpp,
@@ -681,17 +682,18 @@ namespace rgw::dedup {
     return ret;
   }
 
-  // 完整去重从候选版本重新定位头对象，清单给出正文所在的尾对象。
+  // 完整去重按桶实例、对象名和版本定位头对象，再按清单读取头内数据和尾对象。
   // read_object_attribute 用头属性重建候选键，跳过键已变化或带加密标志的对象。
   // calc_object_blake3 按清单顺序读取正文，压缩块凑齐后解压再计算摘要。
   // try_deduping_record 排除同一记录、相同引用标签、长度不符及已共享尾部的配对。
   // 拆头时先独占创建尾对象并写入原头数据，写失败会尝试删除新对象。
-  // dedup_object 先增加源尾引用，异步增引用部分失败时收齐结果并尝试撤销成功项。
+  // inc_ref_count_by_manifest 用目标标签为源尾对象增加引用，合并 get 和 drain 返回的完成结果。
+  // 增引用出错先等齐在途操作，只对成功项尝试减引用，返回最初的错误。
   // 头对象条件写核对实体标签与引用标签，沿用已有强摘要时也比较摘要属性。
   // 表中已标记共享的源可免去源头写入，否则先提交源头，失败时尝试撤销引用并清理拆头产物。
   // 目标沿用自己的头对象，条件写同步切换清单和压缩属性，保留原修改时间。
   // 目标写失败只尝试撤销新增引用，已提交的源头改动不会随之回滚。
-  // 目标写成功后再释放旧尾引用，等待异步操作结束并不代表逐项释放成功。
+  // 目标写成功才释放旧尾引用，释放和头写失败后的回滚都等到 drain 返回，但不逐项检查减引用结果。
 #ifdef FULL_DEDUP_SUPPORT
   //---------------------------------------------------------------------------
   static inline std::string build_oid(const std::string& bucket_id,
@@ -2642,7 +2644,7 @@ namespace rgw::dedup {
                        << worker_id << ", md5_shard=" << md5_shard << dendl;
     // 每次扫描重新统计读到的临时对象数，供调用方清理。
     *p_slab_count = 0;
-    // 遇到空块或结束标记才停止顺序读取。
+    // 空块或结束标记表示输入结束，读错超限、记录损坏或取消则提前返回。
     while (has_more) {
       bufferlist bl;
       // 工作编号、摘要编号和块序号共同确定去重池中的临时对象。
@@ -2652,7 +2654,7 @@ namespace rgw::dedup {
                           << ", worker_id=" << worker_id << ", seq_number=" << seq_number
                           << ", failure_count=" << failure_count << dendl;
         // skip to the next SLAB stopping after 3 bad objects
-        // 前三次读取失败各跳过一整组块，第四次返回错误。
+        // 失败计数从零起时可跳过三组，上一组残留的坏块计数也占用这份额度。
         if (failure_count++ < MAX_OBJ_LOAD_FAILURE) {
           seq_number += DISK_BLOCK_COUNT;
           continue;
@@ -2690,7 +2692,7 @@ namespace rgw::dedup {
             ldpp_dout(dpp, 1) << __func__ << "::Skipping slab with too many bad blocks::"
                               << (int)md5_shard << ", worker_id=" << (int)worker_id
                               << ", seq_number=" << seq_number << dendl;
-            // 第三个坏块跳出内层循环，此处不会执行循环尾的序号递增。
+            // 第三个坏块跳出内层循环，序号仍在本组，外层可能重读同一临时对象。
             failure_count = 0;
             break;
           }
@@ -2807,7 +2809,7 @@ namespace rgw::dedup {
     // ceph store full blocks so need to round up and multiply by block_size
     // use accounted_size which is the logical (uncompressed) size
     // this ensures compressed and uncompressed copies of the same data match
-    // 将未压缩记账字节向上取整到4 KiB 边界，用于统计和门槛判断。
+    // 将压缩前的记账字节数向上取整到 4 KiB 边界，用于统计和门槛判断。
     uint64_t ondisk_byte_size = calc_on_disk_byte_size(entry.meta.accounted_size);
     // 入口计数发生在类别与大小筛选前，包含后面被排除的对象。
     p_worker_stats->ingress_obj++;
@@ -2838,7 +2840,7 @@ namespace rgw::dedup {
 
     // 以实体标签解析出的分段数识别多段上传对象。
     const bool multipart_object = (parsed_etag.num_parts > 0);
-    // 此处比较索引中的实际大小，仅排除不能截断且能装入标准头的普通对象。
+    // 池要求对齐时，按存储长度排除可全放在头内的标准类普通对象，分段对象仍可共享尾部。
     if (entry.meta.size <= d_head_object_size       &&
         !d_pool_supports_truncate                   &&
         storage_class == RGW_STORAGE_CLASS_STANDARD &&
@@ -3008,7 +3010,7 @@ namespace rgw::dedup {
         marker = rgw_list_resume_marker(dirent, list_versions);
         ldpp_dout(dpp, 20) << __func__ << "::dirent = " << bucket->get_name() << "/"
                            << marker.name << "::instance=" << marker.instance << dendl;
-        // 排除不存在的普通项和仍有待决操作的版本，不能仅凭索引键认定正文稳定。
+        // 跳过不存在的普通项和所有待决版本，即使头已写入也不在这里修复索引。
         if (unlikely((!dirent.exists && !dirent.is_delete_marker()) || !dirent.pending_map.empty())) {
           // TBD: should we bailout ???
           ldpp_dout(dpp, 1) << __func__ << "::ERR: bad dirent::" << bucket->get_name()
@@ -3197,7 +3199,7 @@ namespace rgw::dedup {
         // 按本遍读到的数量删除原始输入，此处未检查扫描是否完整成功。
         remove_slabs(worker_id, md5_shard, slab_count_arr[worker_id]);
       }
-      // 先冲刷复核记录的最后一组块，再从合并序列读取源和目标。
+      // 即使没有复核记录也要写结束块，此处未检查写入结果就开始下一遍读取。
       disk_block_seq.flush_disk_records(d_dedup_cluster_ioctx, p_stats);
     }
 
@@ -3455,7 +3457,7 @@ namespace rgw::dedup {
 
     ldpp_dout(dpp, 20) <<__func__ << "::flush_output_buffers() worker_id="
                        << worker_id << dendl;
-    // 即使提前退出也冲刷各摘要分片已收集的记录，返回值仍取自遍历状态。
+    // 即使提前退出也尝试为每个摘要分片写出结束块，冲刷失败不改变遍历返回值。
     disk_arr.flush_output_buffers(dpp, d_dedup_cluster_ioctx);
     return ret;
   }
@@ -3667,7 +3669,7 @@ namespace rgw::dedup {
     // 先加上向下取整的五分之一，临界值按放大后的数量判断。
     obj_count = obj_count + (obj_count/5);
 
-    // 阈值单位为2 的 20 次方个对象，数量每跨四倍档位分片数翻倍。
+    // 首档上限为 2 的 20 次方个对象，此后每档上限扩大四倍，分片数翻倍。
     uint64_t M = 1024 * 1024;
     // 最小档分配四片，各档的上界等值归到下一档。
     if (obj_count < 1*M) {
@@ -3800,7 +3802,7 @@ namespace rgw::dedup {
   }
 
   //---------------------------------------------------------------------------
-  // 将成员回调注册到控制对象，由集群接口回填订阅句柄。
+  // watch2 借用成员回调的地址，网关退出时先注销监听，再关闭后台线程。
   int Background::watch_reload(const DoutPrefixProvider* dpp)
   {
     return cluster::watch_reload(store, dpp, &d_watch_handle, &d_watcher_ctx);
@@ -3867,7 +3869,7 @@ namespace rgw::dedup {
     // use lock to prevent concurrent pause/resume requests
     // 与本地暂停、恢复和关闭共用控制锁，串行修改请求及确认标志。
     std::unique_lock cond_lock(d_cond_mutex); // [------>open lock block
-    // 本地已请求关闭或暂停时优先让出控制权。
+    // 这里只检查关闭请求和待确认的本地暂停请求，已确认的 local_paused 不在判断内。
     if (unlikely(d_ctl.local_urgent_req())) {
       // can't operate when the system is paused/shutdown
       // 先释放控制锁再回复忙，避免应答期间阻塞本地切换。
@@ -3918,7 +3920,7 @@ namespace rgw::dedup {
           return;
         }
 
-        // 此处只登记重启意图，能否加入轮次由工作线程另行判断。
+        // 重启应答只确认登记，线程获准执行前再收到重启会覆盖筛选条件，不会多排一轮。
         d_ctl.remote_restart_req = true;
         d_cond.notify_all();
       }
@@ -4036,7 +4038,7 @@ namespace rgw::dedup {
     d_ctl.shutdown_req = true;
     d_cond.notify_all();
     ldpp_dout(dpp, 1) <<__func__ << "dedup_bg shutdown waiting..." << dendl;
-    // 等待的是主循环末尾的退出确认，发出关闭请求本身不足以放行。
+    // 只等主循环末尾的确认，若 run 在准备失败时直接返回，这里可能一直等不到通知。
     d_cond.wait(cond_lock, [this]{return d_ctl.shutdown_done;});
     //cond_lock.unlock();
 
@@ -4429,9 +4431,9 @@ namespace rgw::dedup {
       d_cond.wait(cond_lock, [this]{return d_ctl.remote_restart_req || d_ctl.should_stop() || d_ctl.should_pause();});
       // 停止和暂停优先于重启，留到下一轮循环处理。
       if (!d_ctl.should_stop() && !d_ctl.should_pause()) {
-        // 持锁核对轮次，新轮次须在加入窗口内，读取轮次失败也会放行。
+        // 持锁读取轮次，读取失败也放行，读成功则要求轮次更新且已开始不足 30 秒。
         if (d_cluster.can_start_new_scan(store)) {
-          // 批准执行才清除上轮确认并消费重启请求，否则请求仍保留。
+          // 获准才消费重启请求，否则等待谓词仍为真，下次循环会立即复查。
           d_ctl.dedup_exec = true;
           d_ctl.remote_aborted = false;
           d_ctl.remote_paused = false;

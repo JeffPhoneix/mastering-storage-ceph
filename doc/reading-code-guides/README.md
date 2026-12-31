@@ -137,7 +137,7 @@
 | 0069 | mgr · 服务与会话 · DaemonServer | 2 | [16 Manager 与集群调节](16-manager.md) | [DaemonServer.cc](../../src/mgr/DaemonServer.cc#L918) |
 | 0070 | osdc · 寻址和重发 · Objecter | 1 | [02 Objecter 路由、重发与响应](02-objecter.md) | [Objecter.h](../../src/osdc/Objecter.h#L1091) |
 | 0071 | crimson/osd · 放置组 · pg | 2 | [28 Crimson 的分片执行](28-crimson.md) | [pg.cc](../../src/crimson/osd/pg.cc#L986) |
-| 0072 | rgw/driver/rados · rgw_dedup | 2 | [25 对象网关写入与索引](25-put.md) | [rgw_dedup.cc](../../src/rgw/driver/rados/rgw_dedup.cc#L1713) |
+| 0072 | rgw/driver/rados · rgw_dedup | 2 | [25 对象网关写入与索引](25-put.md) | [rgw_dedup.cc](../../src/rgw/driver/rados/rgw_dedup.cc#L1715) |
 | 0073 | crimson/os/seastore · 磁盘与日志 · async_cleaner | 2 | [29 SeaStore 的事务与回收](29-seastore.md) | [async_cleaner.cc](../../src/crimson/os/seastore/async_cleaner.cc#L1073) |
 | 0074 | pybind/cephfs · cephfs | 1 | [20 CephFS 客户端和文件条带](20-striper.md) | [cephfs.pyx](../../src/pybind/cephfs/cephfs.pyx#L4775) |
 | 0075 | rgw/driver/dbstore/sqlite · sqliteDB | 2 | [25 对象网关写入与索引](25-put.md) | [sqliteDB.cc](../../src/rgw/driver/dbstore/sqlite/sqliteDB.cc#L2806) |
