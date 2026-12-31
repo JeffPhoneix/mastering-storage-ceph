@@ -24,8 +24,10 @@ namespace rgw::sal { class RadosStore; }
 // the squid release changes the format of topic/notification metadata. once the
 // notification_v2 feature gets enabled, this migration logic runs on startup to
 // convert all v1 metadata to the v2 format
+// 启动时由元数据主区在各区域组均支持第二版通知后调度迁移协程。
 namespace rgwrados::topic_migration {
 
+// 先处理桶通知再拆分租户主题，返回成功不保证每个旧对象均已迁移。
 int migrate(const DoutPrefixProvider* dpp,
             rgw::sal::RadosStore* driver,
             boost::asio::io_context& context,

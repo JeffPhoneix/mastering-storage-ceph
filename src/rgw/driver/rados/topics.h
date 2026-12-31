@@ -29,6 +29,7 @@ struct rgw_pubsub_topic;
 
 namespace rgwrados::topics {
 
+// 写入账户的主题名列表，新增受条数上限约束，独占写拒绝同名键。
 /// Add the given topic to the list.
 int add(const DoutPrefixProvider* dpp,
         optional_yield y,
@@ -37,6 +38,7 @@ int add(const DoutPrefixProvider* dpp,
         const rgw_pubsub_topic& info,
         bool exclusive, uint32_t limit);
 
+// 只解除主题名与账户列表的关联，主题对象由调用方另删。
 /// Remove the given topic from the list.
 int remove(const DoutPrefixProvider* dpp,
            optional_yield y,
@@ -44,6 +46,7 @@ int remove(const DoutPrefixProvider* dpp,
            const rgw_raw_obj& obj,
            std::string_view name);
 
+// 按表键分页追加原始主题名，末页用空标记表示结束。
 /// Return a paginated listing of topic names.
 int list(const DoutPrefixProvider* dpp,
          optional_yield y,
