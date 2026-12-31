@@ -95,7 +95,7 @@ struct bucket_meta_entry {
   uint64_t count;
 };
 
-// 按用户或账户分页同步各桶用量，最后请求驱动完成汇总刷新。
+// 按所有者分页同步用量，加载失败的桶会被跳过，汇总刷新成功也可能缺少这些桶的最新用量。
 int rgw_sync_all_stats(const DoutPrefixProvider *dpp,
                        optional_yield y, rgw::sal::Driver* driver,
                        const rgw_owner& owner, const std::string& tenant);
@@ -165,7 +165,7 @@ struct RGWUserAdminOpState {
   rgw_user new_user_id;
   // 默认禁止覆盖同名目标，开启后占位写入不要求排他。
   bool overwrite_new_user = false;
-  // 用户桶数上限，普通建桶检查中负值不限、零禁止创建。
+  // 以用户为所有者建桶时负值不限、零禁止创建，账户名下的桶另查账户上限。
   int32_t max_buckets{RGW_DEFAULT_MAX_BUCKETS};
   // 非零表示停用，传播到桶时需取反为启用标志。
   __u8 suspended{0};
@@ -423,7 +423,7 @@ struct RGWUserAdminOpState {
     access_key_exist = true;
   }
 
-  // 以可选值区分停用和未指定状态。
+  // 仅登记已有凭据的启停选项，单独调用不会置位 key_op。
   void set_access_key_active(bool active) {
     access_key_active = active;
   }
@@ -582,7 +582,7 @@ struct RGWUserAdminOpState {
   bool has_caps_op() { return caps_specified; }
   // 判断是否要把用户启停状态传播给各桶。
   bool has_suspension_op() { return suspension_op; }
-  // 判断能否覆盖原子用户权限。
+  // 判断请求是否显式指定了子用户权限，零值也算指定。
   bool has_subuser_perm() { return perm_specified; }
   // 判断是否给出用户操作范围。
   bool has_op_mask() { return op_mask_specified; }
@@ -864,7 +864,7 @@ class RGWUser
 {
 
 private:
-  // 最近加载或保存成功的用户资料，用于字段合并和索引差异比较。
+  // 修改前的用户资料供字段合并和索引比较，保存成功后换成新资料。
   RGWUserInfo old_info;
   // 借用 SAL 驱动执行用户查询、桶迁移和删除。
   rgw::sal::Driver* driver{nullptr};
@@ -1217,7 +1217,7 @@ public:
   int store_info(const DoutPrefixProvider *dpp, 
                  const RGWUserInfo& info, optional_yield y,
                  const PutParams& params = {});
-  // 依据传入资料清理用户关联索引和主记录。
+  // 先清关联索引再删主记录，主记录缺失或版本冲突均按成功处理。
   int remove_info(const DoutPrefixProvider *dpp, 
                   const RGWUserInfo& info, optional_yield y,
                   const RemoveParams& params = {});

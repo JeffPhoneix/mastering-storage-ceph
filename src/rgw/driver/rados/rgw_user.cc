@@ -669,7 +669,7 @@ int RGWAccessKeyPool::generate_key(const DoutPrefixProvider *dpp, RGWUserAdminOp
     new_key.create_date = ceph::real_clock::now();
   }
 
-  // 新建记录默认启用，只有 S3 和 Swift 两种类型会插入对应表。
+  // 新凭据沿用默认启用状态，只有修改已有凭据时才读取 access_key_active。
   if (key_type == KEY_TYPE_S3) {
     access_keys->emplace(id, new_key);
   } else if (key_type == KEY_TYPE_SWIFT) {
@@ -718,7 +718,7 @@ int RGWAccessKeyPool::modify_key(RGWUserAdminOpState& op_state, std::string *err
 
   RGWAccessKey modify_key;
   map<std::string, RGWAccessKey>::iterator kiter;
-  // Swift 从默认记录填入身份字段，这里没有复制原秘密值。
+  // Swift 从默认启用的空记录重建，未传入的秘密值和创建时间都不会从旧记录继承。
   if (key_type == KEY_TYPE_SWIFT) {
     modify_key.id = id;
     modify_key.subuser = op_state.get_subuser();
@@ -797,7 +797,7 @@ int RGWAccessKeyPool::execute_add(const DoutPrefixProvider *dpp,
   }
 
   // store the updated info
-  // 嵌套操作留给外层统一保存，独立操作在这里写回用户。
+  // 延后保存只改请求内的密钥表，不会排队写入，外层还须调用用户更新接口。
   if (!defer_user_update)
     ret = user->update(dpp, op_state, err_msg, y);
 
@@ -1694,7 +1694,7 @@ int RGWUser::update(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state
     *(user_access_keys) = op_state.op_access_keys;
   }
 
-  // 仅在有有效旧快照时传入它，供后端识别改名及需要移除的索引。
+  // 有旧快照才传指针，RADOS 据此比较索引，DAOS 读到已有用户时还会回填旧值。
   RGWUserInfo *pold_info = (is_populated() ? &old_info : nullptr);
 
   // 非排他写入用户元数据，RADOS 后端先写用户主记录再维护身份索引。
@@ -1703,7 +1703,7 @@ int RGWUser::update(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state
   op_state.objv = user->get_version_tracker();
   op_state.set_user_version_tracker(user->get_version_tracker());
 
-  // 后续索引维护也可能失败，此处不回滚已写的主记录。
+  // RADOS 写完主记录后，元数据日志或身份索引仍可能报错，这里既不回滚也不重试。
   if (ret < 0) {
     set_err_msg(err_msg, "unable to store user info");
     return ret;
@@ -1889,7 +1889,7 @@ int RGWUser::execute_rename(const DoutPrefixProvider *dpp, RGWUserAdminOpState& 
   // Swift 登录名含用户前缀，必须随改名一起更新。
   rename_swift_keys(new_user->get_id(), user_info.swift_keys);
 
-  // 用源快照和目标资料驱动服务层重建关联索引。
+  // RADOS 改名会重写启用的凭据索引，邮箱未变时则跳过邮箱索引写入。
   return update(dpp, op_state, err_msg, y);
 }
 
@@ -1985,7 +1985,7 @@ static int adopt_user_buckets(const DoutPrefixProvider* dpp, optional_yield y,
     for (const auto& ent : listing.buckets) {
       r = adopt_user_bucket(dpp, y, driver, ent.bucket, account_id,
                             account_name);
-      // 单桶已不存在可跳过，其他错误阻止后续桶迁移。
+      // 加载或更改归属返回 -ENOENT 都跳过该桶，其他错误终止迁移。
       if (r < 0 && r != -ENOENT) {
         return r;
       }
@@ -2341,7 +2341,7 @@ int RGWUser::execute_remove(const DoutPrefixProvider *dpp, RGWUserAdminOpState& 
     return ret;
   }
 
-  // 仅在删除成功后同时作废请求资料和本地旧快照。
+  // 删除接口返回成功就作废两份快照，RADOS 删除主记录时遇到版本冲突也会返回成功。
   op_state.clear_populated();
   clear_populated();
 
@@ -2819,7 +2819,7 @@ int RGWUserAdminOp_User::info(const DoutPrefixProvider *dpp,
 
   // 同步开关独立于输出开关，即使不返回统计也可请求刷新。
   if (op_state.sync_stats) {
-    // 逐桶同步到所选所有者，失败则不继续读取汇总。
+    // 同步函数会跳过加载失败的桶，只有向上传递的错误才阻止读取汇总。
     ret = rgw_sync_all_stats(dpp, y, driver, owner, ruser->get_tenant());
     if (ret < 0) {
       return ret;
@@ -3528,7 +3528,7 @@ int RGWUserCtl::get_info_by_access_key(const DoutPrefixProvider *dpp,
                                        optional_yield y,
                                        const GetParams& params)
 {
-  // 服务可从缓存或访问标识索引解析用户，签名校验仍由认证层完成。
+  // 缓存未命中时先查访问标识对应的用户，再读主记录，签名 PUT 还需由 S3 本地认证核对密钥和签名。
   return svc.user->get_user_info_by_access_key(access_key,
                                                info,
                                                params.objv_tracker,
@@ -3576,7 +3576,7 @@ int RGWUserCtl::remove_info(const DoutPrefixProvider *dpp,
                             const RemoveParams& params)
 
 {
-  // 将可选版本传给服务，任何删除错误原样返回。
+  // 版本约束用于最后删除用户主记录，若发生冲突，服务不会恢复先前移除的反查索引。
   return svc.user->remove_user_info(info, params.objv_tracker, y, dpp);
 }
 
