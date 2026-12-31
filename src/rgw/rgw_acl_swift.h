@@ -13,6 +13,7 @@ class RGWAccessControlPolicy;
 
 namespace rgw::swift {
 
+// 按实际提供的容器头累加更新掩码，解析失败时调用方应丢弃部分结果。
 /// Create a policy based on swift container acl headers
 /// X-Container-Read/X-Container-Write.
 int create_container_policy(const DoutPrefixProvider *dpp,
@@ -23,15 +24,18 @@ int create_container_policy(const DoutPrefixProvider *dpp,
                             uint32_t& rw_mask,
                             RGWAccessControlPolicy& policy);
 
+// 掩码标明本次已更新的方向，从旧策略补回未提供方向的明细。
 /// Copy grants matching the permission mask (SWIFT_PERM_READ/WRITE) from
 /// one policy to another.
 void merge_policy(uint32_t rw_mask, const RGWAccessControlPolicy& src,
                   RGWAccessControlPolicy& dest);
 
+// 将容器授权追加到读写两个输出串，来源排除项只进入读头。
 /// Format the policy in terms of X-Container-Read/X-Container-Write strings.
 void format_container_acls(const RGWAccessControlPolicy& policy,
                            std::string& read, std::string& write);
 
+// 用账户所有者和请求中的三类授权数组构造账户策略。
 /// Create a policy based on swift account acl header X-Account-Access-Control.
 int create_account_policy(const DoutPrefixProvider* dpp,
                           rgw::sal::Driver* driver,
@@ -39,6 +43,7 @@ int create_account_policy(const DoutPrefixProvider* dpp,
                           const std::string& acl_str,
                           RGWAccessControlPolicy& policy);
 
+// 省略账户所有者和不可表示的条目，没有剩余授权时可省去响应头。
 /// Format the policy in terms of the X-Account-Access-Control string. Returns
 /// std::nullopt if there are no admin/read-write/read-only entries.
 auto format_account_acl(const RGWAccessControlPolicy& policy)
