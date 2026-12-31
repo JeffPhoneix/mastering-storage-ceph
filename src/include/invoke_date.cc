@@ -52,7 +52,7 @@ int utime_t::invoke_date(const std::string& date_str, utime_t *result) {
   iss >> epoch;
   iss >> nsec;
 
-  // 写回绝对时刻，调用方再减去当前时间得到延迟秒数。
+  // 移入回收站时用绝对时刻减去当前时间求延迟，清理回收站时直接取纪元秒作为截止时间。
   *result = utime_t(epoch, nsec);
 
   return 0;

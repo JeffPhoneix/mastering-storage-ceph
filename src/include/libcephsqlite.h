@@ -60,7 +60,8 @@ extern "C" {
  */
 
 // 首次调用注册非默认的 ceph 文件系统，随后为当前连接及后续连接注册扩展函数。
-// 文件系统注册失败会回收新建状态，成功初始化则要求 SQLite 保持扩展驻留。
+// 文件系统注册失败会回收新建状态，后续函数注册失败则直接返回错误，不撤销已完成的注册。
+// 全部成功才返回 SQLITE_OK_LOAD_PERMANENTLY，管理器检查的是打开内存库返回的 SQLITE_OK。
 LIBCEPHSQLITE_API int sqlite3_cephsqlite_init(sqlite3* db, char** err, const sqlite3_api_routines* api);
 
 /* If you prefer to have libcephsqlite use a CephContext managed by your

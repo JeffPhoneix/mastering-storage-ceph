@@ -200,7 +200,7 @@ struct copyable<false> {
 template <bool Owning, bool Copyable, typename Capacity>
 struct config {
   // Is true if the function is owning.
-  // 拥有型包装器负责销毁目标，视图仅借用地址。
+  // 拥有型包装器销毁所存的目标，若目标只是引用包装器，被引用对象仍由外部保活。
   static constexpr auto const is_owning = Owning;
 
   // Is true if the function is copyable.
@@ -638,7 +638,7 @@ using std::bad_function_call;
 #define FU2_DETAIL_EXPAND_CV_NOEXCEPT(F)
 #endif // FU2_HAS_CXX17_NOEXCEPT_FUNCTION_TYPE
 
-// 无引用限定和左值限定都以左值传递目标，右值限定才把目标作为右值调用。
+// 拥有型入口仅在签名带 && 时将目标转为右值，调用本身不会清空包装器。
 #define FU2_DETAIL_EXPAND_QUALIFIERS(F)                                        \
   F(, , , , &)                                                                 \
   F(const, , , , &)                                                            \
@@ -740,7 +740,7 @@ using is_noexcept_noexcept = std::true_type;
     };                                                                         \
   };
 
-// 每个限定组合各生成一组入口，调用参数和目标的值类别都由签名决定。
+// 视图入口直接使用 restore 的结果，普通对象仍按左值引用传入，函数指针按值传入。
 FU2_DETAIL_EXPAND_QUALIFIERS(FU2_DEFINE_FUNCTION_TRAIT)
 #undef FU2_DEFINE_FUNCTION_TRAIT
 
@@ -2125,7 +2125,9 @@ using function = function_base<true, true, capacity_default, //
 
 /// An owning non copyable function wrapper for arbitrary callable types.
 // neorados 的 WatchCB 采用此类型，移动移交所有权后仍可由接收方多次调用。
-// 注册完成由另一个回调报告，通知到达时才由 Objecter 在检查取消状态并放锁后调用这里保存的目标。
+// RADOS::watch_ 将通知回调移入 LingerOp，另用完成回调报告注册结果，注册失败时先取消再返回零 cookie。
+// Objecter 在锁内检查取消状态，已取消则跳过通知或错误回调，否则放锁后调用。
+// 跳过回调或回调正常返回后，finished_async 都会持有 watch_lock 弹出队首的在途时间戳。
 template <typename... Signatures>
 using unique_function = function_base<true, false, capacity_default, //
                                       true, false, Signatures...>;
@@ -2166,6 +2168,7 @@ using detail::type_erasure::invocation_table::bad_function_call;
 /// \returns          A callable object which exposes the
 ///
 // 把多个可调用对象组合成一个重载集合，保留各自独立的捕获状态。
+// call_once 持锁访问当前状态时，std::visit 只选中初始化、等待或读取已缓存结果中的一项。
 template <typename... T>
 constexpr auto overload(T&&... callables) {
   return detail::overloading::overload(std::forward<T>(callables)...);

@@ -46,7 +46,8 @@ struct denc_traits<health_status_t> {
   static constexpr bool bounded = true;
   // 分段输入也有对应读法，无需先合并整条链。
   static constexpr bool need_contiguous = false;
-  // 此处首参声明为缓冲指针类型，函数体只将累计上界增加一字节。
+  // 通用 denc 传入枚举时会经 ptr(unsigned) 构造临时缓冲区，枚举值决定临时长度。
+  // 这里只给线上字段预留一字节，不读取临时缓冲区。
   static void bound_encode(const ceph::buffer::ptr& v, size_t& p, uint64_t f=0) {
     p++;
   }

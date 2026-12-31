@@ -85,7 +85,7 @@ void *maybe_inline_memcpy(void *dest, const void *src, size_t l,
 
 
 // 缓冲链逐片调用零值检查，任一非零字节就能否定整条链全零。
-// BlueStore 开启零块检测后，可据此跳过全零小块的新数据分配。
+// BlueStore 处理小块写入时，若仍需分配空间就先解除旧映射，开启检测且整链全零才跳过新 Blob 的创建。
 #if defined(__GNUC__) && defined(__x86_64__)
 
 namespace ceph {

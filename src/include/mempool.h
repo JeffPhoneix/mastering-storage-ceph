@@ -195,6 +195,7 @@ enum pool_index_t {
 };
 #undef P
 
+// 普通分配器在初始化时读取此开关，切换开关不会更新已有实例缓存的类型指针。
 extern bool debug_mode;
 extern void set_debug_mode(bool d);
 
@@ -309,10 +310,11 @@ public:
   //
   // 跨片累加字节差额，并发读到负总量时按零返回。
   size_t allocated_bytes() const;
-  // 汇总元素净数量，不能把它当成分配调用次数。
+  // 跨片汇总元素净数量，和字节统计一样将读到的负总量截为零。
   size_t allocated_items() const;
 
-  // 缓冲区直接提交带符号增量，换池时先扣旧池再加新池。
+  // raw 构造和析构按整块长度增减用量，共享同一块的切片只增加引用，不重复计入载荷。
+  // 换池时先扣旧池再加新池，两次调整之间读取统计可能暂时漏计该块。
   void adjust_count(ssize_t items, ssize_t bytes);
 
   // 同池同一名称指针复用类型记录，后续增减直接访问分片。

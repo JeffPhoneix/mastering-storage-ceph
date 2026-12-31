@@ -27,6 +27,7 @@ bool matches_ipv6_in_subnet(const struct ifaddrs& addrs,
  * if the network string is invalid, return false.
  */
 // 前缀长度以位计，地址解析失败前可能已写入长度，只有成功时才能使用两项输出。
+// 解析成功也未校验地址族对应的位数上限，例如 IPv4 的 /33 在计算掩码时按 /32 处理。
 bool parse_network(const char *s,
 		   struct sockaddr_storage *network,
 		   unsigned int *prefix_len);
