@@ -76,7 +76,7 @@ using RawObjSet = std::set<rgw_raw_obj>;
 // a data sink that writes to rados objects and deletes them on cancelation
 // 负责当前条带的异步写入，并跟踪失败时应删除的对象。
 class RadosWriter : public rgw::sal::DataProcessor {
-  // 借用上层提供的异步队列，析构时仍需收取完成结果。
+  // 析构时仍要借用队列，SAL 原子写入器先销毁处理器，再释放队列。
   Aio *const aio;
   // 通过驱动定位物理对象并执行回收。
   RGWRados *const store;
@@ -253,7 +253,7 @@ class AtomicObjectProcessor : public ManifestObjectProcessor {
   // 根据头尾数据池及内联配置确定首块容量。
   int prepare(optional_yield y) override;
   // write the head object atomically in a bucket index transaction
-  // 等待尾写后提交头及索引更新，可选输出另行报告取消。
+  // 等待尾写和头写结果，返回零时可另查取消标志，不能据此断定索引回调已执行。
   int complete(size_t accounted_size, const std::string& etag,
                ceph::real_time *mtime, ceph::real_time set_mtime,
                std::map<std::string, bufferlist>& attrs,
@@ -335,7 +335,7 @@ class MultipartObjectProcessor : public ManifestObjectProcessor {
     uint64_t position;
     // 旧清单对应的实际数据字节数。
     uint64_t cur_size;
-    // 借用调用方的计费字节计数，准备时读取旧值，完成时累加。
+    // 准备时向调用方写回旧计费长度，写头返回非负时再累加本次字节数。
     uint64_t *cur_accounted_size;
     // 旧标签去掉引号与段数后缀后用于合成新标签。
     std::string cur_etag;

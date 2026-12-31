@@ -56,7 +56,7 @@ public:
 
   // 已进入启动流程就直接返回零，包括依赖环中的重入。
   int start(optional_yield y, const DoutPrefixProvider *dpp);
-  // 查询实际启动是否成功，不能只看重复调用的返回码。
+  // 记录启动钩子是否成功过，关闭服务不会重置此状态。
   bool is_started() {
     return (start_state == StateStarted);
   }

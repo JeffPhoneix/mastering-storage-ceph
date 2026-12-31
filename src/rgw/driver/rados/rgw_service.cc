@@ -153,7 +153,7 @@ int RGWServices_Def::init(CephContext *cct,
 
   int r = 0;
 
-  // 有缓存时先启动通知，失败就终止后续启动。
+  // 通知服务会先调用 zone->start()，因此启用缓存时原始模式也会尝试启动区域服务。
   if (notify) {
     r = notify->start(y, dpp);
     if (r < 0) {
@@ -486,7 +486,7 @@ int RGWCtlDef::init(RGWServices& svc, rgw::sal::Driver* driver,
   // 先建立用户控制器，再处理它与桶控制器的相互引用。
   user = std::make_unique<RGWUserCtl>(svc.zone, svc.user);
 
-  // 为主题记录分配派生缓存并关联底层缓存。
+  // 即使未启用系统对象缓存也创建主题缓存，此时 init 收到空指针就跳过注册。
   meta.topic_cache = std::make_unique<RGWChainedCacheImpl<rgwrados::topic::cache_entry>>();
   meta.topic_cache->init(svc.cache);
 

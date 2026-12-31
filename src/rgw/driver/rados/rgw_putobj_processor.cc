@@ -151,7 +151,7 @@ int HeadObjectProcessor::process(bufferlist&& data, uint64_t logical_offset)
   // 先保存起点再累加实际长度，跨越首块时从首块末尾接写。
   auto write_offset = data_offset;
   data_offset += data.length();
-  // 将剩余缓冲的所有权和实际起始偏移一起交给下游。
+  // 偏移已推进，下游报错时不能在同一处理器上重送这批数据。
   return processor->process(std::move(data), write_offset);
 }
 
@@ -161,7 +161,7 @@ static int process_completed(const AioResultList& completed, RawObjSet *written)
 {
   std::optional<int> error;
   for (auto& r : completed) {
-    // 一次成功写就足以把该物理对象纳入清理集合。
+    // 完成链表析构会释放结果节点，清理集合按值保存成功对象的地址。
     if (r.result >= 0) {
       written->insert(r.obj);
     // 按结果链表顺序保留第一个负值。
@@ -169,13 +169,13 @@ static int process_completed(const AioResultList& completed, RawObjSet *written)
       error = r.result;
     }
   }
-  // 没有完成项也返回零，调用方仍需在提交前排空队列。
+  // 空批次也返回零，写头前仍须排空在途的正文写。
   return error.value_or(0);
 }
 
 // 把网关已压缩的状态转成当前写操作的分配提示。
 void RadosWriter::add_write_hint(librados::ObjectWriteOperation& op) {
-  // 压缩标记取自逻辑头的请求状态，尾条带沿用它。
+  // 各条带沿用当前头的压缩标记，get_state 返回时已解锁，取值期间该状态须保持有效。
   const RGWObjStateManifest *sm = obj_ctx.get_state(head_obj);
   const bool compressed = sm->state.compressed;
   uint32_t alloc_hint_flags = 0;
@@ -222,11 +222,12 @@ int RadosWriter::process(bufferlist&& bl, uint64_t offset)
     op.write(offset, data);
   }
   constexpr uint64_t id = 0; // unused
-  // 交给异步队列后返回的完成项可能属于更早提交的写。
+  // 队列保存对象地址，异步操作另持池上下文，切换条带不会改动在途写的目标。
+  // 单次写超过整个窗口时直接记入 -EDEADLK 完成项，否则可能等待早先的写释放额度。
   auto c = aio->get(stripe_obj.obj, Aio::librados_op(stripe_obj.ioctx,
 						     std::move(op), y, &trace),
 		    cost, id);
-  // 只检查已经返回的结果，不能据此断定当前写已经完成。
+  // 本批可能只包含早先的完成项，当前写的错误可能到下一次提交或排空时才返回。
   return process_completed(c, &written);
 }
 
@@ -264,7 +265,7 @@ int RadosWriter::drain()
 RadosWriter::~RadosWriter()
 {
   // wait on any outstanding aio completions
-  // 析构前收齐迟到的成功写，避免漏删或在删除后又写入。
+  // 中途退出也要等在途写交回结果，析构只补记成功对象，不再向调用方传错。
   process_completed(aio->drain(), &written);
 
   bool need_to_remove_head = false;
@@ -518,7 +519,7 @@ int AtomicObjectProcessor::complete(
   obj_op.meta.delete_at = delete_at;
   obj_op.meta.user_data = user_data;
   obj_op.meta.zones_trace = zones_trace;
-  // 本次写替换尾部映射，需更新尾部相关状态。
+  // 原子写头时用同一写标签更新 RGW_ATTR_TAIL_TAG，标识这批新尾条带。
   obj_op.meta.modify_tail = true;
 
   // 在属性落到头对象前提取分层配置和恢复版本。
@@ -534,12 +535,13 @@ int AtomicObjectProcessor::complete(
   // 原子布局不能继续按段追加，去掉复制过来的追加标记。
   attrs.erase(RGW_ATTR_APPEND_PART_NUM);
 
-  // 常规有索引的桶先准备索引再写头，随后异步提交索引完成操作，返回时回调未必已到。
-  // 只传递操作日志标志，实际字节数和计费字节数分别进入索引元数据。
+  // 无匹配条件和标签保护时可先假定头不存在，若独占创建重名则复用索引操作再试一次。
+  // 有索引的桶在写头成功后异步提交索引更新，无索引桶跳过准备和完成操作。
+  // flags 只取日志开关，索引计费长度还可能按加密属性中的原始长度修正。
   r = obj_op.write_meta(actual_size, accounted_size, attrs, rctx,
                         writer.get_trace(), flags & rgw::sal::FLAG_LOG_OP);
   if (r < 0) {
-    // 超时无法判定头是否已引用新尾部，宁可留下孤儿也不提前删除。
+    // write_meta 超时就保留尾条带，直接返回错误，不依赖取消标志判断头是否已引用它们。
     if (r == -ETIMEDOUT) {
       // The head object write may eventually succeed, clear the set of objects for deletion. if it
       // doesn't ever succeed, we'll orphan any tail objects as if we'd crashed before that write
@@ -547,7 +549,7 @@ int AtomicObjectProcessor::complete(
     }
     return r;
   }
-  // 返回非负仍可能被取消，只有未取消才解除析构清理责任。
+  // 竞争错误可能已转成零，此时若标记了取消，仍由析构回收本次尾条带。
   if (!obj_op.meta.canceled) {
     // on success, clear the set of objects for deletion
     writer.clear_written();
@@ -715,7 +717,7 @@ int MultipartObjectProcessor::complete(
     attrs.erase(i);
   }
 
-  // 先写分段头属性，失败直接返回，尚未进入上传元对象更新。
+  // 分段头写失败时直接返回，即使超时也保留清理集合，此时尚未向上传元对象登记。
   r = obj_op.write_meta(actual_size, accounted_size, attrs, rctx,
                         writer.get_trace(), flags & rgw::sal::FLAG_LOG_OP);
   if (r < 0)
@@ -1059,7 +1061,7 @@ int AppendObjectProcessor::complete(
     }
     return r;
   }
-  // 非负返回且未取消时才保留已写的新段。
+  // 走到这里若写头被取消，析构仍会清理新段。
   if (!obj_op.meta.canceled) {
     // on success, clear the set of objects for deletion
     writer.clear_written();

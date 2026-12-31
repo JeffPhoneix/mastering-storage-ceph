@@ -208,7 +208,7 @@ int rgw_put_system_obj(const DoutPrefixProvider *dpp, RGWSI_SysObj* svc_sysobj,
       .set_attrs(*pattrs)
       .write(dpp, data, y);
   } else {
-    // 仅更新正文时仍传递版本条件、独占要求和修改时间。
+    // write_data 只向后端转交独占和版本条件，操作上设置的修改时间不会传下去。
     ret = sysobj.wop()
       .set_objv_tracker(objv_tracker)
       .set_exclusive(exclusive)
@@ -384,8 +384,9 @@ void rgw_filter_attrset(map<string, bufferlist>& unfiltered_attrset, const strin
 // 用指定结果主动触发完成对象的回调，供外层自行结束异步操作。
 void rgw_complete_aio_completion(librados::AioCompletion* c, int r) {
   auto pc = c->pc;
-  // 通过底层完成实现统一触发完成与安全回调。
+  // 构造回调时增持底层引用，允许用户回调释放自己持有的引用。
   librados::CB_AioCompleteAndSafe cb(pc);
+  // 先在锁内公布结果，再解锁调用已注册的回调，最后唤醒等待者并归还引用。
   cb(r);
 }
 

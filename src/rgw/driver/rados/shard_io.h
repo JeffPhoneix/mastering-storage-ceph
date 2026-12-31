@@ -294,7 +294,7 @@ auto async_wait(WaitHandler& wakeup, ShardList& sending, ShardList& outstanding,
 inline void maybe_complete(WaitHandler& wakeup, ShardList& sending,
                            ShardList& outstanding, bool terminal)
 {
-  // 终止后即使还有排队节点也不能继续发送。
+  // 这里只判断是否值得唤醒，读循环恢复后还会检查首错，决定能否继续派发。
   const bool ready_to_send = !sending.empty() && !terminal;
   // 在途清零时必须唤醒，让协程有机会返回。
   const bool done_waiting = outstanding.empty();
@@ -572,6 +572,7 @@ struct WriteHandler {
         ldpp_dout(&writer, 20) << "write on '" << shard.object()
             << "' needs retry: " << ec.message() << dendl;
         // reschedule the shard for sending
+        // 重试由业务分类决定，例如清理重分片日志时一次成功后还要继续，直到收到 ENODATA。
         // 即使其他片已有错误也排到队尾，终止后调度循环不会再发。
         sending.push_back(shard);
         break;
@@ -709,7 +710,7 @@ struct ReadHandler {
     switch (result) {
       case Result::Retry:
         // reschedule the shard for sending
-        // 重试时先从在途链表摘下，再加入待发队尾。
+        // 列桶重读时沿用该片返回的游标，若别片已报错，即使入队也不会再发。
         outstanding.erase(self);
         sending.push_back(shard);
         ldpp_dout(&reader, 20) << "read on '" << shard.object()
@@ -812,7 +813,7 @@ auto async_reads(Reader& reader,
                                         waiter, failure, terminal, shard});
               } // while (!sending.empty() && !failure)
 
-              // 即使已经失败也须等所有在途回调退出才能返回。
+              // 无可派发的读且在途已清空时才能返回，唤醒者此后不能再访问协程内的节点。
               if (outstanding.empty()) {
                 // nothing left to send or receive, we're done
                 co_return failure;

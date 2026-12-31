@@ -166,7 +166,7 @@ struct rgw_rados_ref {
     return rgw_rados_operate(dpp, ioctx, obj.oid, std::move(op), y, flags);
   }
 
-  // 异步写仅返回提交状态，最终结果由完成对象接收。
+  // 提交失败不会触发完成回调，提交成功时回调可能在本函数返回前就已执行。
   int aio_operate(librados::AioCompletion* c,
 		  librados::ObjectWriteOperation* op) {
     return ioctx.aio_operate(obj.oid, c, op);
@@ -182,7 +182,7 @@ struct rgw_rados_ref {
   int watch(const DoutPrefixProvider* dpp, uint64_t* handle,
             librados::WatchCtx2* ctx, optional_yield y);
 
-  // 按监听句柄解除注册。
+  // 解除注册后仍可能有在途回调，通知服务另用 watch_flush 等待它们退出。
   int unwatch(const DoutPrefixProvider* dpp, uint64_t handle, optional_yield y);
 
   // 对当前对象发通知并等待回复或超时。
