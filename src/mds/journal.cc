@@ -124,27 +124,27 @@ struct C_BacktraceStored : public MDSIOContext {
   // 先用所属秩初始化基类，再移交批次引用。
   C_BacktraceStored(std::shared_ptr<BacktraceBatch> b, size_t i) :
     MDSIOContext(b->mds), batch(std::move(b)), idx(i) {}
-  // 基类已取得 mds_lock，超时和被列入阻止名单的结果由基类转入重启路径。
+  // 基类持有 mds_lock，停机时跳过本回调，超时或被列入阻止名单时请求重启。
   void finish(int r) override {
     // 发送缓冲已清空，槽位仍保有收尾所需的 inode 和版本。
     auto &op = batch->ops_vec[idx];
     // An ENOENT from a deleted pool is not an error of the segment.
     int rr;
-    // 非负值标识旧池，成功时只释放本项的权威引用，不清除当前池的脏标志。
+    // 旧池按保存的池号核对 ENOENT，确认池已删除也算成功，只释放本项的权威引用。
     if (op.old_pool >= 0)
       rr = op.in->_stored_old_pool_backtrace(r, op.old_pool);
     else
-      // 池号标记为负一时走当前池路径，成功且版本仍匹配才清脏，避免覆盖后续改名。
+      // 当前池按回调时的 inode 取池号核对 ENOENT，成功且回溯版本仍匹配才清除父路径和池脏位。
       rr = op.in->_stored_backtrace(r, op.version, nullptr);
-    // 两条路径都先核实 ENOENT 是否源于删池，其他写入错误由 inode 层报告并在释放权威引用前返回。
+    // 其余写入错误由 inode 层上报，错误路径在释放权威引用前返回。
     if (rr < 0 && batch->ret == 0)
-      // 只保留首个有效错误，供段级回调处理。
+      // 按持锁收尾顺序保留首个负值。
       batch->ret = rr;
     // 每项只能扣减一次，即使失败也要等其他项收尾。
     ceph_assert(batch->pending > 0);
-    // 最后一项唤醒段级汇合器，随后仍需重新检查其他过期条件。
+    // 最后一项只完成本池的子回调，其他池和目录提交可能仍在进行。
     if (--batch->pending == 0)
-      // 本批结果交给汇合器，段级回调遇错先报告写失败，转为只读后不再重试过期。
+      // 全段汇合后由 C_MaybeExpiredSegment 报告负值，仍可写时重新检查过期条件。
       batch->fin->complete(batch->ret);
   }
   void print(ostream& out) const override {
@@ -264,7 +264,7 @@ void MDLog::backtrace_op_done(std::shared_ptr<BacktraceBatch> batch,
   (new C_BacktraceStored(std::move(batch), idx))->complete(r);
 }
 
-// 常规裁剪确认段尾已过回调安全检查后，MDLog 持有 mds_lock 逐轮收集阻塞项。
+// 常规裁剪要求本段已无排队项且段尾不超过 MDLog 回调完成位置，调用方持有 mds_lock。
 void LogSegment::try_to_expire(MDSRank *mds, MDSGatherBuilder &gather_bld, int op_prio)
 {
   // 同一分片可能同时有脏目录项和脏 inode，本轮按分片去重提交。
@@ -419,7 +419,7 @@ void LogSegment::try_to_expire(MDSRank *mds, MDSGatherBuilder &gather_bld, int o
     if (le) {
       // 先提交替代记录，再在同一日志序列中登记安全点。
       mds->mdlog->submit_entry(le);
-      // 有待提交事件时等待项排在队尾，否则直接等 Journaler 当前写入位置安全。
+      // 有积压时等待项排在事件之后，否则直接等 Journaler 当前写尾安全，实际刷写由本轮末尾推动。
       mds->mdlog->wait_for_safe(gather_bld.new_sub());
       dout(10) << "try_to_expire waiting for open files to rejournal" << dendl;
     }
@@ -432,7 +432,7 @@ void LogSegment::try_to_expire(MDSRank *mds, MDSGatherBuilder &gather_bld, int o
     dout(10) << *this << ".try_to_expire"
              << " defer expire for oft_committed_seq (" << oft_cseq
              << ") <= seq (" << seq << ")" << dendl;
-    // 按本段序号挂起，打开文件表提交回调负责唤醒。
+    // 提交序号达到本段即可唤醒，若恰好相等且仍未封尾，复查时会再次挂起。
     mds->mdcache->open_file_table.wait_for_commit(seq, gather_bld.new_sub());
   }
 
@@ -448,7 +448,7 @@ void LogSegment::try_to_expire(MDSRank *mds, MDSGatherBuilder &gather_bld, int o
     // 先确认能固定权威，避免写回跨越冻结和迁移。
     if (in->can_auth_pin()) {
       dout(15) << "try_to_expire waiting for storing backtrace on " << *in << dendl;
-      // 当前回溯池决定主写位置，也写入旧池的指向信息。
+      // 目录的回溯写入元数据池，非目录按 inode 布局选池，旧池也要指向这个池号。
       auto pool_id = in->get_backtrace_pool();
 
       // this is for the default data pool
@@ -484,7 +484,7 @@ void LogSegment::try_to_expire(MDSRank *mds, MDSGatherBuilder &gather_bld, int o
 	// pool-id for old pool updates.
 	// 复制当前池路径内容，让旧池对象指向新的归属池。
 	cco.bt = ops_vec_map[pool_id].back().bt;
-	// 目标对象仍写到历史池，直接传入本轮提供的优先级。
+	// 旧池操作只写 parent 属性，布局和可选的符号链接目标由当前池操作写入。
 	cco.ops_vec.emplace_back(op_prio, _pool_id);
 	// 保存准备时的版本，旧池收尾由非负池号分流。
 	cco.version = in->get_inode()->backtrace_version;
@@ -586,7 +586,7 @@ void LogSegment::try_to_expire(MDSRank *mds, MDSGatherBuilder &gather_bld, int o
     set_purged_cb(gather_bld.new_sub());
   }
   
-  // 有等待项时主动推动写出，无等待项时由调用方登记过期。
+  // 无等待项时由 MDLog 调用 _expired，尚未进入关闭流程时仍会保留当前段。
   if (gather_bld.has_subs()) {
     dout(6) << "LogSegment(" << seq << "/" << offset << ").try_to_expire waiting" << dendl;
     // 刷出后仍要等汇合并重新检查，连续已过期的前缀还需到主段边界才能裁剪。
@@ -1832,7 +1832,7 @@ void EMetaBlob::replay(MDSRank *mds, LogSegmentRef const& logseg, int type, MDPe
       // inode 内容脏与父路径脏分别登记。
       if (fb.is_dirty())
 	in->_mark_dirty(logseg);
-      // 父路径变更还要携带池变更标志，决定过期时是否更新历史池。
+      // 把 inode 挂回本段的 dirty_parent_inodes，池变更标志决定过期时是否另写旧池。
       if (fb.is_dirty_parent())
 	in->mark_dirty_parent(logseg, fb.is_dirty_pool());
       // 仍需快照刷回的版本纳入本段打开文件链表。
@@ -2977,7 +2977,7 @@ void EUpdate::replay(MDSRank *mds)
     segment->uncommitted_leaders.insert(reqid);
     // 此事件只记录是否有参与方，重放时以空名单登记。
     set<mds_rank_t> peers;
-    // 传入 true 表示主导方更新已写安全，仍需等待跨秩提交决议。
+    // true 表示主导方更新已写安全，重放到配对的 ECommitted 才从原段移除请求号。
     mds->mdcache->add_uncommitted_leader(reqid, segment, peers, true);
   }
   
@@ -3738,7 +3738,7 @@ void EFragment::replay(MDSRank *mds)
 	  mds->mdcache->force_dir_fragment(in, fg);
       }
     }
-    // 转交被替换的分片，缓存据未决状态决定继续清理或唤醒等待者。
+    // 未决记录原有待清理分片时换入回滚前的叶节点，否则解除原段依赖并唤醒等待者。
     mds->mdcache->rollback_uncommitted_fragment(dirfrag_t(ino, basefrag), std::move(old_frags));
     break;
   }
