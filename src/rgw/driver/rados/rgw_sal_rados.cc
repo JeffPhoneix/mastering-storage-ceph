@@ -653,7 +653,7 @@ int RadosBucket::remove_bypass_gc(int concurrent_max, bool
 
   // 以上一页的截断状态决定是否继续，未排空的句柄跨页保存。
   while (results.is_truncated) {
-    // 每页最多取默认条数，列举错误直接返回。
+    // 翻页失败直接返回，列表析构不会等待或释放上一页留下的裸指针句柄。
     ret = list(dpp, params, listing_max_entries, results, y);
     if (ret < 0)
       return ret;
@@ -713,7 +713,7 @@ int RadosBucket::remove_bypass_gc(int concurrent_max, bool
             continue;
           }
 
-          // 提交尾部操作并保存完成句柄，提交失败会直接退出。
+          // 按标签解除尾对象引用，共享条带仍有其他引用时可以保留。
           ret = store->getRados()->delete_tail_obj_aio(dpp, last_obj, tag, handles);
           // 底层提交失败会释放本次句柄，已入队的其他请求未在此排空。
           if (ret < 0) {
@@ -722,7 +722,7 @@ int RadosBucket::remove_bypass_gc(int concurrent_max, bool
           }
         } // for all shadow objs
 
-        // 头部是否联动索引由调用参数控制，提交成功后仍需等待完成。
+        // 要求维护索引时先准备删除，再提交头删除并登记句柄，随后删索引，无需等头删除完成。
         ret = store->getRados()->delete_obj_aio(dpp, head_obj, get_info(), astate,
                                                 handles, keep_index_consistent, y);
         // 若索引删除出错，头删除可能已经入队，此处不会再统一等待。
@@ -787,7 +787,7 @@ int RadosVectorBucket::unlink(const DoutPrefixProvider* dpp, const rgw_owner& ow
                                              y, dpp, update_entrypoint);
 }
 
-// 启用向量后端时先按账户或租户清理向量索引，后端缺失仍可删元数据。
+// 启用 LanceDB 时先检查向量索引，只有递归删除才清理这些索引，后端缺失可继续。
 int RadosVectorBucket::remove(const DoutPrefixProvider* dpp,
 			bool delete_children,
 			optional_yield y)
@@ -836,7 +836,7 @@ int RadosVectorBucket::remove(const DoutPrefixProvider* dpp,
   // Once no vector indexes remain, remove internal objects and uploads before
   // dropping the bucket index. A separate S3 backing bucket is left intact.
   // This is being indicated by the fact the vector bucket is indexless
-  // 只有带桶索引的向量桶才能按版本枚举底层对象。
+  // 无索引向量桶使用独立的 S3 支撑桶，跳过这里的内部对象和上传清理。
   if (!info.is_indexless()) {
     ListParams params;
     params.list_versions = true;
@@ -1089,6 +1089,7 @@ int RadosBucket::read_stats_async(const DoutPrefixProvider *dpp,
 				  const bucket_index_layout_generation& idx_layout,
 				  int shard_id, boost::intrusive_ptr<ReadStatsCB> ctx)
 {
+  // 汇总器在锁内累计分片结果，待响应计数归零才回调，部分提交后报错会禁用后续回调。
   return store->getRados()->get_bucket_stats_async(dpp, get_info(), idx_layout, shard_id, ctx);
 }
 
@@ -1413,7 +1414,7 @@ int RadosBucket::list(const DoutPrefixProvider* dpp, ListParams& params, int max
   list_op.params.allow_unordered = params.allow_unordered;
 
   // 由底层填充本页条目、公共前缀及截断状态。
-  // 遇到待决索引项时底层可回查对象实际状态，不能仅凭索引完成回调是否到达判断可见性。
+  // 有序和无序列举遇到待决项都会回查对象状态，索引完成回调尚未到达也可能列出新名字。
   int ret = list_op.list_objects(dpp, max, &results.objs, &results.common_prefixes, &results.is_truncated, y);
   // 失败时不推进标记，调用者仍可从原位置重试。
   if (ret >= 0) {
@@ -2004,7 +2005,7 @@ int RadosBucket::commit_logging_object(const std::string& obj_name,
                              y,
                              &obj_attrs); ret < 0){
 
-      // 目标已存在可继续，其他写错保留暂存副本并退出。
+      // 排他复制遇到重名也返回原错误，本轮既不删除暂存副本，也不提交日志头。
       if (ret == -EEXIST) {
         ldpp_dout(dpp, 5) << "WARNING: race detected in committing logging object '" << temp_obj_name << dendl;
       } else {
@@ -2105,7 +2106,7 @@ int RadosBucket::commit_logging_object(const std::string& obj_name,
     "' with size of " << size << " bytes, to bucket '" << get_key() << "' as '" <<
     obj_name << "'" << dendl;
 
-  // 对象头写成功后才记提交名，标记写失败只记录错误。
+  // 写元数据返回非负值就记录提交名，这里不另查竞争取消标志，标记写失败只记日志。
   if (const int ret = set_committed_logging_object(store,
         obj_name_oid,
         data_pool,
@@ -2199,8 +2200,9 @@ int RadosBucket::write_logging_object(const std::string& obj_name,
         "'. ret = " << ret << dendl;
       return ret;
     }
-    // 提交成功后放弃本地所有权，回调接管参数，返回零仅表示已提交。
+    // 回调可能在提交返回前就已回收参数，成功路径只解除本地托管，不再访问参数。
     std::ignore = arg.release();
+    // 此处也放弃完成句柄的所有权，回调只读取底层结果，返回零仅表示已提交。
     std::ignore = completion.release();
     return 0;
   }
@@ -2438,6 +2440,7 @@ int RadosStore::load_stats_async(const DoutPrefixProvider* dpp,
 {
   librados::Rados& rados = *getRados()->get_rados_handle();
   const rgw_raw_obj& obj = get_owner_buckets_obj(svc()->user, svc()->zone, owner);
+  // 提交失败时读取方销毁目录头回调包装器，成功则在收到响应后转发统计并释放回调引用。
   return rgwrados::buckets::read_stats_async(dpp, rados, obj, std::move(cb));
 }
 
@@ -3447,7 +3450,7 @@ std::unique_ptr<Writer> RadosStore::get_atomic_writer(const DoutPrefixProvider *
   RGWObjectCtx& obj_ctx = static_cast<RadosObject*>(obj)->get_ctx();
   // 用写窗口字节数和协程上下文创建本次写入的异步节流器。
   auto aio = rgw::make_throttle(ctx()->_conf->rgw_put_obj_min_window_size, y);
-  // 移交节流器并传递尾部放置规则、逻辑头代次和本次写标签。
+  // 写入器独占节流器，处理器借用它和对象上下文，析构时先处理未完成的写入。
   return std::make_unique<RadosAtomicWriter>(dpp, y,
 				 bucket_info, obj_ctx, obj->get_obj(),
 				 this, std::move(aio), owner,
@@ -5827,7 +5830,7 @@ static void renewal(const DoutPrefixProvider* dpp,
     lock.lock_exclusive(&op);
     // 在同一对象操作中检查存在并续独占锁。
     ret = rgw_rados_operate(dpp, ioctx, oid, std::move(op), yield);
-    // 续租失败时清除标志，完成请求可据此放弃合并。
+    // 上层在调用合并前检查持锁标志，检查之后才发生的续租失败不会自动中断合并。
     if (ret < 0) {
       ldpp_dout(dpp, 0) << "ERROR: MPSerializer lock renewal on "
           << oid << " failed with " << ret << ". If this upload completes, "
@@ -6452,7 +6455,7 @@ int RadosNotification::publish_commit(const DoutPrefixProvider* dpp, uint64_t si
 // 普通写入先按头尾所在池、内联配置及对齐要求准备条带布局。
 int RadosAtomicWriter::prepare(optional_yield y)
 {
-  // 头尾跨池时头部不内联数据，准备失败由请求层停止接收正文。
+  // 头尾跨池或同池明确禁用内联时，头部数据上限为零，正文从首个尾条带开始写。
   return processor.prepare(y);
 }
 
@@ -6475,9 +6478,11 @@ int RadosAtomicWriter::complete(size_t accounted_size, const std::string& etag,
                        const req_context& rctx,
                        uint32_t flags)
 {
-  // 有索引时底层按标签预备索引、写头，再异步提交索引完成操作，返回时回调可能仍在途。
-  // 写头超时无法判断最终结果，处理器会保留可能被引用的尾对象，待决索引可在列举时核对。
-  // 无条件写的部分竞争结果会转成成功，调用者若需要区分取消还须提供取消状态输出。
+  // 尾写排空失败就停止，成功才按实际字节数封闭清单，计费长度另由 accounted_size 传入。
+  // 有索引时先登记待决项，无条件排他写头遇到重名可复用同一索引操作，重读状态再写一次。
+  // 有索引的桶在写头后异步提交索引完成请求，返回时回调可能仍在途。
+  // write_meta 超时会清空析构待删集合以保留尾对象，直接返回错误，不回填 canceled。
+  // 部分竞争会转成成功，此时若已取消则保留待删集合，只有提供 canceled 才能取回该标志。
   return processor.complete(accounted_size, etag, mtime, set_mtime, attrs,
 			    cksum, delete_at, if_match, if_nomatch,
 			    user_data, zones_trace, canceled, rctx, flags);
@@ -6508,7 +6513,7 @@ int RadosAppendWriter::complete(size_t accounted_size, const std::string& etag,
                        const req_context& rctx,
                        uint32_t flags)
 {
-  // 传入本次新增计费量及条件参数，取消状态可通过独立指针回填。
+  // 实际长度和计费长度分别累加，写元数据返回非负值就增加调用方的计费长度，即使已标记取消。
   return processor.complete(accounted_size, etag, mtime, set_mtime, attrs,
 			    cksum, delete_at, if_match, if_nomatch,
 			    user_data, zones_trace, canceled, rctx, flags);
@@ -6542,8 +6547,8 @@ int RadosMultipartWriter::complete(
                        const req_context& rctx,
                        uint32_t flags)
 {
-  // 元对象若已被中止则登记失败，单段登记成功后仍需独立的合并请求。
-  // 登记时同时递增元对象版本，使并发完成或中止请求能检测到扫描后新增的分段。
+  // 后端不支持新版登记操作时改为直接写映射，两条路径都要求元对象存在并递增版本。
+  // 登记超时会保留可能已被引用的分段，元对象缺失则返回上传不存在，登记成功仍需另行合并。
   return processor.complete(accounted_size, etag, mtime, set_mtime, attrs,
 			    cksum, delete_at, if_match, if_nomatch,
 			    user_data, zones_trace, canceled, rctx, flags);
