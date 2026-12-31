@@ -12,7 +12,7 @@
 #include <errno.h>
 
 namespace librbd {
-// 刷新回调依次解析大小、特性、标志、快照上下文和锁信息，遇到错误就停止推进游标。
+// 操作上的 exec 把类名、方法名和参数追加到请求，IoCtx 上的 exec 则直接执行。
 namespace cls_client {
 
 using std::map;
@@ -30,20 +30,20 @@ void create_image(librados::ObjectWriteOperation *op, uint64_t size,
                   uint8_t order, uint64_t features,
                   const std::string &object_prefix, int64_t data_pool_id)
 {
-  // 提交后由创建请求的完成回调决定继续配置条带，还是处理冲突或清理残留登记。
   bufferlist bl;
   // 首字段是镜像逻辑长度，单位为字节。
   encode(size, bl);
   // 对象大小由指数确定，不能直接传入对象字节数。
   encode(order, bl);
-  // 特性位决定服务端是否接受独立数据池。
+  // 服务端拒绝未知特性位，也不允许创建时直接设置内部 OPERATIONS 位。
   encode(features, bl);
   // 数据对象名使用此前缀，头对象名由提交操作时的目标决定。
   encode(object_prefix, bl);
   // 独立数据池特性与池编号必须配套，未启用时传负一，否则服务端返回参数错误。
   encode(data_pool_id, bl);
 
-  // 此处仅追加类调用，上层创建请求会在它前面放入独占创建检查。
+  // CreateRequest 已在同一写操作中追加独占创建，提交后释放自己的完成对象引用。
+  // 写头成功才进入条带配置，-EEXIST 直接转为 -EBADF，其他错误先尝试清理标识和目录项。
   op->exec(method::create, bl);
 }
 
@@ -52,12 +52,12 @@ int create_image(librados::IoCtx *ioctx, const std::string &oid,
                  uint64_t size, uint8_t order, uint64_t features,
                  const std::string &object_prefix, int64_t data_pool_id)
 {
-  // 此入口从空操作开始，未像上层创建流程那样预先追加独占创建。
+  // 这里没有独占创建检查，类方法仅在读取 object_prefix 得到 -ENOENT 时继续初始化。
   librados::ObjectWriteOperation op;
   // 与异步创建路径共用字段顺序。
   create_image(&op, size, order, features, object_prefix, data_pool_id);
 
-  // 等待该对象的操作结果，后续条带和对象映射配置由上层安排。
+  // 类方法把布局、初始快照序号和时间戳一并写入头对象的 OMAP，这里只等待这次操作。
   return ioctx->operate(oid, &op);
 }
 
@@ -67,9 +67,9 @@ void get_features_start(librados::ObjectReadOperation *op, bool read_only)
   bufferlist bl;
   // 保留协议中的快照槽位，服务端实际读取镜像级特性。
   encode(static_cast<uint64_t>(CEPH_NOSNAP), bl);
-  // 只读模式选用读兼容掩码，可写模式还要检查写入所需的能力。
+  // 打开镜像时先传 true，刷新时排除可变的非主站只读标志，再按其余标志和快照选择掩码。
   encode(read_only, bl);
-  // 与大小等查询共用读操作时，回包也要按追加顺序消费。
+  // RefreshRequest 持有组合回包，完成回调先解出大小，再从同一游标读取特性。
   op->exec(method::get_features, bl);
 }
 
@@ -80,10 +80,10 @@ int get_features_finish(bufferlist::const_iterator *it, uint64_t *features,
   try {
     // 先保留镜像的全部特性，供上层选择功能路径。
     decode(*features, *it);
-    // 刷新路径还要从这个子集中筛出本客户端不认识的位。
+    // 刷新回调在整组解码成功后才检查此子集，含本客户端未知的位时返回 -ENOSYS。
     decode(*incompatible_features, *it);
   } catch (const ceph::buffer::error &err) {
-    // 第二项截断时第一项可能已经写出，这里不会回滚游标或输出。
+    // 第二项截断时第一项已写出，刷新回调会跳过后续的标志、快照上下文和锁信息。
     return -EBADMSG;
   }
 
@@ -102,7 +102,7 @@ int get_features(librados::IoCtx *ioctx, const std::string &oid,
   bufferlist out_bl;
   // 向指定头对象发起一次同步读取。
   int r = ioctx->operate(oid, &op, &out_bl);
-  // 操作失败时保留原错误，跳过没有有效载荷的解码。
+  // 读操作失败时保留原错误，两个输出都还未写入。
   if (r < 0) {
     return r;
   }
@@ -122,7 +122,7 @@ void set_features(librados::ObjectWriteOperation *op, uint64_t features,
   encode(features, bl);
   encode(mask, bl);
 
-  // 由服务端根据已有特性校验此次变更。
+  // 服务端拒绝掩码中的内部位，剔除未知位，再分别校验允许开启和关闭的位。
   op->exec(method::set_features, bl);
 }
 
@@ -475,7 +475,7 @@ void remove_parent(librados::ObjectWriteOperation *op)
   op->exec(method::remove_parent, inbl);
 }
 
-// 新版把共享父标识与按版本变化的重叠范围分开查询。
+// 刷新先组合查询父标识和重叠范围，仅在新版调用返回 -EOPNOTSUPP 时改用旧版 get_parent。
 void parent_get_start(librados::ObjectReadOperation* op) {
   bufferlist in_bl;
   op->exec(method::parent_get, in_bl);
@@ -501,7 +501,7 @@ int parent_get(librados::IoCtx* ioctx, const std::string &oid,
 
   bufferlist out_bl;
   int r = ioctx->operate(oid, &op, &out_bl);
-  // 先保留对象层错误，供上层决定是否走旧协议。
+  // 单独查询直接返回操作错误，不在此处重发旧版请求。
   if (r < 0) {
     return r;
   }
@@ -993,7 +993,7 @@ int get_all_features_finish(bufferlist::const_iterator *it,
   try {
     decode(*all_features, *it);
   } catch (const ceph::buffer::error &err) {
-    // 创建请求遇到协商解码错误会保留原有特性继续尝试创建。
+    // 创建请求仅在协商成功时取默认特性与服务端能力的交集，读取或解码失败则沿用原值。
     return -EBADMSG;
   }
   return 0;
@@ -1023,9 +1023,9 @@ void copyup(O* op, ceph::buffer::list data) {
   op->exec(method::copyup, data);
 }
 
-// 将新写接口转入原始数据复制路径。
+// CopyupRequest 可把复制与修改拆成两次提交，在锁内递减在途计数，最后一个回调负责收尾。
 void copyup(neorados::WriteOp* op, ceph::buffer::list data) {
-  // 上层走非稀疏路径时已把空洞补齐为连续的父数据。
+  // CopyupRequest 未启用稀疏复制时先补齐空洞，再把连续数据交给写操作。
   copyup<neorados::WriteOp>(op, data);
 }
 
@@ -1052,11 +1052,11 @@ void sparse_copyup(O* op, const E& extent_map, ceph::buffer::list data) {
   encode(extent_map, bl);
   // 数据仅串接有效区间，服务端按偏移递增顺序依次切片。
   encode(data, bl);
-  // 服务端按区间长度切取紧凑数据，剩余字节不足会返回参数错误。
+  // 服务端解码后若子对象已存在就直接成功，只有实际切片时才会因数据不足返回 -EINVAL。
   op->exec(method::sparse_copyup, bl);
 }
 
-// 新接口以区间对序列传输偏移和长度。
+// 服务端把区间对序列解成有序映射，调用者须按递增且不重复的偏移排列区间和数据。
 void sparse_copyup(neorados::WriteOp* op,
                    const std::vector<std::pair<uint64_t, uint64_t>>& extent_map,
                    ceph::buffer::list data) {
@@ -1136,7 +1136,7 @@ void set_protection_status(librados::ObjectWriteOperation *op,
                            snapid_t snap_id, uint8_t protection_status)
 {
   bufferlist in;
-  // 服务端先定位快照，再检查目标状态。
+  // 服务端要求镜像支持分层，先排除 CEPH_NOSNAP 和越界状态，再查找快照记录。
   encode(snap_id, in);
   encode(protection_status, in);
   op->exec(method::set_protection_status, in);
@@ -1179,7 +1179,7 @@ int snapshot_get_limit(librados::IoCtx *ioctx, const std::string &oid,
   return snapshot_get_limit_finish(&it, limit);
 }
 
-// 申请变更镜像允许的快照总数。
+// 传 UINT64_MAX 解除上限，有限值低于现有快照数时服务端返回 -ERANGE。
 void snapshot_set_limit(librados::ObjectWriteOperation *op, uint64_t limit)
 {
   bufferlist in;
@@ -1649,7 +1649,7 @@ void dir_remove_image(librados::ObjectWriteOperation *op,
   // 携带旧标识以免误删被其他镜像重新占用的名称。
   encode(id, bl);
 
-  // 创建失败的清理路径先尝试删除标识对象，再用这项调用撤销目录登记。
+  // CreateRequest 即使删除标识对象失败也会尝试撤销登记，清理结束后仍报告原创建错误。
   op->exec(method::dir_remove_image, bl);
 }
 
@@ -1724,6 +1724,7 @@ void object_map_resize(librados::ObjectWriteOperation *rados_op,
   bufferlist in;
   // 长度按对象个数计算，不能传镜像字节数。
   encode(object_count, in);
+  // 扩容用此状态填充新增项，缩容时待删项只要有一项不匹配就返回 -ESTALE。
   encode(default_state, in);
   rados_op->exec(method::object_map_resize, in);
 }
@@ -1737,13 +1738,13 @@ void object_map_update(librados::ObjectWriteOperation *rados_op,
   bufferlist in;
   // 起点包含在内，终点指向最后一项之后，空区间会被拒绝。
   encode(start_object_no, in);
-  // 上层分批提交时，下一批从本批的排他终点开始。
+  // UpdateRequest 从本批终点继续处理余批，最后报告首个未忽略的错误。
   encode(end_object_no, in);
   // 先指定目标状态，再传可选的旧状态限制。
   encode(new_object_state, in);
   // 未设条件时不筛选，要求存在时也匹配存在且干净的项。
   encode(current_object_state, in);
-  // 更新当前映射时，上层更新请求会在同一操作前面追加独占锁断言。
+  // UpdateRequest 仅对当前版本在同一操作中前置独占锁断言，更新快照映射时跳过该断言。
   rados_op->exec(method::object_map_update, in);
 }
 
@@ -1764,7 +1765,7 @@ void object_map_snap_remove(librados::ObjectWriteOperation *rados_op,
 
   bufferlist in;
   encode(object_map_copy, in);
-  // 源项有变化或超出源长度时，目标的干净项要改回普通存在状态。
+  // 源项为 OBJECT_EXISTS 或下标超出源长度时，目标的 OBJECT_EXISTS_CLEAN 才改为 OBJECT_EXISTS。
   rados_op->exec(method::object_map_snap_remove, in);
 }
 
@@ -2105,10 +2106,11 @@ void assert_snapc_seq(O* op, uint64_t snapc_seq,
   op->exec(method::assert_snapc_seq, bl);
 }
 
-// 为新写接口追加快照序列检查。
+// 迁移写用小于等于条件保护写入，遇到 -ERANGE 后上层持 image_lock 共享锁复查迁移状态。
 void assert_snapc_seq(neorados::WriteOp* op,
                       uint64_t snapc_seq,
                       cls::rbd::AssertSnapcSeqState state) {
+  // 迁移仍在进行就先复制父数据，迁移已结束则重算父信息后重发写入。
   assert_snapc_seq<neorados::WriteOp>(op, snapc_seq, state);
 }
 
@@ -2778,7 +2780,7 @@ void mirror_image_status_get_summary_start(
     librados::ObjectReadOperation *op,
     const std::vector<cls::rbd::MirrorPeer>& mirror_peer_sites) {
   bufferlist bl;
-  // 此版服务端从首个对端取方向，空列表沿用接收方向。
+  // 空列表默认接收，非空时以首项为准，遍历到方向不同且可发送的对端时改按双向汇总。
   encode(mirror_peer_sites, bl);
   op->exec(method::mirror_image_status_get_summary, bl);
 }
@@ -3084,11 +3086,12 @@ void mirror_image_snapshot_set_copy_progress(librados::ObjectWriteOperation *op,
                                              uint64_t copy_progress) {
   bufferlist bl;
   encode(snap_id, bl);
-  // 完成由独立布尔值指示，不能从编号为零推断。
+  // 主站快照可同时传入 complete=true 和进度零，完成与否只看布尔值。
   encode(complete, bl);
-  // 服务端按最后复制的对象编号解释此值，单位不是字节。
+  // 仅 NON_PRIMARY 和 NON_PRIMARY_DEMOTED 两种快照状态会保存最后复制的对象编号。
   encode(copy_progress, bl);
 
+  // Replayer 容忍中途进度写入失败，最终更新失败则停止回放，成功才通知镜像更新。
   op->exec(method::mirror_image_snapshot_set_copy_progress, bl);
 }
 
@@ -3581,7 +3584,7 @@ void trash_state_set(librados::ObjectWriteOperation *op,
 {
   bufferlist bl;
   encode(id, bl);
-  // 先传希望达到的状态，服务端发现已达目标也会返回成功。
+  // 服务端先检查预期状态，匹配就写入目标值，失配但已达目标时直接成功。
   encode(trash_state, bl);
   // 当前状态既非预期也非目标时，服务端返回过期错误（-ESTALE）。
   encode(expect_state, bl);
@@ -3693,6 +3696,8 @@ void sparsify(librados::ObjectWriteOperation *op, uint64_t sparse_size,
   encode(sparse_size, bl);
   // 全零时允许删除才移除对象，否则保留空对象以遮挡父数据。
   encode(remove_empty, bl);
+  // SparsifyRequest 将 -ENOENT 视为已完成，遇到 -EOPNOTSUPP 则改用稀疏读查找末尾的零区间。
+  // 回退路径先比较尾部再裁剪，若并发写入改变了待裁内容就重新读取。
   op->exec(method::sparsify, bl);
 }
 
@@ -3704,7 +3709,7 @@ int sparsify(librados::IoCtx *ioctx, const std::string &oid, uint64_t sparse_siz
   // 保留上层根据父级重叠范围选定的删除策略。
   sparsify(&op, sparse_size, remove_empty);
 
-  // 返回对象类实际执行结果，后续回退由上层决定。
+  // 同步入口直接返回对象操作结果，不自行裁剪或忽略对象缺失。
   return ioctx->operate(oid, &op);
 }
 

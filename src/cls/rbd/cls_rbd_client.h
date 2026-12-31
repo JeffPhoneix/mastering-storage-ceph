@@ -20,23 +20,23 @@ namespace librbd {
 // 操作指针接口只追加请求，上下文接口负责同步提交，解码接口消费已有回包。
 namespace cls_client {
 
-// 组合读取成功后按追加顺序调用各自的解码接口，失败时勿复用已推进的游标。
+// 异步读由调用者保留回包缓冲区至完成回调，操作成功后按追加顺序解码，遇错即停。
 // low-level interface (mainly for testing)
 // 在已有写操作中追加镜像头初始化，独占创建由调用者另行指定。
 void create_image(librados::ObjectWriteOperation *op, uint64_t size,
                   uint8_t order, uint64_t features,
                   const std::string &object_prefix, int64_t data_pool_id);
-// 同步向指定对象提交初始化参数并返回操作结果。
+// 同步初始化头对象，不附加独占创建检查，也不登记镜像名。
 int create_image(librados::IoCtx *ioctx, const std::string &oid,
                  uint64_t size, uint8_t order, uint64_t features,
                  const std::string &object_prefix, int64_t data_pool_id);
 
 // 按预期访问模式请求已启用位及其不兼容子集。
 void get_features_start(librados::ObjectReadOperation *op, bool read_only);
-// 成功时推进两个整数，失败时两个输出均不可作为完整结果使用。
+// 依次读出两个 64 位掩码，第二项损坏时返回 -EBADMSG，第一项不会回滚。
 int get_features_finish(ceph::buffer::list::const_iterator *it, uint64_t *features,
                         uint64_t *incompatible_features);
-// 同步读取两个掩码，调用者负责判断自身是否支持。
+// 同步读取两个掩码，read_only 只影响不兼容子集，调用者负责判断自身是否支持。
 int get_features(librados::IoCtx *ioctx, const std::string &oid,
                  bool read_only, uint64_t *features,
                  uint64_t *incompatible_features);
@@ -512,7 +512,7 @@ int object_map_load(librados::IoCtx *ioctx, const std::string &oid,
 // 追加完整映射保存，保留调用方的校验配置。
 void object_map_save(librados::ObjectWriteOperation *rados_op,
                      const ceph::BitVector<2> &object_map);
-// 追加映射扩缩，新增项使用指定默认状态。
+// 扩容时用默认状态填充新增项，缩容时要求待删项均处于该状态。
 void object_map_resize(librados::ObjectWriteOperation *rados_op,
                        uint64_t object_count, uint8_t default_state);
 // 追加左闭右开区间更新，可指定旧状态筛选条件。
@@ -678,7 +678,7 @@ void mirror_image_status_get_start(librados::ObjectReadOperation *op,
 // 解码完整复制状态，区别于写入的单站点记录。
 int mirror_image_status_get_finish(ceph::buffer::list::const_iterator *iter,
                                    cls::rbd::MirrorImageStatus *status);
-// 同步取回两张表，按镜像键关联。
+// 以本地镜像标识关联两张表，缺少状态的镜像仍计入本页配额。
 int mirror_image_status_list(librados::IoCtx *ioctx,
                              const std::string &start, uint64_t max_return,
                              std::map<std::string, cls::rbd::MirrorImage> *images,
@@ -787,7 +787,7 @@ int mirror_image_snapshot_unlink_peer(librados::IoCtx *ioctx,
                                       const std::string &oid,
                                       snapid_t snap_id,
                                       const std::string &mirror_peer_uuid);
-// 追加复制进度，进度值是最后复制的对象编号。
+// 追加完成标志和对象编号，只有非主快照及其降级状态会记录编号。
 void mirror_image_snapshot_set_copy_progress(librados::ObjectWriteOperation *op,
                                              snapid_t snap_id, bool complete,
                                              uint64_t copy_progress);
@@ -957,7 +957,7 @@ void copyup(librados::ObjectWriteOperation *op, ceph::buffer::list data);
 int copyup(librados::IoCtx *ioctx, const std::string &oid,
            ceph::buffer::list data);
 
-// 区间须与紧凑数据按偏移顺序对应。
+// 区间起点须严格递增，紧凑数据按相同顺序拼接，省去区间之间的空洞。
 void sparse_copyup(neorados::WriteOp* op,
                    const std::vector<std::pair<uint64_t, uint64_t>>& extent_map,
                    ceph::buffer::list data);

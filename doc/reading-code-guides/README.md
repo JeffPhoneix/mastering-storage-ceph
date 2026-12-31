@@ -144,7 +144,7 @@
 | 0076 | crimson/osd/scrub · pg_scrubber | 2 | [28 Crimson 的分片执行](28-crimson.md) | [pg_scrubber.cc](../../src/crimson/osd/scrub/pg_scrubber.cc#L2699) |
 | 0077 | rgw/driver/rados · 身份与元数据 · rgw_user | 2 | [25 对象网关写入与索引](25-put.md) | [rgw_user.cc](../../src/rgw/driver/rados/rgw_user.cc#L2375) |
 | 0078 | rgw · 请求分发 · rgw_rest_swift | 2 | [24 RGW 协议入口与鉴权](24-gateway.md) | [rgw_rest_swift.cc](../../src/rgw/rgw_rest_swift.cc#L3703) |
-| 0079 | cls/rbd · cls_rbd_client | 2 | [27 对象类与服务端扩展](27-cls.md) | [cls_rbd_client.cc](../../src/cls/rbd/cls_rbd_client.cc#L3328) |
+| 0079 | cls/rbd · cls_rbd_client | 2 | [27 对象类与服务端扩展](27-cls.md) | [cls_rbd_client.cc](../../src/cls/rbd/cls_rbd_client.cc#L3331) |
 | 0080 | rgw · 数据格式 · rgw_crypt | 2 | [24 RGW 协议入口与鉴权](24-gateway.md) | [rgw_crypt.cc](../../src/rgw/rgw_crypt.cc#L3068) |
 | 0081 | rgw · rgw_s3vector | 2 | [24 RGW 协议入口与鉴权](24-gateway.md) | [rgw_s3vector.cc](../../src/rgw/rgw_s3vector.cc#L3190) |
 | 0082 | rgw/driver/d4n · rgw_sal_d4n | 2 | [25 对象网关写入与索引](25-put.md) | [rgw_sal_d4n.cc](../../src/rgw/driver/d4n/rgw_sal_d4n.cc#L3111) |
