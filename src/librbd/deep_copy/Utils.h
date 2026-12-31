@@ -15,6 +15,7 @@ namespace librbd {
 namespace deep_copy {
 namespace util {
 
+// 按源版本闭区间填充映射，目标端未参与配对的旧快照也要保留在写上下文中。
 void compute_snap_map(CephContext* cct,
                       librados::snap_t src_snap_id_start,
                       librados::snap_t src_snap_id_end,
