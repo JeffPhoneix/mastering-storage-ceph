@@ -18,6 +18,7 @@ namespace {
 using namespace crimson::osd::scheduler;
 namespace crimson::osd {
 
+// 停止注册表时先处理持有的请求引用，基类随后等待注册项排空。
 void OSDOperationRegistry::do_stop()
 {
   logger().info("OSDOperationRegistry::{}", __func__);
@@ -40,6 +41,7 @@ void OSDOperationRegistry::do_stop()
   // to_ref_down is going off
 }
 
+// 以当前执行分片编号初始化操作编号的高八位，区分不同核上创建的操作。
 OSDOperationRegistry::OSDOperationRegistry()
   : OperationRegistryT(seastar::this_shard_id()) {}
 
