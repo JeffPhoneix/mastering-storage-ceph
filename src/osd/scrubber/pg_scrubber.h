@@ -109,7 +109,7 @@ class LocalResourceWrapper;
 // 主端分别跟踪本地扫描进度和各远端分片的回复。
 class MapsCollectionStatus {
 
-  // 本地一侧已结束等待，抢占路径也能置位，不能单凭它认定图可用。
+  // 本地构图完成或被抢占都会置位，换段不清零，不能据此判定本段图已生成。
   bool m_local_map_ready{false};
   // 每项是一个已请求但尚未核销的分片，保留纠删码分片号。
   std::vector<pg_shard_t> m_maps_awaited_for;
@@ -316,7 +316,7 @@ class PgScrubber : public ScrubPgIF,
   // 收图条件满足后异步通知主端，比较前仍须检查是否被抢占。
   void send_replica_maps_ready(epoch_t epoch_queued) final;
 
-  // 副本首个扫描项必须仍属于当前区间和当前请求。
+  // 已升为主端时丢弃副本启动项，否则核对区间及非零令牌。
   void send_start_replica(epoch_t epoch_queued, Scrub::act_token_t token) final;
 
   // 副本分次构图沿用原令牌，已被替换的请求不能再续扫。
@@ -346,7 +346,7 @@ class PgScrubber : public ScrubPgIF,
   // 摘要等待结束且尚有对象时请求推进一段。
   void send_get_next_chunk(epoch_t epoch_queued) final;
 
-  // 整个 PG 扫描到末尾后交由状态机执行最终结算。
+  // 末段无需再等摘要时排入的结束通知，交给 WaitDigestUpdate 执行结算。
   void send_scrub_is_finished(epoch_t epoch_queued) final;
 
   // 用原申请携带的版本过滤异步到达的资源授权。
@@ -451,7 +451,7 @@ class PgScrubber : public ScrubPgIF,
   unsigned int scrub_requeue_priority(
     Scrub::scrub_prio_t with_priority) const final;
 
-  // 登记由本段完成或会话清理负责调用的上下文。
+  // 移交上下文，本段比较结束或会话重置都会调用 complete(0)，零值不保证巡检成功。
   void add_callback(Context* context) final { m_callbacks.push_back(context); }
 
   // 检查还有没有尚未取走的完成回调。
@@ -945,7 +945,7 @@ class PgScrubber : public ScrubPgIF,
    * checks for no-scrub conf). Incoming events are verified against this, with
    * stale events discarded.
    */
-  // 主端接受排队事件的版本下界，启动时取当前图版本，会话外可重设。
+  // 排队时取当前图版本，进入预约前改为区间起点，无法区分同一区间的两轮巡检。
   epoch_t m_epoch_start{0};  ///< the actual epoch when scrubbing started
 
   /**
@@ -1033,7 +1033,7 @@ class PgScrubber : public ScrubPgIF,
   // 深巡检重建两层结果，浅巡检保留原有深层结果。
   void reinit_scrub_store();
 
-  // 尚待处理的摘要修正数，主日志实现递减到零时可唤醒状态机。
+  // 本段尚需等待的摘要修正数，跳过无效对象和已提交操作成功都会扣减。
   int num_digest_updates_pending{0};
   // 本段包含起点而排除终点，成功比较后用终点接续下一段。
   hobject_t m_start, m_end;  ///< note: half-closed: [start,end)
@@ -1050,7 +1050,7 @@ class PgScrubber : public ScrubPgIF,
   int m_shallow_errors{0};
   // 跨段累加内容检查错误，浅巡检结算不覆盖历史深层计数。
   int m_deep_errors{0};
-  // 用于与错误数核对的修复计数，不能据此判定恢复完成。
+  // 合计已修正的 PG 统计差异和交给恢复的异常分片数，不代表恢复完成。
   int m_fixed_count{0};
 
  protected:
@@ -1139,7 +1139,7 @@ class PgScrubber : public ScrubPgIF,
   // 主端分次扫描的位置，实际对象图由后端持有。
   ScrubMapBuilder m_primary_scrubmap_pos;
 
-  // 给单个远端分片发送本段版本门槛、边界、深度和抢占许可。
+  // 向单个分片发送主端已应用的版本下界、扫描边界、深度和抢占许可。
   void _request_scrub_map(pg_shard_t replica,
 			  eversion_t version,
 			  hobject_t start,

@@ -142,6 +142,7 @@ bool PgScrubber::verify_against_abort(epoch_t epoch_to_verify)
   // if we were not aware of the abort before - kill the scrub.
   // 仅跳过严格早于上次中止记录的重置，相等仍会发送 FullReset。
   if (epoch_to_verify >= m_last_aborted) {
+    // 活动状态退出时按中止原因重排已注册目标，会话退出时再释放预约和本机名额。
     m_fsm->process_event(FullReset{});
     // 记录值至少覆盖会话起点，较早的通知不能把它回退。
     m_last_aborted = std::max(epoch_to_verify, m_epoch_start);
@@ -153,7 +154,7 @@ bool PgScrubber::verify_against_abort(epoch_t epoch_to_verify)
 // 按活动目标的紧急程度和深度判断运行中是否应停止。
 bool PgScrubber::should_abort() const
 {
-  // 允许绕过禁用标志的目标不受后续开关变化影响。
+  // 紧急程度达到 after_repair 的目标不因运行中设置禁巡检标志而中止。
   if (!ScrubJob::observes_noscrub_flags(m_active_target->urgency())) {
     // not aborting some types of high-priority scrubs
     return false;
@@ -1009,7 +1010,7 @@ bool PgScrubber::has_pg_marked_new_updates() const
   dout(10) << __func__ << " recovery last: " << last_applied
 	   << " vs. scrub's: " << m_subset_last_update << dendl;
 
-  // 到达目标版本即可扫描，不需要等整个 PG 的后续写入。
+  // 主端等本段更新应用后才索取副本图，涵盖纠删码读改写仍在读旧数据的窗口。
   return last_applied >= m_subset_last_update;
 }
 
@@ -1384,7 +1385,7 @@ void PgScrubber::get_replicas_maps(bool replica_can_preempt)
 	   << m_interval_start << " pg same_interval_since: "
 	   << m_pg->info.history.same_interval_since << dendl;
 
-  // 主端游标从头开始，本地图由本地扫描生成。
+  // 每段重置构图游标，收图状态中的本地就绪位却会保留到会话清理。
   m_primary_scrubmap_pos.reset();
 
   // ask replicas to scan and send maps
@@ -1397,7 +1398,7 @@ void PgScrubber::get_replicas_maps(bool replica_can_preempt)
 
     // 先记下待回包分片，发出请求不能抵消这笔等待。
     m_maps_status.mark_replica_map_request(i);
-    // 为各副本指定相同的版本下界、半开范围、深度和抢占许可。
+    // 把主端已等到的版本写入 scrub_to，副本按同一范围、深度和抢占许可扫描。
     _request_scrub_map(i,
 		       m_subset_last_update,
 		       m_start,
@@ -1505,7 +1506,7 @@ void PgScrubber::cleanup_store(ObjectStore::Transaction* t)
   };
   // 先把删除操作写入事务，再移交实例的所有权。
   m_store->cleanup(t);
-  // 注册完成回调后成员立即变空，事务仍由调用方提交。
+  // 移交后成员立即变空，应用与提交两路回调都释放引用后才销毁旧库。
   t->register_on_complete(new OnComplete(std::move(m_store)));
   ceph_assert(!m_store);
 }
@@ -1730,13 +1731,13 @@ int PgScrubber::build_scrub_map_chunk(ScrubMap& map,
     }
     dout(10) << __func__ << " pos.ls.empty()? " << (pos.ls.empty() ? "+" : "-")
 	     << dendl;
-    // 列表为空就结束枚举，避免反复用空游标重新列举。
+    // 普通对象列表为空就结束枚举，即使只列出回滚对象也不会走下方清理。
     if (pos.ls.empty()) {
       break;
     }
     // 先把游标定位到首个对象，以便处理回滚对象后能继续。
     pos.pos = 0;
-    // 回滚对象扫描要求让出执行机会时，由上层负责重新排队。
+    // 清除过期回滚对象的事务排队后就让出执行机会，续扫从首个普通对象开始。
     if (m_pg->_scan_rollback_obs(rollback_obs)) {
       // we had to perform some real work (queue a transaction
       // to discard obsolete rollback versions of objects in the
@@ -1748,7 +1749,8 @@ int PgScrubber::build_scrub_map_chunk(ScrubMap& map,
   // scan objects
   // 每次交给后端处理游标指向的对象，直到列表耗尽。
   while (!pos.done()) {
-    // 后端将元数据和深检读错等结果写入图，并负责移动游标。
+    // 元数据读取遇到 ENOENT 时从图中移除对象，遇到 EIO 则保留并标记 stat_error。
+    // 深巡检时副本池还要遍历 OMAP，纠删码池按分块大小对齐步长读取本地分片。
     int r =
 	m_pg->get_pgbackend()->be_scan_list(get_unlabeled_counters(), map, pos);
     dout(30) << __func__ << " BE returned " << r << dendl;
@@ -1882,7 +1884,7 @@ void PgScrubber::apply_snap_mapper_fixes(
     } else {
       // 取得与回调共用的锁再查完成标志，覆盖回调先到的情形。
       std::unique_lock l{my_lock};
-      // 等待时释放局部锁，唤醒后重新持锁检查应用完成，不等待持久化确认。
+      // 等待只释放局部锁，调用方仍持有 PG 锁，唤醒后复查应用标志，不等提交确认。
       my_cond.wait(l, [&done] { return done; });
       // 这里只断言存储对象仍存在，未按应用回调写入的结果码分支。
       ceph_assert(m_pg->osd->store);  // RRR why?
@@ -1960,7 +1962,8 @@ void PgScrubber::replica_scrub_op(OpRequestRef op)
   replica_scrubmap = ScrubMap{};
   replica_scrubmap_pos = ScrubMapBuilder{};
 
-  // 保存主端给出的最低图版本，回包时原样带回。
+  // 副本等待本地恢复推送排空，不用请求中的 scrub_to 再等一次对象版本。
+  // 回包沿用请求的 min_epoch，消息版本低于 7 时解码器用 map_epoch 补齐此值。
   m_replica_min_epoch = msg->min_epoch;
   // 以主端边界初始化扫描和相交检查，不在副本重新选段。
   m_start = msg->start;
@@ -2025,7 +2028,8 @@ void PgScrubber::set_op_parameters(ScrubPGPreconds pg_cond)
     state_set(PG_STATE_DEEP_SCRUB);
   }
 
-  // 自动修复同时要求深巡检、PG 后端能力和目标策略允许。
+  // can_autorepair 同时要求开启自动修复和后端支持，副本池依赖存储内建校验，两个 EC 后端均支持。
+  // 还须是允许自动修复的深目标，恢复后的复查不会再次自动修复。
   m_flags.auto_repair =
       m_is_deep && pg_cond.can_autorepair &&
       ScrubJob::is_autorepair_allowed(m_active_target->urgency());
@@ -2043,7 +2047,7 @@ void PgScrubber::set_op_parameters(ScrubPGPreconds pg_cond)
   m_is_repair = m_flags.auto_repair ||
 		ScrubJob::is_repair_implied(m_active_target->urgency());
   ceph_assert(!m_is_repair || m_is_deep);  // repair implies deep-scrub
-  // 显式要求修复时立即设置可见状态，自动修复可等发现异常再设置。
+  // 浅检升级的 repairing 和显式 must_repair 都立即置位，其他自动修复等发现异常再置位。
   if (ScrubJob::is_repair_implied(m_active_target->urgency())) {
     state_set(PG_STATE_REPAIR);
     update_op_mode_text();
@@ -2166,7 +2170,8 @@ void PgScrubber::map_from_replica(OpRequestRef op)
     preemption_data.do_preempt();
   }
 
-  // 远端先到齐时本地可能尚未就绪，进入等待状态还会主动复查。
+  // 后续段可能沿用已置位的本地标记，提前排队的通知不能代替本段构图完成事件。
+  // 进入 WaitReplicas 时会主动复查，收齐且关闭抢占时确认本段未让步才比较。
   if (m_maps_status.are_all_maps_available()) {
     dout(15) << __func__ << " all repl-maps available" << dendl;
     // 通过 OSD 队列通知状态机，避免在消息处理栈中直接启动比较。
@@ -2216,14 +2221,14 @@ void PgScrubber::set_queued_or_active()
   m_queued_or_active = true;
 }
 
-// 仅在从占用转为空闲时通知快照清理路径。
+// 正常结束和中止都会解除占用，只有首次清除才通知快照清理路径。
 void PgScrubber::clear_queued_or_active()
 {
   // 重复清理不会再次唤醒快照清理状态机。
   if (m_queued_or_active) {
     m_queued_or_active = false;
     // and just in case snap trimming was blocked by the aborted scrub
-    // 由 PG 再检查主角色、活动和干净状态以及待清理队列。
+    // 只有活动且干净的主 PG 仍有待清理快照时，才向清理状态机投递 ScrubComplete。
     m_pg->snap_trimmer_scrub_complete();
   }
 }
@@ -2335,7 +2340,7 @@ void PgScrubber::scrub_finish()
   m_flags.deep_scrub_on_error = false;
 
   // type-specific finish (can tally more errors)
-  // 由具体 PG 实现汇总对象统计并核对已有计数。
+  // 主日志实现核对 PG 统计，修复统计差异时也会增加 m_fixed_count。
   _scrub_finish();
 
   /// \todo fix the relevant scrub test so that we would not need the extra log
@@ -2365,9 +2370,9 @@ void PgScrubber::scrub_finish()
     // 此时自动修复也要对外显示为修复中。
     state_set(PG_STATE_REPAIR);
     update_op_mode_text();
-    // 让后端按修复模式把异常副本标为缺失。
+    // 确认修复模式后才允许后端修改缺失记录。
     m_be->update_repair_status(true);
-    // 累加的是安排修复的分片数，数据恢复尚未完成。
+    // 按权威版本登记缺失并累加待恢复分片数，其中也可能包含主分片。
     m_fixed_count += m_be->scrub_process_inconsistent();
   }
 
@@ -2560,16 +2565,16 @@ void PgScrubber::on_digest_updates()
 	   << (is_queued_or_active() ? "" : " ** not marked as scrubbing **")
 	   << dendl;
 
-  // 仍有更新在途时停在本段，由最后一次成功回调再次唤醒。
+  // 仍有摘要操作在途就等待，最后一个成功回调将计数减到零时再排队通知。
   if (num_digest_updates_pending > 0) {
     // do nothing for now. We will be called again when new updates arrive
     return;
   }
 
   // got all updates, and finished with this chunk. Any more?
-  // 没有待处理摘要且已达最大键才安排整轮结束。
+  // 找不到对象上下文或对象名不符的修正也会扣减计数，归零只说明无需再等。
   if (m_end.is_max()) {
-    // 完成事件出队后状态机才调用巡检结算。
+    // 末段只排入结束事件，WaitDigestUpdate 消费它时才调用 scrub_finish。
     m_osds->queue_scrub_is_finished(m_pg);
   } else {
     // go get a new chunk (via "requeue")
@@ -2774,7 +2779,7 @@ Scrub::schedule_result_t PgScrubber::start_scrub_session(
     Scrub::OSDRestrictions osd_restrictions,
     Scrub::ScrubPGPreconds pg_cond)
 {
-  // 从 PG 作业取回指定深度的当前目标，以下检查使用 PG 传入的准入条件。
+  // 按候选深度取回 PG 当前目标，此处使用 pg_cond 复核准入，不再读取 osd_restrictions。
   auto& trgt = m_scrub_job->get_target(s_or_d);
   dout(10) << fmt::format(
 		  "{}: pg[{}] {} {} target: {}", __func__, m_pg_id,
@@ -2896,7 +2901,7 @@ Scrub::schedule_result_t PgScrubber::start_scrub_session(
   dout(10) << __func__ << ": queueing" << dendl;
   // 将启动交给 OSD 工作队列，调度线程不直接执行扫描。
   m_osds->queue_for_scrub(m_pg, Scrub::scrub_prio_t::low_priority);
-  // 成功只表示已发起，副本预约和构图还在后面。
+  // 成功只表示启动项已入队，后续按紧急程度决定是否预约副本，再进入扫描。
   return schedule_result_t::scrub_initiated;
 }
 
