@@ -48,7 +48,7 @@ public:
   // 处理器销毁时只释放自身持有的票据状态。
   ~CephxClientHandler();
 
-  // 复制票据表和指针值，副本应先准备请求再使用缓存的 AUTH 指针。
+  // 副本有自己的票据表，沿用的指针仍指向原表，组包前须用 prepare_build_request 重新定位。
   CephxClientHandler* clone() const override {
     return new CephxClientHandler(*this);
   }
@@ -59,7 +59,7 @@ public:
   void prepare_build_request() override;
   // 优先申请 AUTH 票，否则按需补领服务票。
   int build_request(ceph::buffer::list& bl) const override;
-  // 消费一轮响应，返回负的 EAGAIN 表示还需构造请求。
+  // 同步消费一轮响应，能否按 -EAGAIN 继续取票由调用方所处的握手阶段决定。
   int handle_response(int ret, ceph::buffer::list::const_iterator& iter,
 		      CryptoKey *session_key,
 		      std::string *connection_secret) override;

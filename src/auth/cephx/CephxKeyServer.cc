@@ -234,11 +234,10 @@ bool KeyServerData::get_caps(CephContext *cct, const EntityName& name,
     ldout(cct, 10) << "get_caps: num of caps=" << iter->second.caps.size() << dendl;
     // 按服务名查找，避免把另一类服务的规则写入票据。
     auto capsiter = iter->second.caps.find(type);
-    // 只有命中该服务才覆盖输出缓冲区。
+    // 未命中该服务时保留原缓冲区，返回真也不能据此认定已有对应权限。
     if (capsiter != iter->second.caps.end()) {
       caps_info.caps = capsiter->second;
     }
-    // 返回真表示找到实体，调用方若要求非空权限还须另查。
     return true;
   }
 
@@ -344,7 +343,7 @@ int KeyServer::_rotate_secret(uint32_t service_id, KeyServerData &pending_data)
 
   double const auth_mon_ticket_ttl = cct->_conf.get_val<double>("auth_mon_ticket_ttl");
   double const auth_service_ticket_ttl= cct->_conf.get_val<double>("auth_service_ticket_ttl");
-  // 通过虚接口读取监视器选定的服务密钥算法。
+  // 外层持有 KeyServer 的锁，Monitor 再取 cipher_mutex 读取本次轮换的算法。
   auto const auth_service_cipher_key_type = get_service_cipher();
   auto auth_service_cipher = CryptoManager::get_key_type_name(auth_service_cipher_key_type);
   //const int auth_service_cipher_key_type = CryptoManager::get_key_type(auth_service_cipher);
@@ -454,7 +453,7 @@ void KeyServer::note_used_pending_key(const EntityName& name, const CryptoKey& k
 std::map<EntityName,CryptoKey> KeyServer::get_used_pending_keys()
 {
   std::map<EntityName,CryptoKey> ret;
-  // 在锁内交换整张表，后续登记进入已清空的成员表。
+  // 锁内交换整张表，后续登记进入下一批，领导者仍要核对候选密钥才提议切换。
   std::scoped_lock l(lock);
   ret.swap(used_pending_keys);
   return ret;
@@ -722,7 +721,7 @@ int KeyServer::_build_session_auth_info(uint32_t service_id,
    * up-to-date mon caps for the entity but it's an unfortunate divergence in
    * behavior.
    */
-  // 按目标服务名获取权限，避免直接沿用父票对应的服务范围。
+  // 以签票时查到的目标服务权限填票，服务端验票时读取这份副本。
   string s = ceph_entity_type_name(service_id);
   // 实体查询失败返回 EINVAL，查到实体仍可能没有该服务的权限项。
   if (!data.get_caps(cct, info.ticket.name, s, info.ticket.caps)) {

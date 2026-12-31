@@ -377,7 +377,7 @@ public:
     }
   }
 
-  // 生成待提交的轮换负载，要求重建时仍保留 AUTH 的旧密钥。
+  // wipe 为真时仅从旧表继承 AUTH 序列，再按正常轮换规则补齐各服务。
   bool prepare_rotating_update(ceph::buffer::list& rotating_bl, bool wipe);
 
   // 用守护进程的实体密钥封装其所属服务的轮换集合。

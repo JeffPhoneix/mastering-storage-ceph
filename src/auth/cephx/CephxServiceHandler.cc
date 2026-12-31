@@ -299,7 +299,7 @@ int CephxServiceHandler::handle_request(
       }
       // 只有候选密钥确实通过比对才记录使用事实。
       if (used_key == &eauth.pending_key) {
-	// 留给 AuthMonitor 后续汇总，当前请求不直接改写实体主密钥。
+	// 此时只登记候选密钥的使用，后续旧票校验失败也不会撤销登记。
 	key_server->note_used_pending_key(entity_name, eauth.pending_key);
       }
 
@@ -323,7 +323,8 @@ int CephxServiceHandler::handle_request(
 					  info.service_secret, info.secret_id,
 					  ttl)) {
         ldout(cct, 0) << " could not get service secret for auth subsystem" << dendl;
-        // AuthMonitor 的消息路径遇到 EIO 会等待服务可用后重试请求。
+        // AuthMonitor 让 C_RetryMessage 持有原请求，服务激活后重新分派，取消时放弃重试。
+        // Monitor 的握手路径直接返回此错误。
         ret = -EIO;
         break;
       }
@@ -336,7 +337,7 @@ int CephxServiceHandler::handle_request(
       info.ticket.init_timestamps(ceph_clock_now(), ttl);
       info.validity.set_from_double(ttl);
 
-      // 为本次会话新建与验证通过的实体密钥同类型的密钥。
+      // 按应答所用的实体密钥类型生成会话密钥，此处未单独检查生成结果。
       key_server->generate_secret(session_key, used_key->get_type());
 
       // 服务端票据和客户端会话信息使用同一份新密钥。
@@ -429,7 +430,7 @@ int CephxServiceHandler::handle_request(
 	  // 有附带票时才构造内层票据列表。
 	  if (!info_vec.empty()) {
 	    CryptoKey no_key;
-	    // 以新 AUTH 会话密钥保护列表中的会话信息，不再使用旧票密钥。
+	    // 用新 AUTH 会话密钥封装附带票，此处不把封装结果计入 AUTH 请求的返回码。
 	    cephx_build_service_ticket_reply(
 	      cct, session_key, info_vec, false, no_key, extra);
 	  }
@@ -438,7 +439,7 @@ int CephxServiceHandler::handle_request(
 	}
 
 	// caller should try to finish authentication
-	// 提示监视器尝试完成认证，仍需通过连接层的权限处理。
+	// 正值提示监视器对尚未认证的会话执行权限解析，续票时不重复完成认证。
 	ret = 1;
       }
     }

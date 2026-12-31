@@ -96,7 +96,7 @@ int CephxClientHandler::build_request(bufferlist& bl) const
     // 两端用同一长期密钥独立计算应答值，线上只携带结果和客户端随机数。
     cephx_calc_client_server_challenge(cct, secret, server_challenge,
 				       req.client_challenge, &req.key, error);
-    // 计算失败时终止组包，不发送未生成的应答值。
+    // 计算失败时停止追加，已写入的请求头仍留在调用方缓冲区。
     if (!error.empty()) {
       ldout(cct, 20) << "cephx_calc_client_server_challenge error: " << error << dendl;
       return -EIO;
@@ -267,7 +267,7 @@ int CephxClientHandler::handle_response(
 	// and RadosClient::connect() or similar could return with no
 	// actual monmap but just an initial bootstrap stub, leading
 	// to mon commands going out with zero fsid and other issues
-	// 两个输出都存在才消费扩展内容，旧消息路径留到下一轮单独取票。
+	// 两个输出都存在才处理扩展内容，MAuthReply 路径跳过附带票后按需单独取票。
 	if (session_key && connection_secret) {
 	  // 从刚更新的 AUTH 项提取本次监视器会话密钥。
 	  CephXTicketHandler& ticket_handler =
@@ -304,7 +304,7 @@ int CephxClientHandler::handle_response(
       }
       // 合并签发可能已经满足全部需求，先重算再决定是否继续。
       validate_tickets();
-      // 仍需补票时用 EAGAIN 请求下一轮，否则本轮完成。
+      // 需要再取票时返回 -EAGAIN，经典 MAuthReply 路径会再发请求，handle_auth_done 则直接返回该错误。
       if (_need_tickets())
 	ret = -EAGAIN;
       else
@@ -326,7 +326,7 @@ int CephxClientHandler::handle_response(
       }
       // 按实际签回的服务更新掩码，允许响应只含部分票据。
       validate_tickets();
-      // 需求已满足时置零，仍有缺口时沿用传入的返回值。
+      // 部分签发后若外层返回零，这里仍返回零，余下需求留给后续票据检查。
       if (!_need_tickets()) {
 	ret = 0;
       }
@@ -355,7 +355,7 @@ int CephxClientHandler::handle_response(
 	    << error << dendl;
 	  return -EINVAL;
 	} else {
-	  // 将整组版本交给密钥环，供后续按票据版本查找。
+	  // 密钥环在与验票查询共用的锁内接管整组版本。
 	  rotating_secrets->set_secrets(std::move(secrets));
 	}
       }
@@ -375,7 +375,7 @@ int CephxClientHandler::handle_response(
 AuthAuthorizer *CephxClientHandler::build_authorizer(uint32_t service_id) const
 {
   ldout(cct, 10) << "build_authorizer for service " << ceph_entity_type_name(service_id) << dendl;
-  // 票据管理器负责选票并写入已同步的全局编号。
+  // 经典 MonClient 将返回的凭据交给连接的 auth_meta，跨挑战往返保留同一份随机数。
   return tickets.build_authorizer(service_id);
 }
 
@@ -405,11 +405,11 @@ void CephxClientHandler::prepare_build_request()
   ticket_handler = &(tickets.get_handler(CEPH_ENTITY_TYPE_AUTH));
 }
 
-// MonClient 持有 monc_lock 时刷新票据状态，过期检查会修改可用标记。
+// 过期检查会改写可用标记，经典 MonConnection 由持有者提供 auth_lock，探测连接有自己的锁。
 void CephxClientHandler::validate_tickets()
 {
   // lock should be held for write
-  // 以目标服务位为范围，独立计算仍可用和需要续领的集合。
+  // set_want_keys 已把 AUTH 纳入目标，进入续期窗口的票可同时出现在 have 和 need 中。
   tickets.validate_tickets(want, have, need);
 }
 
@@ -428,7 +428,7 @@ bool CephxClientHandler::need_tickets()
   return _need_tickets();
 }
 
-// 让下次检查重新申请票据，保留按服务建立的缓存项。
+// 保留各服务的旧票，下次检查按目标掩码和 MGR 兼容规则决定是否重取。
 void CephxClientHandler::invalidate_all_tickets()
 {
   tickets.invalidate_all_tickets();

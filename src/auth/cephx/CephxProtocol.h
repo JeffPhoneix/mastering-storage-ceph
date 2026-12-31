@@ -142,7 +142,7 @@ WRITE_CLASS_ENCODER(CephXRequestHeader)
 struct CephXResponseHeader {
   // 客户端据此选择 AUTH、服务票或轮换密钥解析分支。
   uint16_t request_type;
-  // 协议内的有符号结果，客户端还会接收外层返回值。
+  // 客户端解码此字段，但 handle_response 依据外层返回值判断请求是否失败。
   int32_t status;
 
   // 将请求类型放在状态之前，后面可继续追加票据。
@@ -449,7 +449,7 @@ struct CephXAuthorizeReply {
 WRITE_CLASS_ENCODER(CephXAuthorizeReply)
 
 
-// 由连接持有的客户端凭据，保存跨挑战往返的校验状态。
+// 服务连接持有凭据直到核对回复，单独补票时只需把 AUTH 凭据编码移入请求。
 struct CephXAuthorizer : public AuthAuthorizer {
 private:
   // 借用当前进程上下文，供最终回包解密使用。

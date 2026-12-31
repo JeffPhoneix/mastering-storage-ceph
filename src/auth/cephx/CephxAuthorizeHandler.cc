@@ -37,7 +37,7 @@ bool CephxAuthorizeHandler::verify_authorizer(
 					 challenge, connection_secret,
 					 authorizer_reply);
 
-  // 只有最终回包生成成功才向连接发布以下四项。
+  // 最终回包生成成功才填写四项输出，经典 OSD 还要把权限解析到 Session。
   if (isvalid) {
     // 权限取自签发给目标服务的票据，供上层检查操作范围。
     *caps_info = auth_ticket_info.ticket.caps;
@@ -48,7 +48,7 @@ bool CephxAuthorizeHandler::verify_authorizer(
     *session_key = auth_ticket_info.session_key;
   }
 
-  // 首轮发出挑战也返回假，MonClient 会检查连接上是否刚保存了挑战。
+  // 返回假时，经典 MonClient 仅在首包新建挑战时继续握手，否则清除挑战并报错。
   return isvalid;
 }
 

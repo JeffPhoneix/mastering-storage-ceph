@@ -340,7 +340,7 @@ void CephXTicketManager::set_have_need_key(uint32_t service_id, uint32_t& have, 
   else
     need &= ~service_id;
 
-  // 再判断旧票此刻是否仍可用于建立连接。
+  // 再检查到期时间并更新可用位，不回改本轮已算出的需求位。
   if (iter->second.have_key())
     have |= service_id;
   else
@@ -356,7 +356,7 @@ void CephXTicketManager::invalidate_ticket(uint32_t service_id)
     iter->second.invalidate_ticket();
 }
 
-// 让所有已缓存的服务在下次检查时重新申请票据。
+// 只清除各项的可用标记，取票需求由客户端下次检查目标服务时重算。
 void CephXTicketManager::invalidate_all_tickets()
 {
   ldout(cct, 10) << __func__ << dendl;
@@ -474,7 +474,7 @@ CephXAuthorizer *CephXTicketManager::build_authorizer(uint32_t service_id) const
   }
 
   const CephXTicketHandler& handler = iter->second;
-  // 此处直接使用已有项，不在组包过程中触发续票。
+  // 这里只按服务查表，不复查 have_key_flag 或期限，续领由客户端另行安排。
   return handler.build_authorizer(global_id);
 }
 
@@ -590,7 +590,7 @@ bool cephx_verify_authorizer(CephContext *cct, const KeyStore& keys,
     }
   } else {
     ldout(cct, 20) << __func__ << ": looking up service secret for " << ceph_entity_type_name(service_id) << dendl;
-    // 常规票据按服务和票面版本精确查找轮换密钥。
+    // KeyServer 按服务查表，守护进程的 RotatingKeyRing 只接受自身服务类型，再按版本取钥。
     if (!keys.get_service_secret(service_id, ticket.secret_id, service_secret)) {
       ldout(cct, 0) << "verify_authorizer could not get service secret for service "
 	      << ceph_entity_type_name(service_id) << " secret_id=" << ticket.secret_id << dendl;
@@ -705,7 +705,7 @@ bool cephx_verify_authorizer(CephContext *cct, const KeyStore& keys,
     // 请求未带应答或本地没有挑战时，生成一份新挑战。
     if (!auth_msg.have_challenge || !c) {
       c = new CephXAuthorizeChallenge;
-      // 由连接持有挑战对象，保证下一轮仍可核对原值。
+      // 在封装回包前就把挑战交给调用方持有，后续封装失败也不会在这里撤销。
       challenge->reset(c);
       // 将本次服务端随机数留在连接状态内。
       cct->random()->get_bytes((char*)&c->server_challenge, sizeof(c->server_challenge));
@@ -744,7 +744,7 @@ bool cephx_verify_authorizer(CephContext *cct, const KeyStore& keys,
     // generate a connection secret
     // 按协商的字节数调整输出长度。
     connection_secret->resize(connection_secret_required_len);
-    // 长度非零时才由对应构建路径生成随机字节。
+    // 长度非零时，Crimson 用随机设备播种的引擎填充，经典路径从 CephContext 取随机字节。
     if (connection_secret_required_len) {
 #ifdef WITH_CRIMSON
       std::random_device rd;
