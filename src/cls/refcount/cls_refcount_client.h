@@ -1,6 +1,12 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+// cls_refcount_get 向写操作追加一份目标引用，同一标签只占一个键，src_tag 可指定源对象删除时使用的标签。
+// cls_refcount_put 追加释放请求，最后一个键消失时删除整个对象，默认不启用通配回退。
+// cls_refcount_set 追加全量替换请求，重复标签会合并，空列表会删除对象。
+// 以上三个接口由调用方另行提交写操作，构造请求时没有服务端结果。
+// cls_refcount_read 同步执行查询，成功时覆盖非空指针所指的列表，失败时返回负错误码并保留原列表。
+// 开启 implicit_ref 后，缺属性的对象按一份空字符串标签处理，读取本身不写回该标签。
 #ifndef CEPH_CLS_REFCOUNT_CLIENT_H
 #define CEPH_CLS_REFCOUNT_CLIENT_H
 
