@@ -10,6 +10,13 @@
  *
  */
 
+// 前台映射由 do_map 持有并等待断开，服务映射由调度器按设备标识持有。
+// ServiceRequest 在命令字段后紧跟命令行字节，ServiceReply 只回传执行状态。
+// 管道只接收 Connect，显式移除由 do_unmap 直接请求驱动并按参数注销登记。
+// BaseIterator 从下标负一开始，get 返回假后用 get_error 区分遍历结束和失败。
+// WNBDActiveDiskIterator 持有驱动连接列表，RegistryDiskIterator 按服务子键读取登记。
+// WNBDDiskIterator 先返回驱动设备并记住标识，再补充尚未出现的注册表项。
+// restart_registered_mappings 只重放驱动未列出的持久映射命令。
 #ifndef RBD_WNBD_H
 #define RBD_WNBD_H
 
