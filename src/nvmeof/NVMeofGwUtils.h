@@ -11,6 +11,7 @@
  * Foundation.  See file COPYING.
  */
 
+// determine_subsystem_changes 保留旧快照，将传入的新快照原地替换为按 NQN 匹配的增删改列表。
 #ifndef  __NVMEOFGWUTILS_H__
 #define  __NVMEOFGWUTILS_H__
 #include "mon/NVMeofGwTypes.h"

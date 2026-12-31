@@ -13,6 +13,8 @@
  */
 
 
+// NVMeofGwMonitorGroupClient 从组服务通道创建独占存根 stub_，与下发 ANA 状态的 Gateway 服务分开。
+// set_group_id 同步提交映射中的组号，空响应只用 RPC 状态判断是否结束首次设置。
 #ifndef  __NVMEOFGWMONITORGROUPCLIENT_H__
 #define  __NVMEOFGWMONITORGROUPCLIENT_H__
 #include <iostream>

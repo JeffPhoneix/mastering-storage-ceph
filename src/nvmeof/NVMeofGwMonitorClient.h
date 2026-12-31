@@ -13,6 +13,28 @@
  */
 
 
+// NVMeofGwMonitorClient 把网关快照经 MonClient 上报，再把收到的网关映射转换为组号和 ANA 请求。
+// 构造函数借用 orig_argc、orig_argv 供 init 解析，默认析构函数不主动调用 shutdown。
+// name 在由 pool 和 group 确定的组内定位本网关，group 允许为空。
+// gateway_address 用于查询子系统和更新 ANA，monitor_address 指向接收组号的 MonitorGroup 服务。
+// init_gw_ssl_opts 把 server_cert、client_key、client_cert 指向的文件内容存入 gw_ssl_opts。
+// gw_creds 按路径是否全空为两种服务选择明文或 TLS 通道凭据。
+// osdmap_epoch 保存已成功下发的优化路径所引用的最高非零封禁版本，gwmap_epoch 记录最近收到的消息版本。
+// last_map_time 供 disconnect_panic 计算收图间隔，start_time 供 connect_panic 计算首次设置组号的等待时间。
+// reset_timestamp 是容忍错误单播的计时起点，收到新图不会重置它。
+// first_beacon 让首次发送保持创建态，之后 send_beacon 依赖 gw_in_map 决定能否按查询结果报告可用性。
+// set_group_id 表示组服务调用已成功，早于本次映射的 ANA 更新完成。
+// beacon_sequence 是下一次发送的序号，prev_beacon_subsystems 保存上次交给 MonClient 的完整快照。
+// cluster_beacon_diff_included 把监视器发布的差异编码能力传给定时线程。
+// poolctx 为 monc 和 objecter 提供异步执行线程，两者共用 client_messenger 收发各自的消息。
+// map 按池和组再按网关名保存已处理状态，lock 串行化初始化、消息分发和关闭。
+// timer 持有 beacon_lock 执行 tick，映射线程也需此锁一起修正序号和差异基线。
+// schedule_next_tick 从 next_tick_time 推算下一次触发时刻，tick 在本轮发送结束后续排下一轮。
+// send_config_beacon 在本模块仅有声明，定时发送实际调用 send_beacon。
+// init 成功只表示启动并排好首轮事件，main 等待通信结束，shutdown 按依赖顺序停止后台组件。
+// ms_dispatch2 将网关映射交给 handle_nvmeof_gw_map，其他消息允许后续分发器继续检查。
+// ms_handle_reset 和 ms_handle_refused 返回假，ms_handle_remote_reset 也不在此触发重连。
+// get_tracked_keys 返回空列表，handle_conf_change 不更新本地状态。
 #ifndef NVMEOFGWMONITORCLIENT_H_
 #define NVMEOFGWMONITORCLIENT_H_
 
