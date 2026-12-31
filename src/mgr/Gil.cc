@@ -25,6 +25,7 @@
 
 #include "Gil.h"
 
+// 核对当前解释器状态确实属于执行这段代码的线程。
 static void assert_gil()
 {
   /* Using PyGILState_Check() isn't appropriate:
@@ -44,18 +45,23 @@ static void assert_gil()
    * change in the future).  Once we no longer need to support python versions
    * prior to 3.13, this can be PyThreadState_GetUnchecked().
    */
+  // 读取已绑定状态要求调用者已经持锁，不能用它试探能否取锁。
   auto *ts = PyThreadState_Get();
   ceph_assert(ts != nullptr);
+  // 对照 Python 线程标识，排除误绑其他系统线程的状态。
   ceph_assert(ts->thread_id == PyThread_get_thread_ident());
 }
 
+// 登记已有状态，供同线程恢复或跨线程定位解释器。
 SafeThreadState::SafeThreadState(PyThreadState *ts_)
     : ts(ts_)
 {
+  // 空状态无法提供创建临时状态所需的解释器。
   ceph_assert(ts != nullptr);
   thread = pthread_self();
 }
 
+// 在调用者指定的线程模式下进入模块所属解释器。
 Gil::Gil(SafeThreadState &ts, bool new_thread) : pThreadState(ts)
 {
   //
@@ -76,64 +82,84 @@ Gil::Gil(SafeThreadState &ts, bool new_thread) : pThreadState(ts)
   // PyInterpreterState *interp", i.e. doing this would violate
   // something that's meant to be a black box.
   //
+  // 命令完成等外来线程只复用解释器，不能沿用提交线程的执行状态。
   if (new_thread) {
     pNewThreadState = PyThreadState_New(pThreadState.ts->interp);
+    // 等到取得 GIL 并绑定新状态后才能调用 Python。
     PyEval_RestoreThread(pNewThreadState);
     dout(20) << "Switched to new thread state " << pNewThreadState << dendl;
   } else {
     // Acquire the GIL, set the current thread state
+    // 原线程可接续此前由 SaveThread 分离的状态。
     PyEval_RestoreThread(pThreadState.ts);
     dout(25) << "GIL acquired for thread state " << pThreadState.ts << dendl;
+    // 这里比较的是登记时记录的 POSIX 线程号。
     ceph_assert(pthread_self() == pThreadState.thread);
   }
+  // 两条路径都要通过解释器侧的线程身份检查。
   assert_gil();
 }
 
+// 退出 Python 时按状态的所有权决定是否回收。
 Gil::~Gil()
 {
   // Release the GIL, reset the thread state to NULL
+  // 只有外来线程的临时状态归本守卫所有。
   if (pNewThreadState != nullptr) {
     dout(20) << "Destroying new thread state " << pNewThreadState << dendl;
+    // 清理可能释放 Python 引用，必须在分离状态前完成。
     PyThreadState_Clear(pNewThreadState);
+    // 先解除当前绑定并释放 GIL，再删除已分离的状态。
     PyEval_SaveThread();
     PyThreadState_Delete(pNewThreadState);
   } else {
+    // 保留原线程状态供下次进入同一解释器时恢复。
     PyEval_SaveThread();
   }
   dout(25) << "GIL released for thread state " << pThreadState.ts << dendl;
 }
 
+// 从 Python 回到可能阻塞的原生代码前先核实持锁前提。
 without_gil_t::without_gil_t()
 {
   assert_gil();
+  // 保存调用线程的状态，使其他线程能进入解释器。
   release_gil();
 }
 
+// 离开原生代码时补回尚未恢复的 GIL。
 without_gil_t::~without_gil_t()
 {
+  // 若调用方已显式取锁，重复恢复会阻塞自己。
   if (save) {
     acquire_gil();
   }
 }
 
+// 记录本次分离的状态，供后续在同一线程上继续执行。
 void without_gil_t::release_gil()
 {
   save = PyEval_SaveThread();
 }
 
+// 取回 GIL 并消费一次保存的状态。
 void without_gil_t::acquire_gil()
 {
+  // 没有待恢复状态意味着调用顺序错误。
   assert(save);
   PyEval_RestoreThread(save);
+  // 清空标记，外层析构时无需再取锁。
   save = nullptr;
 }
 
+// 借外层保存的状态进入需要操作 Python 对象的短作用域。
 with_gil_t::with_gil_t(without_gil_t& allow_threads)
   : allow_threads{allow_threads}
 {
   allow_threads.acquire_gil();
 }
 
+// 结束临时访问，把新保存的状态交还外层守卫。
 with_gil_t::~with_gil_t()
 {
   allow_threads.release_gil();
