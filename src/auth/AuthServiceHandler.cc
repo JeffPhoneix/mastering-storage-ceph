@@ -47,35 +47,43 @@ std::ostream& operator<<(std::ostream& os,
   }
 }
 
+// 首次进入时绑定实体与实例编号，再交给协议实现开启认证。
 int AuthServiceHandler::start_session(const EntityName& entity_name,
 				      uint64_t global_id,
 				      bool is_new_global_id,
 				      ceph::buffer::list *result,
 				      AuthCapsInfo *caps)
 {
+  // 防止复用已经绑定身份或开始核验编号的处理器。
   ceph_assert(!this->entity_name.get_type() && !this->global_id &&
 	      global_id_status == global_id_status_t::NONE);
 
   ldout(cct, 10) << __func__ << " entity_name=" << entity_name
 		 << " global_id=" << global_id << " is_new_global_id="
 		 << is_new_global_id << dendl;
+  // 先保存首轮身份，后续请求只需携带协议载荷。
   this->entity_name = entity_name;
   this->global_id = global_id;
 
+  // CephX 写入挑战并返回零，无认证实现直接设置全权并返回一。
   return do_start_session(is_new_global_id, result, caps);
 }
 
+// 为监视器会话选择认证实现，GSS 分支只在编入相应支持时存在。
 AuthServiceHandler *get_auth_service_handler(int type, CephContext *cct, KeyServer *ks)
 {
   switch (type) {
+  // CephX 借用密钥服务器核对实体资料并签发票据。
   case CEPH_AUTH_CEPHX:
     return new CephxServiceHandler(cct, ks);
+  // 无认证实现无需查询密钥服务器。
   case CEPH_AUTH_NONE:
     return new AuthNoneServiceHandler(cct);
 #ifdef HAVE_GSSAPI
   case CEPH_AUTH_GSS: 
     return new KrbServiceHandler(cct, ks);
 #endif
+  // 未匹配的方法交由监视器拒绝，不自动切换成无认证。
   default:
     return nullptr;
   }
