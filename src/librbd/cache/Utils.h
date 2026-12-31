@@ -16,6 +16,7 @@ struct ImageCtx;
 namespace cache {
 namespace util {
 
+// 仅编入 SSD 缓存支持时才检查镜像配置，模式非 disabled 就通过此开关，实际初始化另行判断。
 template <typename T>
 bool is_pwl_enabled(T& image_ctx) {
 #ifdef WITH_RBD_SSD_CACHE

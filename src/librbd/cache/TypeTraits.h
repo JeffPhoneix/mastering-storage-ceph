@@ -15,8 +15,10 @@ class CacheClient;
 namespace librbd {
 namespace cache {
 
+// 父镜像缓存按镜像上下文类型选择与本地守护进程通信的客户端。
 template <typename ImageCtxT>
 struct TypeTraits {
+  // 默认使用不可变对象缓存的连接与查询接口。
   typedef ceph::immutable_obj_cache::CacheClient CacheClient;    
 };
 
