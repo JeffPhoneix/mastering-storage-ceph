@@ -8,6 +8,7 @@
 namespace tracing {
 namespace osd {
 
+// 快速分发与入队共用此追踪器，入队时以请求保存的父 span 关联两个阶段。
 extern tracing::Tracer tracer;
 
 } // namespace osd
