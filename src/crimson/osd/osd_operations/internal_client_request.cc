@@ -129,17 +129,17 @@ InternalClientRequest::with_interruption()
       std::cref(*pg), FNAME, std::cref(*this), get_target_oid())
   );
 
-  // 移交执行器并分别取得提交、完成两个信号。
+  // 执行器仍在协程帧内，完成链可能通过它执行解绑监视等后续动作。
   auto [submitted, completed] = co_await pg->submit_executer(
     std::move(ox), osd_ops);
 
-  // 先等日志与事务提交阶段结束。
+  // 先等提交阶段释放 PG 提交锁，复制写等发送汇合，纠删码写启动读改写即可。
   co_await std::move(submitted);
 
   // 进入对象复制等待阶段后再等全部完成。
   co_await enter_stage<interruptor>(obc_orderer->obc_pp().wait_repop);
 
-  // 完成信号满足后才退出流水线，没有客户端回包步骤。
+  // 等后端和执行器的后续动作结束，监视超时的断开通知由外层调用者另发。
   co_await std::move(completed);
 
   DEBUGDPP("{}: complete", *pg, *this);

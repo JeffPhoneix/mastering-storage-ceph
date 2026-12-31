@@ -115,7 +115,7 @@ seastar::future<> PeeringEvent<T>::with_pg(
        */
       // 为分批删除中同步等待对象列表提供执行环境，普通状态转换仍须避免中途让出。
       return interruptor::async([this, pg, &shard_services] {
-	// PG 复查请求和发送版本是否跨过重置，再驱动状态机并记录脏状态。
+	// PG 已删除或请求、发送版本任一早于最近重置时，跳过状态机，仍执行下方的上下文收尾。
 	pg->do_peering_event(evt, ctx);
 	// 等上下文分派结束才交还处理位置。
 	complete_rctx(shard_services, pg).get();

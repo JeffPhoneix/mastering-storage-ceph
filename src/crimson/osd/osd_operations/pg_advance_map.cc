@@ -374,7 +374,7 @@ seastar::future<PGAdvanceMap::merge_result_t> PGAdvanceMap::merge_pg(
                                &parent)) {
     // 将缩容反向看成分裂，枚举同一目标的全部来源。
     parent.is_split(new_pg_num, old_pg_num, &merge_sources);
-    // SeaStore 要求整组来源与目标同核，任一跨核都会触发中止处理。
+    // 仅 SeaStore 要求全部来源与目标同核，跨核时服务请求停止池合并并重置目标的汇合等待。
     if (!co_await shard_services.seastore_merge_shards_ok(
           parent, merge_sources)) {
       // 检查失败时不移交当前源，外层按无合并结果继续。
@@ -430,7 +430,7 @@ seastar::future<> PGAdvanceMap::finish_merge_source(
   co_await pg->complete_rctx(std::move(rctx));
   // 结束本地 PG 的运行，阻止它继续处理旧区间操作。
   co_await pg->stop();
-  // 服务移除源映射并把源引用交给目标核，通知等待来源的父 PG。
+  // 服务摘下源 PG，用 foreign_ptr 把引用和来源核编号交给父 PG，登记完成后无需等目标事务提交。
   co_await shard_services.register_merge_source(parent, pg->get_pgid());
 }
 

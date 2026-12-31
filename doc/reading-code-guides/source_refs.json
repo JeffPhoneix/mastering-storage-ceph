@@ -481,7 +481,7 @@
     "653": "2:3e4c81f6e939bcf896a4"
   },
   "src/crimson/osd/osd_operations/client_request.cc": {
-    "620": "2:a43b1c7bbe129c7b829a"
+    "622": "2:a43b1c7bbe129c7b829a"
   },
   "src/crimson/osd/osd_operations/scrub_events.cc": {
     "468": "2:4cb7a6d5f6e61639133a"

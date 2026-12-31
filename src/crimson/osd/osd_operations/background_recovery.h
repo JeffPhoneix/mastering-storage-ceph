@@ -46,7 +46,7 @@ private:
   virtual void dump_detail(Formatter *f) const;
   // 按当前 PG 的平均对象大小估算单次调度成本。
   crimson::osd::scheduler::params_t get_scheduler_params() const {
-    // 平均大小以字节计，空池也至少按一个单位计费。
+    // 用本 PG 的总字节数除以对象数，对象数为零或均值不足一字节时取一。
     int cost = static_cast<int>(std::max<int64_t>(1, pg->get_average_object_size()));
     // 恢复优先级取自 PG，所有者编号固定为零。
     unsigned priority = pg->get_recovery_op_priority();

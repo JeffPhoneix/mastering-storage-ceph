@@ -45,7 +45,7 @@ public:
   PipelineHandle &get_handle() { return handle; }
   // 返回原更新要求的最低映射版本。
   epoch_t get_epoch() const { return req->get_min_epoch(); }
-  // 取得回执携带的映射版本，区别于本地当前版本。
+  // 回执沿用原更新的映射版本，不能据此推断副本回复时已推进到哪个版本。
   epoch_t get_epoch_sent_at() const {
     return req->get_map_epoch();
   }

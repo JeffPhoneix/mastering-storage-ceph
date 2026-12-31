@@ -92,7 +92,7 @@ LogMissingRequest::with_pg_interruptible(
       std::move(trigger), req->min_epoch);
   }));
 
-  // 来源已下线、发送后曾下线或消息早于最近重置时直接丢弃。
+  // 来源当前下线、最近下线版本不早于发送版本，或发送版本早于 PG 重置时丢弃。
   if (pg->can_discard_replica_op(*req)) {
     co_return;
   }
@@ -110,7 +110,8 @@ LogMissingRequest::with_pg_interruptible(
         SchedulerClass::immediate},
       scheduler::throttle_level_t::leaf));
 
-  // PG 追加日志并更新缺失集，事务完成且未重置才经原连接回复。
+  // PG 追加日志并更新缺失集，保存此时的 last_complete，等本地事务完成再复查发送以来是否重置。
+  // 未重置才更新落盘进度并经原连接回执，沿用请求的事务号和映射版本。
   co_await pg->do_update_log_missing(req, get_remote_connection());
   logger().debug("{}: complete", *this);
   // 等正常阶段退出后再由局部句柄归还配额。

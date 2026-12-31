@@ -69,7 +69,8 @@ seastar::future<> LogMissingRequestReply::with_pg(
   IRef ref = this;
   // 以收到回执时目标 PG 的映射版本监测区间变化。
   return interruptor::with_interruption([this, pg] {
-    // PG 按事务号核对来源，仍在等待的分片只扣一次，集合清空才通知全部提交。
+    // PG 只移除仍在等待的来源，非零落盘版本才更新对端进度。
+    // 若远端先回齐，集合还留着本地项，由主分片的 complete_error_log 收尾。
     // 事务仍在表中时重复来源只记错，找不到事务号则触发致命错误。
     return pg->do_update_log_missing_reply(req
     ).then_interruptible([this] {

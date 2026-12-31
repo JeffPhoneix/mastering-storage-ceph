@@ -106,7 +106,7 @@
 | 0038 | librbd · 镜像变更 · ExclusiveLock、ManagedLock | 8 | [18 RBD 锁、快照和克隆](18-exclusive.md) | [ManagedLock.cc](../../src/librbd/ManagedLock.cc#L654) |
 | 0039 | mds · 日志分段 · JournalPointer、LogEvent | 10 | [22 元数据日志与重放](22-journal.md) | [MDLog.cc](../../src/mds/MDLog.cc#L483) |
 | 0040 | osdc · 条带与文件 · Striper、StriperTypes | 3 | [20 CephFS 客户端和文件条带](20-striper.md) | [Striper.cc](../../src/osdc/Striper.cc#L267) |
-| 0041 | crimson/osd/osd_operations · background_recovery、client_request | 17 | [28 Crimson 的分片执行](28-crimson.md) | [client_request.cc](../../src/crimson/osd/osd_operations/client_request.cc#L620) |
+| 0041 | crimson/osd/osd_operations · background_recovery、client_request | 17 | [28 Crimson 的分片执行](28-crimson.md) | [client_request.cc](../../src/crimson/osd/osd_operations/client_request.cc#L622) |
 | 0042 | osd · 纠删编码 · ECBackendL、ECListener | 4 | [12 纠删码读写和修复](12-erasure.md) | [ECSwitch.h](../../src/osd/ECSwitch.h#L51) |
 | 0043 | osd · 纠删读写协调 · ECCommon | 2 | [12 纠删码读写和修复](12-erasure.md) | [ECCommon.cc](../../src/osd/ECCommon.cc#L1356) |
 | 0044 | rgw/driver/rados · 多站复制 · rgw_data_sync | 1 | [26 网关多站点同步与回收](26-multisite.md) | [rgw_data_sync.cc](../../src/rgw/driver/rados/rgw_data_sync.cc#L2256) |

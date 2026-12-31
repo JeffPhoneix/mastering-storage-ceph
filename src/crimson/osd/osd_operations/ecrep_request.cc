@@ -44,7 +44,7 @@ ConnectionPipeline &ECRepRequest::get_connection_pipeline()
          ).replicated_request_conn_pipeline;
 }
 
-// 定位 PG 后从目标服务取得复制请求流水线。
+// 返回目标核的复制流水线，只有调度器的 PG 创建分支会调用此接口。
 PerShardPipeline &ECRepRequest::get_pershard_pipeline(
   ShardServices &shard_services)
 {
@@ -127,7 +127,8 @@ ECRepRequest::with_pg_interruptible(
       ceph_abort_msg("handled by with_write()");
     },
     [pg] (Ref<MOSDECSubOpWriteReply> concrete_req) {
-      // PG 先按提交标志更新对端落盘进度，再交给纠删码后端。
+      // 只有带 committed 标志的回执才更新远端落盘进度并让后端扣减待提交数。
+      // 计数归零只触发尝试，读改写队列还要等队首的提交和缓存操作都结束。
       return pg->handle_rep_write_reply(std::move(concrete_req));
     },
     [pg] (Ref<MOSDECSubOpRead> concrete_req) {
@@ -166,7 +167,7 @@ ECRepRequest::with_write(
         0,
         SchedulerClass::immediate},
       scheduler::throttle_level_t::leaf));
-  // 子写已进入日志即可取得预制回复，此时提交可能尚未完成。
+  // 子写入日志后，PG 把当时的 last_complete 和已提交标志写入预制回复，此刻还不能发送。
   auto [committed, reply] = co_await pg->handle_rep_write_op(std::move(m));
   // Transitions from OrderedExclusive->OrderedConcurrent cannot block
   // 同步转入可并发等待的阶段，让下一笔子写可以进入日志。

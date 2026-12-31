@@ -20,7 +20,7 @@ public:
   ~InternalClientRequest();
 
   // imposed by `ShardService::start_operation<T>(...)`.
-  // 返回本次内部操作的结束信号，不生成客户端网络回复。
+  // 返回本次尝试的结束信号，中断和系统错误也可正常返回，调用者不能据此断定已写入。
   seastar::future<> start();
 
 protected:

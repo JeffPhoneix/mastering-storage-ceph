@@ -115,7 +115,7 @@ ConnectionPipeline &ClientRequest::get_connection_pipeline()
          ).client_request_conn_pipeline;
 }
 
-// 在目标核查找 PG 时使用该核的服务实例。
+// 返回目标核的客户端流水线，当前调度器只对可创建 PG 的操作调用此接口。
 PerShardPipeline &ClientRequest::get_pershard_pipeline(
     ShardServices &shard_services)
 {
@@ -377,7 +377,7 @@ seastar::future<> ClientRequest::with_pg_process(
           instance_handle->admission_turn.emplace(std::move(turn));
         }
       });
-  // 以当前 PG 和映射版本建立中断检查，避免旧区间继续执行。
+  // 本轮启动版本早于新区间起点或 PG 正在停机时中断，区间内推进映射仍可继续。
   return interruptor::with_interruption(
     [FNAME, this, pgref, this_instance_id, &ihref]() {
       // 将本轮句柄传到底，不能通过请求重新寻找当前实例。
@@ -428,7 +428,7 @@ seastar::future<> ClientRequest::with_pg(
 {
   // 后续配额和映射发送使用目标核服务。
   shard_services = &_shard_services;
-  // 先挂入 PG 队列，让首次挂起期间发生的区间变化也能找到它。
+  // 若调度器持有 PG 排队轮次，会等 with_pg 返回 future 才交给后继，须在此同步挂链。
   pgref->client_request_orderer.add_request(*this);
 
   // 若此处完成延迟解码，解码后的字段已可替代原始载荷。
@@ -500,7 +500,7 @@ ClientRequest::recover_missing_snaps(
     // 返回真表示没有已知恢复来源，需要登记等待。
     if (unfound) {
       DEBUGDPP("{} unfound, hang it for now", *pg, oid);
-      // 由恢复后端唤醒等待者，区间变化也可中断等待。
+      // 同一对象共用等待信号，正常路径由 on_global_recover 通知，区间变化也可中断等待。
       co_await interruptor::make_interruptible(
         pg->get_recovery_backend()->add_unfound(oid));
     }
@@ -515,7 +515,7 @@ ClientRequest::process_op(
   LOG_PREFIX(ClientRequest::process_op);
   // 快照与头对象共用头对象的流水线，本轮实例保留排序上下文直到退出。
   ihref.obc_orderer = pg->obc_loader.get_obc_orderer(m->get_hobj());
-  // 局部管理器持有头对象和目标对象的锁，协程退出时统一释放。
+  // 先建立管理器，校验放行后才加载并加锁，成功取得的锁随管理器析构释放。
   auto obc_manager = pg->obc_loader.get_obc_manager(
     *(ihref.obc_orderer),
     m->get_hobj());
@@ -549,14 +549,15 @@ ClientRequest::process_op(
 
   DEBUGDPP("{}.{}: checking already_complete",
 	   *pg, *this, this_instance_id);
-  // 按请求标识查日志，命中时还要等后端确认对应版本已提交。
+  // 先查预计日志，再查 PG 日志，因此命中也可能是尚未完成的写。
+  // 复制后端等该版本尚未收齐的确认，纠删码后端的 request_committed 直接返回就绪。
   auto completed = co_await pg->already_complete(m->get_reqid());
 
   // 重发命中后复用已有结果，避免重复执行写入。
   if (completed) {
     DEBUGDPP("{}.{}: already completed, sending reply",
 	     *pg, *this, this_instance_id);
-    // 恢复原错误码和确认标志，映射版本取当前 PG 的值。
+    // 复用原返回码，固定设置 ACK 和 ONDISK，映射版本取当前 PG 的值。
     auto reply = crimson::make_message<MOSDOpReply>(
       m.get(), completed->err, pg->get_osdmap_epoch(),
       CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, false);
@@ -588,7 +589,8 @@ ClientRequest::process_op(
   DEBUGDPP("{}.{}: past scrub blocker, getting obc",
 	   *pg, *this, this_instance_id);
 
-  // 有序且含读时取独占锁，仅需写顺序时取写锁，其余取读锁。
+  // 按写排序且含读时请求独占锁，仅需写顺序时请求写锁，其余请求读锁。
+  // 首次加载先独占再降级，快照读先锁头对象解析快照集，指向独立克隆时再取克隆读锁。
   int load_err = co_await pg->obc_loader.load_and_lock(
     obc_manager, pg->get_lock_type(op_info)
   ).si_then([]() -> int {
@@ -748,7 +750,8 @@ ClientRequest::do_process(
       if (op_info.may_write()) {
 	// 用本分片分配的事务号关联各副本日志回执。
 	auto rep_tid = pg->shard_services.get_tid();
-	// PG 在提交锁内编号并登记等待集合，发出日志更新并等本地事务完成后返回版本。
+	// PG 持提交锁编号，纠删码池还要排在先前的本地子写之后，避免日志版本出现空洞。
+	// 先登记本地和远端分片，再发日志更新并等待本地事务完成。
 	auto version = co_await pg->submit_error_log(
 	  m, op_info, obc, *ret, rep_tid);
 
@@ -771,14 +774,15 @@ ClientRequest::do_process(
       // projected log. The scrubber no longer needs to wait for us.
       // 预计日志已能让校验发现本次修改，不必等副本全部完成。
       scrub_admission.release();
-      // 复制池在此汇合各路发送调用并释放 PG 提交锁，本地事务和副本确认仍可能未完成。
+      // PG 把解锁动作挂在 submitted 上，复制写等发送调用汇合，纠删码写启动读改写后即就绪。
       co_await std::move(submitted);
     }
-    // 转入对象的复制等待阶段，让后续操作按流水线规则推进。
+    // 退出独占处理阶段后，同一头对象的多笔请求可并发等提交，仍按进入顺序转到回复阶段。
     co_await ihref.enter_stage<interruptor>(
       ihref.obc_orderer->obc_pp().wait_repop, *this);
 
-    // 复制写等本地事务和所需回执汇合，执行器若有后续动作也在此等待，失败写则等错误日志。
+    // 复制写等本地事务和副本确认，纠删码写等读改写队列按序完成子写和缓存操作。
+    // 成功路径还要等执行器的后续动作，需要记日志的失败写则等日志确认。
     co_await std::move(all_completed);
   }
 
@@ -821,7 +825,7 @@ ClientRequest::do_process(
       inb,
       outb,
       utime_t{std::chrono::steady_clock::now() - begin_time});
-    // 为对象不存在的错误提供 PG 最新更新和用户版本。
+    // 这条错误路径统一填写 PG 最新更新和用户版本，保留空的回放版本。
     reply->set_enoent_reply_versions(
       pg->peering_state.get_info().last_update,
       pg->peering_state.get_info().last_user_version);

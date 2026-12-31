@@ -43,7 +43,7 @@ class ClientRequest final
   Ref<MOSDOp> m;
   // 结合当前映射解析整组操作的读写属性，供副本准入和对象选锁使用。
   OpInfo op_info;
-  // 调度方只等这一份承诺，重排不会替换它。
+  // 跨重排共用，摘链时兑现，此时旧实例的清理回调仍可能在运行。
   seastar::promise<> on_complete;
   // 每启动一次 PG 执行就取走一个序号，从零开始。
   unsigned instance_id = 0;
@@ -301,7 +301,7 @@ public:
   // 在连接所在核取得客户端专用排队阶段。
   ConnectionPipeline &get_connection_pipeline();
 
-  // 查找 PG 时使用目标核的客户端流水线。
+  // 提供分片流水线接口，当前不可创建 PG 的请求由 PGMap 按 PG 排队交接。
   PerShardPipeline &get_pershard_pipeline(ShardServices &);
 
   // 在本轮区间约束内完成准入、执行和回复。
@@ -334,7 +334,7 @@ private:
   ::crimson::interruptible::interruptible_future<
     ::crimson::osd::IOInterruptCondition> process_pg_op(
     Ref<PG> pg);
-  // 按快照集找到实际克隆后逐一等待恢复。
+  // 按快照集解析实际对象并逐一等待恢复，较新的快照可能仍指向头对象。
   interruptible_future<>
   recover_missing_snaps(
     Ref<PG> pg,

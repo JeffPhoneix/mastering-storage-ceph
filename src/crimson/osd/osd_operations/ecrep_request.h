@@ -74,7 +74,7 @@ public:
   // 接收侧与复制请求共用连接流水线。
   ConnectionPipeline &get_connection_pipeline();
 
-  // 目标核从自己的分片服务取得复制请求队列。
+  // 保留复制队列接口，当前调度器对不可创建 PG 的子操作直接查找或按 PG 排队。
   PerShardPipeline &get_pershard_pipeline(ShardServices &);
 
   // 连接转换前才能直接访问接收核上的本地引用。

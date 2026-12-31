@@ -116,7 +116,7 @@ UrgentRecovery::do_recovery()
 {
   LOG_PREFIX(UrgentRecovery::do_recovery);
   DEBUGDPPI("{}: {}", *pg, __func__, *this);
-  // 若启动后 PG 已重置，旧缺失信息不能继续使用。
+  // PG 已删除或启动版本早于最近重置时，不能再按旧缺失信息恢复。
   if (pg->has_reset_since(epoch_started)) {
     return seastar::make_ready_future<seastar::stop_iteration>(seastar::stop_iteration::yes);
   }
@@ -127,11 +127,11 @@ UrgentRecovery::do_recovery()
     // 将本轮等待挂到恢复后端的阻塞事件上。
     return with_blocking_event<RecoveryBackend::RecoveryBlockingEvent,
 			       interruptor>([this] (auto&& trigger) {
-      // 末参为假使新对象恢复跳过后台限流，已有恢复则共用其等待结果。
+      // 已有恢复就共用等待，新任务若要恢复删除记录则走 recover_delete，普通对象传 false 跳过后台限流。
       return pg->get_recovery_handler()->recover_missing(
 	trigger, soid, need, false);
     }).then_interruptible([] {
-      // 单对象路径到此结束，无需继续扫描日志。
+      // 普通对象恢复的异常可被 recover_missing 吸收，这里只结束本次尝试，不重试。
       return seastar::make_ready_future<seastar::stop_iteration>(seastar::stop_iteration::yes);
     });
   });
@@ -175,7 +175,7 @@ PglogBasedRecovery::do_recovery()
 {
   LOG_PREFIX(PglogBasedRecovery::do_recovery);
   DEBUGDPPI("{}: {}", *pg, __func__, *this);
-  // 每一批开始都排除已重置的 PG，防止继续使用旧缺失集。
+  // 每批开始都复查 PG 是否已删除或重置，防止继续使用旧缺失集。
   if (pg->has_reset_since(epoch_started)) {
     return seastar::make_ready_future<seastar::stop_iteration>(seastar::stop_iteration::yes);
   }
@@ -185,7 +185,8 @@ PglogBasedRecovery::do_recovery()
     // 让批内后端等待归属本次日志恢复操作。
     return with_blocking_event<RecoveryBackend::RecoveryBlockingEvent,
 			       interruptor>([this] (auto&& trigger) {
-      // 传入操作本身供批次前后检查取消，处理器返回是否停止。
+      // 主分片先用批次额度，余量留给副本，处理器在整批等待前后检查重置和取消。
+      // 正常批次仍有缺失才继续，否则由处理器请求回填或通知所有副本已恢复。
       return pg->get_recovery_handler()->start_recovery_ops(
 	trigger,
 	*this,
