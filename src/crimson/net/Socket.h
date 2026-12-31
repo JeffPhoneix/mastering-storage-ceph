@@ -104,7 +104,7 @@ public:
   // preemptively disable further reads or writes, can only be shutdown once.
   void shutdown();
 
-  // 等输入、输出流都关闭后才能释放包装对象。
+  // 调用方须在创建分片发起关闭，并持有对象直到输入、输出流都关闭。
   /// Socket can only be closed once.
   seastar::future<> close();
 
@@ -144,7 +144,7 @@ private:
   seastar::input_stream<char> in;
   // 缓冲尚未刷出的发送片段。
   seastar::output_stream<char> out;
-  // 标记已发起双向中止，与流关闭完成分开记录。
+  // 仅记录是否调用过 shutdown，流是否关闭要看 close 返回的 future。
   bool socket_is_shutdown;
   // 决定临时端口的解释及能否从握手补录。
   side_t side;
@@ -224,7 +224,7 @@ public:
   // 等各分片启动接入循环，循环本身由关闭门跟踪。
   seastar::future<> accept(accept_func_t &&_fn_accept);
 
-  // 中止监听并排空回调后销毁服务，返回后实例指针失效。
+  // 中止监听并排空接入回调，返回的 future 完成时服务已销毁，实例指针失效。
   seastar::future<> shutdown_destroy();
 
   // 经零号分片启动服务，返回调用分片的本地实例。

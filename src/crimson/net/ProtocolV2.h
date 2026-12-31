@@ -119,7 +119,7 @@ private:
     ESTABLISHING,
     // 主动端正在拨号、认证或协商会话。
     CONNECTING,
-    // 收发侧负责正常消息和套接字中止。
+    // 已向收发侧移交组装器和中止责任，开放命令可能仍在途中。
     READY,
     // 保留会话但不计时重拨，等入站连接或待发通知。
     STANDBY,
@@ -193,7 +193,7 @@ private:
              const char *where,
              std::exception_ptr eptr);
 
-  // 部分重置保留发送队列，完全重置还清空发送状态并通知远端重置。
+  // 部分重置保留发送队列，完全重置还清空发送状态并请求向本地上层报告对端重置。
   void reset_session(bool is_full);
   // 主被动双方共用横幅和问候交换，返回实体类型与对端所见本机地址。
   seastar::future<std::tuple<entity_type_t, entity_addr_t>>
@@ -355,7 +355,7 @@ private:
   // 仅非服务端待机时要求处理器在出现待发数据时通知本端。
   bool need_notify_out = false;
 
-  // 从发起迁移到目标分片完成分发期间存在，允许多方等待。
+  // 目标分片接管引用并返回后兑现，即使已标记断开而跳过上层回调也会兑现。
   std::optional<seastar::shared_promise<>> pr_switch_io_shard;
 
   // 离开就绪态时置位，提交一次退出请求后即清除。
@@ -407,7 +407,7 @@ private:
     double last_dur_ = 0.0;
     // 借用所属连接标识这次等待，寿命由外层协议保障。
     const SocketConnection& conn;
-    // 每轮等待独用一个中止源，取消后清空。
+    // 到期后仍保留中止源，下一轮退避或显式取消时才清空。
     std::optional<seastar::abort_source> as;
    public:
     // 计时器随协议实例构造，尚未启动等待。

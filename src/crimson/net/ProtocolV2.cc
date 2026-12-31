@@ -193,7 +193,7 @@ void ProtocolV2::start_accept(SocketFRef&& new_socket,
   messenger.accept_conn(
     seastar::static_pointer_cast<SocketConnection>(conn.shared_from_this()));
 
-  // 先为接入分片设置分配序号，后续状态命令按此顺序生效。
+  // 把首个命令序号留给接入分片安装连接引用，后到的状态命令须等它先执行。
   auto cc_seq = crosscore.prepare_submit();
   gate.dispatch_in_background("set_accepted_sid", conn, [this, cc_seq] {
     // 以套接字所在分片为收发落点，同时传递连接保活引用。
@@ -203,7 +203,7 @@ void ProtocolV2::start_accept(SocketFRef&& new_socket,
         seastar::make_foreign(conn.shared_from_this()));
   });
 
-  // 启动握手无需同步等待分片设置任务返回。
+  // set_accepted_sid 已同步更新收发分片号，握手可与目标分片安装引用并行。
   execute_accepting();
 }
 
@@ -396,7 +396,8 @@ void ProtocolV2::fault(
     assert(!is_socket_valid);
   }
 
-  // 服务端等待对端回来，允许待机的主动端还要求没有排队或已发消息。
+  // 服务端直接待机，主动端须允许待机且快照中没有待发工作或未确认消息。
+  // 待发工作还包括到期的确认、保活请求和保活应答。
   if (conn.policy.server ||
       (conn.policy.standby && !io_states.is_out_queued_or_sent())) {
     if (conn.policy.server) {
@@ -462,7 +463,7 @@ void ProtocolV2::reset_session(bool full)
       "reset_session", conn, [this, cc_seq, full] {
     return seastar::smp::submit_to(
         io_handler.get_shard_id(), [this, cc_seq, full] {
-      // 总会重置接收进度，完全重置还清空发送状态并分发远端重置。
+      // 两种重置都清零接收进度，完全重置还清空发送状态，未进入 drop 时才通知上层。
       return io_handler.reset_session(cc_seq, full);
     });
   });
@@ -1033,7 +1034,7 @@ seastar::future<ProtocolV2::next_step_t>
 ProtocolV2::client_reconnect()
 {
   // send_reconnect() logic
-  // 两端标识定位会话，最后的接收序号告诉对端哪些消息无需重发。
+  // 携带双方会话标识，in_seq 只说明消息已接收，业务处理可能仍在进行。
   auto reconnect = ReconnectFrame::Encode(messenger.get_myaddrs(),
                                           client_cookie,
                                           server_cookie,
@@ -1125,7 +1126,8 @@ ProtocolV2::client_reconnect()
               "requeue_out_reconnecting", conn, [this, cc_seq, msg_seq] {
             return seastar::smp::submit_to(
                 io_handler.get_shard_id(), [this, cc_seq, msg_seq] {
-              // 移除已确认前缀，将其余已发消息放回待发队列。
+              // 从队首丢弃已确认消息，遇到序号为零或超过 msg_seq 的消息就停止裁剪。
+              // 其余已发消息清零序号，按原顺序排到待发队首。
               return io_handler.requeue_out_sent_up_to(cc_seq, msg_seq);
             });
           });
@@ -1319,7 +1321,7 @@ void ProtocolV2::execute_connecting()
             io_handler.get_shard_id(),
             [this, cc_seq, new_io_shard,
              conn_fref=std::move(conn_fref)]() mutable {
-          // 处理器迁移后在目标分片分发主动连接事件。
+          // 目标分片接管连接引用，若上层已标记断开则跳过连接回调。
           return io_handler.dispatch_connect(
               cc_seq, new_io_shard, std::move(conn_fref));
         }).then([this, new_io_shard] {
@@ -1335,7 +1337,7 @@ void ProtocolV2::execute_connecting()
                            conn, get_state_name(state));
             abort_protocol();
           }
-          // 协商和连接回调都完成后再交出帧组装器。
+          // 迁移完成且拨号仍有效，才随开放命令交出帧组装器。
           execute_ready();
         });
        }
@@ -1966,7 +1968,7 @@ ProtocolV2::server_reconnect()
                     conn, *existing_conn,
                     existing_proto->client_cookie, reconnect.client_cookie());
       return send_reset(conn.policy.resetcheck);
-    // 旧协议缺少服务端标识，先让对端恢复身份交换。
+    // 此处只检查旧对象是否已有服务端标识，不与请求中的 server_cookie 比较。
     } else if (existing_proto->server_cookie == 0) {
       // this happens when:
       //   - a connects to b
@@ -2260,7 +2262,7 @@ void ProtocolV2::execute_establishing(SocketConnectionRef existing_conn) {
         io_handler.get_shard_id(),
         [this, cc_seq, new_io_shard, is_replace,
          conn_fref=std::move(conn_fref)]() mutable {
-      // 从当前处理器分片发起切换，并告知是否替代了旧连接对象。
+      // 目标分片尚未进入 drop 时才分发接入事件，is_replace 标明是否替代旧对象。
       return io_handler.dispatch_accept(
           cc_seq, new_io_shard, std::move(conn_fref), is_replace);
     }).then([this, new_io_shard] {
@@ -2494,7 +2496,8 @@ void ProtocolV2::trigger_replacing(bool reconnect,
         logger().debug("{} triggered {} in the middle of trigger_replacing(), abort",
                        conn, get_state_name(state));
         ceph_assert_always(state == state_t::CLOSING);
-        // 新句柄尚未归入组装器，直接调用关闭并持有它直到完成。
+        // 新句柄尚未装入组装器，直接关闭要求当前分片就是套接字所属分片。
+        // 将引用移入回调，等两条流都关闭后再中止替换链。
         return mover.socket->close(
         ).then([sock = std::move(mover.socket)] {
           abort_protocol();
@@ -2600,11 +2603,10 @@ seastar::future<> ProtocolV2::notify_out_fault(
     });
   }
 
-  // 记录故障时是否仍有消息待发或待确认，供待机策略判断。
+  // 先覆盖收发快照，随后 fault 只在仍处于 READY 时决定如何恢复。
   io_states = _io_states;
   logger().debug("{} got {} notify_out_fault(): io_states={}",
                  conn, cc_seq, io_states);
-  // 按就绪阶段上报，状态已改变时故障入口会放弃本次恢复。
   fault(state_t::READY, where, eptr);
   return seastar::now();
 }
@@ -2620,7 +2622,7 @@ void ProtocolV2::execute_ready()
   // I'm not responsible to shutdown the socket at READY
   // 此处清零只表示握手侧交出中止权，底层连接仍然可用。
   is_socket_valid = false;
-  // 开放命令携带组装器，若收发侧已标记断开则直接中止新套接字。
+  // READY 只提交开放命令，收发侧若已进入 drop，仍会接管组装器并中止套接字。
   trigger_state(state_t::READY, io_state_t::open);
 #ifdef UNIT_TESTS_BUILT
   if (conn.interceptor) {
@@ -2901,7 +2903,7 @@ void ProtocolV2::do_close(
       return seastar::smp::submit_to(
           io_handler.get_shard_id(),
           [this, cc_seq, is_dispatch_reset, is_replace] {
-        // 收发侧按参数决定是否分发重置，随后释放连接引用并清理分片状态。
+        // 上层已调用 mark_down 时即使请求重置也不再通知，随后释放连接引用并清理分片状态。
         return io_handler.close_io(cc_seq, is_dispatch_reset, is_replace);
       });
       // user can make changes

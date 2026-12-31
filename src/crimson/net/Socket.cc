@@ -479,7 +479,7 @@ ShardedServerSocket::listen(entity_addr_t addr)
     // 共享监听模式让所有分片都参与绑定。
     bound = this->container().invoke_on_all(bind_on_shard);
   }
-  // 选中的绑定操作全部完成后才向信使报告成功。
+  // 全部绑定成功才报告成功，部分失败时已绑定的句柄留待重绑或停服清理。
   return bound.then([] {
     return listen_ertr::now();
   }).handle_exception_type(
@@ -551,7 +551,7 @@ ShardedServerSocket::accept(accept_func_t &&_fn_accept)
           std::ignore = seastar::with_gate(
               ss.shutdown_gate,
               [socket=std::move(_socket), peer_addr, &ss]() mutable {
-            // 移交独占引用，信使可跨分片启动握手后就返回。
+            // 信使在自己的分片启动握手后即返回，监听侧只等移交，握手由协议的门跟踪。
             return ss.fn_accept(std::move(socket), peer_addr
             // 接入回调泄出的异常被视为致命错误，握手失败由协议层另行处理。
             ).handle_exception([&ss, peer_addr](auto eptr) {
