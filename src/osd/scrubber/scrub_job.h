@@ -181,7 +181,7 @@ class ScrubJob {
    */
   // 等待对象解锁超过宽限期后才标记为长时间阻塞。
   bool blocked{false};
-  // 告警回填进入等待的时刻，便于计算完整阻塞时长。
+  // 告警触发时记下进入等待的时刻，计算阻塞时长时也算上宽限期。
   utime_t blocked_since{};
 
   // 经典 OSD 借用此上下文读取按原因区分的重试配置。
@@ -413,7 +413,7 @@ class ScrubJob {
 
   // translating the 'urgency' into scrub behavior traits
 
-  // 将管理员级请求映射到高优先级队列。
+  // 判断是否达到管理员请求级别，函数本身不执行入队。
   static bool has_high_queue_priority(urgency_t urgency);
 
   // 查询紧急度本身是否已携带修复意图。

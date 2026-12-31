@@ -225,7 +225,7 @@ void ScrubJob::operator_forced(scrub_level_t s_or_d, scrub_type_t scrub_type)
   trgt.up_urgency_to(
       (scrub_type == scrub_type_t::do_repair) ? urgency_t::must_repair
 					      : urgency_t::operator_requested);
-  // 经典 OSD 把两项时间都设为极早的特定时间戳，避免旧的退避挡住手工请求。
+  // 经典 OSD 和 Crimson 都把原计划和执行下限设为同一极早时间戳，清除旧退避。
   trgt.sched_info.schedule.scheduled_at = PG_Scrubber::scrub_must_stamp();
   trgt.sched_info.schedule.not_before = PG_Scrubber::scrub_must_stamp();
 }
@@ -385,7 +385,7 @@ SchedTarget& ScrubJob::delay_on_failure(
     case delay_cause_t::interval:
       delay_param = "osd_scrub_retry_new_interval";
       break;
-    // 本地资源不足、中途退出及其他未列原因共用默认值。
+    // 副本拒绝预留也走默认分支，与本地资源不足、普通中止共用重试间隔。
     case delay_cause_t::local_resources:
     case delay_cause_t::aborted:
     default:
@@ -457,7 +457,7 @@ bool ScrubJob::observes_noscrub_flags(urgency_t urgency)
   return urgency < urgency_t::after_repair;
 }
 
-// 修复后复核仍受时间窗口限制，修复级别及以上可随时开始。
+// 修复后复核仍受时间窗口限制，从修复级别起可跳过时段检查。
 bool ScrubJob::observes_allowed_hours(urgency_t urgency)
 {
   return urgency < urgency_t::repairing;

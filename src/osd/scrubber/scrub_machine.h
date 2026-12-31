@@ -1104,7 +1104,7 @@ struct ReplicaActive : sc::state<ReplicaActive, ScrubMachine, ReplicaIdle>,
   struct RtReservationCB : public Context {
     // 持有 PG 强引用，避免等待期间 PG 对象被销毁。
     PGRef pg;
-    // 保留请求区间、来源和序号，供回调重新验证。
+    // 保存申请时的快照，回调按请求版本检查区间，再用序号识别同一区间内的旧申请。
     AsyncScrubResData res_data;
 
     // 将 PG 和请求快照交给回调对象独立持有。

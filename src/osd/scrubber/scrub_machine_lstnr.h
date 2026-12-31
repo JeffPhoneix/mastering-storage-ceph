@@ -166,7 +166,7 @@ struct ScrubMachineListener {
   // 主端按保存的位置分步建图，返回负 EINPROGRESS 时已安排续跑。
   virtual int build_primary_map_chunk() = 0;
 
-  // 副本完成建图后自行发图，未完成则保留位置并安排下一步。
+  // 副本返回零前已发图，返回 -EINPROGRESS 时已安排续跑，其他建图错误会终止进程。
   virtual int build_replica_map_chunk() = 0;
 
   // 在预留阶段结束后初始化主端后端、起始对象和统计。
@@ -204,7 +204,7 @@ struct ScrubMachineListener {
   // 先登记每个待回图分片，再把范围、版本和抢占许可发给副本。
   virtual void get_replicas_maps(bool replica_can_preempt) = 0;
 
-  // 复查摘要更新余额，清零后按范围终点安排下一块或结束。
+  // 复查摘要待办数，清零后按范围终点安排下一块或排队通知巡检结束。
   virtual void on_digest_updates() = 0;
 
   /// the part that actually finalizes a scrub

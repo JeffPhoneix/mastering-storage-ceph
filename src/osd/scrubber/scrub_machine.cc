@@ -375,7 +375,7 @@ sc::result ReservingReplicas::react(const ReplicaReject& ev)
   scrbr->flag_reservations_failure();
 
   // 'Session' state dtor stops the scrubber
-  // 返回空闲时由会话析构释放此前申请的资源。
+  // 正常拒绝已从释放名单剔除该副本，退出会话时只向此前获批的副本发释放请求。
   return transit<PrimaryIdle>();
 }
 
@@ -701,7 +701,7 @@ BuildMap::BuildMap(my_context ctx)
     } else {
 
       // the local map was created
-      // 这里对其余返回值都投递本地完成事件，没有另作错误分类。
+      // 主端对其余返回值都投递完成事件，连列举对象失败返回的其他负值也走此分支。
       post_event(IntLocalMapDone{});
     }
   }
@@ -851,7 +851,7 @@ sc::result WaitDigestUpdate::react(const DigestUpdate&)
   // - finish the scrubbing of the current chunk, and:
   //  - send NextChunk, or
   //  - send ScrubFinished
-  // 待办为正时继续等，清零后按范围终点排队，找不到对象而跳过的修改也会扣减待办。
+  // 摘要待办清零才按范围终点排队，缺少对象上下文或对象名不符而跳过的项也会扣减。
   scrbr->on_digest_updates();
   // 实际转换由稍后的下一块或结束事件触发。
   return discard_event();
@@ -877,7 +877,7 @@ sc::result WaitDigestUpdate::react(const ScrubFinished&)
   session.m_osd_counters->tinc(
       session.m_counters_idx->successful_elapsed, duration);
 
-  // 汇总错误和历史，按结果触发恢复或后续巡检并更新排期。
+  // 汇总错误并更新历史，修复时标为缺失的分片还要另行恢复，恢复后再安排深巡检。
   scrbr->scrub_finish();
   // 回到主端空闲，退出会话时释放预留及本地资源。
   return transit<PrimaryIdle>();
@@ -1000,7 +1000,7 @@ void ReplicaActive::handle_reservation_request(const ReplicaReserveReq& ev)
   // 两种模式都向同一 OSD 预留器申请该 PG 的配额。
   auto& reserver = m_osds->get_scrub_reserver();
 
-  // 异步申请只登记回调，排队返回时不能向主端宣告获批。
+  // 异步申请可能当场分到配额，但要等获批回调通过检查才向主端答复。
   if (async_request) {
     // the request is to be handled asynchronously
     // 保留请求来源、映射版本和序号，供延后处理时识别原申请。
@@ -1015,7 +1015,7 @@ void ReplicaActive::handle_reservation_request(const ReplicaReserveReq& ev)
     pending_reservation_nonce = m.reservation_nonce;
     // 回调持有 PG 强引用，获批时重新取 PG 锁并复查区间。
     const auto reservation_cb = new RtReservationCB(m_pg, request_details);
-    // 将回调交给预留器，副本请求采用相同的零优先级。
+    // 以零优先级交给预留器，排队中取消会删除回调，获批则转交 Finisher 执行。
     reserver.request_reservation(pg_id, reservation_cb, /*prio=*/0, nullptr);
     // 从排队开始就负有撤销责任，具体是否已批由单独标志记录。
     m_reservation_status = reservation_status_t::requested_or_granted;
@@ -1106,7 +1106,7 @@ void ReplicaActive::clear_remote_reservation(bool warn_if_no_reservation)
 	   << dendl;
   // 获批标志与非零待批序号分别覆盖已分配和仍排队的情况。
   if (reservation_granted || pending_reservation_nonce) {
-    // 请求本机预留器取消该 PG 的资源占用，已投递回调仍可能到达。
+    // 撤销该 PG 的申请或归还配额，已经交给 Finisher 的回调仍可能到达。
     m_osds->get_scrub_reserver().cancel_reservation(pg_id);
     // 同时清除获批和待批记录，使旧序号无法继续授权。
     reservation_granted = false;
@@ -1304,7 +1304,7 @@ sc::result ReplicaBuildingMap::react(const SchedReplica&)
   }
 
   // start or check progress of build_replica_map_chunk()
-  // 尚未完成时巡检器已经携带本轮令牌排队续跑，无须重复提交。
+  // 巡检器遇到 -EINPROGRESS 会带本轮令牌排队续跑，遇到其他建图错误则终止进程。
   if (scrbr->build_replica_map_chunk() == -EINPROGRESS) {
     // Must ask the backend for the next stride shortly.
     // build_replica_map_chunk() has already requeued us.
@@ -1317,7 +1317,7 @@ sc::result ReplicaBuildingMap::react(const SchedReplica&)
   // which is not -EINPROGRESS or 0 ('done').
   dout(10) << "ReplicaBuildingMap::react(const SchedReplica&): chunk done"
 	   << dendl;
-  // 成功路径已处理快照映射修正并发图，后端未识别的错误则会终止进程。
+  // 副本已处理快照映射修正并向主端发送巡检图，主端还需按来源分片核销等待项。
   return transit<ReplicaIdle>();
 }
 
