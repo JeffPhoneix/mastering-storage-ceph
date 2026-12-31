@@ -22,39 +22,52 @@
 #endif
 
 namespace fmt {
+// PG 日志条目和对象元数据共用请求标识的文本形式，主 PG 查重仍使用原始请求标识。
 template <>
 struct formatter<osd_reqid_t> {
+  // 返回起点表示不消费格式选项，由 fmt 检查占位符是否结束。
   constexpr auto parse(format_parse_context& ctx) { return ctx.begin(); }
 
+  // 把请求发起者、实例代次和事务号写入调用方的输出序列。
   template <typename FormatContext>
   auto format(const osd_reqid_t& req_id, FormatContext& ctx) const
   {
+    // 实体名自带类型和编号，文本把代次放在事务号前，二进制编码的后两项顺序相反。
     return fmt::format_to(ctx.out(), "{}.{}:{}", req_id.name, req_id.inc,
 			  req_id.tid);
   }
 };
 
+// 历史区间的参与者用 OSD 和分片号定位，同一 OSD 上的不同分片可据此区分。
 template <>
 struct formatter<pg_shard_t> {
+  // 分片的显示形式由值决定，不接受额外格式选项。
   constexpr auto parse(format_parse_context& ctx) { return ctx.begin(); }
 
+  // 先判断参与者是否已定义，再决定是否附加分片号。
   template <typename FormatContext>
   auto format(const pg_shard_t& shrd, FormatContext& ctx) const
   {
+    // 默认构造时 OSD 为 -1，且分片号也为空，须优先输出问号。
     if (shrd.is_undefined()) {
       return fmt::format_to(ctx.out(), "?");
     }
+    // 无分片号时只输出 OSD，get_osd() 会将空缺位置 NO_OSD 写成 NONE。
     if (shrd.shard == shard_id_t::NO_SHARD) {
       return fmt::format_to(ctx.out(), "{}", shrd.get_osd());
     }
+    // 分片零也是有效编号，括号内按十进制输出。
     return fmt::format_to(ctx.out(), "{}({:d})", shrd.get_osd(), shrd.shard);
   }
 };
 
+// 对象内部版本与 PG 日志位置共用这对数值，客户端可见的 user_version 单独记录。
 template <>
 struct formatter<eversion_t> {
+  // 版本使用固定写法，不解析宽度或进制选项。
   constexpr auto parse(format_parse_context& ctx) { return ctx.begin(); }
 
+  // 用单引号分隔 OSDMap 的 epoch 和 PG 更新序号，零版本也保留两项。
   template <typename FormatContext>
   auto format(const eversion_t& ev, FormatContext& ctx) const
   {
@@ -62,29 +75,38 @@ struct formatter<eversion_t> {
   }
 };
 
+// 分块清单的每个映射值描述目标对象中被引用的一段数据。
 template <>
 struct formatter<chunk_info_t> {
+  // 分块条目固定输出范围、对象和状态，不消费格式选项。
   constexpr auto parse(format_parse_context& ctx) { return ctx.begin(); }
 
+  // 长度和目标对象内的偏移均以字节计，源对象内的起点由外层映射的键给出。
   template <typename FormatContext>
   auto format(const chunk_info_t& ci, FormatContext& ctx) const
   {
+    // 将标志位展开为名称，便于识别分块缺失或已持有引用等状态。
     return fmt::format_to(ctx.out(), "(len: {} oid: {} offset: {} flags: {})",
 			  ci.length, ci.oid, ci.offset,
 			  ci.get_flag_string(ci.flags));
   }
 };
 
+// 对象清单按类型解释目标信息，避免同时展示两种布局的字段。
 template <>
 struct formatter<object_manifest_t> {
+  // 清单类型来自对象元数据，无需调用者指定。
   constexpr auto parse(format_parse_context& ctx) { return ctx.begin(); }
 
+  // 先写类型名，空清单和未知类型都只保留这一项。
   template <typename FormatContext>
   auto format(const object_manifest_t& om, FormatContext& ctx) const
   {
     fmt::format_to(ctx.out(), "manifest({}", om.get_type_name());
+    // 整个对象重定向时只有一个目标对象。
     if (om.is_redirect()) {
       fmt::format_to(ctx.out(), " {}", om.redirect_target);
+    // 分块布局按源偏移列出各段，每个映射值交给分块格式化器。
     } else if (om.is_chunked()) {
       fmt::format_to(ctx.out(), " {}", om.chunk_map);
     }
@@ -92,29 +114,38 @@ struct formatter<object_manifest_t> {
   }
 };
 
+// 对象状态摘要把内部版本、最近请求和用户版本放在一起，便于对照 PG 日志。
 template <>
 struct formatter<object_info_t> {
+  // 可选字段由元数据标志控制，不从格式串选择。
   constexpr auto parse(format_parse_context& ctx) { return ctx.begin(); }
 
+  // 读取调用方提供的对象状态，输出本身不表示该版本已经提交。
   template <typename FormatContext>
   auto format(const object_info_t& oi, FormatContext& ctx) const
   {
+    // 无标志时省去名称，s 后是对象字节数，uv 后是用户版本。
     fmt::format_to(ctx.out(), "{}({} {} {} s {} uv {}", oi.soid, oi.version,
 		   oi.last_reqid, (oi.flags ? oi.get_flag_string() : ""), oi.size,
 		   oi.user_version);
+    // 数据 CRC32C 的有效性由标志决定，校验值为零也可以有效。
     if (oi.is_data_digest()) {
       fmt::format_to(ctx.out(), " dd {:x}", oi.data_digest);
     }
+    // OMAP 有独立的有效标志，即使没有数据摘要也可输出其十六进制校验值。
     if (oi.is_omap_digest()) {
       fmt::format_to(ctx.out(), " od {:x}", oi.omap_digest);
     }
 
+    // 依次列出预期对象大小、预期单次写入大小（均为字节）和分配提示标志。
     fmt::format_to(ctx.out(), " alloc_hint [{} {} {}]", oi.expected_object_size,
 		   oi.expected_write_size, oi.alloc_hint_flags);
 
+    // 仅在对象声明持有清单时展开重定向或分块信息。
     if (oi.has_manifest()) {
       fmt::format_to(ctx.out(), " {}", oi.manifest);
     }
+    // 未单列分片版本时，按分片查询会回退到对象版本，无需重复列出。
     if (!oi.shard_versions.empty()) {
       fmt::format_to(ctx.out(), " shard_versions={}", oi.shard_versions);
     }
@@ -122,10 +153,13 @@ struct formatter<object_info_t> {
   }
 };
 
+// PG 标识由池编号和池内的放置种子组成。
 template <>
 struct formatter<pg_t> {
+  // 两个字段的进制固定，不读取外部进制选项。
   constexpr auto parse(format_parse_context& ctx) { return ctx.begin(); }
 
+  // 点号前的池编号用十进制，点号后的种子用小写十六进制。
   template <typename FormatContext>
   auto format(const pg_t& pg, FormatContext& ctx) const
   {
@@ -134,13 +168,17 @@ struct formatter<pg_t> {
 };
 
 
+// 分片 PG 标识沿用普通 PG 的前缀，后缀标明分片而非承载它的 OSD。
 template <>
 struct formatter<spg_t> {
+  // 是否带后缀由分片号决定，不消费格式选项。
   constexpr auto parse(format_parse_context& ctx) { return ctx.begin(); }
 
+  // 两条路径都复用 pg_t 的池编号和种子写法。
   template <typename FormatContext>
   auto format(const spg_t& spg, FormatContext& ctx) const
   {
+    // 仅哨兵值省略后缀，编号零仍写成 s0。
     if (shard_id_t::NO_SHARD == spg.shard) {
       return fmt::format_to(ctx.out(), "{}", spg.pgid);
     } else {
@@ -149,13 +187,18 @@ struct formatter<spg_t> {
   }
 };
 
+// PG 历史汇总跨副本获知的进度，可与本地记录的启动进度对照。
 template <>
 struct formatter<pg_history_t> {
+  // 历史摘要的缩写和排列固定，不解析自定义选项。
   constexpr auto parse(format_parse_context& ctx) { return ctx.begin(); }
 
+  // 将创建、启动、清洁和映射变化的时间点按 OSDMap 的 epoch 列出。
   template <typename FormatContext>
   auto format(const pg_history_t& pgh, FormatContext& ctx) const
   {
+    // ec 依次表示 PG 和池的创建 epoch，lis/c 给出最近启动和清洁所在区间的起点。
+    // les/c/f 列出启动、清洁和标满的 epoch，sis 给出当前映射区间的起点。
     fmt::format_to(ctx.out(),
 		   "ec={}/{} lis/c={}/{} les/c/f={}/{}/{} sis={}",
 		   pgh.epoch_created,
@@ -167,6 +210,7 @@ struct formatter<pg_history_t> {
 		   pgh.last_epoch_marked_full,
 		   pgh.same_interval_since);
 
+    // 上一区间仍可能可读的时长上界相对编码时刻计算，零值省略，保留已有输出。
     if (pgh.prior_readable_until_ub != ceph::timespan::zero()) {
       return fmt::format_to(ctx.out(),
 			    " pruub={}",
@@ -177,30 +221,40 @@ struct formatter<pg_history_t> {
   }
 };
 
+// PG 摘要分别表达创建记录、更新进度和回填边界，三者各有独立判据。
 template <>
 struct formatter<pg_info_t> {
+  // 进度字段随 PG 状态增减，不接受格式选项。
   constexpr auto parse(format_parse_context& ctx) { return ctx.begin(); }
 
+  // 将本地分片的日志范围和启动记录与 PG 历史并列输出。
   template <typename FormatContext>
   auto format(const pg_info_t& pgi, FormatContext& ctx) const
   {
+    // 创建 epoch 为零时标记 DNE，仍继续检查更新序号。
     fmt::format_to(ctx.out(), "{}({}", pgi.pgid, (pgi.dne() ? " DNE" : ""));
+    // empty 依据 last_update.version 为零判定，不能从当前对象数推断。
     if (pgi.is_empty()) {
       fmt::format_to(ctx.out(), " empty");
     } else {
       fmt::format_to(ctx.out(), " v {}", pgi.last_update);
+      // 只有完整进度与最新更新不同时才额外列出 lc。
       if (pgi.last_complete != pgi.last_update) {
 	fmt::format_to(ctx.out(), " lc {}", pgi.last_complete);
       }
+      // 日志区间左开右闭，排除裁剪边界并包含最新更新。
       fmt::format_to(ctx.out(), " ({},{}]", pgi.log_tail, pgi.last_update);
     }
+    // 回填游标尚未到达最大对象哨兵时，即使标为 empty 也要显示边界。
     if (pgi.is_incomplete()) {
       fmt::format_to(ctx.out(), " lb {}", pgi.last_backfill);
     }
+    // local-lis/les 只反映本 OSD 上最近启动区间的起点和启动 epoch。
     fmt::format_to(ctx.out(),
 		   " local-lis/les={}/{}",
 		   pgi.last_interval_started,
 		   pgi.last_epoch_started);
+    // n 取自 PG 统计的对象数，随后追加跨副本的历史摘要。
     return fmt::format_to(ctx.out(),
 			  " n={} {})",
 			  pgi.stats.stats.sum.num_objects,
