@@ -10,6 +10,7 @@
 
 #include "crush.h"
 
+// 按规则把放置种子映射到原始成员数组，返回可读槽数，其中可能有缺位。
 /** @ingroup API
  *
  * Map __x__ to __result_max__ items and store them in the __result__
@@ -88,18 +89,21 @@
  *
  * @return 0 on error or the size of __result__ on success
  */
+// 调用者须选用已存在的规则并独占已初始化的工作区，逐桶覆盖参数可以为空。
 extern int crush_do_rule(const struct crush_map *map,
 			 int ruleno,
 			 int x, int *result, int result_max,
 			 const __u32 *weights, int weight_max,
 			 void *cwin, const struct crush_choose_arg *choose_args);
 
+// 以字节返回桶缓存和规则临时数组的合计大小，输出槽数变化时需重新核算。
 /* Returns enough workspace for any crush rule within map to generate
    result_max outputs. The caller can then allocate this much on its own,
    either on the stack, in a per-thread long-lived buffer, or however it likes.*/
 extern size_t crush_work_size(const struct crush_map *map,
 			      int result_max);
 
+// 在调用方内存中建立指针和排列状态，图变更后须核对容量并重新初始化。
 extern void crush_init_workspace(const struct crush_map *m, void *v);
 
 #endif
