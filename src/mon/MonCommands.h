@@ -16,6 +16,9 @@
  *
  */
 
+// Monitor 用两种宏把本表展开为 MonCommand 数组，普通条目默认没有附加标志。
+// 构造时还会编码旧版兼容签名，胜选后按当前仲裁组的共同特性选择要分发的表。
+// 签名中的固定词用于匹配前缀，权限模块与实际接收请求的服务可能不同。
 /* no guard; may be included multiple times */
 
 /*
@@ -130,10 +133,12 @@
  * to any guidelines regarding deprecating commands.
  */
 
+// 文件系统名和设备类名共用字符范围，展开时直接拼入各自的参数描述。
 #define DEFAULT_GOODCHARS "[A-Za-z0-9-_.]"
 #define FS_NAME_GOODCHARS DEFAULT_GOODCHARS
 #define CLASS_GOODCHARS DEFAULT_GOODCHARS
 
+// 两个 pg 前缀都由 OSDMonitor 接收，查询映射和强制重新对等所需权限不同。
 COMMAND("pg map name=pgid,type=CephPgid", "show mapping of pg to osds", \
 	"pg", "r")
 COMMAND("pg repeer name=pgid,type=CephPgid", "force a PG to repeer",
@@ -162,6 +167,7 @@ COMMAND_WITH_FLAG("auth list", "list authentication state", "auth", "rx",
 COMMAND("auth ls", "list authentication state", "auth", "rx")
 COMMAND("auth import", "auth import: read keyring file from -i <file>",
 	"auth", "rwx")
+// 实体名确定授权对象，可重复的 caps 携带各子系统及其权限说明。
 COMMAND("auth add"
 	" name=entity,type=CephString"
 	" name=caps,type=CephString,n=N,req=false"
@@ -171,6 +177,7 @@ COMMAND("auth add"
 	"add auth info for <entity> from input file, or random key if no "
         "input is given, and/or any caps specified in the command",
 	"auth", "rwx")
+// 直接轮换以实体为目标，密钥类型可由调用方另行指定。
 COMMAND("auth rotate"
 	" name=entity,type=CephString"
         " --"
@@ -184,6 +191,7 @@ COMMAND("auth dump-keys",
 COMMAND("auth wipe-rotating-service-keys",
 	"wipe rotating keys",
 	"auth", "rwx")
+// 对已有实体请求密钥时，附带的能力要求必须与已有授权匹配。
 COMMAND("auth get-or-create-key"
 	" name=entity,type=CephString"
 	" name=caps,type=CephString,n=N,req=false"
@@ -200,6 +208,7 @@ COMMAND("auth get-or-create"
         ,
 	"add auth info for <entity> from input file, or random key if no input given, and/or any caps specified in the command",
 	"auth", "rwx")
+// 待用密钥可以单独获取，清除和转为当前密钥由不同命令表达。
 COMMAND("auth get-or-create-pending "
 	"name=entity,type=CephString",
 	"generate and/or retrieve existing pending key (rotated into place on first use)",
@@ -219,6 +228,7 @@ COMMAND("auth commit-pending "
 	"name=entity,type=CephString",
 	"rotate pending key into active position",
 	"auth", "rwx")
+// 虽然前缀是 fs，目录授权需要更新实体能力，Monitor 专门把它交给 AuthMonitor。
 COMMAND("fs authorize"
         " name=filesystem,type=CephString"
         " name=entity,type=CephString"
@@ -228,11 +238,13 @@ COMMAND("fs authorize"
         ,
 	"add auth for <entity> to access file system <filesystem> based on following directory and permissions pairs",
 	"auth", "rwx")
+// 更新授权必须提供能力列表，仅给实体名不能形成这条命令。
 COMMAND("auth caps "
 	"name=entity,type=CephString "
 	"name=caps,type=CephString,n=N",
 	"update caps for <name> from caps specified in the command",
 	"auth", "rwx")
+// 删除授权的旧拼法标为弃用，普通配置下仍可与下方的 rm 共存。
 COMMAND_WITH_FLAG("auth del "
 	"name=entity,type=CephString",
 	"delete all caps for <name>",
@@ -250,6 +262,7 @@ COMMAND_WITH_FLAG("compact", "cause compaction of monitor's RocksDB storage",
 	     "mon", "rw",
              FLAG(TELL))
 COMMAND("fsid", "show cluster FSID/UUID", "mon", "r")
+// 日志正文可由多个参数组成，Monitor 按 log 前缀分派给日志服务。
 COMMAND("log name=logtext,type=CephString,n=N",
 	"log supplied text to the monitor log", "mon", "rw")
 COMMAND("log last "
@@ -262,11 +275,13 @@ COMMAND("log last "
 COMMAND("status", "show cluster status", "mon", "r")
 COMMAND("health name=detail,type=CephChoices,strings=detail,req=false",
 	"show cluster health", "mon", "r")
+// 静音由 HealthMonitor 维护，时长字符串转成到期时刻，粘性选项另行判断。
 COMMAND("health mute "\
 	"name=code,type=CephString "
 	"name=ttl,type=CephString,req=false "
 	"name=sticky,type=CephBool,req=false",
 	"mute health alert", "mon", "w")
+// 省略代码会清空所有待生效的静音规则，指定代码只移除对应项。
 COMMAND("health unmute "\
 	"name=code,type=CephString,req=false",
 	"unmute existing health alert mute(s)", "mon", "w")
@@ -280,14 +295,17 @@ COMMAND("features", "report of connected features",
         "mon", "r")
 COMMAND("quorum_status", "report status of monitor quorum",
 	"mon", "r")
+// 从当前仲裁组扣除拟停节点，再按现有成员总数检查是否仍够多数。
 COMMAND("mon ok-to-stop "
 	"name=ids,type=CephString,n=N",
 	"check whether mon(s) can be safely stopped without reducing immediate "
 	"availability",
 	"mon", "r")
+// 假设新增成员尚未上线，用扩大后的成员总数计算所需票数。
 COMMAND("mon ok-to-add-offline",
 	"check whether adding a mon and not starting it would break quorum",
 	"mon", "r")
+// 若目标属于当前仲裁组，组内人数与成员总数都减一再判断能否维持多数。
 COMMAND("mon ok-to-rm "
 	"name=id,type=CephString",
 	"check whether removing the specified mon would break quorum",
@@ -348,6 +366,7 @@ COMMAND("mds versions",
 COMMAND("mds ok-to-stop name=ids,type=CephString,n=N",
 	"check whether stopping the specified MDS would reduce immediate availability",
 	"mds", "r")
+// 冻结参数交给 MDSMonitor 按布尔值解析，目标可由角色或全局编号指定。
 COMMAND_WITH_FLAG("mds freeze name=role_or_gid,type=CephString"
 	" name=val,type=CephString",
 	"freeze MDS yes/no", "mds", "rw", FLAG(HIDDEN))
@@ -382,6 +401,7 @@ COMMAND_WITH_FLAG("mds compat rm_compat "
 COMMAND_WITH_FLAG("mds compat rm_incompat "
 	"name=feature,type=CephInt,range=0",
 	"remove incompatible feature", "mds", "rw", FLAG(DEPRECATED))
+// 创建文件系统要区分元数据池和数据池，可重复的 set 参数另带初始设置。
 COMMAND("fs new "
 	"name=fs_name,type=CephString,goodchars=" FS_NAME_GOODCHARS
 	" name=metadata,type=CephString "
@@ -394,6 +414,7 @@ COMMAND("fs new "
 	"name=set,type=CephString,n=N,req=false",
 	"make new filesystem using named pools <metadata> and <data>",
 	"fs", "rw")
+// 使文件系统及其各个秩停止服务与下方删除文件系统是两个独立操作。
 COMMAND("fs fail "
 	"name=fs_name,type=CephString "
         "name=yes_i_really_mean_it,type=CephBool,req=false",
@@ -404,6 +425,7 @@ COMMAND("fs rm "
 	"name=yes_i_really_mean_it,type=CephBool,req=false",
 	"disable the named filesystem",
 	"fs", "rw")
+// 重置以指定文件系统为边界，恢复目标是只保留一个元数据服务秩的映射。
 COMMAND("fs reset "
 	"name=fs_name,type=CephString "
 	"name=yes_i_really_mean_it,type=CephBool,req=false",
@@ -415,6 +437,7 @@ COMMAND("fs ls ",
 COMMAND("fs get name=fs_name,type=CephString",
 	"get info about one filesystem",
 	"fs", "r")
+// 变量名从列表中选取，值统一按字符串传递，布尔型选项再由处理器调用 parse_bool。
 COMMAND("fs set "
 	"name=fs_name,type=CephString "
 	"name=var,type=CephChoices,strings=max_mds"
@@ -442,6 +465,7 @@ COMMAND("fs set "
 	"name=yes_i_really_mean_it,type=CephBool,req=false "
 	"name=yes_i_really_really_mean_it,type=CephBool,req=false",
 	"set fs parameter <var> to <val>", "mds", "rw")
+// 这个开关作用于全局文件系统配置，所以签名中没有单个文件系统名。
 COMMAND("fs flag set name=flag_name,type=CephChoices,strings=enable_multiple "
         "name=val,type=CephString "
 	"name=yes_i_really_mean_it,type=CephBool,req=false",
@@ -456,6 +480,7 @@ COMMAND("fs lsflags name=fs_name,type=CephString",
 	"list the flags set on a ceph filesystem",
 	"fs", "r")
 
+// 兼容性变更同时指定目标文件系统、特性编号以及要增删的兼容集合。
 COMMAND("fs compat "
         "name=fs_name,type=CephString "
         "name=subop,type=CephChoices,strings=rm_compat|rm_incompat|add_compat|add_incompat "
@@ -463,18 +488,21 @@ COMMAND("fs compat "
         "name=feature_str,type=CephString,req=false ",
         "manipulate compat settings", "fs", "rw")
 
+// 前缀属于文件系统，所需读写权限却由 mds 模块给出。
 COMMAND("fs required_client_features "
         "name=fs_name,type=CephString "
         "name=subop,type=CephChoices,strings=add|rm "
         "name=val,type=CephString ",
         "add/remove required features of clients", "mds", "rw")
 
+// 增加和移除数据池都需要文件系统名与池名来确定关联。
 COMMAND("fs add_data_pool name=fs_name,type=CephString "
 	"name=pool,type=CephString",
 	"add data pool <pool>", "mds", "rw")
 COMMAND("fs rm_data_pool name=fs_name,type=CephString "
 	"name=pool,type=CephString",
 	"remove data pool <pool>", "mds", "rw")
+// 下划线拼法带弃用标志，连字符拼法仍是普通命令。
 COMMAND_WITH_FLAG("fs set_default name=fs_name,type=CephString",
 		  "set the default to the named filesystem",
 		  "fs", "rw",
@@ -482,6 +510,7 @@ COMMAND_WITH_FLAG("fs set_default name=fs_name,type=CephString",
 COMMAND("fs set-default name=fs_name,type=CephString",
 	"set the default to the named filesystem",
 	"fs", "rw")
+// 镜像开关以文件系统为单位，后续对端操作另行指定复制关系。
 COMMAND("fs mirror enable "
 	"name=fs_name,type=CephString ",
 	"enable mirroring for a ceph filesystem", "mds", "rw")
@@ -503,6 +532,7 @@ COMMAND("fs rename "
 	"name=new_fs_name,type=CephString,goodchars=" FS_NAME_GOODCHARS
 	" name=yes_i_really_mean_it,type=CephBool,req=false",
 	"rename a ceph file system", "mds", "rw")
+// 交换时同时提供两边的名称和编号，是否交换编号必须明确选择。
 COMMAND("fs swap "
 	"name=fs1_name,type=CephString "
 	"name=fs1_id,type=CephInt,range=0 "
@@ -515,6 +545,7 @@ COMMAND("fs swap "
 /*
  * Monmap commands
  */
+// Monitor 将映射查询和成员变更交给 MonmapMonitor，可读查询可在准备更新前结束。
 COMMAND("mon dump "
 	"name=epoch,type=CephInt,range=0,req=false",
 	"dump formatted monmap (optionally from epoch)",
@@ -523,14 +554,17 @@ COMMAND("mon stat", "summarize monitor status", "mon", "r")
 COMMAND("mon getmap "
 	"name=epoch,type=CephInt,range=0,req=false",
 	"get monmap", "mon", "r")
+// 成员名称和地址必填，位置可由多个层级参数共同描述。
 COMMAND("mon add "
 	"name=name,type=CephString "
 	"name=addr,type=CephIPAddr "
 	"name=location,type=CephString,n=N,goodchars=[A-Za-z0-9-_.=],req=false",
 	"add new monitor named <name> at <addr>, possibly with CRUSH location <location>", "mon", "rw")
+// 按成员名称提交移除请求，前面的安全检查命令本身不会改变成员表。
 COMMAND("mon rm "
 	"name=name,type=CephString",
 	"remove monitor named <name>", "mon", "rw")
+// 长拼法单独带弃用标记，是否拒绝取决于 Monitor 的弃用策略。
 COMMAND_WITH_FLAG("mon remove "
 	"name=name,type=CephString",
 	"remove monitor named <name>", "mon", "rw",
@@ -539,21 +573,25 @@ COMMAND("mon feature ls "
         "name=with_value,type=CephBool,req=false",
         "list available mon map features to be set/unset",
         "mon", "r")
+// 特性名与确认标记分开传递，签名允许省略确认，具体约束由服务判断。
 COMMAND("mon feature set "
         "name=feature_name,type=CephString "
 	"name=yes_i_really_mean_it,type=CephBool,req=false",
         "set provided feature on mon map",
         "mon", "rw")
+// 成员名称选定目标，整数指定目标秩，不能用当前秩替代名称参数。
 COMMAND("mon set-rank "
 	"name=name,type=CephString "
 	"name=rank,type=CephInt",
 	"set the rank for the specified mon",
 	"mon", "rw")
+// 地址集合按字符串整体传入，与新增成员的单个地址参数格式不同。
 COMMAND("mon set-addrs "
 	"name=name,type=CephString "
 	"name=addrs,type=CephString",
 	"set the addrs (IPs and ports) a specific monitor binds to",
 	"mon", "rw")
+// 签名把权重限制在 0 到 65535 的整数范围内。
 COMMAND("mon set-weight "
         "name=name,type=CephString "
         "name=weight,type=CephInt,range=0|65535",
@@ -562,28 +600,35 @@ COMMAND("mon set-weight "
 COMMAND("mon enable-msgr2",
 	"enable the msgr2 protocol on port 3300",
 	"mon", "rw")
+// 策略按字符串接收，MonmapMonitor 再检查共同特性、拉伸模式和允许的策略名。
+// 检查通过后策略相同可直接回复，变更则先写入待提交的成员图，等各服务刷新后才回复。
 COMMAND("mon set election_strategy " \
 	"name=strategy,type=CephString", \
 	"set the election strategy to use; choices classic, disallow, connectivity", \
 	"mon", "rw")
+// 禁选只限制成为主节点的资格，服务还会拒绝禁选最后一个可当选成员。
 COMMAND("mon add disallowed_leader " \
 	"name=name,type=CephString", \
 	"prevent the named mon from being a leader", \
 	"mon", "rw")
+// 已允许当选的成员再次解除限制时可直接成功，无需生成新提案。
 COMMAND("mon rm disallowed_leader " \
 	"name=name,type=CephString", \
 	"allow the named mon to be a leader again", \
 	"mon", "rw")
+// 位置由成员名及多个层级键值对确定，供跨位置的仲裁策略使用。
 COMMAND("mon set_location " \
 	"name=name,type=CephString "
 	"name=args,type=CephString,n=N,goodchars=[A-Za-z0-9-_.=]",
 	"specify location <args> for the monitor <name>, using CRUSH bucket names", \
 	"mon", "rw")
+// 这里仅接受列出的认证算法配置名，不能用于切换选举策略。
 COMMAND("mon set " \
 	"name=name,type=CephChoices,strings=auth_service_cipher|auth_allowed_ciphers|auth_preferred_cipher "
 	"name=value,type=CephString",
 	"set mon configuration", \
 	"mon", "rw")
+// 拉伸模式按指定层级划分故障域，仲裁节点和新放置规则另作参数传入。
 COMMAND("mon enable_stretch_mode " \
 	"name=tiebreaker_mon,type=CephString,req=false, "
 	"name=new_crush_rule,type=CephString,req=false, "
@@ -593,11 +638,13 @@ COMMAND("mon enable_stretch_mode " \
 	"as the tiebreaker and setting <dividing_bucket> locations "
 	"as the units for stretching across",
 	"mon", "rw")
+// 退出拉伸模式可另给恢复用的放置规则，确认标记独立传递。
 COMMAND("mon disable_stretch_mode " \
 	"name=crush_rule,type=CephString,req=false, "
 	"name=yes_i_really_mean_it,type=CephBool,req=false, ",
 	"disable stretch mode, reverting to normal peering rules",
 	"mon", "rw")
+// 更换仲裁节点按成员名称定位，不能仅靠调整秩来表达。
 COMMAND("mon set_new_tiebreaker " \
 	"name=name,type=CephString "
 	"name=yes_i_really_mean_it,type=CephBool,req=false",
@@ -677,12 +724,14 @@ COMMAND("osd crush rule dump "
 COMMAND("osd crush dump",
 	"dump crush map",
 	"osd", "r")
+// 两种整图写入入口都允许携带旧版本号，图内容由命令输入提供。
 COMMAND("osd setcrushmap name=prior_version,type=CephInt,req=false",
 	"set crush map from input file",
 	"osd", "rw")
 COMMAND("osd crush set name=prior_version,type=CephInt,req=false",
 	"set crush map from input file",
 	"osd", "rw")
+// 创建桶时名称和类型必填，省略位置可建立无父节点的桶。
 COMMAND("osd crush add-bucket "
 	"name=name,type=CephString,goodchars=[A-Za-z0-9-_.] "
         "name=type,type=CephString "
@@ -695,6 +744,7 @@ COMMAND("osd crush rename-bucket "
 	"name=dstname,type=CephString,goodchars=[A-Za-z0-9-_.]",
 	"rename bucket <srcname> to <dstname>",
 	"osd", "rw")
+// 调整设备的放置位置时还需传入非负权重和至少一个层级参数。
 COMMAND("osd crush set "
 	"name=id,type=CephOsdName "
 	"name=weight,type=CephFloat,range=0.0 "
@@ -718,6 +768,7 @@ COMMAND("osd crush class rm "
         "name=class,type=CephString,goodchars=" CLASS_GOODCHARS,
         "remove crush device class <class>",
         "osd", "rw")
+// 同一设备类可一次指定多个目标，移除归类时只需提供设备列表。
 COMMAND("osd crush set-device-class "
         "name=class,type=CephString,goodchars=" CLASS_GOODCHARS
 	" name=ids,type=CephString,n=N",
@@ -734,6 +785,7 @@ COMMAND("osd crush class rename "
         "name=dstname,type=CephString,goodchars=[A-Za-z0-9-_]",
         "rename crush device class <srcname> to <dstname>",
         "osd", "rw")
+// 创建或移动设备时需要权重，单独移动已有条目则按名称和位置定位。
 COMMAND("osd crush create-or-move "
 	"name=id,type=CephOsdName "
 	"name=weight,type=CephFloat,range=0.0 "
@@ -751,11 +803,13 @@ COMMAND("osd crush swap-bucket "
 	"name=yes_i_really_mean_it,type=CephBool,req=false",
 	"swap existing bucket contents from (orphan) bucket <source> and <target>",
 	"osd", "rw")
+// 链接允许已有条目出现在指定位置，解除链接时可用祖先名称限定范围。
 COMMAND("osd crush link "
 	"name=name,type=CephString "
 	"name=args,type=CephString,n=N,goodchars=[A-Za-z0-9-_.=]",
 	"link existing entry for <name> under location <args>",
 	"osd", "rw")
+// 不限定祖先时移除范围覆盖该条目出现的所有位置。
 COMMAND("osd crush rm "
 	"name=name,type=CephString,goodchars=[A-Za-z0-9-_.] "
 	"name=ancestor,type=CephString,req=false,goodchars=[A-Za-z0-9-_.]",
@@ -799,6 +853,7 @@ COMMAND("osd crush get-tunable "
 	"osd", "r")
 COMMAND("osd crush show-tunables",
 	"show current crush tunables", "osd", "r")
+// 简单规则以根和故障域类型限定选择范围，可显式指定选择方式。
 COMMAND("osd crush rule create-simple "
 	"name=name,type=CephString,goodchars=[A-Za-z0-9-_.] "
 	"name=root,type=CephString,goodchars=[A-Za-z0-9-_.] "
@@ -806,6 +861,7 @@ COMMAND("osd crush rule create-simple "
 	"name=mode,type=CephChoices,strings=firstn|indep,req=false",
 	"create crush rule <name> to start from <root>, replicate across buckets of type <type>, using a choose mode of <firstn|indep> (default firstn; indep best for erasure pools)",
 	"osd", "rw")
+// 副本规则可按设备类过滤，纠删码规则则接受配置名和可选区域数。
 COMMAND("osd crush rule create-replicated "
 	"name=name,type=CephString,goodchars=[A-Za-z0-9-_.] "
 	"name=root,type=CephString,goodchars=[A-Za-z0-9-_.] "
@@ -851,6 +907,7 @@ COMMAND("osd crush weight-set ls",
 COMMAND("osd crush weight-set dump",
 	"dump crush weight sets",
 	"osd", "r")
+// 兼容权重集不指定池，按池创建时还要选择统一权重或按位置区分权重。
 COMMAND("osd crush weight-set create-compat",
 	"create a default backward-compatible weight-set",
 	"osd", "rw")
@@ -865,6 +922,7 @@ COMMAND("osd crush weight-set rm name=pool,type=CephPoolname",
 COMMAND("osd crush weight-set rm-compat",
 	"remove the backward-compatible weight-set",
 	"osd", "rw")
+// 权重列表允许多个非负值，按池设置还需要指明目标池。
 COMMAND("osd crush weight-set reweight "
         "name=pool,type=CephPoolname "
 	"name=item,type=CephString "
@@ -879,6 +937,7 @@ COMMAND("osd crush weight-set reweight-compat "
 COMMAND("osd setmaxosd "
 	"name=newmax,type=CephInt,range=0",
 	"set new maximum osd value", "osd", "rw")
+// 满、回填受限和接近满三种阈值都使用零到一的比例值。
 COMMAND("osd set-full-ratio "
 	"name=ratio,type=CephFloat,range=0.0|1.0",
 	"set usage ratio at which OSDs are marked full",
@@ -901,6 +960,7 @@ COMMAND("osd set-require-min-compat-client "
 	"osd", "rw")
 COMMAND("osd pause", "pause osd", "osd", "rw")
 COMMAND("osd unpause", "unpause osd", "osd", "rw")
+// 配置项可重复传入，强制接受条带参数与确认修改在用配置是不同的开关。
 COMMAND("osd erasure-code-profile set "
 	"name=name,type=CephString,goodchars=[A-Za-z0-9-_.] "
 	"name=profile,type=CephString,n=N,req=false "
@@ -935,6 +995,7 @@ COMMAND("osd require-osd-release "\
         "name=yes_i_really_mean_it,type=CephBool,req=false",
 	"set the minimum allowed OSD release to participate in the cluster",
 	"osd", "rw")
+// 标记离线与移出数据放置集合是独立变化，后者由 out 命令表达。
 COMMAND("osd down "
 	"name=ids,type=CephString,n=N "
 	"name=definitely_dead,type=CephBool,req=false",
@@ -961,6 +1022,7 @@ COMMAND_WITH_FLAG("osd rm "
         "or use <any|all> to remove all osds",
 	"osd", "rw",
 	FLAG(DEPRECATED))
+// 这些单标志旧入口保留兼容性，批量设置与撤销使用后面的组命令。
 COMMAND_WITH_FLAG("osd add-noup "
         "name=ids,type=CephString,n=N",
         "mark osd(s) <id> [<id>...] as noup, "
@@ -1013,6 +1075,7 @@ COMMAND_WITH_FLAG("osd rm-noout "
         "can use <all|any> to automatically filter out all noout osds",
         "osd", "rw",
         FLAG(DEPRECATED))
+// 一个标志列表作用于多个设备或节点，撤销时也要给出目标集合。
 COMMAND("osd set-group "
         "name=flags,type=CephString "
         "name=who,type=CephString,n=N",
@@ -1025,6 +1088,7 @@ COMMAND("osd unset-group "
         "unset <flags> for batch osds or crush nodes, "
         "<flags> must be a comma-separated subset of {noup,nodown,noin,noout}",
         "osd", "rw")
+// 单个设备的重加权值限制在零到一，多设备入口则接收整份权重字符串。
 COMMAND("osd reweight "
 	"name=id,type=CephOsdName "
 	"type=CephFloat,name=weight,range=0.0|1.0",
@@ -1038,6 +1102,7 @@ COMMAND("osd force-create-pg "
 	"name=yes_i_really_mean_it,type=CephBool,req=false",
 	"force creation of pg <pgid>",
         "osd", "rw")
+// 临时映射允许省略设备列表，指定完整的重映射时列表必填。
 COMMAND("osd pg-temp "
 	"name=pgid,type=CephPgid "
 	"name=id,type=CephOsdName,n=N,req=false",
@@ -1052,6 +1117,7 @@ COMMAND("osd rm-pg-upmap "
 	"name=pgid,type=CephPgid",
 	"clear pg_upmap mapping for <pgid> (developers only)",
         "osd", "rw")
+// 局部重映射按原设备和目标设备成对解释，重复参数本身只描述列表。
 COMMAND("osd pg-upmap-items "
 	"name=pgid,type=CephPgid "
 	"name=id,type=CephOsdName,n=N",
@@ -1061,6 +1127,7 @@ COMMAND("osd rm-pg-upmap-items "
 	"name=pgid,type=CephPgid",
 	"clear pg_upmap_items mapping for <pgid> (developers only)",
         "osd", "rw")
+// 首选主设备只指定一个成员，清除时按放置组定位即可。
 COMMAND("osd pg-upmap-primary "
 	"name=pgid,type=CephPgid "
 	"name=id,type=CephOsdName ",
@@ -1070,6 +1137,7 @@ COMMAND("osd rm-pg-upmap-primary "
 	"name=pgid,type=CephPgid ",
 	"clear pg_upmap_primary setting for <pgid>",
         "osd", "rw")
+// 未提供池名时清除范围扩展到所有池的主设备重映射。
 COMMAND("osd rm-pg-upmap-primary-all "
         "name=pool,type=CephPoolname,req=false",
         "clear all pg_upmap_primary entries, or all entries for pool <pool> (developers only)",
@@ -1124,6 +1192,7 @@ COMMAND("osd new "
         "exist and have been previously destroyed. "
         "Reads secrets from JSON file via `-i <file>` (see man page).",
         "osd", "rw")
+// 加入阻止列表时的可选过期时间以秒为单位，从当前时刻起算。
 COMMAND("osd blocklist "
 	"name=range,type=CephString,goodchars=[range],req=false "
 	"name=blocklistop,type=CephChoices,strings=add|rm "
@@ -1146,6 +1215,7 @@ COMMAND_WITH_FLAG("osd blacklist ls", "show blacklisted clients", "osd", "r",
 COMMAND_WITH_FLAG("osd blacklist clear", "clear all blacklisted clients", "osd", "rw",
 	FLAG(DEPRECATED))
 
+// 池快照由池名和快照名共同定位，创建和删除使用不同前缀。
 COMMAND("osd pool mksnap "
 	"name=pool,type=CephPoolname "
 	"name=snap,type=CephString",
@@ -1170,6 +1240,7 @@ COMMAND("osd pool ls "
 	"list pools (with `detail` and --show-rule-names, render the "
 	"CRUSH rule by name in the text output, and add a "
 	"`crush_rule_name` field to the JSON output)", "osd", "r")
+// 创建池时既可给出放置组数量，也可提供自动伸缩边界和目标容量。
 COMMAND("osd pool create "
         "name=pool,type=CephPoolname "
         "name=pg_num,type=CephInt,range=0,req=false "
@@ -1203,6 +1274,7 @@ COMMAND("osd pool create "
         "name=no_class,type=CephBool,req=false "
         "name=min_size,type=CephInt,range=1,req=false",
         "create pool", "osd", "rw")
+// 迁移另有独立签名，不能仅凭与建池共用的参数判断请求类型。
 COMMAND("osd pool migrate "
 	"name=pool,type=CephPoolname "
 	"name=pg_num,type=CephInt,range=0,req=false "
@@ -1237,6 +1309,7 @@ COMMAND("osd pool migrate "
         "name=no_class,type=CephBool,req=false "
         "name=min_size,type=CephInt,range=1,req=false",
         "migrate pool to a new pool while keeping the same name", "osd", "rw")
+// 旧删除入口已标记弃用，新的 rm 仍保留重复池名和确认参数。
 COMMAND_WITH_FLAG("osd pool delete "
 	"name=pool,type=CephPoolname "
 	"name=pool2,type=CephPoolname,req=false "
@@ -1327,6 +1400,7 @@ COMMAND("osd pool get "
           "|use_gmt_hitset"
           "|write_fadvise_dontneed",
 	"get pool parameter <var>", "osd", "r")
+// 设置池属性时先限定可选属性名，具体取值仍需按属性解释。
 COMMAND("osd pool set "
 	"name=pool,type=CephPoolname "
  	"name=var,type=CephChoices,strings=allow_ec_optimizations"
@@ -1410,6 +1484,7 @@ COMMAND("osd pool set "
 // 'val' is a CephString because it can include a unit.  Perhaps
 // there should be a Python type for validation/conversion of strings
 // with units.
+// 配额按对象数或字节数区分，值保留为字符串以便解析单位。
 COMMAND("osd pool set-quota "
 	"name=pool,type=CephPoolname "
 	"name=field,type=CephChoices,strings=max_objects|max_bytes "
@@ -1419,6 +1494,7 @@ COMMAND("osd pool get-quota "
         "name=pool,type=CephPoolname ",
         "obtain object or byte limits for pool",
         "osd", "r")
+// 应用标记按池与应用名定位，后续元数据操作再指定键。
 COMMAND("osd pool application enable "
         "name=pool,type=CephPoolname "
         "name=app,type=CephString,goodchars=[A-Za-z0-9-_.] "
@@ -1454,6 +1530,7 @@ COMMAND("osd pool stretch show "
         "name=pool,type=CephPoolname",
         "show all the stretch related information for the pool",
         "osd", "r")
+// 单池拉伸需要对等所用的桶数量、层级和放置规则，作用范围限于指定池。
 COMMAND("osd pool stretch set "
         "name=pool,type=CephPoolname "
                 "name=peering_crush_bucket_count,type=CephInt,range=0 "
@@ -1505,6 +1582,7 @@ COMMAND("osd set-allow-crimson " \
 
 
 // tiering
+// 分层关联区分基础池和层池，设置覆盖池还需要单独的命令。
 COMMAND("osd tier add "
 	"name=pool,type=CephPoolname "
 	"name=tierpool,type=CephPoolname "
@@ -1522,6 +1600,7 @@ COMMAND_WITH_FLAG("osd tier remove "
 	"remove the tier <tierpool> (the second one) from base pool <pool> (the first one)",
 	"osd", "rw",
     FLAG(DEPRECATED))
+// 缓存模式由枚举限制，切换模式与改变覆盖关系使用不同签名。
 COMMAND("osd tier cache-mode "
 	"name=pool,type=CephPoolname "
 	"name=mode,type=CephChoices,strings=writeback|proxy|readproxy|readonly|none "
@@ -1553,6 +1632,7 @@ COMMAND("osd tier add-cache "
 COMMAND("config-key get "
 	"name=key,type=CephString",
 	"get <key>", "config-key", "r")
+// 配置键值由 KVMonitor 接收，旧的 put 和 del 拼法分别保留弃用标志。
 COMMAND("config-key set "
 	"name=key,type=CephString "
 	"name=val,type=CephString,req=false",
@@ -1589,6 +1669,7 @@ COMMAND("mgr dump "
 	"name=epoch,type=CephInt,range=0,req=false",
 	"dump the latest MgrMap",
 	"mgr", "r")
+// 管理器的 down 开关以字符串传递，MgrMonitor 使用共享布尔解析器校验。
 COMMAND("mgr set "
 	"name=var,type=CephChoices,strings=down "
 	"name=val,type=CephString ",
@@ -1600,6 +1681,7 @@ COMMAND("mgr module ls",
 COMMAND("mgr services",
 	"list service endpoints provided by mgr modules",
         "mgr", "r")
+// 常规启停与强制禁用分别注册，分派时需要匹配完整的固定前缀。
 COMMAND("mgr module enable "
 	"name=module,type=CephString "
 	"name=force,type=CephBool,req=false",
@@ -1622,6 +1704,7 @@ COMMAND("mgr versions",
 	"mgr", "r")
 
 // ConfigMonitor
+// 配置项由作用对象和选项名共同定位，删除覆盖值时无需再传配置值。
 COMMAND("config set"
 	" name=who,type=CephString"
 	" name=name,type=CephString"
@@ -1662,6 +1745,7 @@ COMMAND("config reset "
 COMMAND("config generate-minimal-conf",
 	"Generate a minimal ceph.conf file",
 	"config", "r")
+// 池创建默认值属于配置项，Monitor 在通用 osd 分支之前就交给 ConfigMonitor。
 COMMAND("osd pool default set "
         "-- "
         "name=pool_type,type=CephChoices,strings=replicated|erasure,req=false "
@@ -1691,6 +1775,7 @@ COMMAND("osd pool default get",
         "config", "r")
 
 /* NVMeofGwMon*/
+// 网关按池、组和实例标识定位，权限取自 mgr 模块，实际分派给网关服务。
 COMMAND("nvme-gw create"
     " name=id,type=CephString"
     " name=pool,type=CephString"
@@ -1752,6 +1837,7 @@ COMMAND("nvme-gw set-location"
    "set location for nvmeof gateway id for (pool, group)",
    "mgr", "rw")
 
+// 灾难状态的作用范围由池、组和位置共同确定，清除后允许恢复位置重新接管。
 COMMAND("nvme-gw disaster-set"
      " name=pool,type=CephString"
      " name=group,type=CephString"

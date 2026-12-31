@@ -12,6 +12,14 @@
 */
 
 
+// MonitorBackupManager 借用 Monitor 和配置上下文，构造即启动线程，宿主关闭时调用 stop 等待退出。
+// mutex 保护唤醒条件、停止标记、手工请求和作业号，工作线程在耗时的数据库调用前释放它。
+// work_cond 只负责唤醒，tick 在锁内检查 should_stop，再置 wakeup_pending 留给下一轮消费。
+// backup 和 cleanup 在同一把锁下分别设置待办位，递增共用的 last_job_id 后唤醒线程。
+// 两个接口返回的是排队编号，同类请求可以合并，编号与数据库生成的备份标识相互独立。
+// entry 根据 last_cleanup 和 last_backup 的时间戳判断是否到期，空指针表示尚无执行记录。
+// do_cleanup 和 do_backup 在同一工作线程上串行执行，后者先用 check_free_space 检查目标卷。
+// record_last_backup 在失败时保留已有备份编号，同时更新本次尝试的时间与错误信息。
 #ifndef CEPH_MONITOR_BACKUP_H
 #define CEPH_MONITOR_BACKUP_H
 

@@ -14,6 +14,9 @@
  */
 
 
+// CommandHandler 为文件系统和管理器等命令共用布尔参数解析规则。
+// parse_bool 要求非空输出指针，数字转换还要求输入在视图末尾有空字符。
+// 成功才改写结果，失败时向调用方的输出流追加提示并返回负的 EINVAL。
 #ifndef COMMAND_HANDLER_H_
 #define COMMAND_HANDLER_H_
 

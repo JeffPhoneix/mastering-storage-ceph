@@ -13,6 +13,20 @@
  * Foundation.  See file COPYING.
  */
 
+// OpTracker 为本机收到的消息创建 MonOpRequest，等待重试的回调持有同一请求的引用。
+// 构造时先读取消息接收时间，零时间才改用当前时间，因此传入的消息必须有效。
+// request 接收已有的消息引用，禁用复制以免重复归还，析构时由 put 释放这份引用。
+// get_req<T> 只做静态转换，调用者须先按 get_req_type 返回的消息类型选择具体类型。
+// con 保存接收连接的引用，is_src_mon 根据连接对端类型判断来源，缺少连接时返回假。
+// session 从连接私有数据取得，首次建会话后由 set_session 补入，get_session 只借出指针。
+// mark_forwarded 在发送转发消息后置位，不能据此认定主节点已完成提案。
+// op_type 初始未分类，Monitor 的分派分支通过各个 set_type 方法更新它。
+// 选举消息和探活共用选举分类，Paxos 协议消息另行检查任期，分类本身不代表通过检查。
+// PaxosService 允许服务和命令两类请求进入，等待可读或可写后还会重新分派。
+// OSDMonitor 跨重试保留本请求新建的规则名和纠删码配置名，失败清理时按名撤销。
+// renamed_ec_profiles 以新名查旧名，供失败时恢复被改名的配置。
+// C_MonOp 持有请求引用直到回调释放，空引用只跳过事件记录，不跳过派生类的收尾。
+// finish 将原始返回码交给 _finish，命令回调成功时回复，取消时退出，收到 EAGAIN 时重新分派。
 #ifndef MON_OPREQUEST_H_
 #define MON_OPREQUEST_H_
 
