@@ -260,7 +260,7 @@ class PGScrubber : public crimson::BlockerT<PGScrubber>, ScrubContext {
   // 保存对象标识并反复等到准入成功，登记节点由请求帧保活。
   ifut<> wait_for_chunk(hobject_t hoid, write_admission_t &admission);
 
-  // 本分片当前唯一等待的目标版本，完成通知或中止后清空。
+  // 每个 PG 的巡检器至多等一个本地目标版本，完成通知或重置后清空。
   std::optional<eversion_t> waiting_for_update;
 
   /* The highest version known to be durably applied to the local object
@@ -270,7 +270,7 @@ class PGScrubber : public crimson::BlockerT<PGScrubber>, ScrubContext {
    * log entries are appended to the pg log before the transaction commits
    * -- using the log tail there would let the scrub chunk scan race ahead
    * of an in-flight write. */
-  // 已知本地提交进度的高值，乱序完成时还要配合未提交集合判断。
+  // 取已见提交版本和 PG 的 last_complete 的最大值，乱序完成时仍可能有更早的写未提交。
   eversion_t last_applied_durable;
 
   /* Versions of rep-op transactions that have been submitted to the
@@ -281,7 +281,7 @@ class PGScrubber : public crimson::BlockerT<PGScrubber>, ScrubContext {
    * prevents await_update(V) from being satisfied prematurely -- we must
    * ensure no pending write with version <= V exists before allowing a
    * scrub chunk scan to proceed. */
-  // 按版本排序的本地未确认写，最小值决定目标版本以内是否仍有空缺。
+  // 按版本跟踪本 PG 待本地提交的复制写，不记录远端还欠多少份确认。
   std::set<eversion_t> pending_writes;
 
   /// the sub-object that manages this PG's scheduling parameters.
@@ -533,7 +533,7 @@ public:
   }
 
   /// called by each SnapMapper check, and by each digest update, when done
-  // 操作退出时传回启动代号，旧代通知不能推进当前块。
+  // 操作退出时按启动代号归还计数，跳过回写也会通知，旧代通知无效。
   void on_digest_update_complete(uint64_t generation);
 
   /**

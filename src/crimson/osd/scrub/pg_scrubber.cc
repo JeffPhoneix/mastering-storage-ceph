@@ -190,7 +190,7 @@ void PGScrubber::on_interval_change()
   pending_writes.clear();
   // m_inflight_writes is not cleared here: each registration is owned by a
   // client request, which is interrupted now, and removes it on its way out.
-  // 唤醒等待写登记撤销的协程，让它检查预留序号或响应中断。
+  // 写登记由各请求退出时自行摘除，这里只唤醒预留协程复查序号或响应中断。
   m_inflight_writes_cv.broadcast();
   // 从 PG 的完成进度补齐基线，保留更高的本地提交记录。
   if (pg.get_info().last_complete > last_applied_durable) {
@@ -238,7 +238,7 @@ void PGScrubber::on_rep_op_submitted(eversion_t v)
   }
 }
 
-// 本地提交回调重新判断当前块是否已经可以扫描。
+// 复制后端在扣减全体确认计数前就报告本地提交，巡检在这里复查本地版本。
 void PGScrubber::on_log_update(eversion_t v)
 {
   LOG_PREFIX(PGScrubber::on_log_update);
@@ -266,14 +266,14 @@ void PGScrubber::on_log_update(eversion_t v)
   // so the old "v >= *waiting_for_update" guard was false and the scan
   // would never wake.  Checking only last_applied_durable + pending_writes
   // is correct in both orderings.
-  // 先确认存在等待者且本地进度已经覆盖其目标版本。
+  // 等待版本 11 时，若 11 先提交，最后补齐空缺的回调可能来自版本 10。
   if (waiting_for_update &&
       *waiting_for_update <= last_applied_durable) {
     // 集合有序，只需检查最早的未完成写是否落在目标版本以内。
     auto it = pending_writes.begin();
     if (it == pending_writes.end() || *it > *waiting_for_update) {
       DEBUGDPP("waiting_for_update: {}, v: {}", pg, *waiting_for_update, v);
-      // 最后一个障碍消失后通知状态机，随后撤销这次等待。
+      // 只通知版本等待结束，主端仍要检查中止和抢占才能转入扫描。
       handle_event(await_update_complete_t{});
       waiting_for_update = std::nullopt;
     }
@@ -1459,7 +1459,7 @@ PGScrubber::ifut<> PGScrubber::wait_scrub(
   }
   // 按写排序的请求必须提供由请求帧持有的登记节点。
   ceph_assert(admission);
-  // 当场登记成功即可继续，请求在日志可查或退出时释放，无需等所有副本应答。
+  // 成功写由 ClientRequest 在 submit_executer 返回后撤销登记，此时还没等 submitted 和 all_completed。
   if (try_admit_write(hoid, *admission)) {
     return seastar::now();
   }
@@ -1636,9 +1636,9 @@ void PGScrubber::reserve_range(const hobject_t &start, const hobject_t &end)
 {
   LOG_PREFIX(PGScrubber::reserve_range);
   DEBUGDPP("start: {}, end: {}", pg, start, end);
-  // ScrubReserveRange 先取 PG 后台锁，登记范围后等旧写进入日志或退出。
+  // ScrubReserveRange 持有 PG 引用，先取后台锁再申请限流名额，避免占着名额等快照裁剪。
+  // 等范围内旧写撤销登记后，若仍持有原预留且未被抢占，先逆查 projected_log，未命中再查 PG 日志。
   std::ignore = pg.shard_services.start_operation_may_interrupt<
-    // 选版本时先逆查 projected_log，未命中才逆查 PG 日志。
     interruptor, ScrubReserveRange
     >(start, end, &pg);
 }
@@ -1647,14 +1647,14 @@ void PGScrubber::reserve_range(const hobject_t &start, const hobject_t &end)
 void PGScrubber::release_range()
 {
   LOG_PREFIX(PGScrubber::release_range);
-  // 预留尚未建立或已撤销时，此处没有可释放的后台锁。
+  // 预留建立前若已取锁，由 ScrubReserveRange 的退出清理负责解锁。
   if (!blocked) {
     DEBUGDPP("range not reserved, skipping", pg);
     return;
   }
   DEBUGDPP("blocked: {}, releasing pg background_process_lock (range {} .. {})",
 	   pg, *blocked, blocked->begin, blocked->end);
-  // 归还与快照裁剪共用的 PG 后台锁，预留时先取此锁再申请限流名额以免占着名额等裁剪。
+  // 建立预留后解锁责任转到这里，即使写已抢占本块，快照裁剪仍要等这把锁。
   pg.background_process_lock.unlock();
   // 抢占路径已兑现过共享通知，只有仍阻塞写时才在这里兑现。
   if (!blocked->freed) {
@@ -2499,14 +2499,14 @@ void PGScrubber::on_digest_update_complete(uint64_t generation)
 
   // 当前代的回调必须有对应的未完成项。
   ceph_assert(m_digest_updates_pending > 0);
-  // 只有本批最后一个回调负责推进下一阶段。
+  // 启动循环还持有额外计数时，即使最后一个操作同步退出也由启动方推进。
   if (--m_digest_updates_pending > 0) {
     return;
   }
 
   // Either the last of the chunk's SnapMapper checks is done, and the
   // digest updates can now be started; or the digest updates, too, are done.
-  // 若还有摘要要异步回写则继续等待，否则通知状态机本块可以收尾。
+  // 映射检查归零后尝试启动摘要回写，回写也无在途项时才通知状态机。
   if (!start_digest_updates()) {
     handle_event(ScrubContext::digest_updates_complete_t{});
   }
@@ -2532,7 +2532,7 @@ bool PGScrubber::start_digest_updates()
   m_digest_updates_pending = updates.size() + 1;
   // 每个对象单独回写数据和 omap 摘要，并携带当前块代号。
   for (const auto &du : updates) {
-    // ScrubDigestUpdate 退出时归还计数，提前退出也会通知，不能据此判定回写成功。
+    // ScrubDigestUpdate 提交后等 all_completed，对象已消失时跳过回写，两条路径退出时都归还计数。
     std::ignore = pg.shard_services.start_operation_may_interrupt<
       interruptor, ScrubDigestUpdate>(
         &pg, du.oid, du.data_digest, du.omap_digest,
