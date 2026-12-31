@@ -211,7 +211,7 @@ public:
   // 全请求共用统计增量，等克隆重叠区间更新后再计入 PG。
   object_stat_sum_t delta_stats;
 
-  // 事务移交前读取累计字节数，供请求统计使用。
+  // 请求统计取提交前的事务编码字节数，包含索引等开销，后续追加的元数据尚未计入。
   size_t get_bytes_written() {
     return txn.get_num_bytes();
   }
@@ -398,7 +398,7 @@ private:
   watch_ierrorator::future<> do_op_list_watchers(
     OSDOp& osd_op,
     const ObjectState& os);
-  // 先返回通知编号，再由延迟动作向各订阅投递。
+  // 先将编号编码到操作输出，延迟动作发起投递后，客户端请求才进入回包阶段。
   watch_ierrorator::future<> do_op_notify(
     OSDOp& osd_op,
     const ObjectState& os);
@@ -529,7 +529,7 @@ public:
   interruptible_errorated_future<osd_op_errorator>
   execute_op(OSDOp& osd_op);
 
-  // 第一个结果控制提交锁释放，第二个结果控制请求何时可以应答。
+  // PG 用第一项控制提交锁，客户端依次等待两项成功后才进入正常回包阶段。
   using rep_op_fut_tuple =
     std::tuple<interruptible_future<>, interruptible_future<>>;
   // 异步取得两个阶段的等待句柄，取得句柄时复制可能仍在进行。
@@ -621,7 +621,7 @@ public:
     return cloning_ctx->coid;
   }
 
-  // PG 清理克隆缓存后释放执行器持有的临时状态。
+  // PG 回滚时先按克隆标识清理注册表，再释放这里暂存的克隆和快照集合。
   void reset_cloning_ctx() {
     cloning_ctx.reset();
   }
@@ -686,7 +686,8 @@ auto OpsExecuter::with_effect_on_obc(
   return std::forward<MainFunc>(main_func)(ctx_ref);
 }
 
-// PG 持有恢复快照，助手只判断本次是否需要恢复。
+// 助手保存 PG 提供的恢复回调，按执行器的写计数决定是否调用。
+// 只在 PG 执行子操作和检查池容量期间生效，通过检查后退出守卫就会撤销。
 template <class Func>
 struct OpsExecuter::RollbackHelper {
   // 在执行阶段异常退出时由 PG 的退出守卫调用。
@@ -737,7 +738,7 @@ void OpsExecuter::RollbackHelper<Func>::rollback_obc_if_modified()
 }
 
 // PgOpsExecuter -- a class for executing ops targeting a certain PG.
-// PG 范围的列举请求独立于单对象事务执行。
+// PG 级列举直接借用消息和 PG，无需创建单对象事务或取得对象锁。
 class PgOpsExecuter {
   // 列举跨越后端等待时沿用 PG 中断条件。
   template <typename T = void>

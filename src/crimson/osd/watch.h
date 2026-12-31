@@ -161,11 +161,11 @@ public:
   // 直接丢弃本地状态，不逐项完成通知。
   void discard_state();
 
-  // 先退出各通知的等待集合，再丢弃状态。
+  // 等待退出各通知及由此触发的完成消息发送，连接索引的跨核注销另行完成。
   seastar::future<> remove();
 
   /// Call when notify_ack received on notify_id
-  // 按编号消费一次确认并把回复交给通知发起方汇总。
+  // 按编号消费一次确认，由本核的 Notify 汇总回复后再发给通知发起方。
   seastar::future<> notify_ack(
     uint64_t notify_id, ///< [in] id of acked notify
     const ceph::bufferlist& reply_bl); ///< [in] notify reply buffer
@@ -206,7 +206,7 @@ public:
   }
   // 通知超时后撤销对应的重放项。
   void cancel_notify(const uint64_t notify_id);
-  // 通过内部取消订阅操作移除持久记录。
+  // 定时器到期或地址被列入阻止名单时发起内部 UNWATCH，调用方不等待请求结束。
   void do_watch_timeout();
 };
 
@@ -420,7 +420,8 @@ seastar::future<> Notify::create_n_propagate(
       private_ctag_t{},
       begin, end,
       std::forward<Args>(args)...);
-    // 每轮等待当前订阅登记和可能的发送，再开始下一轮。
+    // 遍历调用者提供的范围，确认或超时可同时缩小通知自己的等待集合。
+    // 每轮只等当前订阅登记和可能的发送，不等客户端确认。
     return seastar::do_for_each(begin, end, [=] (auto& watchref) {
       // 用同一个通知实例归集不同订阅的回复。
       return watchref->start_notify(notify);

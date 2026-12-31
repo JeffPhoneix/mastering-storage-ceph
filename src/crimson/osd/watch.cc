@@ -133,7 +133,7 @@ seastar::future<> Watch::notify_ack(
   return notify->complete_watcher(shared_from_this(), reply_bl);
 }
 
-// 超时取消订阅完成后用清理前保留的连接报告断开。
+// 内部请求结束后用预留连接报告断开，中断也可能被内部请求吸收，不能据此判断删除已落盘。
 seastar::future<> Watch::send_disconnect_msg(crimson::net::ConnectionXcoreRef conn)
 {
   // `conn` is passed in explicitly (rather than read from this->conn) because
@@ -187,7 +187,7 @@ void Watch::cancel_notify(const uint64_t notify_id)
                    __func__, notify_id);
     return;
   }
-  // 删除后该项不再参与重连重放。
+  // 后续重连取快照时不再包含该项，已复制到重放快照的引用仍然有效。
   in_progress_notifies.erase(it);
 }
 
@@ -247,7 +247,7 @@ seastar::future<> Notify::remove_watcher(WatchRef watch)
   if (watchers.empty()) {
     // 在异步发送前封闭状态，阻止另一条路径重复完成。
     complete = true;
-    // 此处断言定时器曾启动，非空集合的正常收尾依赖有效期限。
+    // 断言要求此时仍能取消计时器，构造时若超时值为零就不满足这个条件。
     [[maybe_unused]] bool was_armed = timeout_timer.cancel();
     assert(was_armed);
     // 将完成消息的发送结果传回最后一个退出者。
@@ -346,7 +346,7 @@ void Notify::do_notify_timeout()
   // already emptied here, tripping their asserts (debug) or emitting a second
   // NOTIFY_COMPLETE (release). Setting `complete` makes the late ACK a no-op via
   // the guards in those methods.
-  // 在撤销缓存之前阻止后续投递和确认。
+  // 先封闭通知，尚未执行的 start_notify 会跳过登记，迟到确认也不再计入。
   complete = true;
   // 只遍历仍未回复的订阅。
   for (auto& watcher : watchers) {

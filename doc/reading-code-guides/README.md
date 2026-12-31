@@ -155,7 +155,7 @@
 | 0087 | common · 计数与日志 · BackTrace、EventTrace | 17 | [30 公共缓冲、编码与并发](30-buffers.md) | [darwin_errno.cc](../../src/common/darwin_errno.cc#L23) |
 | 0088 | rgw/services · svc_bilog_rados、svc_bucket_sync | 9 | [26 网关多站点同步与回收](26-multisite.md) | [svc_bilog_rados.cc](../../src/rgw/services/svc_bilog_rados.cc#L864) |
 | 0089 | rgw · 请求分发 · rgw_rest_client、rgw_rest_config | 10 | [24 RGW 协议入口与鉴权](24-gateway.md) | [rgw_rest_ratelimit.cc](../../src/rgw/rgw_rest_ratelimit.cc#L273) |
-| 0090 | crimson/osd · ops_executer、projected_log | 8 | [28 Crimson 的分片执行](28-crimson.md) | [ops_executer.cc](../../src/crimson/osd/ops_executer.cc#L903) |
+| 0090 | crimson/osd · ops_executer、projected_log | 8 | [28 Crimson 的分片执行](28-crimson.md) | [ops_executer.cc](../../src/crimson/osd/ops_executer.cc#L905) |
 | 0091 | rgw · rgw_lib、rgw_lua | 17 | [24 RGW 协议入口与鉴权](24-gateway.md) | [rgw_lib.cc](../../src/rgw/rgw_lib.cc#L202) |
 | 0092 | osd/scrubber · scrub_job、scrub_machine | 7 | [11 回填、快照清理与巡检](11-backfill.md) | [scrub_machine.cc](../../src/osd/scrubber/scrub_machine.cc#L982) |
 | 0093 | librbd/api · Migration、Snapshot | 6 | [18 RBD 锁、快照和克隆](18-exclusive.md) | [Trash.cc](../../src/librbd/api/Trash.cc#L456) |

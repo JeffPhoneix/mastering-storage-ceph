@@ -44,10 +44,10 @@ public:
     add_impl(std::move(e));
   }
 
-  // 正式日志接管到版本 s 为止的条目，包含边界本身。
+  // 主 PG 在同一轮先裁掉不晚于 s 的投影，再将本批追加到内存日志。
   void trim(const eversion_t& s) {
     // 版本严格递增，遇到第一条更新的记录即可停下。
-    // 主 PG 在日志处理时按本批末版本移交，请求最终完成还要等后端信号。
+    // 复制后端此时尚未提交本地存储事务，裁剪水位不能用作落盘水位。
     while (head_idx < entries.size() && entries[head_idx].version <= s) {
       ++head_idx;
     }
@@ -145,6 +145,7 @@ public:
   }
 
   // 命中时还原请求结果，未命中由 PG 继续查正式日志。
+  // 命中后 PG 调用 request_committed，复制后端会等待该版本剩余的确认，纠删码后端直接返回。
   bool get_request(
     const osd_reqid_t& r,
     eversion_t* version,
@@ -153,7 +154,6 @@ public:
     std::vector<pg_log_op_return_item_t>* op_returns) const
   {
     // 版本、用户版本和返回码必须有接收位置，逐操作结果可省略。
-    // PG 查重命中后仍调用后端等待该版本提交，不能凭在途记录直接确认成功。
     ceph_assert(version);
     ceph_assert(user_version);
     ceph_assert(return_code);

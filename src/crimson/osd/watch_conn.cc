@@ -128,7 +128,7 @@ seastar::future<> Watch::connect(crimson::net::ConnectionXcoreRef conn, bool)
         std::vector<NotifyRef>(std::begin(in_progress_notifies),
                                std::end(in_progress_notifies)),
         [this_shared](auto& buffered) {
-          // 顺序遍历快照，逐项使用发送时的连接状态。
+          // 每次发送只复查连接，期间已确认或超时的快照项仍可能发出。
           return seastar::do_for_each(buffered, [this_shared](auto& notify) {
             return this_shared->send_notify_msg(notify);
           });
@@ -152,7 +152,7 @@ void Watch::discard_state()
     // reference cycle (Watch -> conn -> OSDConnectionPriv -> WatchConState ->
     // foreign Watch). Fire-and-forget: discard_state() is synchronous, and
     // deregister_from_conn() keeps the connection alive across its own hop.
-    // 异步注销自行保活连接，本核无需等待即可释放句柄。
+    // 注销打破订阅经连接索引持有自身的循环，跨核期间由 finally 保活连接。
     std::ignore = deregister_from_conn();
     conn = {};
   }
@@ -175,7 +175,7 @@ seastar::future<> Watch::remove()
                      this_shared->get_cookie(),
                      notify->ninfo.notify_id);
       // 该订阅若是最后一项，这里会等待完成消息发送。
-      // 超时路径的内部取消订阅等待这些完成消息后，才用预留连接发断开事件。
+      // 内部 UNWATCH 正常执行完这些动作后，超时回调才用预留连接发断开事件。
       return notify->remove_watcher(this_shared);
     }).then([this_shared=shared_from_this()] {
       // 前面的操作正常结束后才统一丢弃状态。

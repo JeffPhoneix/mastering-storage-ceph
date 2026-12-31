@@ -39,6 +39,7 @@ namespace {
     case CEPH_OSD_OP_WRITEFULL:
     case CEPH_OSD_OP_WRITESAME:
     case CEPH_OSD_OP_APPEND:
+    // COPY_FROM2 也列入预查范围，但进入下方分派后会落入默认分支。
     case CEPH_OSD_OP_COPY_FROM2:
       return true;
     // 其他操作绕过这层预查，仍受后续池容量策略约束。
@@ -66,7 +67,7 @@ OpsExecuter::call_ierrorator::future<> OpsExecuter::do_op_call(OSDOp& osd_op)
   std::string cname, mname;
   ceph::bufferlist indata;
   try {
-    // 按协议给出的三个字节长度连续拆出类名、方法名和参数。
+    // 按各字段声明的字节数依次拆出类名、方法名和参数。
     auto bp = std::begin(osd_op.indata);
     bp.copy(osd_op.op.cls.class_len, cname);
     bp.copy(osd_op.op.cls.method_len, mname);
@@ -119,8 +120,7 @@ OpsExecuter::call_ierrorator::future<> OpsExecuter::do_op_call(OSDOp& osd_op)
   // 用调用前的计数作基线，排除同一请求更早的子操作。
   const auto prev_rd = num_read;
   const auto prev_wr = num_write;
-  // 让同步方法在可中断的异步上下文中运行，输入随回调转移。
-  // 客户端入口以 PG 和起始纪元建立中断条件，区间切换后的旧回调不应继续改写结果。
+  // 当前核的 Seastar 线程沿用请求的中断条件，回调接管输入并借用执行器。
   return interruptor::async(
     [this, method, indata=std::move(indata)]() mutable {
       ceph::bufferlist outdata;
@@ -240,7 +240,7 @@ OpsExecuter::watch_ierrorator::future<> OpsExecuter::do_op_watch_subop_watch(
     connect_ctx_t{ osd_op, get_message(), conn },
     [&](auto& ctx) {
       const auto& entity = ctx.key.second;
-      // 同键已存在时保留原记录，重复登记仍可进入连接阶段。
+      // 仅插入新键时移动 ctx.info，重复登记保留原记录，仍会执行连接动作。
       auto [it, emplaced] =
         os.oi.watchers.try_emplace(ctx.key, std::move(ctx.info));
       // 只有新增记录才需要让事务体现这次元数据修改。
@@ -262,7 +262,7 @@ OpsExecuter::watch_ierrorator::future<> OpsExecuter::do_op_watch_subop_watch(
       // 尚无运行时实例才创建绑定当前对象与 PG 的订阅。
       if (emplaced) {
         const auto& [cookie, entity] = ctx.key;
-        // 从任务上下文取订阅信息并把 PG 引用交给超时路径。
+        // 这里读取任务里的 info，未从持久表回读，新登记时该字段已作为移动源。
         it->second = crimson::osd::Watch::create(
           obc, ctx.info, entity, std::move(pg));
         logger().info("op_effect: added new watcher: {}", ctx.key);
@@ -559,6 +559,7 @@ OpsExecuter::watch_ierrorator::future<> OpsExecuter::do_op_notify_ack(
         // here we behave differently than ceph-osd. For historical reasons,
         // it falls back to using `osd_op.op.watch.cookie` as `ctx.notify_id`.
         // crimson just returns EINVAL if the data cannot be decoded.
+        // 此处不回退到旧版 cookie，若 FAILOK 放过错误，先前入队的动作仍在。
         return crimson::ct_error::invarg::make();
       }
       return watch_errorator::now();
@@ -852,7 +853,8 @@ OpsExecuter::do_execute_op(OSDOp& osd_op)
   // When crimson has more reactors than seastore shards, the PG runs on an
   // alien reactor whose local store shard is inactive. Fullness lives on the
   // owning reactor; resident_store_full() is nullopt in that case.
-  // 仅预查可能分配数据的操作，显式尝试满池写入的请求跳过此关。
+  // FULL_TRY 跳过存储预查，FULL_FORCE 单独出现时仍要检查。
+  // PG 随后还会对字节数或对象数净增的请求检查池满标志，FULL_TRY 仍可能收到配额或空间错误。
   if (op_may_allocate(osd_op.op.op) &&
       !get_message().has_flag(CEPH_OSD_FLAG_FULL_TRY)) {
     // 可在本核取得容量状态时直接使用，空可选值表示需要跨核查询。
@@ -1067,7 +1069,7 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
 				delta_stats, whiteout, num_bytes);
 	},
 	[](auto &&ctx, ObjectContextRef obc, Ref<PG>) {
-	  // 等待每个订阅退出通知集合并解除连接登记。
+	  // 逐个等待订阅退出通知集合，跨核注销由各订阅自行发起，无需等它返回。
 	  return seastar::do_for_each(
 	    obc->watchers,
 	    [](auto &p) { return p.second->remove(); }
@@ -1284,7 +1286,8 @@ OpsExecuter::flush_changes_and_submit(
     if (auto log_rit = log_entries.rbegin(); log_rit != log_entries.rend()) {
       ceph_assert(log_rit->version == osd_op_params->at_version);
     }
-    // PG 先登记投影日志，再把对象引用、事务和日志交给具体后端。
+    // PG 正常提交时先登记投影日志，再把对象引用、事务和日志交给具体后端。
+    // 若 PG 已在停止，提交信号携带关机异常，单看此时就绪的第二项无法判断写入成功。
     auto [_submitted, _all_completed] = co_await pg->submit_transaction(
       std::move(obc),
       // 只有新克隆和快照回滚才各自携带额外对象引用。
@@ -1296,10 +1299,10 @@ OpsExecuter::flush_changes_and_submit(
       std::move(log_entries)
     );
 
-    // 复制池中第一项等待副本消息发送，PG 据此释放提交锁。
-    // 提交守卫随第一条延续移交，正常返回或延续被销毁时释放，第二条链可以继续等待。
+    // 复制池等各发送完成，纠删码池启动读改写流水线后第一项即就绪。
+    // PG 把解锁守卫交给第一项的回调，回调销毁时释放提交锁，其他对象才可分配版本。
     submitted = std::move(_submitted);
-    // 第二项覆盖本地存储完成和所需副本确认，稍后还可串接对象动作。
+    // 复制池等本地事务与远端确认，纠删码池等队首操作的提交和缓存计数都归零后回调。
     all_completed = std::move(_all_completed);
   } else {
     // 无事务的读操作也有统计需要汇入 PG。
@@ -1312,7 +1315,7 @@ OpsExecuter::flush_changes_and_submit(
     // informing snap mapper
     // 只延长最终完成链，提交锁无需等到订阅消息发送结束。
     all_completed =
-      // 捕获 PG 引用并借用执行器，外层请求需保留执行器到动作完成。
+      // 回调持有 PG 引用，借用的执行器由等待完成的客户端请求协程保活。
       std::move(all_completed).then_interruptible([this, pg=this->pg] {
       // let's do the cleaning of `op_effects` in destructor
       // 在原区间仍有效时按登记顺序逐项等待，前项失败会阻止后续动作。
@@ -1417,7 +1420,7 @@ pg_log_entry_t OpsExecuter::prepare_head_update(
       pending_attrs);
   } else {
     // reset cached ObjectState without enforcing eviction
-    // 实际删除后只保留对象标识，清除缓存中的旧版本与属性状态。
+    // 这里只重置对象信息并保留标识，独立的属性缓存由后端在提交时处理。
     obc->obs.oi = object_info_t(obc->obs.oi.soid);
   }
 
