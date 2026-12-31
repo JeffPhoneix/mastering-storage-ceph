@@ -22,7 +22,9 @@
 extern "C" {
 #endif
 
+// 从零编号，将位 i 移到位 31−i，用于对象哈希的按位排序键。
 extern uint32_t reverse_bits(uint32_t v);
+// 颠倒八个十六进制数位的顺序，各数位内部的比特保持原序。
 extern uint32_t reverse_nibbles(uint32_t retval);
 
 #ifdef __cplusplus

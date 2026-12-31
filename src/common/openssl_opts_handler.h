@@ -18,6 +18,7 @@
 
 namespace ceph {
   namespace crypto {
+    // 全局上下文就绪后调用，返回只表示一次初始化尝试已结束，无法据此确认加速生效。
     void init_openssl_once();
   }
 }

@@ -29,6 +29,7 @@
 //
 // Returns an empty string on success, and an error string otherwise.
 //
+// 逐项传入参数并以空指针结束，调用同步等待，返回文本用于报告错误而非命令输出。
 std::string run_cmd(const char *cmd, ...);
 
 #endif

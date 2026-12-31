@@ -26,8 +26,11 @@ see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
 /* Under winnt, 1) gas supports the following as names and 2) in particular
    defining "toc" breaks the FUNC_START macro as ".toc" becomes ".2" */
 
+// 为预处理后的汇编提供通用寄存器编号，数值也能直接参与指令字段编码。
 #define r0	0
+// 栈指针占用一号寄存器。
 #define sp	1
+// 二号寄存器用于访问目录表，后面的部分调用约定会撤销这个别名以保留重定位语法。
 #define toc	2
 #define r3	3
 #define r4	4
@@ -59,6 +62,7 @@ see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
 #define r30	30
 #define r31	31
 
+// 条件寄存器分为八个字段，分支指令可指定检查哪一组比较结果。
 #define cr0	0
 #define cr1	1
 #define cr2	2
@@ -68,6 +72,7 @@ see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
 #define cr6	6
 #define cr7	7
 
+// 浮点寄存器别名用作汇编操作数，基础编号范围为零至三十一。
 #define f0	0
 #define f1	1
 #define f2	2
@@ -101,6 +106,7 @@ see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
 #define f30	30
 #define f31	31
 
+// 启用 VSX 后补充高半区的别名，注意此表中 f50 实际展开为 30。
 #ifdef __VSX__
 #define f32	32
 #define f33	33
@@ -136,6 +142,7 @@ see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
 #define f63	63
 #endif
 
+// 启用向量扩展时提供向量寄存器编号，CRC 汇编将这些数值传给指令编码宏。
 #ifdef __ALTIVEC__
 #define v0	0
 #define v1	1
@@ -171,6 +178,7 @@ see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
 #define v31	31
 #endif
 
+// VSX 操作数使用六位编号，此处的 vs50 与 vs30 实际展开为同一数值。
 #ifdef __VSX__
 #define vs0	0
 #define vs1	1
@@ -242,12 +250,14 @@ see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
  * Macros to glue together two tokens.
  */
 
+// 根据预处理器支持的拼接语法，把符号前缀和函数名合成一个标记。
 #ifdef __STDC__
 #define XGLUE(a,b) a##b
 #else
 #define XGLUE(a,b) a/**/b
 #endif
 
+// 外层先展开实参，再交给内层拼接，避免把前缀宏名直接拼进符号。
 #define GLUE(a,b) XGLUE(a,b)
 
 /*
@@ -256,13 +266,17 @@ see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
  * the real function with one or two leading periods respectively.
  */
 
+// 调用约定决定公开符号是代码入口还是指向入口的函数描述符。
 #if defined(__powerpc64__) && _CALL_ELF == 2
 
 /* Defining "toc" above breaks @toc in assembler code.  */
+// 保留汇编中的目录表重定位标记，避免预处理器把它替换为数字。
 #undef toc
 
+// 将目标平台的用户符号前缀并入函数名，跳转时沿用同一符号。
 #define FUNC_NAME(name) GLUE(__USER_LABEL_PREFIX__,name)
 #define JUMP_TARGET(name) FUNC_NAME(name)
+// 全局入口根据十二号寄存器建立目录表基址，本地入口可跳过这段计算。
 #define FUNC_START(name) \
 	.type FUNC_NAME(name),@function; \
 	.globl FUNC_NAME(name); \
@@ -271,17 +285,21 @@ FUNC_NAME(name): \
 	addi 2,2,(.TOC.-0b)@l; \
 	.localentry FUNC_NAME(name),.-FUNC_NAME(name)
 
+// 在完整入口定义上增加隐藏可见性。
 #define HIDDEN_FUNC(name) \
   FUNC_START(name) \
   .hidden FUNC_NAME(name);
 
+// 以当前位置减去函数入口得到代码字节数。
 #define FUNC_END(name) \
 	.size FUNC_NAME(name),.-FUNC_NAME(name)
 
 #elif defined (__powerpc64__)
 
+// 该调用约定使用带点的代码符号，外部函数名留给描述符。
 #define FUNC_NAME(name) GLUE(.,name)
 #define JUMP_TARGET(name) FUNC_NAME(name)
+// 在描述符段写入入口、目录表基址和零值，再切回原段定义代码。
 #define FUNC_START(name) \
 	.section ".opd","aw"; \
 name: \
@@ -294,25 +312,30 @@ name: \
 	.globl GLUE(.,name); \
 GLUE(.,name):
 
+// 描述符和实际代码入口都要隐藏。
 #define HIDDEN_FUNC(name) \
   FUNC_START(name) \
   .hidden name;	\
   .hidden GLUE(.,name);
 
+// 用代码末尾的局部标签计算长度，排除描述符所占空间。
 #define FUNC_END(name) \
 GLUE(.L,name): \
 	.size GLUE(.,name),GLUE(.L,name)-GLUE(.,name)
 
 #elif defined(_CALL_AIXDESC)
 
+// 可重定位模式决定函数描述符使用哪一个全局偏移表段。
 #ifdef _RELOCATABLE
 #define DESC_SECTION ".got2"
 #else
 #define DESC_SECTION ".got1"
 #endif
 
+// 跳转目标取带点的代码入口，避免把描述符当成指令。
 #define FUNC_NAME(name) GLUE(.,name)
 #define JUMP_TARGET(name) FUNC_NAME(name)
+// 以三个长字记录入口、全局偏移表和保留值，再回到代码段。
 #define FUNC_START(name) \
 	.section DESC_SECTION,"aw"; \
 name: \
@@ -325,41 +348,50 @@ name: \
 	.globl GLUE(.,name); \
 GLUE(.,name):
 
+// 同时限制描述符与带点入口的符号可见性。
 #define HIDDEN_FUNC(name) \
   FUNC_START(name) \
   .hidden name; \
   .hidden GLUE(.,name);
 
+// 用同一代码段中的起止标签计算函数大小。
 #define FUNC_END(name) \
 GLUE(.L,name): \
 	.size GLUE(.,name),GLUE(.L,name)-GLUE(.,name)
 
 #else
 
+// 其余调用约定直接使用带平台前缀的函数符号。
 #define FUNC_NAME(name) GLUE(__USER_LABEL_PREFIX__,name)
+// 位置无关代码经过程链接表跳转，另一分支直接引用函数名。
 #if defined __PIC__ || defined __pic__
 #define JUMP_TARGET(name) FUNC_NAME(name@plt)
 #else
 #define JUMP_TARGET(name) FUNC_NAME(name)
 #endif
+// 公开符号本身就是第一条指令的位置。
 #define FUNC_START(name) \
 	.type FUNC_NAME(name),@function; \
 	.globl FUNC_NAME(name); \
 FUNC_NAME(name):
 
+// 沿用普通入口布局，只将符号标为隐藏。
 #define HIDDEN_FUNC(name) \
   FUNC_START(name) \
   .hidden FUNC_NAME(name);
 
+// 末尾局部标签与入口之差给出代码长度。
 #define FUNC_END(name) \
 GLUE(.L,name): \
 	.size FUNC_NAME(name),GLUE(.L,name)-FUNC_NAME(name)
 #endif
 
+// 以下栈展开辅助宏仅在 GCC 内部构建条件下定义。
 #ifdef IN_GCC
 /* For HAVE_GAS_CFI_DIRECTIVE.  */
 #include "auto-host.h"
 
+// 汇编器支持时记录过程边界、寄存器保存位置和恢复规则，否则各宏展开为空。
 #ifdef HAVE_GAS_CFI_DIRECTIVE
 # define CFI_STARTPROC			.cfi_startproc
 # define CFI_ENDPROC			.cfi_endproc
@@ -375,6 +407,7 @@ GLUE(.L,name): \
 #endif
 #endif
 
+// 在 Linux 目标上写入栈属性标记后切回原段，后续指令仍落在原来的段中。
 #if defined __linux__
 	.section .note.GNU-stack
 	.previous

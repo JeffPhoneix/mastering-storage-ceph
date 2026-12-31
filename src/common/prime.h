@@ -14,4 +14,5 @@
 #pragma once
 #define CEPH_PRIME_H
 
+// 判断小整数是否为素数，监视器用它校验纠删码参数加一后的值。
 bool is_prime(int n);
