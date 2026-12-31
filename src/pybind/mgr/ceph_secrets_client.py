@@ -8,15 +8,19 @@ from ceph_secrets_types import SecretScope
 
 logger = logging.getLogger(__name__)
 
+# 调用者可以传作用域枚举或字符串，地址合法性由目标模块检查。
 ScopeArg = Union[SecretScope, str]
 
 
+# 客户端只依赖模块间调用接口，无需持有密钥存储对象。
 class MgrRemote(Protocol):
     """Minimal interface required from the mgr object."""
+    # 按模块名和方法名分派，业务参数按名称传递。
     def remote(self, module: str, method: str, **kwargs: Any) -> Any:
         ...
 
 
+# 将密钥操作转给当前活跃管理器中的模块，客户端不缓存记录。
 class CephSecretsClient:
     """Thin client for calling the ceph_secrets mgr module via mgr.remote().
 
@@ -35,22 +39,31 @@ class CephSecretsClient:
             version = rec["metadata"]["version"]
     """
 
+    # 默认名称须与管理器加载的模块名一致。
     DEFAULT_MODULE = "ceph_secrets"
 
+    # 绑定发起调用的管理器和本客户端使用的目标模块。
     def __init__(self, mgr: MgrRemote, module: str = DEFAULT_MODULE) -> None:
+        # 保存调用端实例，后续请求共用它的跨模块入口。
         self.mgr = mgr
+        # 显式指定的模块名会覆盖默认目标。
         self.module = module
 
+    # 统一包装分派失败和目标方法抛出的异常。
     def _remote(self, method: str, **kwargs: Any) -> Any:
         try:
+            # 同步返回目标方法的结果，正常的空值原样保留。
             return self.mgr.remote(self.module, method, **kwargs)
+        # 参数错误和记录损坏也会进入这里，不能仅据提示认定模块未启用。
         except Exception as e:
+            # 保留原始异常链，此处不重试可能已经生效的写入。
             raise RuntimeError(
                 f"Cannot call secrets mgr-module '{self.module}' (is it enabled?) {e}"
             ) from e
 
     # ---- epoch ----
 
+    # 按命名空间查询变更线索，后端分步读写计数，并发更新可能合并。
     def secret_get_epoch(self, namespace: str) -> int:
         """Return the current mutation epoch for *namespace*.
 
@@ -71,10 +84,12 @@ class CephSecretsClient:
             The current epoch as a non-negative integer.  Starts at 0 for a
             namespace that has never been written to.
         """
+        # 后端在计数键缺失或内容无法转成整数时都返回零。
         return self._remote("secret_get_epoch", namespace=namespace)
 
     # ---- module API wrappers ----
 
+    # 按完整地址读取记录，默认只取元数据。
     def secret_get(
         self,
         namespace: str,
@@ -112,15 +127,18 @@ class CephSecretsClient:
             A dict of the form ``{"metadata": {...}}`` plus optional ``data``,
         or ``None`` if not found.
         """
+        # 目标模块将查无记录映射为缺省值，损坏的记录仍会触发异常。
         return self._remote(
             "secret_get",
             namespace=namespace,
             scope=scope,
             target=target,
             name=name,
+            # 只有显式要求揭示时，返回字典才携带密钥内容。
             reveal=reveal,
         )
 
+    # 需要直接消费明文时调用独立的取值接口。
     def secret_get_value(
         self,
         namespace: str,
@@ -147,6 +165,7 @@ class CephSecretsClient:
         Returns:
             The stored string, or ``None`` if the secret does not exist.
         """
+        # 目标方法取出记录的数据字段，未找到时返回空值而非空字符串。
         return self._remote(
             "secret_get_value",
             namespace=namespace,
@@ -155,6 +174,7 @@ class CephSecretsClient:
             name=name,
         )
 
+    # 查询单条记录的版本，删除后重建会从版本一重新开始。
     def secret_get_version(
         self,
         namespace: str,
@@ -181,6 +201,7 @@ class CephSecretsClient:
             The current version as a positive integer, or ``None`` if the
             secret does not exist.
         """
+        # 直接调用版本接口，避免把完整记录带回调用模块。
         return self._remote(
             "secret_get_version",
             namespace=namespace,
@@ -189,6 +210,7 @@ class CephSecretsClient:
             name=name,
         )
 
+    # 一次跨模块调用查询多个地址，目标模块逐个解析和读取。
     def secret_get_versions(self, uris: List[str]) -> Dict[str, Optional[int]]:
         """Batch-fetch version numbers for a list of secret URIs.
 
@@ -217,8 +239,10 @@ class CephSecretsClient:
             A dict keyed by the input URI mapping to the current version
             integer, or ``None`` if the secret does not exist.
         """
+        # 非法地址被跳过，合法但不存在的地址保留键且值为缺省值。
         return self._remote("secret_get_versions", uris=uris)
 
+    # 写入非空字符串和策略，调用者只收到写后元数据。
     def secret_set(
         self,
         namespace: str,
@@ -258,6 +282,7 @@ class CephSecretsClient:
             response intentionally omits ``ref`` and never includes the data
             payload.
         """
+        # 后端先写记录再更新命名空间计数，两步不构成原子事务。
         return self._remote(
             "secret_set",
             namespace=namespace,
@@ -265,10 +290,13 @@ class CephSecretsClient:
             target=target,
             name=name,
             data=data,
+            # 标记本次写入的来源，自动生成时由调用方显式传假。
             user_made=user_made,
+            # 旧记录的策略决定能否覆盖，本次传值决定后续能否再改。
             editable=editable,
         )
 
+    # 删除按地址定位的记录，允许重复请求。
     def secret_rm(
         self,
         namespace: str,
@@ -291,7 +319,9 @@ class CephSecretsClient:
             True if the secret existed and was removed; False if it was not
             found.
         """
+        # 布尔值反映删除前是否查到记录，调用异常不会转为假。
         return bool(
+            # 后端即使未查到也会请求删除，只有查到时才推进计数。
             self._remote(
                 "secret_rm",
                 namespace=namespace,
@@ -301,6 +331,7 @@ class CephSecretsClient:
             )
         )
 
+    # 检查对象中无法读取或格式不合法的引用。
     def scan_unresolved_refs(self, obj: Any, namespace: str) -> Any:
         """Return all unresolved secret URI references found in *obj*.
 
@@ -321,8 +352,10 @@ class CephSecretsClient:
         Returns:
             A collection of unresolved reference strings found in *obj*.
         """
+        # 目标模块试读合法引用，将读取失败项与错误引用合并去重。
         return self._remote("scan_unresolved_refs", obj=obj, namespace=namespace)
 
+    # 收集对象依赖的地址，不要求记录已经存在。
     def scan_refs(self, obj: Any, namespace: str) -> Any:
         """Return all secret URI references found in *obj*.
 
@@ -341,8 +374,10 @@ class CephSecretsClient:
         Returns:
             A collection of all secret URI strings found in *obj*.
         """
+        # 命名空间用于标记异常引用，合法地址沿用自身的命名空间。
         return self._remote("scan_refs", obj=obj, namespace=namespace)
 
+    # 生成替换了密钥引用的对象，返回值可能含明文。
     def resolve_object(self, obj: Any) -> Any:
         """Resolve all secret URI references in *obj*.
 
@@ -361,4 +396,5 @@ class CephSecretsClient:
              Raises RuntimeError if any referenced secret cannot be resolved
              or if the module is unreachable.
         """
+        # 只替换占满整个值的引用，嵌入其他文本或读取失败会使整次调用报错。
         return self._remote("resolve_object", obj=obj)
