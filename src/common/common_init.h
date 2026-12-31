@@ -21,30 +21,39 @@
 
 #include <string>
 
+// 各位可组合，分别影响默认值、全局启动步骤和上下文后台服务。
 enum common_init_flags_t {
   // Set up defaults that make sense for an unprivileged daemon
+  // 为同名实例的管理套接字加入进程和上下文标识。
   CINIT_FLAG_UNPRIVILEGED_DAEMON_DEFAULTS = 0x1,
 
   // By default, don't read a configuration file OR contact mons
+  // 跳过默认配置路径并在全局初始化时禁用监视器配置，显式路径另行处理。
   CINIT_FLAG_NO_DEFAULT_CONFIG_FILE = 0x2,
 
   // Don't close stderr (in daemonize)
+  // 守护进程派生后保留标准错误描述符。
   CINIT_FLAG_NO_CLOSE_STDERR = 0x4,
 
   // don't do anything daemonish, like create /var/run/ceph, or print a banner
+  // 完成初始化时跳过服务线程及其附带的管理套接字启动。
   CINIT_FLAG_NO_DAEMON_ACTIONS = 0x8,
 
   // don't drop privileges
+  // 将切换身份留到后续阶段，已创建的文件可先交给目标用户。
   CINIT_FLAG_DEFER_DROP_PRIVILEGES = 0x10,
 
   // don't contact mons for config
+  // 单独跳过从监视器获取配置的步骤，仍可加载本地文件。
   CINIT_FLAG_NO_MON_CONFIG = 0x20,
 
   // don't expose default cct perf counters
+  // 允许服务线程运行，同时省略上下文默认计数器的创建和拆除。
   CINIT_FLAG_NO_CCT_PERF_COUNTERS = 0x40,
 };
 
 #ifndef WITH_CRIMSON
+// 早期参数携带实体身份和是否跳过默认配置的选择。
 class CephInitParameters;
 
 /*
@@ -64,11 +73,13 @@ class CephInitParameters;
  *
  * Your library may also supply functions to read a configuration file.
  */
+// 返回带初始引用的上下文，调用方随后加载配置并负责归还引用。
 CephContext *common_preinit(const CephInitParameters &iparams,
 			    enum code_environment_t code_env, int flags);
 #endif // #ifndef WITH_CRIMSON
 
 /* Print out some parse error. */
+// 仅报告非空的解析错误，不决定启动流程是否继续。
 void complain_about_parse_error(CephContext *cct,
 				const std::string& parse_error);
 
@@ -84,6 +95,7 @@ void complain_about_parse_error(CephContext *cct,
  * libraries. The most obvious reason for this is that the threads started by
  * the Ceph libraries would be destroyed by a fork().
  */
+// 最后一次派生进程后串行调用，同一上下文重复调用会提前返回。
 void common_init_finish(CephContext *cct);
 
 #endif
