@@ -110,7 +110,7 @@ void dump_bucket(req_state *s, const RGWBucketEnt& ent)
   s->formatter->close_section();
 }
 
-// 将错误表的键转换为网站路由也能使用的状态码和 S3 错误名。
+// 批量删除用正错误码查单项结果，调用方负责将负返回值取反。
 void rgw_get_errno_s3(rgw_http_error *e , int err_no)
 {
   rgw_http_errors::const_iterator r = rgw_http_s3_errors.find(err_no);
@@ -120,7 +120,7 @@ void rgw_get_errno_s3(rgw_http_error *e , int err_no)
     e->http_ret = r->second.first;
     e->s3_code = r->second.second;
   } else {
-    // 未登记的错误统一回退到内部错误。
+    // 未命中时单项日志记 500，批量删除正文用 UnknownError 描述该项。
     e->http_ret = 500;
     e->s3_code = "UnknownError";
   }
@@ -227,7 +227,7 @@ int get_encryption_defaults(req_state *s)
       return -EINVAL;
     }
   }
-  // 客户提供密钥时仅检查桶是否禁止这种方式。
+  // 分段上传会复用会话加密配置，也要在此检查桶是否禁止客户提供密钥。
   if (meta_sse_group & SSE_C_GROUP) {
     /*
      * checked here so part uploads are covered; they never reach the
@@ -451,7 +451,7 @@ void RGWGetObj_ObjStore_S3::send_response()
     rdma_complete = true;
     bufferlist bl;
     const int ret = send_response_data(bl, 0, 0);
-    // 写出失败先保存错误，下一次回调据此跳过远程写入。
+    // 保存失败结果后立即走 HTTP 错误回包，非零 op_ret 阻止再次发起 RDMA 写入。
     if (ret < 0) {
       op_ret = ret;
       send_response_data_error(s->yield);
@@ -605,13 +605,13 @@ int RGWGetObj_ObjStore_S3::send_response_data(bufferlist& bl, off_t bl_ofs,
         return -EIO;
       }
       auto* entry = static_cast<RGWCuObjServer::RDMABufEntry*>(rdma_buf);
-      // 从池条目起点写到客户端描述符指定的位置。
+      // 同步写入从客户端缓冲区偏移零开始，即使请求的是对象中间的一段。
       const ssize_t ret = cuobj->rdma_write_to_client(
           s->object->get_name(), entry, 0, rdma_buf_offset, rdma_descriptor);
       // 无论写入是否成功都归还条目并清空指针，避免析构重复释放。
       cuobj->release_buffer(entry);
       rdma_buf = nullptr;
-      // 远程写入的负返回值原样传给收尾逻辑。
+      // 后续分块失败时客户端可能已收到部分数据，此处原样返回错误，不重传。
       if (ret < 0) {
         ldpp_dout(this, 0) << "rgw_cuobj: ERROR: failed to write to client via RDMA: "
                           << cpp_strerror(ret) << dendl;
@@ -3530,7 +3530,7 @@ static inline void map_qs_metadata(req_state* s, bool crypto_too)
   }
 }
 
-// 解析直接上传和分段写入共用的请求约束。
+// 上传操作在 init_processing 中解析这些约束，失败会在 verify_permission 前返回。
 int RGWPutObj_ObjStore_S3::get_params(optional_yield y)
 {
   // 请求远程传输但服务不可用时不能继续接收数据。
@@ -3543,7 +3543,7 @@ int RGWPutObj_ObjStore_S3::get_params(optional_yield y)
     rdma_active = true;
   }
 
-  // 缺少长度时只有明确的分块传输能确定输入边界。
+  // 即使携带 RDMA 描述符，缺少长度头时仍须声明 chunked。
   if (!s->length) {
     const char *encoding = s->info.env->get("HTTP_TRANSFER_ENCODING");
     if (!encoding || strcmp(encoding, "chunked") != 0) {
@@ -3675,7 +3675,7 @@ int RGWPutObj_ObjStore_S3::get_params(optional_yield y)
   return RGWPutObj_ObjStore::get_params(y);
 }
 
-// 输入结束时完成延迟到正文读完才能做的签名检查。
+// 普通 HTTP 上传在正文读完时触发可选的载荷校验，分段复制和 RDMA 另走取数路径。
 int RGWPutObj_ObjStore_S3::get_data(bufferlist& bl)
 {
   // 公共层按剩余长度和块大小读入数据，返回本次字节数或负错误。
@@ -3684,7 +3684,7 @@ int RGWPutObj_ObjStore_S3::get_data(bufferlist& bl)
   if (ret == 0) {
     // 若请求带有校验器，收尾函数会移走它，执行层再次调用时不会重复验证。
     const int ret_auth = do_aws4_auth_completion();
-    // 校验失败覆盖正常的输入结束信号，阻止上层按成功收尾。
+    // 先前的数据块可能已交给过滤器，校验失败让执行层在写入器 complete 前退出。
     if (ret_auth < 0) {
       return ret_auth;
     }
@@ -3713,10 +3713,11 @@ void RGWPutObj_ObjStore_S3::send_response()
     set_req_state_err(s, op_ret);
     dump_errno(s);
   } else {
-    // 仅成功上传允许配置改写创建状态。
+    // 配置为 201 或 204 时会改写 op_ret，后面的追加位置判断也会看到新值。
     if (s->cct->_conf->rgw_s3_success_create_obj_status) {
       op_ret = get_success_retcode(
 	s->cct->_conf->rgw_s3_success_create_obj_status);
+      // 成功状态也按内部编号的负值写入 s->err.ret，例如 HTTP 201 对应 -STATUS_CREATED。
       set_req_state_err(s, op_ret);
     }
 
@@ -3775,7 +3776,7 @@ void RGWPutObj_ObjStore_S3::send_response()
     }
   }
   if (append) {
-    // 追加成功或位置冲突时都可用当前计费大小提示下一偏移。
+    // 仅 op_ret 仍为零或发生位置冲突时，才用当前计费大小提示下一字节偏移。
     if (op_ret == 0 || op_ret == -ERR_POSITION_NOT_EQUAL_TO_LENGTH) {
       dump_header(s, "x-rgw-next-append-position", cur_accounted_size);
     }
@@ -4935,7 +4936,7 @@ void RGWCopyObj_ObjStore_S3::send_response()
   if (!sent_header)
     send_partial_response(0);
 
-  // 成功时追加修改时间和可用的实体标签，再闭合结果。
+  // 若进度回调已发头而复制最终失败，此处不会重发状态行或补写成功结果。
   if (op_ret == 0) {
     dump_time_exact_seconds(s, "LastModified", mtime);
     if (!etag.empty()) {
@@ -6950,7 +6951,7 @@ int RGWHandler_REST_S3::postauth_init(optional_yield y)
   ret = rgw_validate_tenant_name(s->bucket_tenant);
   if (ret)
     return ret;
-  // 只有桶和对象均存在时才校验实际对象名。
+  // 桶名和对象句柄非空时校验键名，此时尚未查证目标是否存在。
   if (!s->bucket_name.empty() && !rgw::sal::Object::empty(s->object.get())) {
     ret = validate_object_name(s->object->get_name());
     if (ret)
@@ -7131,7 +7132,7 @@ int RGW_Auth_S3::authorize(const DoutPrefixProvider *dpp,
     return -EPERM;
   }
 
-  // 成功时策略写入账户、权限掩码、身份和可选正文校验器。
+  // 策略将身份和可选校验器移入请求状态，认证通过时正文可能尚未读完。
   return rgw::auth::Strategy::apply(dpp, auth_registry.get_s3_main(), s, y);
 }
 
@@ -7623,7 +7624,7 @@ int RGWHandler_REST_S3Website::serve_errordoc(const DoutPrefixProvider *dpp, int
   }
   // 绑定同一请求上下文，清除新操作上的范围和条件读取字段。
   getop->init(driver, s, this);
-  // 错误页读取不沿用原目标的范围与缓存条件。
+  // 这里只清空新操作的条件字段，执行时 get_params 仍会从共享请求环境读取原始头。
   getop->range_str = NULL;
   getop->if_mod = NULL;
   getop->if_unmod = NULL;
@@ -7752,7 +7753,7 @@ int RGWHandler_REST_S3Website::error_handler(int err_no,
        On success, it will return zero, and no further content should be sent to the socket
        On failure, we need the double-error handler
      */
-    // 使用同一身份尝试发送整个错误文档。
+    // 沿用当前身份重新检查错误文档的读取权限。
     new_err_no = RGWHandler_REST_S3Website::serve_errordoc(s, http_error_code, s->bucket->get_info().website_conf.error_doc, y);
     // 负一保留原错误，零表示已接管响应，外层不应重复写入。
     if (new_err_no != -1) {
@@ -9050,7 +9051,7 @@ rgw::auth::s3::STSEngine::authenticate(
     // 角色身份同时接收当前角色配置和令牌中的会话限制。
     auto apl = role_apl_factory->create_apl_role(cct, s, std::move(r),
                                                  std::move(t_attrs), is_impersonating);
-    // 角色身份移交给策略，正文校验器仍由会话密钥创建。
+    // 即使由系统用户代签，角色分支传给正文校验工厂的仍是会话密钥。
     return result_t::grant(std::move(apl), completer_factory(token.secret_access_key));
   } else { // This is for all local users of type TYPE_RGW|ROOT|NONE
     // 本地账户必须能从令牌确定具体用户。
@@ -9070,7 +9071,7 @@ rgw::auth::s3::STSEngine::authenticate(
 
     std::optional<RGWAccountInfo> account;
     std::vector<IAM::Policy> policies;
-    // 用当前用户属性恢复所属账户和身份策略。
+    // 重新加载账户和策略失败时返回 deny，是否继续尝试其他引擎由策略决定。
     ret = load_account_and_policies(dpp, y, driver, user->get_info(),
                                     user->get_attrs(), account, policies);
     if (ret < 0) {
