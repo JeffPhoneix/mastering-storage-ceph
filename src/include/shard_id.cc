@@ -15,6 +15,7 @@
 #include "shard_id.h"
 #include "common/Formatter.h"
 
+// 复制池构造不带分片号的 spg_t 时使用负一，给首个纠删码分片保留零。
 const shard_id_t shard_id_t::NO_SHARD(-1);
 
 void shard_id_t::dump(ceph::Formatter *f) const {
@@ -28,6 +29,7 @@ std::list<shard_id_t> shard_id_t::generate_test_instances() {
   return ls;
 }
 
+// 先取低八位再按整数输出，避免按字符插入流，负一在这里显示为 255。
 std::ostream& operator<<(std::ostream& lhs, const shard_id_t& rhs)
 {
   return lhs << (unsigned)(uint8_t)rhs.id;
