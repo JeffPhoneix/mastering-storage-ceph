@@ -30,6 +30,7 @@
  
 #define dout_subsys ceph_subsys_auth
 
+// GSS 会话沿用空实现，消息签名和验签均直接返回零，不使用握手上下文。
 struct KrbSessionHandler : DummyAuthSessionHandler {
 };
 
