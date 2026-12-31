@@ -6,4 +6,5 @@
 #include "mon/MonCommand.h"
 #include <vector>
 
+// DaemonServer 按前缀查这张静态表做鉴权，MgrStandby 通告可用时在副本中追加 Python 命令。
 extern const std::vector<MonCommand> mgr_commands;
