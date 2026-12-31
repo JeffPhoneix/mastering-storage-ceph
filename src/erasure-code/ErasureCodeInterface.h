@@ -163,10 +163,12 @@
   _Pragma("GCC pop")
 
 
+// 创建放置规则时由调用方提供待修改的 CRUSH 图。
 class CrushWrapper;
 
 namespace ceph {
 
+  // 配置以字符串键值传递，插件初始化可原地补齐默认项。
   typedef std::map<std::string,std::string> ErasureCodeProfile;
 
   inline std::ostream& operator<<(std::ostream& out, const ErasureCodeProfile& profile) {
@@ -182,8 +184,10 @@ namespace ceph {
   }
 
 
+  // ECSwitch 将同一插件实例交给两个后端，按池的优化开关分派读写和修复。
   class ErasureCodeInterface {
   public:
+    // 允许共享引用通过接口销毁实际算法实例。
     virtual ~ErasureCodeInterface() {}
 
     /**
@@ -200,6 +204,7 @@ namespace ceph {
      * @param [out] ss contains informative messages when an error occurs
      * @return 0 on success or a negative errno on error.
      */
+    // 按配置初始化编解码器，调用方应保留补齐后的参数并检查返回码。
     virtual int init(ErasureCodeProfile &profile, std::ostream *ss) = 0;
 
     /**
@@ -208,6 +213,7 @@ namespace ceph {
      *
      * @return the profile in use by the instance
      */
+    // 借用实例的生效配置，注册表用它核对工厂返回的配置。
     virtual const ErasureCodeProfile &get_profile() const = 0;
 
     /**
@@ -224,9 +230,11 @@ namespace ceph {
      * @param [out] ss contains informative messages when an error occurs
      * @return a rule on success or a negative errno on error.
      */
+    // 只给出规则名时采用单区域布局，其余放置参数继承配置。
     virtual int create_rule(const std::string &name,
                             CrushWrapper &crush,
                             std::ostream *ss) const {
+      // 空根和空故障域交给实现解析，未指定设备类别表示保留配置值。
       return create_rule(name, 1, "", "", "", std::nullopt, crush, ss);
     }
 
@@ -237,6 +245,7 @@ namespace ceph {
      *   no device class, which lets a pool drop an inherited class without
      *   editing its profile.
      */
+    // 在传入的图上创建规则，显式空类别可解除继承的设备限制，成功返回规则号。
     virtual int create_rule(const std::string &name,
                             int num_zones,
                             const std::string &root,
@@ -257,6 +266,7 @@ namespace ceph {
      *
      * @return the number of chunks created by encode()
      */
+    // 返回一次完整编码的总片数，包含算法额外生成的局部校验片。
     virtual unsigned int get_chunk_count() const = 0;
 
     /**
@@ -267,6 +277,7 @@ namespace ceph {
      *
      * @return the number of data chunks created by encode()
      */
+    // 返回承载原始字节的片数，末片可包含对齐填充。
     virtual unsigned int get_data_chunk_count() const = 0;
 
     /**
@@ -279,6 +290,7 @@ namespace ceph {
      *
      * @return the number of coding chunks created by encode()
      */
+    // 返回用于恢复的冗余片数，具体哪些缺片组合可恢复取决于算法。
     virtual unsigned int get_coding_chunk_count() const = 0;
 
     /**
@@ -289,6 +301,7 @@ namespace ceph {
      *
      * @return the number of sub-chunks per chunk created by encode()
      */
+    // 返回每片可划分的子块数，兼容读计划按此单位描述范围。
     virtual int get_sub_chunk_count() = 0;
 
     /**
@@ -308,6 +321,7 @@ namespace ceph {
      * @param [in] stripe_width the number of bytes of the object to **encode()**
      * @return the size (in bytes) of a single chunk created by **encode()**
      */
+    // 输入为条带逻辑字节数，返回单片字节数，须考虑数据片数和算法对齐要求。
     virtual unsigned int get_chunk_size(unsigned int stripe_width) const = 0;
 
     /**
@@ -326,11 +340,13 @@ namespace ceph {
      * @param [out] minimum chunk indexes to retrieve
      * @return **0** on success or a negative errno on error.
      */
+    // 从可用片中选出获取目标内容所需的片号，成功只表示可以安排读取。
     virtual int minimum_to_decode(const shard_id_set &want_to_read,
                           const shard_id_set &available,
                           shard_id_set &minimum_set) = 0;
 
     // Interface for legacy EC.
+    // 兼容接口按片号返回若干子块区间，每对数值表示起始子块和连续个数。
     [[deprecated]]
     virtual int minimum_to_decode(const std::set<int> &want_to_read,
                                   const std::set<int> &available,
@@ -360,10 +376,12 @@ namespace ceph {
      * @param [out] minimum chunk indexes to retrieve 
      * @return **0** on success or a negative errno on error.
      */
+    // 以片号为键传入读取代价并提供空结果集，是否按代价择优取决于插件实现。
     virtual int minimum_to_decode_with_cost(const shard_id_set &want_to_read,
                                             const shard_id_map<int> &available,
                                             shard_id_set *minimum) = 0;
 
+    // 整数键版本同样由调用方定义代价，无法凑齐解码输入时可返回负错误码。
     [[deprecated]]
     virtual int minimum_to_decode_with_cost(const std::set<int> &want_to_read,
                                             const std::map<int, int> &available,
@@ -376,6 +394,7 @@ namespace ceph {
      *
      * @return minimum number of bytes.
      */
+    // 给出局部更新校验数据时算法支持的最小字节粒度。
     virtual size_t get_minimum_granularity() = 0;
 
     /**
@@ -417,14 +436,17 @@ namespace ceph {
      * @param [out] encoded map chunk indexes to chunk data
      * @return **0** on success or a negative errno on error.
      */
+    // 将一段逻辑数据编码到空表，结果可能共享输入内存，写出前应保持内容稳定。
     virtual int encode(const shard_id_set &want_to_encode,
                        const bufferlist &in,
                        shard_id_map<bufferlist> *encoded) = 0;
+    // 兼容后端以整数片号请求编码，返回表可能含请求外的额外分片。
     [[deprecated]]
      virtual int encode(const std::set<int> &want_to_encode,
                         const bufferlist &in,
                         std::map<int, bufferlist> *encoded) = 0;
 
+    // 旧接口在已准备好数据片和校验空间的同一张表中执行编码。
     [[deprecated]]
     virtual int encode_chunks(const std::set<int> &want_to_encode,
                               std::map<int, bufferlist> *encoded) = 0;
@@ -463,6 +485,7 @@ namespace ceph {
      * @param [out] out map of empty buffers for parity to be written to
      * @return **0** on success or a negative errno on error.
      */
+    // 优化路径按切片提供等长连续的输入和校验空间，插件可将全零结果替换为特殊指针。
     virtual int encode_chunks(const shard_id_map<bufferptr> &in,
                               shard_id_map<bufferptr> &out) = 0;
 
@@ -485,6 +508,7 @@ namespace ceph {
      *                       old_data and new_data. This can optionally be a
      *                       pointer to old_data.
      */
+    // 计算等长新旧数据间的差量，输出允许复用旧数据空间。
     virtual void encode_delta(const bufferptr &old_data,
                               const bufferptr &new_data,
                               bufferptr *delta_maybe_in_place) = 0;
@@ -513,6 +537,7 @@ namespace ceph {
      * @param [in] new_data second buffer to xor
      * @param [out] delta buffer containing the delta of old_data and new_data
      */
+    // 输入按实际片号包含数据差量和旧校验，输出按相同校验片号接收更新值。
     virtual void apply_delta(const shard_id_map<bufferptr> &in,
                              shard_id_map<bufferptr> &out) = 0;
 
@@ -553,9 +578,11 @@ namespace ceph {
      * @param [in] chunk_size chunk size
      * @return **0** on success or a negative errno on error.
      */
+    // 调用者先按选片计划收齐输入，再传入空结果表，成功时至少可取出目标片。
     virtual int decode(const shard_id_set &want_to_read,
                        const shard_id_map<bufferlist> &chunks,
                        shard_id_map<bufferlist> *decoded, int chunk_size) = 0;
+    // 兼容路径另传完整单片字节数，支持子块读取的算法可据此解释输入。
     [[deprecated]]
     virtual int decode(const std::set<int> &want_to_read,
                        const std::map<int, bufferlist> &chunks,
@@ -585,10 +612,12 @@ namespace ceph {
      * @param [out] out map of shard indexes that nede to be decoded to empty buffers
      * @return **0** on success or a negative errno on error.
      */
+    // 优化路径用此接口恢复缺失的数据片，需要的校验片再由编码接口生成。
     virtual int decode_chunks(const shard_id_set &want_to_read,
                               shard_id_map<bufferptr> &in,
                               shard_id_map<bufferptr> &out) = 0;
 
+    // 兼容接口同时接收原始可用片和已备好重建空间的结果表。
     [[deprecated]]
     virtual int decode_chunks(const std::set<int> &want_to_read,
                               const std::map<int, bufferlist> &chunks,
@@ -627,6 +656,7 @@ namespace ceph {
      *
      * @return vector<int> list of indices of chunks to be remapped
      */
+    // 按原始编码序号查询实际片号，空向量表示无需转换。
     virtual const std::vector<shard_id_t> &get_chunk_mapping() const = 0;
 
     /**
@@ -643,14 +673,17 @@ namespace ceph {
      * 			    will be concatenated into `decoded` in index order
      * @return **0** on success or a negative errno on error.
      */
+    // 按逻辑顺序拼接选中的数据片，校验片只参与恢复。
     [[deprecated]]
     virtual int decode_concat(const std::set<int>& want_to_read,
 			      const std::map<int, bufferlist> &chunks,
 			      bufferlist *decoded) = 0;
+    // 未指定目标时拼接全部数据片，末尾可能仍包含填充字节。
     [[deprecated]]
     virtual int decode_concat(const std::map<int, bufferlist> &chunks,
 			      bufferlist *decoded) = 0;
 
+    // 用六十四位掩码组合插件能力，各位描述独立的调用前提。
   	using plugin_flags = uint64_t;
 
     /**
@@ -659,7 +692,9 @@ namespace ceph {
      *
      * @return logical OR of the supported performance optimizations
      */
+    // 报告当前算法支持的优化，后端分派还取决于池是否启用优化。
     virtual plugin_flags get_supported_optimizations() const = 0;
+    // 后端据能力位判断能否省略读取、缩小编码范围或使用差量。
     enum {
       /* Partial read optimization assumes that the erasure code is systematic
        * and that concatenating the data chunks in the order returned by
@@ -667,52 +702,62 @@ namespace ceph {
        * optimization permits small reads to read data directly from the data
        * chunks without calling decode.
        */
+      // 按映射可直接取出原数据，小范围读取可省去解码。
       FLAG_EC_PLUGIN_PARTIAL_READ_OPTIMIZATION = 1<<0,
       /* Partial write optimization assumes that a write to less than one
        * chunk only needs to read this fragment from each data chunk in the
        * stripe and can then use encode to create the corresponding coding
        * fragments.
        */
+      // 可仅对各片相同偏移的片段计算对应校验片段。
       FLAG_EC_PLUGIN_PARTIAL_WRITE_OPTIMIZATION = 1<<1,
       /* Zero input zero output optimization means the erasure code has the
        * property that if all the data chunks are zero then the coding parity
        * chunks will also be zero.
        */
+      // 全部数据输入为零时可推知校验输出也为零。
       FLAG_EC_PLUGIN_ZERO_INPUT_ZERO_OUTPUT_OPTIMIZATION = 1<<2,
       /* Zero padding optimization permits the encode and decode methods to
        * be called with buffers that are zero length. The plugin treats
        * this as a chunk of all zeros.
        */
+      // 编解码允许以零长度缓冲区表示整段零数据。
       FLAG_EC_PLUGIN_ZERO_PADDING_OPTIMIZATION = 1<<3,
       /* Parity delta write optimization means the encode_delta and
        * apply_delta methods are supported which allows small updates
        * to a stripe to be applied using a read-modify-write of a
        * data chunk and the coding parity chunks.
        */
+      // 支持计算并应用差量，小写入可利用旧数据和旧校验更新冗余。
       FLAG_EC_PLUGIN_PARITY_DELTA_OPTIMIZATION = 1<<4,
       /* This plugin requires sub-chunks (at the time of writing this was only
        * clay). Other plugins will not process the overhead of stub sub-chunks.
        */
+      // 算法需要子块布局，读取计划须保留相应的细分信息。
       FLAG_EC_PLUGIN_REQUIRE_SUB_CHUNKS = 1<<5,
       /* Optimized EC is supported only if this flag is set. All other flags
        * are irrelevant if this flag or the experimental flag are false.
        */
+      // 监视器启用池优化时要求此位，还会检查单片字节数是否为四千零九十六的倍数。
       FLAG_EC_PLUGIN_OPTIMIZED_SUPPORTED = 1<<6,
       /* This plugin supports the ability to encode CRCs of data shards to get
        * the CRC of a parity shard. This flag also represents the inverse,
        * to decode a parity CRC to get the CRC of a data shard.
        */
+      // 可在数据片和校验片的循环冗余校验值之间进行编码或恢复。
       FLAG_EC_PLUGIN_CRC_ENCODE_DECODE_SUPPORT = 1<<7,
       /* This plugin supports the ability for the client to read directly from
        * the OSD containing a shard. This currently requires that raw shard ==
        * shard and that the data shards are simply striped.
        */
+      // 支持直接向持片 OSD 读取，当前要求原始片号与实际片号一致且数据简单条带化。
       FLAG_EC_PLUGIN_DIRECT_READS = 1<<8,
       /* Optimized EC is allowed to be used expermimentally if this flag is set.
          All other flags are irrelevant if this flag or the supported flag are
          false. Experimental plugins are not supported and are purely for
          development and testing.
        */
+      // 同时设置实验标志时，监视器还要求调用者显式确认启用优化。
       FLAG_EC_PLUGIN_OPTIMIZED_EXPERIMENTAL = 1<<9
     };
     static const char *get_optimization_flag_name(const plugin_flags flag) {
@@ -756,6 +801,7 @@ namespace ceph {
     }
   };
 
+  // 后端通过共享引用持有同一个已初始化的编解码实例。
   typedef std::shared_ptr<ErasureCodeInterface> ErasureCodeInterfaceRef;
 
 }
