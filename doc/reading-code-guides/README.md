@@ -151,7 +151,7 @@
 | 0083 | osdc · 缓存与回写 · ObjectCacher | 2 | [20 CephFS 客户端和文件条带](20-striper.md) | [ObjectCacher.cc](../../src/osdc/ObjectCacher.cc#L1730) |
 | 0084 | mds · 日志分段 · journal | 1 | [22 元数据日志与重放](22-journal.md) | [journal.cc](../../src/mds/journal.cc#L1575) |
 | 0085 | crimson/os/seastore · 事务执行 · backref_manager、collection_manager | 11 | [29 SeaStore 的事务与回收](29-seastore.md) | [object_data_handler.cc](../../src/crimson/os/seastore/object_data_handler.cc#L1875) |
-| 0086 | pybind/mgr · ceph_secrets_client、ceph_secrets_types、mgr_module | 3 | [16 Manager 与集群调节](16-manager.md) | [mgr_module.py](../../src/pybind/mgr/mgr_module.py#L1324) |
+| 0086 | pybind/mgr · ceph_secrets_client、ceph_secrets_types、mgr_module | 3 | [16 Manager 与集群调节](16-manager.md) | [mgr_module.py](../../src/pybind/mgr/mgr_module.py#L1325) |
 | 0087 | common · 计数与日志 · BackTrace、EventTrace | 17 | [30 公共缓冲、编码与并发](30-buffers.md) | [darwin_errno.cc](../../src/common/darwin_errno.cc#L23) |
 | 0088 | rgw/services · svc_bilog_rados、svc_bucket_sync | 9 | [26 网关多站点同步与回收](26-multisite.md) | [svc_bilog_rados.cc](../../src/rgw/services/svc_bilog_rados.cc#L864) |
 | 0089 | rgw · 请求分发 · rgw_rest_client、rgw_rest_config | 10 | [24 RGW 协议入口与鉴权](24-gateway.md) | [rgw_rest_ratelimit.cc](../../src/rgw/rgw_rest_ratelimit.cc#L273) |

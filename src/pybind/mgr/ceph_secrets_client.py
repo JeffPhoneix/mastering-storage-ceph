@@ -63,7 +63,7 @@ class CephSecretsClient:
 
     # ---- epoch ----
 
-    # 按命名空间查询变更线索，后端分步读写计数，并发更新可能合并。
+    # MON 后端分步读写命名空间计数，并发写入可能读到同一旧值并写回相同的 epoch。
     def secret_get_epoch(self, namespace: str) -> int:
         """Return the current mutation epoch for *namespace*.
 
@@ -127,7 +127,7 @@ class CephSecretsClient:
             A dict of the form ``{"metadata": {...}}`` plus optional ``data``,
         or ``None`` if not found.
         """
-        # 目标模块将查无记录映射为缺省值，损坏的记录仍会触发异常。
+        # 即使只取元数据也要解析整条记录，缺失返回 None，损坏则抛出异常。
         return self._remote(
             "secret_get",
             namespace=namespace,
@@ -138,7 +138,7 @@ class CephSecretsClient:
             reveal=reveal,
         )
 
-    # 需要直接消费明文时调用独立的取值接口。
+    # 直接取得存入的字符串，内容格式由调用者解释。
     def secret_get_value(
         self,
         namespace: str,
@@ -239,7 +239,7 @@ class CephSecretsClient:
             A dict keyed by the input URI mapping to the current version
             integer, or ``None`` if the secret does not exist.
         """
-        # 非法地址被跳过，合法但不存在的地址保留键且值为缺省值。
+        # 解析失败的 URI 不入表，记录缺失保留原键并填 None，记录损坏则整批报错。
         return self._remote("secret_get_versions", uris=uris)
 
     # 写入非空字符串和策略，调用者只收到写后元数据。
@@ -282,7 +282,7 @@ class CephSecretsClient:
             response intentionally omits ``ref`` and never includes the data
             payload.
         """
-        # 后端先写记录再更新命名空间计数，两步不构成原子事务。
+        # MON 后端分两次写记录和 epoch，非零应答只记日志，返回元数据不能证明两次写入成功。
         return self._remote(
             "secret_set",
             namespace=namespace,
@@ -321,7 +321,7 @@ class CephSecretsClient:
         """
         # 布尔值反映删除前是否查到记录，调用异常不会转为假。
         return bool(
-            # 后端即使未查到也会请求删除，只有查到时才推进计数。
+            # MON 后端即使缓存未命中也会请求删除，只有命中时才尝试推进计数。
             self._remote(
                 "secret_rm",
                 namespace=namespace,
@@ -352,7 +352,7 @@ class CephSecretsClient:
         Returns:
             A collection of unresolved reference strings found in *obj*.
         """
-        # 目标模块试读合法引用，将读取失败项与错误引用合并去重。
+        # 试读时仅收集 CephSecretException，连同格式错误的引用按字符串去重并排序。
         return self._remote("scan_unresolved_refs", obj=obj, namespace=namespace)
 
     # 收集对象依赖的地址，不要求记录已经存在。

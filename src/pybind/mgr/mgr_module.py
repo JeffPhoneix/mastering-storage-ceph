@@ -186,7 +186,7 @@ class CommandResult(object):
 
         # This is just a convenience for notifications from
         # C++ land, to avoid passing addresses around in messages.
-        # 缺省标签统一为空串，回调仍能通过结果对象唤醒等待者。
+        # 通知使用 send_command 单独传入的标签，等待者靠本对象的事件区分同标签命令。
         self.tag = tag if tag else ""
 
     # 底层完成回调先写入返回码、输出和说明，再发布结果。
@@ -268,7 +268,7 @@ class OSDMap(ceph_module.BasePyOSDMap):
         # 索引保留池的完整描述，便于继续查询编号和规则。
         return dict([(p['pool_name'], p) for p in d['pools']])
 
-    # 从当前快照创建承载候选调整的增量。
+    # 沿用快照的集群标识和 CRUSH 图，把候选增量的代次设为当前值加一。
     def new_incremental(self) -> 'OSDMapIncremental':
         return self._new_incremental()
 
@@ -302,7 +302,7 @@ class OSDMap(ceph_module.BasePyOSDMap):
                           inc: 'OSDMapIncremental') -> int:
         return self._balance_primaries(pool_id, inc)
 
-    # 按池展开归置组的目标放置结果。
+    # 底层以 PG 标识字符串为键，逐组返回目标 OSD 列表。
     def map_pool_pgs_up(self, poolid: int) -> List[int]:
         return self._map_pool_pgs_up(poolid)
 
@@ -800,8 +800,9 @@ def MgrModuleRecoverDB(func: Callable) -> Callable:
                     raise
                 self.log.debug("attempting reopen of database")
                 try:
-                    # 先清除旧连接，再尝试打开并配置新连接。
+                    # close_db 退出时已释放实例锁，其他线程可在下一次尝试前重新填入缓存。
                     self.close_db()
+                    # 此处丢弃重开结果，重试时若缓存仍空，db 属性还会再开一次。
                     self.open_db()
                 # 重开本身的数据库错误只记录，下一轮仍会尝试执行函数。
                 except sqlite3.DatabaseError as e2:
@@ -1238,10 +1239,10 @@ class MgrStandbyModule(ceph_module.BaseMgrStandbyModule, MgrModuleLoggingMixin):
     def get_localized_store(self, key: str, default: Optional[str] = None) -> Optional[str]:
         # 用本机管理器标识拼出实例专属路径。
         r = self._ceph_get_store(_get_localized_key(self.get_mgr_id(), key))
-        # 实例键缺失才查无前缀的共享值。
+        # 备用端把读取错误也映射为 None，因此实例键读取失败同样会回退到共享键。
         if r is None:
             r = self._ceph_get_store(key)
-            # 两次都未命中才使用调用参数。
+            # 两次都没有取得值时才使用调用者给出的默认值。
             if r is None:
                 r = default
         return r
@@ -1441,7 +1442,7 @@ class MgrModule(ceph_module.BaseMgrModule, MgrModuleLoggingMixin):
                     # with default and user-supplied option values.
                     cls.MODULE_OPTION_DEFAULTS[o['name']] = str(o['default'])
 
-    # 底层读取命令表之前，把装饰器登记的命令并入模块声明。
+    # 加载模块类时先汇总命令描述，活跃实例仍须另行启动才能接收命令。
     @classmethod
     @no_type_check
     def _register_commands(cls, module_name: str) -> None:
@@ -1942,6 +1943,7 @@ class MgrModule(ceph_module.BaseMgrModule, MgrModuleLoggingMixin):
             All these structures have their own JSON representations: experiment
             or look at the C++ ``dump()`` methods to learn about them.
         """
+        # 均衡器查询的 pg_status 来自已合并的 PGMap 摘要，尚在待处理增量中的上报不会出现在这里。
         # 需要修改返回内容时请求可写副本，避免影响共享缓存。
         return self._ceph_get(data_name, mutable)
 
@@ -2292,7 +2294,7 @@ class MgrModule(ceph_module.BaseMgrModule, MgrModuleLoggingMixin):
         result = CommandResult()
         # 目标标识留空，命令字典编码为文本，附加输入独立传递。
         self.send_command(result, "mon", "", json.dumps(cmd_dict), "", inbuf)
-        # 底层收到监视器回复后还会等待最新放置映射的回调，再交回原命令状态。
+        # MON 应答后还要等 Objecter 的最新 OSDMap 回调，该回调的错误码不会替换 MON 返回码。
         r = result.wait()
         t2 = time.time()
 
@@ -2322,7 +2324,7 @@ class MgrModule(ceph_module.BaseMgrModule, MgrModuleLoggingMixin):
         result = CommandResult()
         # 从命令取出目标编号，底层无法解析编号时会直接抛出异常。
         self.send_command(result, "osd", cmd_dict['id'], json.dumps(cmd_dict), "", inbuf)
-        # 提交成功后等待目标应答，完成事件本身不表示执行成功。
+        # 当前 OSD 绑定只转交两段输出，入队时未传回调错误码，等待得到的零值不能证明执行成功。
         r = result.wait()
         t2 = time.time()
 
@@ -2349,7 +2351,7 @@ class MgrModule(ceph_module.BaseMgrModule, MgrModuleLoggingMixin):
         t1 = time.time()
         # 为此次定向请求保留独立的应答槽。
         result = CommandResult()
-        # 将单次尝试标志传到底层，具体行为由目标类型对应的发送路径决定。
+        # 只有 MDS 路径把 one_shot 交给客户端，管理器绑定虽解析该参数却未用于发送。
         self.send_command(result, daemon_type, daemon_id, json.dumps(cmd_dict), "", inbuf, one_shot=one_shot)
         # 等待本轮完成，重定向由上层根据返回码决定。
         r = result.wait()
@@ -2391,7 +2393,7 @@ class MgrModule(ceph_module.BaseMgrModule, MgrModuleLoggingMixin):
             # (which is particularly bad for the volumes plugin finisher thread)
             # 每次只向当前目标尝试一次，避免等待失联的元数据服务重连。
             rc, stdout, stderr = self.tell_command('mds', str(leader), cmd_dict, one_shot=True)
-            # 只有此返回码要求从输出中提取新协调者。
+            # 仅 ENOTTY 触发重定向，连接中断返回 EPIPE 时也会结束本次调用。
             if rc == -errno.ENOTTY:
                 try:
                     # 将应答正文解析为结构化数据，再把目标编号转成整数。
@@ -2425,7 +2427,7 @@ class MgrModule(ceph_module.BaseMgrModule, MgrModuleLoggingMixin):
 
         # 文件系统客户端完成时先交付结果，再派发通知。
         def complete(self, r: int, outb: bytes, outs: bytes) -> None:
-            # 两段输出都按文本解码成功后才会设置结果事件。
+            # 解码失败会在置位前抛错，CephFS 回调捕获异常并释放引用，等待者可能一直阻塞。
             self.result.complete(r, outb.decode('utf-8'), outs.decode('utf-8'))
             # 等待者可能已经返回，订阅回调仍需另行排队。
             self.module._ceph_notify_all("command", self.tag)
@@ -2473,7 +2475,8 @@ class MgrModule(ceph_module.BaseMgrModule, MgrModuleLoggingMixin):
             # 绑定保留包装器直到回调，提交失败则释放引用并直接抛出异常。
             self.cephfs.mds_command2(wrapped_result, svc_id, command, inbuf, one_shot=one_shot)
         else:
-            # 底层完成对象持有结果引用，调用完成方法后再按标签通知订阅模块。
+            # PG 分支提交后仍返回空指针，调用端见到异常时请求可能已经在途。
+            # 底层为结果对象增持引用，即使调用者提前返回，完成回调仍可写入结果并按标签通知。
             self._ceph_send_command(result, svc_type, svc_id, command, tag, inbuf, one_shot=one_shot)
 
     # 使用当前管理器身份调用外部工具，按返回码和两路输出交回结果。
@@ -2537,7 +2540,7 @@ class MgrModule(ceph_module.BaseMgrModule, MgrModuleLoggingMixin):
         # 将检查表交给管理器汇总，清除本模块检查时传空表。
         self._ceph_set_health_checks(checks)
 
-    # 底层已选定处理模块，此处再按命令前缀选择具体入口。
+    # DaemonServer 已将请求排入目标模块的工作队列，此处按命令前缀选择具体入口。
     def _handle_command(self,
                         inbuf: str,
                         cmd: Dict[str, Any]) -> Union[HandleCommandResult,
@@ -2763,10 +2766,11 @@ class MgrModule(ceph_module.BaseMgrModule, MgrModuleLoggingMixin):
         Set a value in this module's persistent key value store.
         If val is None, remove key from store
         """
-        # 底层持锁更新缓存并发出命令，解锁后等应答，监视器返回非零时只记日志。
+        # 底层持锁先改缓存再发命令，解锁等待期间其他读者就能看到改动。
+        # MON 返回非零时只记日志，此处不会回滚缓存或向调用者抛出写入异常。
         self._ceph_set_store(key, val)
 
-    # 从模块存储缓存读取字符串，监视器的键值订阅也会更新该缓存。
+    # 活跃端只读本地缓存，支持 KV 订阅时由 MON 推送更新，否则在初始化时批量加载。
     @API.expose
     def get_store(self, key: str, default: Optional[str] = None) -> Optional[str]:
         """

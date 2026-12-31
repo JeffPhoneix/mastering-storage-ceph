@@ -222,7 +222,7 @@ class SecretRef:
 # 让扫描器在同一集合中保留无法解析的输入。
 @dataclass(frozen=True)
 class BadSecretURI:
-    # 保存扫描器交来的问题文本，供调用方定位。
+    # 整值解析失败时保存去掉首尾空白的文本，嵌入式引用则保留原字段全文。
     raw: str
     # 记录解析失败或不允许嵌入的原因。
     error: str
@@ -273,7 +273,7 @@ def parse_secret_uri(uri: str) -> SecretRef:
             raise CephSecretException(
                 f'Invalid secret uri {uri!r}: query strings and fragments are not supported'
             )
-        # 同时检查原文双斜杠和解析出的主机部分，覆盖空主机写法。
+        # 解析结果可识别非空主机，另查原文的 secret:// 前缀以拒绝 secret:/// 这类空主机写法。
         if uri.startswith(f'{SECRET_SCHEME}://') or parsed.netloc:
             raise CephSecretException(
                 f'Invalid secret uri {uri!r}: authority is not supported; '
