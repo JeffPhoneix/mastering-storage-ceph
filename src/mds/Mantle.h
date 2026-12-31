@@ -25,11 +25,15 @@
 
 struct lua_State;
 
+// 每轮策略计算独占一个 Lua 环境，输出本机向各 rank 迁出的负载额度。
 class Mantle {
   public:
+    // 建立解释器并注册策略可用的库，分配失败抛出异常。
     Mantle();
+    // 释放解释器及策略留在其中的表和函数。
     ~Mantle() noexcept;
 
+    // 按从零开始的 rank 传入指标，出错时调用方须丢弃可能只填了一部分的目标表。
     int balance(
         const std::string& script,
         mds_rank_t whoami,
@@ -37,6 +41,7 @@ class Mantle {
         std::map<mds_rank_t, double>& my_targets);
 
   protected:
+    // 由当前实例持有，脚本和返回值都通过这个状态的栈传递。
     lua_State *L;
 };
 
