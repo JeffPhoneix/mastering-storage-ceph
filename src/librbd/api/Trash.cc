@@ -230,10 +230,10 @@ int Trash<I>::move(librados::IoCtx &io_ctx, rbd_trash_image_source_t source,
     // 以所有权读锁保护独占锁指针的检查与使用。
     ictx->owner_lock.lock_shared();
     if (ictx->exclusive_lock != nullptr) {
-      // 先阻止该锁接收请求，再要求操作层主动申请所有权。
+      // 先增加一层管理请求阻塞，操作层取锁时只会撤销自己增加的那一层。
       ictx->exclusive_lock->block_requests(0);
 
-      // 操作层会临时释放读锁并等候取锁，返回时已重取读锁。
+      // 操作层可放开读锁再申请独占锁，返回时仍持读锁，锁对象可能已更换。
       r = ictx->operations->prepare_image_update(
         exclusive_lock::OPERATION_REQUEST_TYPE_GENERAL, true);
       // 取锁失败统一报忙，关闭前先释放本地所有权锁。
@@ -295,7 +295,7 @@ int Trash<I>::move(librados::IoCtx &io_ctx, rbd_trash_image_source_t source,
   trash_image_spec.state = cls::rbd::TRASH_IMAGE_STATE_MOVING;
   // 移动请求借用完成条件，目录更新结束前不能退出当前作用域。
   C_SaferCond ctx;
-  // 请求依次添加回收站记录、移除名称对应的 ID 对象和目录项。
+  // 先加回收站记录再删名称对象和目录项，重试时容许记录已存在或待删项已消失。
   auto req = trash::MoveRequest<I>::create(io_ctx, image_id, trash_image_spec,
                                            &ctx);
   req->send();
@@ -730,16 +730,16 @@ int Trash<I>::remove(IoCtx &io_ctx, const std::string &image_id, bool force,
     return -EBUSY;
   }
 
-  // 引擎为异步删除提供队列，直至最终回调返回。
+  // 引擎和完成条件留在栈上，请求通知等待方后自行销毁。
   AsioEngine asio_engine(io_ctx);
 
   C_SaferCond cond;
-  // 将镜像删除和回收站记录清理交给同一个请求。
+  // 请求先标记删除中，删除镜像失败时尝试恢复正常状态并保留删除错误。
   auto req = librbd::trash::RemoveRequest<I>::create(
       io_ctx, image_id, asio_engine.get_work_queue(), force, prog_ctx, &cond);
   req->send();
 
-  // 等待请求完成，失败时不发送移除通知。
+  // 镜像删除后清理回收站记录的错误只记日志，回调成功并不保证记录已消失。
   r = cond.wait();
   if (r < 0) {
     return r;
@@ -792,7 +792,7 @@ int Trash<I>::restore(librados::IoCtx &io_ctx,
                << ", which is pending deletion" << dendl;
     return -EBUSY;
   }
-  // 以正常为预期状态申请恢复，旧端不支持状态设置时继续。
+  // 服务端允许从正常转到恢复中，也接受已是恢复中的重试，旧端不支持时继续。
   r = cls_client::trash_state_set(&io_ctx, image_id,
                                   cls::rbd::TRASH_IMAGE_STATE_RESTORING,
                                   cls::rbd::TRASH_IMAGE_STATE_NORMAL);

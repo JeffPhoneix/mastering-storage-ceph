@@ -293,9 +293,9 @@ int Snapshot<I>::remove(I *ictx, uint64_t snap_id) {
 
   // 此时已释放镜像读锁，下层清理快照对象映射时可能需要该锁的写权限。
   C_SaferCond ctx;
-  // 交给操作层检查只读状态并决定是否经独占锁持有者执行。
+  // 仅启用快速差异或日志时才由操作层协调持锁者，否则直接在本地执行。
   ictx->operations->snap_remove(snapshot_namespace, snapshot_name, &ctx);
-  // 等待完成回调，仍有子引用时新移入回收站也可能返回成功。
+  // 若仍有 v2 克隆引用，本次移入回收站可成功，按回收站身份再删则返回忙。
   r = ctx.wait();
   return r;
 }
@@ -452,10 +452,10 @@ int Snapshot<I>::remove(I *ictx, const char *snap_name, uint32_t flags,
   }
 
   C_SaferCond ctx;
-  // 即使未指定解除保护也会提交删除，由下层判断能否完成。
+  // 未要求解除保护也会提交删除，操作层复查时若仍为受保护状态则返回忙。
   ictx->operations->snap_remove(cls::rbd::UserSnapshotNamespace(), snap_name, &ctx);
 
-  // 等到删除请求回调后再将结果返回给同步调用方。
+  // 等待回调，旧格式直接释放快照编号，新格式可能只完成移入回收站。
   r = ctx.wait();
   return r;
 }
@@ -493,7 +493,7 @@ int Snapshot<I>::set_limit(I *ictx, uint64_t limit) {
   return ictx->operations->snap_set_limit(limit);
 }
 
-// 按能否删除来解释用户快照的保护状态。
+// 只有明确解除保护才返回假，能否彻底删除还取决于克隆引用。
 template <typename I>
 int Snapshot<I>::is_protected(I *ictx, const char *snap_name, bool *protect) {
   ldout(ictx->cct, 20) << "snap_is_protected " << ictx << " " << snap_name

@@ -87,7 +87,7 @@ public:
     wait_for_in_flight_updates();
   }
 
-  // 对象调度器上报的是发出请求时的对象编号，百分比不表示已完成的字节比例。
+  // 调度器从零开始上报对象编号，最后一次上报也可能不到百分之百。
   int update_progress(uint64_t offset, uint64_t total) override {
     ldout(m_cct, 20) << "offset=" << offset << ", total=" << total << dendl;
 
@@ -132,7 +132,7 @@ private:
     // 在同一临界区比较描述并决定是否提交，避免并发重复写。
     std::lock_guard locker{m_lock};
 
-    // 同一整数百分比内的连续对象无需再次更新头。
+    // 比较的是上次收到的描述，即使上次写失败，相同百分比也不会触发重试。
     if (description == m_state_description) {
       return;
     }
@@ -158,7 +158,7 @@ private:
     ceph_assert(ceph_mutex_is_locked(m_lock));
 
     librados::ObjectWriteOperation op;
-    // 把阶段和说明编码到同一对象写操作。
+    // 写说明会同时覆盖迁移阶段，因此切换阶段前必须等在途写结束。
     cls_client::migration_set_state(&op, m_state, m_state_description);
 
     using klass = MigrationProgressContext;
@@ -185,7 +185,7 @@ private:
     // 无论写入结果如何都先扣减在途数。
     m_in_flight_state_updates--;
 
-    // 失败分支只记录错误，不补写也不通知已在等待的析构线程。
+    // 写失败只记日志，计数虽已归零，正在等待的析构线程却可能收不到唤醒。
     if (r < 0) {
       lderr(m_cct) << "failed to update migration state: " << cpp_strerror(r)
                    << dendl;
@@ -651,7 +651,7 @@ int Migration<I>::prepare_import(
   I* src_image_ctx;
   librados::Rados* src_rados;
   C_SaferCond open_ctx;
-  // 以当前版本打开描述中的源，接收镜像上下文及可能独立的集群连接。
+  // 请求打开源的当前版本，原生 RBD 源可另建集群连接，其他格式由格式接口接管。
   auto req = migration::OpenSourceImageRequest<I>::create(
     dest_io_ctx, nullptr, CEPH_NOSNAP,
     {-1, "", "", "", source_spec, {}, 0, false}, &src_image_ctx, &src_rados,
@@ -1072,7 +1072,7 @@ int Migration<I>::prepare() {
   // 创建目标并复制快照和元数据，实际数据迁移留给执行阶段。
   r = create_dst_image(&m_dst_image_ctx);
   if (r < 0) {
-    // 创建失败时调用撤销流程，未检查撤销结果，仍返回创建错误。
+    // 尝试撤销并保留创建错误，但目标打开阶段起可能已清空撤销所需的指针。
     abort();
     return r;
   }
@@ -1097,7 +1097,7 @@ int Migration<I>::prepare_import() {
   // 复用目标创建流程，源描述决定是否跳过组和子镜像迁移。
   int r = create_dst_image(&m_dst_image_ctx);
   if (r < 0) {
-    // 尝试清理未完成的目标，返回最初的创建错误。
+    // 此处仍持有导入源，撤销时会进入有源分支，与重新按名称撤销导入不同。
     abort();
     return r;
   }
@@ -1130,22 +1130,22 @@ int Migration<I>::execute() {
 
     // 每轮通过目标操作层执行迁移，由其选择本地或远端持锁者。
     while (true) {
-      // 将进度接收器交给目标操作层，底层按对象发起写时复制或深复制。
+      // 仍在当前重叠范围内的对象用空写触发复制，超出范围的对象按快照映射深复制。
       r = m_dst_image_ctx->operations->migrate(
         // 普通迁移由源端转发至目标端，导入只更新目标。
         *(src_prog_ctx ? &src_prog_ctx.value() : &dst_prog_ctx));
-      // 遇到只读错误时再检查独占锁是否仍能接受操作。
+      // 操作层自行处理重启请求，这里只对返回的只读错误复查独占锁。
       if (r == -EROFS) {
-        // 在所有权读锁下核实锁对象仍存在且当前不能接收操作。
+        // 读锁保护锁指针，只有锁仍存在且不接受内部操作时才重试。
         std::shared_lock owner_locker{m_dst_image_ctx->owner_lock};
         if (m_dst_image_ctx->exclusive_lock != nullptr &&
           !m_dst_image_ctx->exclusive_lock->accept_ops()) {
           ldout(m_cct, 5) << "lost exclusive lock, retrying remote" << dendl;
-          // 离开本轮时释放读锁，再重新发起迁移。
+          // 离开本轮即释放读锁，由操作层重新选择本地执行或转发。
           continue;
         }
       }
-      // 其余结果结束循环，离开作用域时先等进度写回调退出。
+      // 未关停的锁在获取后处理阶段仍接受内部操作，此时只读错误也会结束循环。
       break;
     }
   }
@@ -1156,7 +1156,7 @@ int Migration<I>::execute() {
     return r;
   }
 
-  // 对象请求成功后才写执行完毕，防止旧的进度写覆盖新阶段。
+  // 离开作用域时已等各端在途写结束，旧进度写不会再覆盖执行完毕状态。
   r = set_state(cls::rbd::MIGRATION_STATE_EXECUTED, "");
   if (r < 0) {
     return r;
@@ -1204,12 +1204,12 @@ int Migration<I>::abort() {
   // 负一表示尚未取得需要恢复的组信息。
   group_info.pool = -1;
 
-  // 忽略迁移限制打开目标，以便处理未完成的准备工作。
+  // 此处直接使用预留的目标，未检查准备失败时创建流程是否已将它清空。
   r = m_dst_image_ctx->state->open(OPEN_FLAG_IGNORE_MIGRATING);
   if (r < 0) {
     ldout(m_cct, 1) << "failed to open destination image: " << cpp_strerror(r)
                     << dendl;
-    // 打开失败时跳过目标清理，仍会尝试恢复存在的本地源。
+    // 打开失败就跳过目标清理，若也没有独立源，撤销会直接返回成功。
     m_dst_image_ctx = nullptr;
   } else {
     // 目标成功打开后，提前返回时由守卫关闭尚未移交的镜像。
@@ -1854,7 +1854,7 @@ int Migration<I>::create_dst_image(I** image_ctx) {
       lderr(m_cct) << "cannot obtain exclusive lock" << dendl;
       return r;
     }
-    // 取锁返回后重新检查独占锁对象，存在时阻止其接收其他请求。
+    // 等待期间锁对象可能已更换，重新检查后阻塞未获策略豁免的管理请求。
     if (dst_image_ctx->exclusive_lock != nullptr) {
       dst_image_ctx->exclusive_lock->block_requests(0);
     }
@@ -2366,7 +2366,7 @@ int Migration<I>::relink_child(I *from_image_ctx, I *to_image_ctx,
     parent_spec.snap_id = to_snap_id;
 
     C_SaferCond on_reattach_parent;
-    // 以允许重新挂接的模式把新父和原重叠字节数写到子镜像。
+    // 重挂保留重叠字节数，后端不支持重挂时直接报错，不尝试旧接口。
     auto reattach_parent_req = image::AttachParentRequest<I>::create(
       *child_image_ctx, parent_spec, parent_overlap, true, &on_reattach_parent);
     reattach_parent_req->send();
@@ -2381,12 +2381,12 @@ int Migration<I>::relink_child(I *from_image_ctx, I *to_image_ctx,
   // 原源已有唯一登记时可略过此步，否则两端列表也要切换。
   if (reattach_child) {
     C_SaferCond on_reattach_child;
-    // 按克隆协议先登记新父再解除旧父，两个父各用自己的快照 ID。
+    // 第一版在子池登记并复查新父快照保护，第二版直接在新父头中登记。
     auto reattach_child_req = image::AttachChildRequest<I>::create(
       child_image_ctx, to_image_ctx, to_snap_id, from_image_ctx, from_snap.id,
       clone_format, &on_reattach_child);
     reattach_child_req->send();
-    // 等待两端登记操作完成，失败时子端父指针可能已更新。
+    // 两种协议都先登记再解除旧引用，重挂时容许新登记已存在或旧登记已消失。
     r = on_reattach_child.wait();
     if (r < 0) {
       lderr(m_cct) << "failed to re-attach child: " << cpp_strerror(r) << dendl;
@@ -2452,7 +2452,7 @@ int Migration<I>::remove_src_image(I** image_ctx) {
 
   // For old format image it will return -ENOENT due to expected
   // tmap_rm failure at the end.
-  // 兼容旧格式目录项先前已移除造成的缺项，其他错误终止提交。
+  // 旧格式源已从目录摘除，但这里对两种格式都容许删除返回缺项。
   if (r < 0 && r != -ENOENT) {
     lderr(m_cct) << "failed removing source image: " << cpp_strerror(r)
                  << dendl;
