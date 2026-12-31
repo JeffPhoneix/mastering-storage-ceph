@@ -90,7 +90,7 @@ void CInodeCommitOperation::update(ObjectOperation &op, inode_backtrace_t &bt) {
   encode(_layout, layout_bl, _features);
   op.setxattr("layout", layout_bl);
 
-  // 只有携带目标路径时才追加符号链接属性。
+  // 空目标不会删除已有的 symlink 属性，非空时才把借用的路径编码进操作。
   if (!_symlink.empty()) {
     bufferlist symlink_bl;
     encode(_symlink, symlink_bl);
@@ -98,7 +98,7 @@ void CInodeCommitOperation::update(ObjectOperation &op, inode_backtrace_t &bt) {
   }
 }
 
-// 对象存储回调经由 inode 找到所属 MDS，基类取得 mds_lock 后才进入常规完成路径。
+// 基类取得 mds_lock 后分派完成事件，停机时丢弃，遭屏蔽或超时则触发 MDS 重启。
 class CInodeIOContext : public MDSIOContextBase
 {
 protected:
@@ -1452,7 +1452,7 @@ object_t InodeStoreBase::get_object_name(inodeno_t ino, frag_t fg, std::string_v
 {
   char n[60];
   snprintf(n, sizeof(n), "%llx.%08llx", (long long unsigned)ino, (long long unsigned)fg);
-  // 追加后缀前为字符串终止符留出空间。
+  // 第三个参数只限制读取的后缀长度，调用方须确保名字、后缀和末尾空字符能放进 n。
   ceph_assert(strlen(n) + suffix.size() < sizeof n);
   strncat(n, suffix.data(), suffix.size());
   return object_t(n);
@@ -1503,14 +1503,14 @@ void CInode::_stored(int r, version_t v, Context *fin)
     dout(1) << "store error " << r << " v " << v << " on " << *this << dendl;
     mdcache->mds->clog->error() << "failed to store inode " << ino()
                                 << " object: " << cpp_strerror(r);
-    // 写失败进入 MDS 错误策略并向上返回原错误，跳过清脏。
+    // 写错误策略若返回，向上交付原错误并保留脏状态，此处不重提写入。
     mdcache->mds->handle_write_error(r);
     fin->complete(r);
     return;
   }
 
   dout(10) << __func__ << " " << v << " on " << *this << dendl;
-  // 即使更新仍在投影队列中，旧写入也不能替它清脏。
+  // 写出的是已应用版本，但清脏要比对最新投影，避免漏掉排队中的更新。
   if (v == get_projected_version())
     mark_clean();
 
@@ -1536,11 +1536,12 @@ void CInode::flush(MDSContext *fin)
     if (is_base()) {
       store(gather.new_sub());
     } else {
+      // 零让分片以当前版本登记提交等待者，首个等待者还会固定分片的权威归属。
       parent->dir->commit(0, gather.new_sub());
     }
   }
 
-  // 所有子操作登记后再启用汇合通知。
+  // 启用汇合后，所有已登记的写回都交回结果才能完成 fin。
   if (gather.has_subs()) {
     gather.set_finisher(fin);
     gather.activate();
@@ -1557,7 +1558,7 @@ struct C_IO_Inode_Fetched : public CInodeIOContext {
   // 最终结果由选中内容的解码路径交付。
   Context *fin;
   C_IO_Inode_Fetched(CInode *i, Context *f) : CInodeIOContext(i), fin(f) {}
-  // 不直接转发汇合错误，任一路径读到内容都可继续。
+  // 进入 finish 后只按缓冲内容选择格式，普通读错误不会直接传给 fin。
   void finish(int r) override {
     // Ignore 'r', because we fetch from two places, so r is usually ENOENT
     in->_fetched(bl, bl2, fin);
@@ -1718,7 +1719,7 @@ void CInode::_store_backtrace(std::vector<CInodeCommitOperation> &ops_vec,
   if (op_prio < 0)
     op_prio = CEPH_MSG_PRIO_DEFAULT;
 
-  // 固定跨越后续异步写入，由完成路径负责释放。
+  // 固定跨越排队和写入，回调在写入成功或确认缺池可忽略时归还。
   auth_pin(this);
 
   const int64_t pool = get_backtrace_pool();
@@ -1726,7 +1727,7 @@ void CInode::_store_backtrace(std::vector<CInodeCommitOperation> &ops_vec,
   build_backtrace(pool, bt);
 
   std::string_view slink = "";
-  // 仅启用符号链接恢复时附带链接目标。
+  // 启用恢复时描述符只借用链接目标，直到 update 编码时仍需原字符串有效。
   if (is_symlink() && mdcache->get_symlink_recovery()) {
     slink = symlink;
   }
@@ -1778,7 +1779,7 @@ void CInode::store_backtrace(MDSContext *fin, int op_prio)
   gather.activate();
 }
 
-// 批量路径只填充描述符，提交与完成通知留给外层。
+// 此重载只准备操作，日志段过期时传入 ignore_old_pools=true，换池所需的旧池写由调用方另行排队。
 void CInode::store_backtrace(CInodeCommitOperations &op, int op_prio,
 			     bool ignore_old_pools)
 {
@@ -1790,10 +1791,10 @@ void CInode::store_backtrace(CInodeCommitOperations &op, int op_prio,
   _store_backtrace(op.ops_vec, op.bt, op_prio, ignore_old_pools);
 }
 
-// 核实当前池是否存在，并按提交版本结束反向路径写回。
+// 直接写回在此接收多池汇合结果，日志段批量写回则只传入当前池的结果。
 int CInode::_stored_backtrace(int r, version_t v, Context *fin)
 {
-  // 对象不存在也可能源于删池，须先查 OSDMap。
+  // 汇合结果不带失败池号，即使错误来自旧池，这里查的也是回调时的当前池。
   if (r == -ENOENT) {
     const int64_t pool = get_backtrace_pool();
     bool exists = mdcache->mds->objecter->with_osdmap(
@@ -1829,10 +1830,10 @@ int CInode::_stored_backtrace(int r, version_t v, Context *fin)
 
   // 成功后归还本次固定，即使版本已过期也要归还。
   auth_unpin(this);
-  // 只有仍对应当前父链的写入才能清除父链脏状态。
+  // 比对已应用的反向路径版本，不用本体写回所检查的最新投影版本。
   if (v == get_inode()->backtrace_version)
     clear_dirty_parent();
-  // 批量路径可省略单项回调，结果仍通过返回值传出。
+  // 批量路径传空指针，C_BacktraceStored 汇总各项返回值，最后一项完成时报告首个错误或成功。
   if (fin)
     fin->complete(0);
   return 0;
@@ -1875,7 +1876,7 @@ int CInode::_stored_old_pool_backtrace(int r, int64_t pool)
   }
 
   dout(10) << __func__ << " pool " << pool << dendl;
-  // 当前池可能还未写完，此处不清父链脏标志。
+  // 每个旧池各还一次固定，父链清脏只由当前池回调决定，与两者完成顺序无关。
   auth_unpin(this);
   return 0;
 }
@@ -2934,7 +2935,7 @@ protected:
   MutationRef mut;
   // 日志回调与分片所属缓存共用同一个 MDS。
   MDSRank *get_mds() override {return in->mdcache->mds;}
-  // 日志完成后再让分片基线生效。
+  // 此回调不按 r 分支，进入 finish 就应用投影并清理变更。
   void finish(int r) override {
     in->_finish_frag_update(dir, mut);
   }    
@@ -3558,7 +3559,7 @@ void CInode::unfreeze_inode(MDSContext::vec& finished)
   take_waiting(WAIT_UNFREEZE, finished);
 }
 
-// 状态恢复后将回调排入 MDS 等待队列。
+// 解冻只把等待者交给 MDS 调度，Locker 登记的重试请求还要重新分派并检查锁。
 void CInode::unfreeze_inode()
 {
     MDSContext::vec finished;
@@ -3629,7 +3630,7 @@ bool CInode::can_auth_pin(int *err_ret) const {
   return !err;
 }
 
-// 增加权威固定，每次都向父链传播嵌套计数。
+// 此处只记账，调用者须自行判断能否固定，已冻结时也不会在这里排队。
 void CInode::auth_pin(void *by) 
 {
   // 零到一时才额外取得缓存引用。
@@ -4614,7 +4615,7 @@ void CInode::clear_clientwriteable()
 
 // =============================================
 
-// 为查询或读目录回复选择客户端可见字段，并在字节预算内附带能力。
+// 为回复选择客户端可见字段并附带能力，读目录时可先按估算大小筛掉放不下的条目。
 int CInode::encode_inodestat(bufferlist& bl, Session *session,
 			     SnapRealm *dir_realm,
 			     snapid_t snapid,
@@ -4641,6 +4642,7 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
     if (!is_auth())
       valid = false;
 
+    // 未命中历史区间时保留原来的两个视图，区间不匹配本身不会改变 valid。
     if (is_any_old_inodes()) {
       // 以快照号找首个可能覆盖它的历史区间。
       auto it = old_inodes->lower_bound(snapid);
@@ -4709,11 +4711,11 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
 
 
   // "fake" a version that is odd (stable) version, +1 if projected.
-  // 将已应用版本左移一位，最低位标识是否还有投影。
+  // 以所选基础版本的两倍为底，最低位只标识 inode 有无投影，不能据此判断日志是否安全。
   version_t version = (oi->version * 2) + is_projected();
 
   Capability *cap = get_client_cap(client);
-  // 客户端持有对应排他锁或为唯一持有者时才选该组投影字段。
+  // 提前回复也按字段检查排他锁归属或 loner 身份，仅用 pin 保留 inode 不会让全部投影可见。
   bool pfile = filelock.is_xlocked_by_client(client) || get_loner() == client;
   //(cap && (cap->issued() & CEPH_CAP_FILE_EXCL));
   bool pauth = authlock.is_xlocked_by_client(client) || get_loner() == client;
@@ -4918,7 +4920,7 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
       issue = cap->pending();
       dout(10) << "encode_inodestat issuing " << ccap_string(issue)
 	       << " seq " << cap->get_last_seq() << dendl;
-    // 非读目录回复遇到新建但已失效的空能力时，仅发固定能力。
+    // 未传目录域且已有新能力时，即使常规授权受阻也要让客户端获知这条记录。
     } else if (cap && cap->is_new() && !dir_realm) {
       // alway issue new caps to client, otherwise the caps get lost
       ceph_assert(cap->is_stale());
@@ -5150,7 +5152,7 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
     }
   }
 
-  // 非负返回值表示视图有效性，零也可能已经写入回复。
+  // 副本编码快照后返回零，读目录只在负值时截掉本条记录。
   return valid;
 }
 
@@ -6452,7 +6454,7 @@ void CInode::maybe_export_pin(bool update)
     if (has_bal_rank_mask()) {
       // no pin of its own: the mask makes it an aux subtree
       export_pin = MDS_RANK_MASK;
-    // 更新可能刚删除原策略，仍要继续撤销旧边界。
+    // 无目标也无范围时，只有显式要求复查才继续处理可能遗留的旧边界。
     } else if (!update) {
       return;
     }

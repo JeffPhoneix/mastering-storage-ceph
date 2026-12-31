@@ -115,7 +115,7 @@
 | 0047 | osd · 对象标识和编码 · osd_types | 1 | [06 主 PG 的读写、版本和去重](06-primary.md) | [osd_types.h](../../src/osd/osd_types.h#L4601) |
 | 0048 | rgw/driver/rados · 存储服务 · rgw_sal_rados | 1 | [25 对象网关写入与索引](25-put.md) | [rgw_sal_rados.cc](../../src/rgw/driver/rados/rgw_sal_rados.cc#L5338) |
 | 0049 | pybind/rbd · rbd | 1 | [17 RBD 镜像读写与缓存](17-rbd.md) | [rbd.pyx](../../src/pybind/rbd/rbd.pyx#L7298) |
-| 0050 | mds · 目录缓存 · CInode | 1 | [21 MDS 请求、缓存与锁](21-mds.md) | [CInode.cc](../../src/mds/CInode.cc#L5670) |
+| 0050 | mds · 目录缓存 · CInode | 1 | [21 MDS 请求、缓存与锁](21-mds.md) | [CInode.cc](../../src/mds/CInode.cc#L5672) |
 | 0051 | include/rados · librados | 2 | [01 RADOS 客户端提交与异步完成](01-aio.md) | [librados.hpp](../../src/include/rados/librados.hpp#L1095) |
 | 0052 | rgw · rgw_common | 2 | [24 RGW 协议入口与鉴权](24-gateway.md) | [rgw_common.h](../../src/rgw/rgw_common.h#L903) |
 | 0053 | rgw/driver/posix · zpp_bits | 1 | [25 对象网关写入与索引](25-put.md) | [zpp_bits.h](../../src/rgw/driver/posix/zpp_bits.h#L5214) |
