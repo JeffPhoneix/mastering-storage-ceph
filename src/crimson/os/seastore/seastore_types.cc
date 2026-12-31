@@ -463,7 +463,7 @@ laddr_hint_t laddr_hint_t::create_object_md_hint(
 void laddr_hint_t::find_next_random() {
   assert(policy == laddr_conflict_policy_t::gen_random);
 
-  // 保存旧候选，用于拒绝重复抽样和核对不变字段。
+  // 只避开上一次候选，映射树仍须从新下界查找重叠区间和前缀冲突。
   auto orig_addr = addr;
   switch (condition) {
   // 对象号截断后可能回到旧值或落入保留区，两种情况都要重抽。
@@ -574,7 +574,7 @@ journal_seq_t journal_seq_t::add_offset(
 
   segment_seq_t jseq = segment_seq;
   device_off_t joff;
-  // 分段日志从段首计数，随机块日志使用设备内的绝对字节位置。
+  // 分段日志从段首计数，环形日志用设备内字节位置，滚动区间跳过日志头块。
   if (type == backend_type_t::SEGMENTED) {
     joff = offset.as_seg_paddr().get_segment_off();
   } else {
@@ -738,7 +738,7 @@ std::ostream &operator<<(std::ostream &out, data_category_t c)
   }
 }
 
-// 这里只判断区间类型是否允许原地重写，实际写法还取决于后端。
+// 分段写入器禁止原地重写，随机块写入器只对稳定的脏区间继续检查这里的类型条件。
 bool can_inplace_rewrite(extent_types_t type) {
   return is_data_type(type);
 }
@@ -1071,7 +1071,7 @@ ceph::bufferlist encode_records(
   }
   // JOURNAL
   bufferlist bl;
-  // 组头记录对齐后的元数据长度、数据长度、所属轮次标记和已知提交位置。
+  // 组头带上后端标记和编码时已知的提交边界，本组写入结果要等设备返回。
   record_group_header_t header{
     static_cast<extent_len_t>(record_group.records.size()),
     record_group.size.get_mdlength(),
@@ -1139,12 +1139,12 @@ ceph::bufferlist encode_records(
   bl.claim_append(data_bl);
   ceph_assert(bl.length() == record_group.size.get_encoded_length());
 
-  // 编码结果已接管待写内容，重置组以供下一批复用。
+  // 返回的缓冲区持有待写内容，合批请求仍要等 RecordBatch::set_result 通知写入结果。
   record_group.clear();
   return bl;
 }
 
-// 先试读组头并比对当前段标记，完整元数据仍需另行校验。
+// 先试读组头并比对后端标记，扫描器还要检查长度并校验完整元数据。
 std::optional<record_group_header_t>
 try_decode_records_header(
     const ceph::bufferlist& header_bl,
@@ -1159,10 +1159,10 @@ try_decode_records_header(
         "try_decode_records_header: failed, "
         "cannot decode record_group_header_t, got {}.",
         e.what());
-    // 缓冲区无法解出完整组头时返回空值，让扫描器判定有效前缀。
+    // 解码失败让扫描器停止寻找新组，已解出组头但长度越界则由扫描器报输入输出错误。
     return std::nullopt;
   }
-  // 标记不符时拒绝沿用旧轮次残留的组头。
+  // 环形日志各轮共用同一标记，匹配后仍要用提交位置辨别回绕轮次。
   if (header.segment_nonce != expected_nonce) {
     journal_logger().debug(
         "try_decode_records_header: failed, record_group_header nonce mismatch, "
@@ -1326,7 +1326,7 @@ try_decode_deltas(
             "try_decode_deltas: failed, "
             "cannot decode delta_info_t, got {}.",
             e.what());
-        // 任一增量损坏都返回空值，不交给重放方半组结果。
+        // 不返回半组结果，两种日志的 replay_segment 都将解码失败转成输入输出错误。
         return std::nullopt;
       }
     }
@@ -1407,7 +1407,7 @@ std::ostream& operator<<(std::ostream& out, device_type_t t)
   }
 }
 
-// 缓存和数据设备分别解析后端配置，独立于介质类型。
+// 缓存和数据设备分别解析后端配置，有缓存设备时由其后端决定日志布局。
 backend_type_t string_to_backend_type(const std::string &str) {
   if (str == "SEGMENTED") {
     return backend_type_t::SEGMENTED;
@@ -1453,11 +1453,11 @@ void scan_valid_records_cursor::emplace_record_group(
     const record_group_header_t& header, ceph::bufferlist&& md_bl)
 {
   auto new_committed_to = header.committed_to;
-  // 已知提交边界只能向前推进，初始空值单独放行。
+  // 仅在旧边界非空时比较日志次序，空哨兵排在所有有效位置之后。
   ceph_assert(last_committed == JOURNAL_SEQ_NULL ||
               last_committed <= new_committed_to);
   last_committed = new_committed_to;
-  // 在推进游标前记录组首位置，队列元素通过常量引用复制元数据列表。
+  // 先保存组首供异步处理器定位数据，推进读取位置不代表已消费该组。
   pending_record_groups.emplace_back(
     seq.offset,
     header,

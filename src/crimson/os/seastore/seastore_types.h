@@ -1160,7 +1160,7 @@ enum class backend_type_t : uint8_t {
 
 std::ostream& operator<<(std::ostream& out, backend_type_t);
 
-// 当前列出的有效介质默认都落在分段范围，启动时显式后端配置另行解析。
+// 当前有效介质在此都默认分段，SeaStore 启动时另读缓存设备和数据设备的后端配置。
 constexpr backend_type_t get_default_backend_of_device(device_type_t dtype) {
   assert(dtype != device_type_t::NONE &&
         dtype != device_type_t::NUM_TYPES);
@@ -2639,17 +2639,17 @@ struct delta_info_t {
   paddr_t paddr;                               ///< physical address
   // 逻辑目标可同时携带映射键，缺省为空。
   laddr_t laddr = L_ADDR_NULL;                 ///< logical address
-  // 应用前的校验值用于核对增量所依赖的旧内容。
+  // 逐条核对版本时，旧校验值为 CRC_NULL 就跳过对旧内容的校验。
   checksum_t prev_crc = 0;
-  // 应用后的预期校验值用于核对重放结果。
+  // 环形日志对可原地重写的数据按物理地址保留最后一次应用的校验值，重放结束后再核对。
   checksum_t final_crc = 0;
   // 此长度描述目标区间的字节数，增量载荷长度另取缓冲区大小。
   extent_len_t length = 0;                     ///< extent length
-  // 前置版本用于确认增量衔接顺序。
+  // 分段地址或不可原地重写的区间逐条核对前置版本，原地写回可能已改变盘上版本。
   extent_version_t pversion;                   ///< prior version
   // 保存目标区间所在段的序号，可能不同于承载增量的日志段。
   segment_seq_t ext_seq;		       ///< seq of the extent's segment
-  // 段类型和序号共同识别旧地址，任一不符都可能表示段已复用。
+  // 分段地址能查到当前段信息时，类型或序号不符就跳过这条过期增量。
   segment_type_t seg_type;
   // 变长增量载荷随元数据编码，不占完整区间的数据区。
   ceph::bufferlist bl;                         ///< payload
@@ -2689,11 +2689,11 @@ struct delta_info_t {
 std::ostream &operator<<(std::ostream &out, const delta_info_t &delta);
 
 /* contains the latest journal tail information */
-// 日志尾增量把两类重放起点一并推进到新的快照。
+// 后台事务把两类重放起点写入同一条增量，任一位置都可能沿用旧值。
 struct journal_tail_delta_t {
-  // 分配变化从此位置开始恢复反向映射。
+  // 需要恢复反向映射时跳过此位置之前的分配增量。
   journal_seq_t alloc_tail;
-  // 脏区间修改从各自仍需保留的最早日志位置重放。
+  // 纯随机块后端的裁剪器只用脏区间起点，其他组合取两个起点中较早者。
   journal_seq_t dirty_tail;
 
   // 编码先写分配尾再写脏尾，顺序与段头中的两个字段不同。
@@ -3413,7 +3413,7 @@ std::ostream &operator<<(std::ostream&, const record_size_t&);
 
 // 一条记录聚合同一事务来源的完整区间和增量。
 struct record_t {
-  // 事务来源随记录头写入，独立于日志或带外编码方式。
+  // 两种记录都保留事务来源，只有日志记录把它写入记录头。
   transaction_type_t trans_type = TRANSACTION_TYPE_NULL;
   // 完整区间按追加顺序进入数据区。
   std::vector<extent_t> extents;
@@ -3533,7 +3533,7 @@ struct record_group_header_t {
   extent_len_t  mdlength;       // block aligned, length of metadata
   // 数据字节数与元数据字节数相加得到下一组位置。
   extent_len_t  dlength;        // block aligned, length of data
-  // 标记不匹配时本组不能归入正在扫描的写入轮次。
+  // 分段日志核对开段标记，环形日志核对日志头的 magic，回绕轮次另行检查。
   segment_nonce_t segment_nonce;// nonce of containing segment
   // 反映提交本组时已知的历史进度，不能单凭此字段认定本组写完。
   journal_seq_t committed_to;   // records prior to committed_to have been
@@ -3680,7 +3680,7 @@ ceph::bufferlist encode_records(
   const journal_seq_t& committed_to,
   segment_nonce_t current_segment_nonce);
 
-// 组头解码失败或所属段标记不符时返回空值。
+// 组头解码失败或日志后端提供的标记不符时返回空值。
 std::optional<record_group_header_t>
 try_decode_records_header(
     const ceph::bufferlist& header_bl,
@@ -3745,7 +3745,7 @@ std::ostream& operator<<(std::ostream&, const write_result_t&);
 
 // 提交回调同时需要本条数据基址和整组写入范围。
 struct record_locator_t {
-  // 缓存完成提交时用此位置还原记录相对地址。
+  // 合批提交成功后，组首加对齐元数据长度和前序记录的数据长度，得到本条数据基址。
   paddr_t record_block_base;
   // 同组记录共用写入结果，日志进度按组推进。
   write_result_t write_result;
@@ -3755,11 +3755,11 @@ std::ostream& operator<<(std::ostream&, const record_locator_t&);
 /// scan segment for end incrementally
 // 扫描游标把发现有效组头与确认数据可消费分成两个阶段。
 struct scan_valid_records_cursor {
-  // 发现后续元数据无效时置位，此后只处理已排队的组。
+  // 读不到下一个有效组头时停止向前探查，环形日志回绕探查前会清除此标志。
   bool last_valid_header_found = false;
   // 指向下一次尝试读取的组头，可能领先于已消费位置。
   journal_seq_t seq;
-  // 从后续组头得到的提交边界，初始为空。
+  // 边界非空且队首起点不晚于它时，扫描器无需另读数据区即可交给处理器。
   journal_seq_t last_committed;
   // 每弹出一组递增一次，组内多条记录只计一次。
   std::size_t num_consumed_records = 0;
@@ -3775,17 +3775,17 @@ struct scan_valid_records_cursor {
     // 保留元数据缓冲区供异步处理器解码。
     bufferlist mdbuffer;
 
-    // 构造参数按常量引用接收，即使外层传入右值也不会直接移走原列表。
+    // 按常量引用复制列表，队列持有自己的缓冲区引用，入队后无需保留调用者的列表。
     found_record_group_t(
       paddr_t offset,
       const record_group_header_t &header,
       const bufferlist &mdbuffer)
       : offset(offset), header(header), mdbuffer(mdbuffer) {}
   };
-  // 按发现顺序消费，不能跨过一个未通过数据校验的组。
+  // 停止探查后逐组校验剩余数据，首个校验失败的组及其后继一起丢弃。
   std::deque<found_record_group_t> pending_record_groups;
 
-  // 停止寻找新组头且待处理队列已空才表示本轮扫描结束。
+  // 停止探查且队列已空才算扫完当前范围，耗尽字节预算只会让扫描提前返回。
   bool is_complete() const {
     return last_valid_header_found && pending_record_groups.empty();
   }
@@ -3813,7 +3813,7 @@ struct scan_valid_records_cursor {
   // 接收有效元数据并推进读取位置，此时处理器尚未确认消费。
   void emplace_record_group(const record_group_header_t&, ceph::bufferlist&&);
 
-  // 处理器异步成功返回后才移除队首，失败不会经过本次弹出。
+  // 处理器异步成功后才弹出队首，失败时扫描器向调用方返回错误，不自动重试。
   void pop_record_group() {
     assert(!pending_record_groups.empty());
     // 计数跟随出队动作，不能用它推断已读取的记录头总数。
