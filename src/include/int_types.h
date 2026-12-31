@@ -5,6 +5,8 @@
 
 #include <inttypes.h>
 
+// 共享协议头沿用 Linux 的整型名称，其他平台只补系统缺少的有符号和无符号定宽类型。
+// 这些别名限定 8、16、32、64 位宽度，跨主机传输时仍需单独约定字节序。
 #ifdef __linux__
 #include <linux/types.h>
 #else
@@ -41,6 +43,7 @@ typedef int64_t __s64;
 #endif
 #endif /* LINUX_TYPES_H */
 
+// 禁用预生成的 MPL 头，使下方可覆盖的向量和映射模板容量上限生效。
 #ifndef BOOST_MPL_CFG_NO_PREPROCESSED_HEADERS
 #define BOOST_MPL_CFG_NO_PREPROCESSED_HEADERS
 #endif
