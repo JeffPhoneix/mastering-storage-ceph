@@ -51,9 +51,10 @@ void CrushWrapper::create()
   choose_args_clear();
   // 分配失败走断言，调用方拿不到可重试的错误码。
   ceph_assert(crush);
-  // 标记名称反查表需要重建。
+  // 只让反查缓存失效，包装层的正向名称表和类别表仍保留。
   have_rmaps = false;
 
+  // 新图使用当前默认值，解码旧图时会先换成历史默认值再读扩展字段。
   set_tunables_default();
 }
 
@@ -65,18 +66,18 @@ bool CrushWrapper::has_non_straw2_buckets() const
     // 桶数组允许留洞，空槽不参与算法判断。
     if (!b)
       continue;
-    // 任一实桶使用其他算法就足以拒绝创建。
+    // 发现非 straw2 桶就拒绝创建权重集，即使目标池的规则不经过它。
     if (b->alg != CRUSH_BUCKET_STRAW2)
       return true;
   }
   return false;
 }
 
-// 扫描整个规则表，判断图中是否出现需要第二版能力的步骤。
+// 扫描全图是否有指令要求 CRUSH_V2，未被池引用的规则也算。
 bool CrushWrapper::has_v2_rules() const
 {
   for (unsigned i=0; i<crush->max_rules; i++) {
-    // 任一规则命中即可结束，无需先找出使用它的池。
+    // 空槽由单条规则检查跳过，首次命中即可结束。
     if (is_v2_rule(i)) {
       return true;
     }
@@ -84,7 +85,7 @@ bool CrushWrapper::has_v2_rules() const
   return false;
 }
 
-// 按规则实际指令判断池所需的兼容能力。
+// OSDMap 汇总兼容能力时逐池检查所引用的规则，V2 表示指令能力，与地图版本无关。
 bool CrushWrapper::is_v2_rule(unsigned ruleid) const
 {
   // check rule for use of indep or new SET_* rule steps
@@ -106,7 +107,7 @@ bool CrushWrapper::is_v2_rule(unsigned ruleid) const
   return false;
 }
 
-// 汇总全图是否有规则显式控制选叶时的重试参数。
+// 检查全图是否有规则用 SET_CHOOSELEAF_VARY_R 控制选叶重试时的输入。
 bool CrushWrapper::has_v3_rules() const
 {
   for (unsigned i=0; i<crush->max_rules; i++) {
@@ -655,7 +656,7 @@ bool CrushWrapper::_maybe_remove_last_instance(CephContext *cct, int item, bool 
     name_map.erase(item);
     // 旧反查缓存仍可能按原名找到该编号。
     have_rmaps = false;
-    // 仅解除设备链接时保留其类别归属。
+    // 仅在删除已命名设备时清除类别，单纯解除链接保留归属。
     if (item >= 0 && !unlink_only) {
       class_remove_item(item);
     }
@@ -712,7 +713,7 @@ void CrushWrapper::update_choose_args(CephContext *cct)
     crush_choose_arg_map &arg_map = i.second;
     // 参数表必须与桶数组等长，负桶编号转换后才能直接索引。
     assert(arg_map.size == (unsigned)crush->max_buckets);
-    // 沿用首个非空桶的位置数，全表无权重集时按一个位置处理。
+    // 以首个位置数非零的权重集为准，全表都未设置时按一个位置处理。
     unsigned positions = get_choose_args_positions(arg_map);
     for (int j = 0; j < crush->max_buckets; ++j) {
       crush_bucket *b = crush->buckets[j];
@@ -1293,7 +1294,7 @@ void CrushWrapper::get_children_of_type(int id,
   }
 }
 
-// 检查候选 upmap 的规则约束，映射清理方会将失败项列入待撤销集合。
+// 校验候选的故障域和子树归属，清理 upmap 时传入的是尚未过滤下线设备的覆盖结果。
 int CrushWrapper::verify_upmap(CephContext *cct,
                                int rule_id,
                                int pool_size,
@@ -1394,7 +1395,7 @@ int CrushWrapper::verify_upmap(CephContext *cct,
 
     case CRUSH_RULE_EMIT:
       {
-        // 仅桶起点执行子树归属校验。
+        // 仅桶起点检查归属并推进游标，直接 TAKE 设备的段不消耗候选位置。
         if (root_bucket < 0) {
           int num_osds = 1;
           // 各层选择数量相乘得到本段最多应检查的位置数。
@@ -1417,7 +1418,7 @@ int CrushWrapper::verify_upmap(CephContext *cct,
         root_bucket = 0;
       }
       break;
-    // 其他指令不参与这些检查，成功不表示重新执行过完整规则。
+    // CHOOSE_MSR 不计入层级，纯 MSR 选择段到 EMIT 时最多检查一个位置的归属。
     default:
       // ignore
       break;
@@ -1494,7 +1495,7 @@ int CrushWrapper::get_leaves(const string &name, set<int> *leaves) const
   return 0;
 }
 
-// 从设备向上补齐位置中缺失的桶，再把权重传播到已有树。
+// 从设备或待挂接的桶向上补齐缺失层级，再沿父边传播权重。
 int CrushWrapper::insert_item(
   CephContext *cct, int item, float weight, string name,
   const map<string,string>& loc,  // typename -> bucketname
@@ -1658,7 +1659,7 @@ int CrushWrapper::move_bucket(
   string id_name = get_item_name(id);
 
   // detach the bucket
-  // 摘除返回原桶的定点总权重。
+  // 摘除成功返回定点总重，若返回负错误码，下面仍会将它当作权重传入。
   int bucket_weight = detach_bucket(cct, id);
 
   // insert the bucket back into the hierarchy
@@ -1877,7 +1878,7 @@ int CrushWrapper::update_item(
   }
 
   // compare quantized (fixed-point integer) weights!  
-  // 将浮点值按十六位小数转换，再与桶中存储的权重比较。
+  // 权重以 1/65536 为单位，乘 65536 后截去小数再与原边权比较。
   int iweight = (int)(weight * (float)0x10000);
   int old_iweight;
   // 直接父边已存在时可就地更新。
@@ -2975,7 +2976,7 @@ int CrushWrapper::add_simple_rule_at(
   }
   // 从已解析的普通根或类别根开始。
   crush_rule_set_step(rule, step++, CRUSH_RULE_TAKE, root, 0);
-  // 非设备层需在每个故障域下再选叶，非正数量统一使用默认数量。
+  // 非正数量统一写成零，执行时按输出上限选择，不保留负数表示的扣减量。
   if (type)
     crush_rule_set_step(
       rule, step++,
@@ -3292,7 +3293,7 @@ int CrushWrapper::add_multi_osd_per_failure_domain_rule_at(
   int step = 0;
   // 四步规则先限定根，再分两层选择，最后输出。
   crush_rule_set_step(rule, step++, CRUSH_RULE_TAKE, root, 0);
-  // 第一层按指定数量取故障域。
+  // 第一层原样写入故障域数，MSR 执行时把零解释为输出上限。
   crush_rule_set_step(rule, step++,
 		      CRUSH_RULE_CHOOSE_MSR,
 		      num_failure_domains,
@@ -3675,11 +3676,11 @@ int CrushWrapper::update_device_class(int id,
     return 0;
   }
 
-  // 先登记设备归属，再重建受该类别影响的影子树。
+  // 先写归属，若重建失败，在同一对象上重试相同类别会命中上面的早退分支。
   set_item_class(id, class_id);
 
   int r = rebuild_roots_with_classes(nullptr);
-  // 重建失败上传错误，只有成功变更才返回一。
+  // 返回一只表示内存中的重建成功，监视器还需编码增量并等待提交。
   if (r < 0)
     return r;
   return 1;
@@ -4421,12 +4422,12 @@ void CrushWrapper::decode(bufferlist::const_iterator& blp)
       // 缺少该扩展时显式设置多步重试默认值。
       set_default_msr_tunables();
     }
-    // 先清理旧图遗留的无效覆盖并修整权重数组长度。
+    // 清除空槽和非 straw2 桶的覆盖，仅修整位置数与整套参数一致的权重数组。
     update_choose_args(nullptr); // in case we decode a legacy "corrupted" map
     // 完成底层工作区尺寸计算、设备上界修正和名称反查表构建。
     finalize();
   }
-  // 此处销毁底层图后重新抛出异常，未将成员指针置空。
+  // 只销毁底层图并重抛，成员指针仍指向已释放的图，不能直接在原对象上重试。
   catch (...) {
     crush_destroy(crush);
     throw;
@@ -5161,11 +5162,11 @@ int CrushWrapper::_choose_type_stack(
       for (int pos = 0; pos < fanout; ++pos) {
 	if (type > 0) {
 	  // non-leaf
-	  // 用分组首个设备反查当前类型的原桶。
+	  // 每组都须有首个设备可供反查，此时临时游标还不能到达末尾。
 	  int item = get_parent_of_type(*tmpi, type, rule);
 	  o.push_back(item);
 	  int n = cum_fanout;
-	  // 按下层累计分支数读取这一组，原向量结束时提前停止。
+	  // 遇到末尾只停止收集本组，外层仍按计划的分组数循环。
 	  while (n-- && tmpi != orig.end()) {
 	    leaves[pos].insert(*tmpi++);
 	  }
@@ -5428,7 +5429,7 @@ int CrushWrapper::try_remap_rule(
       w.clear();
       break;
 
-    // 未列出的指令直接跳过，此过程只模拟部分规则行为。
+    // CHOOSE_MSR 不会入栈，只有这类选择指令的段会在 EMIT 时直接输出起点。
     default:
       // ignore
       break;
