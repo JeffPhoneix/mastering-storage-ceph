@@ -120,14 +120,14 @@ public:
               std::vector<ObjHole> h)
     : oc(_oc), rd(r), oset(os), onfinish(c), trace(trace), holes(h) {
   }
-  // 等待成功只表示可以重查，负值则直接传给上层。
+  // 收到负值时直接转报失败，例如等待写提交的读不会在提交失败后重查。
   void finish(int r) override {
     if (r >= 0) {
       // 内部重试要消费已记录的读错误，避免在同一请求内不断重发。
       r = oc->_readx(rd, oset, onfinish, false, &trace, &holes);
     }
 
-    // 返回零表示尚未取得最终结果，当前回调不能重复通知。
+    // 重查返回零时下一等待点已接手，complete 随后只销毁当前重试回调。
     if (r == 0) {
       // read is still in-progress
       return;
@@ -163,7 +163,7 @@ ObjectCacher::BufferHead *ObjectCacher::Object::split(BufferHead *left,
   right->last_read_tid = left->last_read_tid;
   // 右块尚未入表，直接复制状态并取得所需的在途引用。
   right->set_state(left->get_state());
-  // 两侧沿用原读错误、快照和日志归属。
+  // 右段继承读错误、快照和日志号，后台判断脏龄用的 last_write 未随之复制。
   right->set_error(left->error);
   right->snapc = left->snapc;
   right->set_journal_tid(left->journal_tid);
@@ -867,7 +867,7 @@ ObjectCacher::ObjectCacher(CephContext *cct_, string name,
   perf_start();
   // 先启用可代替前台等待写预算的任务队列。
   finisher.start();
-  // 后端明确支持时才允许同一对象的离散范围合并提交。
+  // CephFS 启用分散写，即使只选中一块也走向量接口，librbd 沿用默认的单块写。
   scattered_write = writeback_handler.can_scattered_write();
 }
 
@@ -1007,7 +1007,8 @@ void ObjectCacher::bh_read(BufferHead *bh, int op_flags,
   C_ReadFinish *onfinish = new C_ReadFinish(this, bh->ob, bh->last_read_tid,
 					    bh->start(), bh->length(), trace);
   // go
-  // CephFS 经 ObjecterWriteback 转给 read_trunc，结果先存入回调缓冲区。
+  // CephFS 用零标志调用 read_trunc，librbd 则从 op_flags 拆出镜像读标志。
+  // 后端把数据写入回调自有的 bl，回调完成前这块输出始终有效。
   writeback_handler.read(bh->ob->get_oid(), bh->ob->get_object_number(),
 			 bh->ob->get_oloc(), bh->start(), bh->length(),
 			 bh->ob->get_snap(), &onfinish->bl,
@@ -1053,7 +1054,7 @@ void ObjectCacher::bh_read_finish(int64_t poolid, sobject_t oid,
   } else {
     Object *ob = objects[poolid][oid];
 
-    // 首次发现对象不存在时，其他范围的读者也要重新判断。
+    // 先按对象处理 ENOENT，再逐块核对读序号，避免同一对象的后发读抢先返回缺失。
     if (r == -ENOENT && !ob->complete) {
       // wake up *all* rx waiters, or else we risk reordering
       // identical reads. e.g.
@@ -1176,7 +1177,7 @@ void ObjectCacher::bh_read_finish(int64_t poolid, sobject_t oid,
       ceph_assert(bh->start() == opos);   // we don't merge rx bh's... yet!
       ceph_assert(bh->length() <= start+(loff_t)length-opos);
 
-      // 唤醒参数取块上已有的错误，新失败码稍后写入块状态。
+      // 此处取的是回填前的错误，下面新收到的读错误由重试查表取得。
       if (bh->error < 0)
 	err = bh->error;
 
@@ -1410,7 +1411,7 @@ void ObjectCacher::bh_write(BufferHead *bh, const ZTracer::Trace &parent_trace)
 					      bh->ob->get_soid(), bh->start(),
 					      bh->length(), trace);
   // go
-  // 单段接口携带快照、截断和日志信息，CephFS 转给 write_trunc。
+  // 单块后端逐笔接收日志号，librbd 按对象排队交还提交结果。
   ceph_tid_t tid = writeback_handler.write(bh->ob->get_oid(),
 					   bh->ob->get_oloc(),
 					   bh->start(), bh->length(),
@@ -1554,7 +1555,7 @@ void ObjectCacher::bh_write_commit(int64_t poolid, sobject_t oid,
   // 在通知可能释放上层资源的回调之前归还写引用。
   ob->put();
 
-  // 只有整组未完成字节从正数变为零才通知 Client 归还能力引用。
+  // 集合计数从正数降到零时，Client 归还这组写共用的 FILE_CACHE 和 FILE_BUFFER 引用。
   if (flush_set_callback &&
       was_dirty_or_tx > 0 &&
       oset->dirty_or_tx == 0) {        // nothing dirty/tx
@@ -1870,7 +1871,7 @@ int ObjectCacher::_readx(OSDRead *rd, ObjectSet *oset, Context *onfinish,
 	uint64_t rx_bytes = static_cast<uint64_t>(
 	  stat_rx + bh_it->second->length());
 	bytes_not_in_cache += bh_it->second->length();
-	// 已有排队者就排队，无在途读时允许首块超过预算以便推进。
+	// 已有排队者时不能插队，队列为空且 RX 字节为零时允许首块超出预算。
 	if (!waitfor_read.empty() || (stat_rx > 0 && rx_bytes > max_size)) {
 	  // cache is full with concurrent reads -- wait for rx's to complete
 	  // to constrain memory growth (especially during copy-ups)
@@ -2166,7 +2167,7 @@ int ObjectCacher::writex(OSDWrite *wr, ObjectSet *oset, Context *onfreespace,
     // map it all into a single bufferhead.
     // 先按写入边界隔离目标，防止替换范围外的数据。
     BufferHead *bh = o->map_write(*ex_it, wr->journal_tid);
-    // 在标脏之前记住是否新建，以区分 NOCACHE 对已有数据的影响。
+    // 只认映射后仍为 MISSING 的目标，空隙与旧块拼接时可能已转为 DIRTY。
     bool missing = bh->is_missing();
     // 回写时需要本次写所见的快照上下文。
     bh->snapc = wr->snapc;
@@ -2251,7 +2252,7 @@ int ObjectCacher::writex(OSDWrite *wr, ObjectSet *oset, Context *onfreespace,
   // 异步等待所需信息已经移交，无需继续保留原写描述符。
   delete wr;
 
-  // 被覆盖的读重新映射时可直接看到本地写入。
+  // 前台等待可能暂时释放共享锁，唤醒读者后须按当前映射重查。
   finish_contexts(cct, wait_for_reads, 0);
 
   //verify_stats();
@@ -2378,7 +2379,7 @@ int ObjectCacher::_wait_for_write(OSDWrite *wr, uint64_t len, ObjectSet *oset,
     Context *fin = block_writes_upfront ?
       new C_Cond(cond, &done, &ret) : onfreespace;
     ceph_assert(fin);
-    // 只刷新这笔写涉及的对象范围。
+    // 按写入范围选块，跨越边界的脏块也会整块下发。
     bool flushed = flush_set(oset, wr->extents, trace, fin);
     // 自标脏以来未放锁，此时必有需要等待的写。
     ceph_assert(!flushed);   // we just dirtied it, and didn't drop our lock!
@@ -2653,7 +2654,7 @@ bool ObjectCacher::_flush_set_finish(C_GatherBuilder *gather,
 				     Context *onfinish)
 {
   ceph_assert(ceph_mutex_is_locked(lock));
-  // 有在途事务时把最终通知交给最后完成的子任务。
+  // 聚合器等所有子回调结束后报告首个负值，全部成功才报告零。
   if (gather->has_subs()) {
     gather->set_finisher(onfinish);
     // 所有子任务已建立，此时才允许汇合完成。
@@ -2789,7 +2790,7 @@ bool ObjectCacher::flush_set(ObjectSet *oset, Context *onfinish)
     // we'll need to gather...
     ldout(cct, 10) << "flush_set " << oset << " will wait for ack tid "
 		   << ob->last_write_tid << " on " << *ob << dendl;
-    // 依赖同对象提交回调递增，只挂接最后下发的事务。
+    // 同对象按序回调，等最新编号可等到先前回调结束，但不会汇总先前编号的错误。
     ob->waitfor_commit[ob->last_write_tid].push_back(gather.new_sub());
   }
 
@@ -2839,7 +2840,7 @@ bool ObjectCacher::flush_set(ObjectSet *oset, vector<ObjectExtent>& exv,
       // we'll need to gather...
       ldout(cct, 10) << "flush_set " << oset << " will wait for ack tid "
 		     << ob->last_write_tid << " on " << *ob << dendl;
-      // 把该范围的子任务挂到对象当前最新事务。
+      // 等对象最新编号，即使本段只碰到较早的 TX，也可能等到范围外的写。
       ob->waitfor_commit[ob->last_write_tid].push_back(gather.new_sub());
     }
   }

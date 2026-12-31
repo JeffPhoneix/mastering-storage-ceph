@@ -82,7 +82,7 @@ class ObjectCacher {
     snapid_t snap;
     // 借用调用方输出，空指针表示只填缓存或计算长度。
     ceph::buffer::list *bl;
-    // 读提示影响命中后的保留顺序和缺块读参数。
+    // 缓存按提示调整淘汰顺序，缺块时再交给读后端自行解释。
     int fadvise_flags;
     // 先保存跨重试不变的参数，条带由调用方补齐。
     OSDRead(snapid_t s, ceph::buffer::list *b, int f)
@@ -536,7 +536,7 @@ class ObjectCacher {
     // 包含仍有数据的对象和暂时保留的空对象。
     xlist<Object*> objects;
 
-    // 全组未下发及已下发未完成的字节之和。
+    // 只统计仍在映射中的 DIRTY 和 TX 字节，丢弃后即使旧写未返回也会扣除。
     int dirty_or_tx;
     // 仅单对象范围可要求直接返回不存在错误。
     bool return_enoent;
@@ -855,11 +855,11 @@ class ObjectCacher {
    * @note total read size must be <= INT_MAX, since
    * the return value is total bytes read
    */
-  // 非零结果交调用方处理，异步等待读取时由重试路径接管回调。
+  // 非空读返回非零时未调用 onfinish，返回零时由重试路径接管传入的回调。
   int readx(OSDRead *rd, ObjectSet *oset, Context *onfinish,
 	    ZTracer::Trace *parent_trace = nullptr,
             std::vector<ObjHole> *holes = nullptr);
-  // 写入缓存后按本次策略等待空间或范围提交。
+  // 异步模式须提供 onfreespace，返回零后由它报告限流结束或强制刷新的结果。
   int writex(OSDWrite *wr, ObjectSet *oset, Context *onfreespace,
 	     ZTracer::Trace *parent_trace,
 	     bool block_writes_upfront);
@@ -899,7 +899,7 @@ public:
 
   // 全组刷新要求非空回调，返回真时已同步调用。
   bool flush_set(ObjectSet *oset, Context *onfinish=0);
-  // 只为指定范围涉及的未完成写登记等待。
+  // 按范围选块，按对象最新写编号等待，须提供非空回调。
   bool flush_set(ObjectSet *oset, std::vector<ObjectExtent>& ex,
                  ZTracer::Trace *trace, Context *onfinish = 0);
   // 跨所有集合刷新，调用者同样须提供完成回调。
@@ -967,7 +967,7 @@ public:
     return is_cached(oset, extents, snapid);
   }
 
-  // 发起文件读，允许预读调用者省略输出列表。
+  // CephFS 预读省略输出列表，仍传入回调以便异步结束时归还能力引用。
   int file_read(ObjectSet *oset, file_layout_t *layout, snapid_t snapid,
 		loff_t offset, uint64_t len, ceph::buffer::list *bl, int flags,
 		Context *onfinish) {
@@ -990,11 +990,11 @@ public:
     // 用相同布局生成对象区间和结果片段映射。
     Striper::file_to_extents(cct, oset->ino, layout, offset, len,
 			     oset->truncate_size, rd->extents);
-    // 首次组装直接使用传入列表，异步重试另存副本。
+    // 首轮直接追加到调用方列表，异步重试新增的空洞只留在回调副本中。
     return readx(rd, oset, onfinish, nullptr, holes);
   }
 
-  // Client 选中缓冲写后携带当前快照上下文进入此处。
+  // Client 启用缓存且有 FILE_BUFFER 或 FILE_LAZYIO 时可走缓冲写，O_DIRECT 会屏蔽这两位。
   int file_write(ObjectSet *oset, file_layout_t *layout,
 		 const SnapContext& snapc, loff_t offset, uint64_t len,
 		 ceph::buffer::list& bl, ceph::real_time mtime, int flags,

@@ -148,7 +148,7 @@
 | 0080 | rgw · 数据格式 · rgw_crypt | 2 | [24 RGW 协议入口与鉴权](24-gateway.md) | [rgw_crypt.cc](../../src/rgw/rgw_crypt.cc#L3068) |
 | 0081 | rgw · rgw_s3vector | 2 | [24 RGW 协议入口与鉴权](24-gateway.md) | [rgw_s3vector.cc](../../src/rgw/rgw_s3vector.cc#L3190) |
 | 0082 | rgw/driver/d4n · rgw_sal_d4n | 2 | [25 对象网关写入与索引](25-put.md) | [rgw_sal_d4n.cc](../../src/rgw/driver/d4n/rgw_sal_d4n.cc#L3111) |
-| 0083 | osdc · 缓存与回写 · ObjectCacher | 2 | [20 CephFS 客户端和文件条带](20-striper.md) | [ObjectCacher.cc](../../src/osdc/ObjectCacher.cc#L1729) |
+| 0083 | osdc · 缓存与回写 · ObjectCacher | 2 | [20 CephFS 客户端和文件条带](20-striper.md) | [ObjectCacher.cc](../../src/osdc/ObjectCacher.cc#L1730) |
 | 0084 | mds · 日志分段 · journal | 1 | [22 元数据日志与重放](22-journal.md) | [journal.cc](../../src/mds/journal.cc#L1575) |
 | 0085 | crimson/os/seastore · 事务执行 · backref_manager、collection_manager | 11 | [29 SeaStore 的事务与回收](29-seastore.md) | [object_data_handler.cc](../../src/crimson/os/seastore/object_data_handler.cc#L1875) |
 | 0086 | pybind/mgr · ceph_secrets_client、ceph_secrets_types、mgr_module | 3 | [16 Manager 与集群调节](16-manager.md) | [mgr_module.py](../../src/pybind/mgr/mgr_module.py#L1324) |
