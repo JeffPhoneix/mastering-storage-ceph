@@ -22,29 +22,38 @@
 
 namespace rgw::lua {
 
+// 将外部名称映射为执行阶段，比较时忽略大小写。
 context to_context(const std::string& s) 
 {
+  // 请求前置阶段与权限检查后的阶段分别注册。
   if (strcasecmp(s.c_str(), "prerequest") == 0) {
     return context::preRequest;
   }
+  // 权限检查后执行的脚本使用独立名称。
   if (strcasecmp(s.c_str(), "postauth") == 0) {
     return context::postAuth;
   }
+  // 请求收尾阶段不与前置脚本共用对象。
   if (strcasecmp(s.c_str(), "postrequest") == 0) {
     return context::postRequest;
   }
+  // 后台任务不依附单次请求。
   if (strcasecmp(s.c_str(), "background") == 0) {
     return context::background;
   }
+  // 对象读取和写入使用不同的数据过滤阶段。
   if (strcasecmp(s.c_str(), "getdata") == 0) {
     return context::getData;
   }
+  // 写入方向选择上传数据脚本。
   if (strcasecmp(s.c_str(), "putdata") == 0) {
     return context::putData;
   }
+  // 未匹配的输入交由调用者按无效阶段处理。
   return context::none;
 }
 
+// 生成存储键使用的规范名称，使大小写不同的输入指向相同对象。
 std::string to_string(context ctx) 
 {
   switch (ctx) {
@@ -60,55 +69,73 @@ std::string to_string(context ctx)
       return "getdata";
     case context::putData:
       return "putdata";
+    // 无阶段值与未匹配的枚举值都回退到同一字符串。
     case context::none:
       break;
   }
   return "none";
 }
 
+// 在独立解释器内试加载源码，成功只说明能通过加载阶段。
 bool verify(const std::string& script, std::string& err_msg) 
 {
   // no memory and runtime limit, since we don't execute the script
+  // 两个零分别关闭内存和运行时限额，校验过程不执行脚本体。
   lua_state_guard lguard(0, 0, nullptr);
   auto L = lguard.get();
   try {
+    // 准备与运行时共用的标准库环境。
     open_standard_libs(L);
+    // 加载成功只会将编译后的函数留在栈上。
     if (luaL_loadstring(L, script.c_str()) != LUA_OK) {
+      // 关闭解释器前复制栈顶错误文本。
       err_msg.assign(lua_tostring(L, -1));
       return false;
     }
+  // 将解释器抛出的运行时异常也转换成校验失败。
   } catch (const std::runtime_error& e) {
     err_msg = e.what();
     return false;
   }
+  // 成功时清掉调用方上次保存的错误。
   err_msg = "";
   return true;
 }
 
+// 读写删除共用同一命名规则，空租户仍保留末尾分隔点。
 std::string script_oid(context ctx, const std::string& tenant) {
   static const std::string SCRIPT_OID_PREFIX("script.");
+  // 阶段在前、租户在后，两个维度共同选择脚本。
   return SCRIPT_OID_PREFIX + to_string(ctx) + "." + tenant;
 }
 
 
+// 读取指定租户和阶段的源码到调用方字符串。
 int read_script(const DoutPrefixProvider *dpp, sal::LuaManager* manager, const std::string& tenant, optional_yield y, context ctx, std::string& script)
 {
+  // 未配置管理器与未找到脚本使用相同的错误码。
   return manager ? manager->get_script(dpp, y, script_oid(ctx, tenant), script) : -ENOENT;
 }
 
+// 请求路径允许存储管理器返回缓存字节码或回退到源码。
 std::tuple<LuaCodeType, int> read_script_or_bytecode(const DoutPrefixProvider *dpp, sal::LuaManager* manager,
                                                      const std::string& tenant, optional_yield y, context ctx)
 {
+  // 管理器缺失时载荷为空，调用者应先检查元组中的负值。
   return manager ? manager->get_script_or_bytecode(dpp, y, script_oid(ctx, tenant)) : std::make_tuple("", -ENOENT);
 }
 
+// 把源码交给存储管理器，本层不执行语法校验。
 int write_script(const DoutPrefixProvider *dpp, sal::LuaManager* manager, const std::string& tenant, optional_yield y, context ctx, const std::string& script)
 {
+  // 使用统一对象名提交写入，无管理器时报告不存在。
   return manager ? manager->put_script(dpp, y, script_oid(ctx, tenant), script) : -ENOENT;
 }
 
+// 仅删除指定租户在该阶段的脚本。
 int delete_script(const DoutPrefixProvider *dpp, sal::LuaManager* manager, const std::string& tenant, optional_yield y, context ctx)
 {
+  // 将存储删除结果直接交给调用方，缺少管理器时不发起操作。
   return manager ? manager->del_script(dpp, y, script_oid(ctx, tenant)) : -ENOENT;
 }
 

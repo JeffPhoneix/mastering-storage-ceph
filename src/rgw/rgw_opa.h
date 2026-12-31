@@ -7,5 +7,6 @@
 #include "rgw_op.h"
 
 /* authorize request using OPA */
+// 启用外部授权时传入已选操作和请求状态，负值终止请求，零值仍需本地权限检查。
 int rgw_opa_authorize(RGWOp*& op,
                       req_state* s);

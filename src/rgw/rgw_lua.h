@@ -19,37 +19,53 @@ namespace rgw::sal {
 
 namespace rgw::lua {
 
+// 脚本按执行阶段分开存放，同一租户可分别配置各阶段。
 enum class context {
+  // 普通请求在身份初始化和停用检查后、资源权限处理前运行。
   preRequest,
+  // 权限和限流检查通过后，在操作执行之前运行。
   postAuth,
+  // 普通请求已选出操作时在公共收尾阶段运行，批量删除另有单项入口。
   postRequest,
+  // 由后台线程使用空租户周期性读取。
   background,
+  // 读取对象时接入下行数据过滤器。
   getData,
+  // 写入对象时接入上行数据过滤器。
   putData,
+  // 无法识别的阶段名以此值表示。
   none
 };
 
 // get context enum from string 
 // the expected string the same as the enum (case insensitive)
 // return "none" if not matched
+// 将外部阶段名按忽略大小写的规则归一化。
 context to_context(const std::string& s);
 
+// 返回用于拼接脚本对象名的小写阶段名。
 std::string to_string(context ctx);
 
 // verify a lua script
+// 只检查脚本能否加载，失败时通过引用交回原因。
 bool verify(const std::string& script, std::string& err_msg);
 
 // driver a lua script in a context
+// 按租户与阶段写入源码，调用方另行决定是否预检。
 int write_script(const DoutPrefixProvider *dpp, rgw::sal::LuaManager* manager, const std::string& tenant, optional_yield y, context ctx, const std::string& script);
 
 // read the stored lua script from a context
+// 只取源码，适用于后台执行及需要文本的调用者。
 int read_script(const DoutPrefixProvider *dpp, rgw::sal::LuaManager* manager, const std::string& tenant, optional_yield y, context ctx, std::string& script);
 
+// 同时返回代码载荷和状态码，请求入口先检查状态再使用载荷。
 std::tuple<LuaCodeType, int> read_script_or_bytecode(const DoutPrefixProvider *dpp, rgw::sal::LuaManager* manager, const std::string& tenant, optional_yield y, context ctx);
 
 // delete the stored lua script from a context
+// 删除指定阶段的脚本，管理器缺失时返回不存在。
 int delete_script(const DoutPrefixProvider *dpp, rgw::sal::LuaManager* manager, const std::string& tenant, optional_yield y, context ctx);
 
+// 以完整包名去重，允许列表和安装失败列表共用此类型。
 using packages_t = std::set<std::string>;
 
 #ifdef WITH_RADOSGW_LUA_PACKAGES
