@@ -30,6 +30,7 @@
  * daemons and utility programs need to call. It takes care of a lot of
  * initialization, including setting up g_ceph_context.
  */
+// 返回值接管上下文的初始引用，分阶段调用者须先完成预初始化再传入 false。
 boost::intrusive_ptr<CephContext>
 global_init(
   const std::map<std::string,std::string> *defaults,
@@ -40,6 +41,7 @@ global_init(
 
 // just the first half; enough to get config parsed but doesn't start up the
 // cct or log.
+// 读取本地配置并发布全局上下文，此版本还会按需启动日志线程，尚未向 MON 取配置。
 void global_pre_init(const std::map<std::string,std::string> *defaults,
 		     std::vector < const char* >& args,
 		     uint32_t module_type, code_environment_t code_env,
@@ -50,17 +52,20 @@ void global_pre_init(const std::map<std::string,std::string> *defaults,
  * to actually forking (via daemon(3)).  return 0 if we are going to proceed
  * with the fork, or -1 otherwise.
  */
+// 返回负一也可能表示已在前台写好进程号，调用者应跳过派生步骤。
 int global_init_prefork(CephContext *cct);
 
 /*
  * perform all the steps that global_init_daemonize performs just after
  * the fork, except closing stderr, which we'll do later on.
  */
+// 子进程在此更新配置、恢复日志并以自己的进程号写文件。
 void global_init_postfork_start(CephContext *cct);
 
 /*
  * close stderr, thus completing the postfork.
  */
+// 调用者确认启动消息已可结束后，再重定向标准输出和按配置处理标准错误。
 void global_init_postfork_finish(CephContext *cct);
 
 
@@ -71,6 +76,7 @@ void global_init_postfork_finish(CephContext *cct);
  * Note that this is equivalent to calling _prefork(), daemon(), and
  * _postfork.
  */
+// 自行管理父子进程握手的守护进程可拆用前后三个阶段。
 void global_init_daemonize(CephContext *cct);
 
 /*
@@ -78,6 +84,7 @@ void global_init_daemonize(CephContext *cct);
  *
  * If this is called, it *must* be called before common_init_finish
  */
+// 空目录配置保持原工作目录，切换失败只记录错误。
 void global_init_chdir(const CephContext *cct);
 
 /*
@@ -87,12 +94,14 @@ void global_init_chdir(const CephContext *cct);
  *
  * If this is called, it *must* be called before common_init_finish
  */
+// 关闭日志向标准错误的输出，返回值不反映底层重定向失败。
 int global_init_shutdown_stderr(CephContext *cct);
 
 /*
  * Preload the erasure coding libraries to detect early issues with
  * configuration.
  */
+// 按配置顺序预加载插件，首个加载错误交给启动方决定如何退出。
 int global_init_preload_erasure_code(const CephContext *cct);
 
 /**

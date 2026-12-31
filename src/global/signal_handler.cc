@@ -51,18 +51,23 @@ using std::string;
 using ceph::BackTrace;
 using ceph::JSONFormatter;
 
+// 把直接处理函数交给系统，区别于后面由普通线程执行的异步回调。
 void install_sighandler(int signum, signal_handler_t handler, int flags)
 {
   int ret;
   struct sigaction oldact;
   struct sigaction act;
+  // 先清空动作结构，避免未设置的字段携带旧值。
   memset(&act, 0, sizeof(act));
 
   act.sa_handler = handler;
+  // 不额外屏蔽其他信号，同号能否重入取决于传入标志。
   sigemptyset(&act.sa_mask);
   act.sa_flags = flags;
 
+  // 替换指定信号的处置，旧动作只保存在局部变量中。
   ret = sigaction(signum, &act, &oldact);
+  // 安装失败时无法按预期处理后续信号，紧急输出后退出。
   if (ret != 0) {
     char buf[1024];
 #if defined(__sun)
@@ -81,15 +86,19 @@ void install_sighandler(int signum, signal_handler_t handler, int flags)
   }
 }
 
+// 在分发线程中请求服务线程重开日志，服务线程不存在时请求被忽略。
 void sighup_handler(int signum)
 {
+  // 服务线程被唤醒后才实际重开文件，多次请求可合并为一次。
   g_ceph_context->reopen_logs();
 }
 
+// 恢复默认处置并重新触发原信号，让系统决定终止方式。
 static void reraise_fatal(int signum)
 {
   // Use default handler to dump core
   signal(signum, SIG_DFL);
+  // 先恢复默认动作才能避免再次进入同一处理函数。
   int ret = raise(signum);
 
   // Normally, we won't get here. If we do, something is very weird.
@@ -105,6 +114,7 @@ static void reraise_fatal(int signum)
     dout_emergency(buf);
   }
   // not exit(): runs atexit handlers; not abort(): re-enters this handler
+  // 重新触发后若仍能继续执行，直接退出以免递归或运行退出回调。
   _exit(1);
 }
 
@@ -291,12 +301,16 @@ void generate_crash_dump(char *base,
   }
 }
 
+// 让首个出错线程负责终止流程，其他线程不重复执行全局清理。
 static void handle_oneshot_fatal_signal(int signum)
 {
+  // 零表示尚未有线程取得处理权。
   constexpr static pid_t NULL_TID{0};
   static std::atomic<pid_t> handler_tid{NULL_TID};
+  // 仅首个把零替换为自身线程号的调用继续，竞争失败时读回当前处理者。
   if (auto expected{NULL_TID};
       !handler_tid.compare_exchange_strong(expected, ceph_gettid())) {
+    // 同线程再次出错时恢复默认动作，避免继续递归处理。
     if (expected == ceph_gettid()) {
       // The handler code may itself trigger a SIGSEGV if the heap is corrupt.
       // In that case, SIG_DFL followed by return specifies that the default
@@ -308,6 +322,7 @@ static void handle_oneshot_fatal_signal(int signum)
       // instruction one more time, and thus all those extra threads will run
       // into a busy-wait basically.
     }
+    // 其他线程直接返回，若再次执行故障指令仍可能重新进入。
     return;
   }
 
@@ -327,6 +342,7 @@ static void handle_oneshot_fatal_signal(int signum)
 	    pthread_name);
 #endif
   dout_emergency(buf);
+  // 异常终止可能绕过退出回调，先尝试移除本进程的进程号文件。
   pidfile_remove();
 
   // TODO: don't use an ostringstream here. It could call malloc(), which we
@@ -365,17 +381,22 @@ static void handle_oneshot_fatal_signal(int signum)
     }
   }
 
+  // 按错误记录标志分流，不要求底层返回值恰好等于负的 EIO。
   if (g_eio) {
     // if this was an EIO crash, we don't need to trigger a core dump,
     // since the problem is hardware, or some layer beneath us.
+    // 已记录设备错误时以 EIO 为退出状态，跳过正常退出回调。
     _exit(EIO);
   } else {
+    // 其余致命错误恢复系统默认处置并重新触发。
     reraise_fatal(signum);
   }
 }
 
+// 给这组致命信号共用同一处理入口和线程仲裁状态。
 void install_standard_sighandlers(void)
 {
+  // 允许处理期间再次收到同号信号，重入由处理函数自身判断。
   install_sighandler(SIGSEGV, handle_oneshot_fatal_signal, SA_NODEFER);
   install_sighandler(SIGABRT, handle_oneshot_fatal_signal, SA_NODEFER);
   install_sighandler(SIGBUS, handle_oneshot_fatal_signal, SA_NODEFER);
@@ -456,71 +477,95 @@ string get_name_by_pid(pid_t pid)
  *   - signals are not lost, unless multiple instances of the same signal
  *     are sent twice in quick succession.
  */
+// 系统信号入口只向对应管道投递通知，业务函数由这个线程串行执行。
 struct SignalHandler : public Thread {
   /// to kick the thread, for shutdown, new handlers, etc.
+  // 控制管道只负责唤醒等待者，字节本身不表示业务信号编号。
   int pipefd[2];  // write to [1], read from [0]
 
   /// to signal shutdown
+  // 关闭方置位后唤醒等待线程，线程返回时不要求排空待处理通知。
   bool stop = false;
 
   /// for an individual signal
+  // 一个信号编号对应一个注册项，独立管道使读端能区分通知来源。
   struct safe_handler {
 
+    // 在取得管道和绑定函数前清空字段，主动投递也可能先于首次系统信号。
     safe_handler() {
       memset(pipefd, 0, sizeof(pipefd));
       memset(&handler, 0, sizeof(handler));
       memset(&info_t, 0, sizeof(info_t));    
     }
 
+    // 同号通知共用一份来源信息，连续投递可能覆盖前一次的内容。
     siginfo_t info_t;
+    // 写端每次送入一个字节，读端非阻塞，管道不存放来源结构。
     int pipefd[2];  // write to [1], read from [0]
+    // 保存由注册者提供、在分发线程执行的函数指针。
     signal_handler_t handler;
   };
 
   /// all handlers
+  // 按信号编号直接索引，空槽不加入等待集合。
   safe_handler *handlers[32] = {nullptr};
 
   /// to protect the handlers array
+  // 注册、摘除和回调执行共用此锁，系统信号入口写管道时不取锁。
   ceph::mutex lock = ceph::make_mutex("SignalHandler::lock");
 
+  // 先备好控制管道再启动线程，使空注册表也能等待关闭通知。
   SignalHandler() {
     // create signal pipe
+    // 管道在执行新程序时关闭，创建失败无法建立唤醒机制。
     int r = pipe_cloexec(pipefd, 0);
     ceph_assert(r == 0);
+    // 只把读端设为非阻塞，业务信号唤醒时控制管道可能为空。
     r = fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
     ceph_assert(r == 0);
 
     // create thread
+    // 线程从 entry 开始构造第一轮等待集合。
     create("signal_handler");
   }
 
+  // 析构等待线程结束，注册项的管道由逐项注销负责关闭。
   ~SignalHandler() override {
     shutdown();
   }
 
+  // 用单字节打断当前等待，使线程重新检查停止标志或注册表。
   void signal_thread() {
     int r = write(pipefd[1], "\0", 1);
+    // 要求恰好写入一个字节，失败没有重试分支。
     ceph_assert(r == 1);
   }
 
+  // 先发出停止请求再唤醒线程，最后等待其退出。
   void shutdown() {
     stop = true;
     signal_thread();
+    // 若回调正在运行，需要等它返回才能完成回收。
     join();
   }
 
   // thread entry point
+  // 每轮按当前注册表构造等待集合，唤醒后重新查表分发。
   void *entry() override {
     while (!stop) {
       // build fd list
+      // 为控制管道预留一项，其余最多容纳三十二个信号读端。
       struct pollfd fds[33];
 
+      // 构造快照期间阻止注册和注销修改槽位。
       lock.lock();
       int num_fds = 0;
+      // 无论是否已有业务回调，都先监听控制管道。
       fds[num_fds].fd = pipefd[0];
       fds[num_fds].events = POLLIN | POLLERR;
       fds[num_fds].revents = 0;
       ++num_fds;
+      // 按编号扫描全部槽位，只把已注册读端紧凑放入数组。
       for (unsigned i=0; i<32; i++) {
 	if (handlers[i]) {
 	  fds[num_fds].fd = handlers[i]->pipefd[0];
@@ -529,23 +574,32 @@ struct SignalHandler : public Thread {
 	  ++num_fds;
 	}
       }
+      // 等待前释放锁，使其他线程可以加入或摘除注册项。
       lock.unlock();
 
       // wait for data on any of those pipes
+      // 无限等待任一管道事件，出错时跳过分发并从下一轮重建集合。
       int r = poll(fds, num_fds, -1);
+      // 关闭请求优先于本轮就绪事件，不保证已写入的通知全部执行。
       if (stop)
 	break;
       if (r > 0) {
 	char v;
 
 	// consume byte from signal socket, if any.
+	// 尝试消费一个控制字节，只有业务管道就绪时也不会阻塞。
 	TEMP_FAILURE_RETRY(read(pipefd[0], &v, 1));
 
+	// 等待期间槽位可能已变化，重新持锁遍历现有注册项。
 	lock.lock();
+	// 按编号顺序每轮每个槽最多取一个字节，剩余通知留到下一轮。
 	for (unsigned signum=0; signum<32; signum++) {
 	  if (handlers[signum]) {
+	    // 逐个试读当前管道，不使用旧快照中的下标定位回调。
 	    r = read(handlers[signum]->pipefd[0], &v, 1);
+	    // 只有读到完整通知字节才调用，空管道或读取错误均跳过。
 	    if (r == 1) {
+	      // 来源取自共享槽位，不能把它当作与该字节一一对应的快照。
 	      siginfo_t * siginfo = &handlers[signum]->info_t;
               ostringstream message;
               message << "received  signal: " << sig_str(signum);
@@ -573,66 +627,87 @@ struct SignalHandler : public Thread {
                   break;
               }
               derr << message.str() << dendl;
+              // 持锁调用业务函数，注销须等待它返回，回调自身应避免重入注册或注销。
               handlers[signum]->handler(signum);
 	    }
 	  }
 	}
+	// 整轮回调结束才允许其他线程更改注册表。
 	lock.unlock();
       } 
     }
     return NULL;
   }
 
+  // 供进程内部主动触发已注册的回调，不经过系统信号处置。
   void queue_signal(int signum) {
     // If this signal handler is registered, the callback must be
     // defined.  We can do this without the lock because we will never
     // have the signal handler defined without the handlers entry also
     // being filled in.
+    // 直接按编号访问，调用者须保证编号有效且注册项仍存活。
     ceph_assert(handlers[signum]);
+    // 写入只表示投递通知，不更新来源信息，也不等待业务完成。
     int r = write(handlers[signum]->pipefd[1], " ", 1);
     ceph_assert(r == 1);
   }
 
+  // 系统入口在返回前复制来源信息，避免保留内核传入的临时地址。
   void queue_signal_info(int signum, siginfo_t *siginfo, void * content) {
     // If this signal handler is registered, the callback must be
     // defined.  We can do this without the lock because we will never
     // have the signal handler defined without the handlers entry also
     // being filled in.
     ceph_assert(handlers[signum]);
+    // 先更新该编号唯一的来源记录，后续同号信号仍可覆盖它。
     memcpy(&handlers[signum]->info_t, siginfo, sizeof(siginfo_t));
+    // 写端没有设置非阻塞，读端来不及消费而管道已满时写入可能等待。
     int r = write(handlers[signum]->pipefd[1], " ", 1);
     ceph_assert(r == 1);
   }
 
+  // 按编号绑定回调，布尔值决定系统是否在首次递送后重置处置。
   void register_handler(int signum, signal_handler_t handler, bool oneshot);
+  // 注销时核对函数身份，摘除槽位后释放对应管道。
   void unregister_handler(int signum, signal_handler_t handler);
 };
 
+// 进程共享一个分发器，系统钩子依赖它在注册期间持续有效。
 static SignalHandler *g_signal_handler = NULL;
 
+// 在系统信号上下文转交通知，业务回调留给等待管道的线程。
 static void handler_signal_hook(int signum, siginfo_t * siginfo, void * content) {
   g_signal_handler->queue_signal_info(signum, siginfo, content);
 }
 
+// 先发布可用的管道和回调，再允许系统入口向该编号投递。
 void SignalHandler::register_handler(int signum, signal_handler_t handler, bool oneshot)
 {
   int r;
 
+  // 固定数组只能容纳零到三十一的下标，实际信号还须由系统接受。
   ceph_assert(signum >= 0 && signum < 32);
 
+  // 每次注册单独分配槽位对象，生命周期延续到显式注销。
   safe_handler *h = new safe_handler;
 
+  // 为该编号建立专用管道，失败时断言终止。
   r = pipe_cloexec(h->pipefd, 0);
   ceph_assert(r == 0);
+  // 只有读端改成非阻塞，分发线程才可遍历未就绪的槽位。
   r = fcntl(h->pipefd[0], F_SETFL, O_NONBLOCK);
   ceph_assert(r == 0);
 
+  // 先填好回调再让分发线程看见此对象。
   h->handler = handler;
+  // 与分发线程构造等待集合及调用回调互斥。
   lock.lock();
+  // 直接覆盖槽位，重复注册不会自动回收旧对象和管道。
   handlers[signum] = h;
   lock.unlock();
 
   // signal thread so that it sees our new handler
+  // 解锁后唤醒分发线程，将新读端加入下一轮等待。
   signal_thread();
   
   // install our handler
@@ -640,29 +715,40 @@ void SignalHandler::register_handler(int signum, signal_handler_t handler, bool 
   struct sigaction act;
   memset(&act, 0, sizeof(act));
 
+  // 系统入口统一指向转发钩子，真实业务函数保存在槽位中。
   act.sa_handler = (signal_handler_t)handler_signal_hook;
+  // 执行钩子时在当前线程屏蔽可屏蔽信号。
   sigfillset(&act.sa_mask);  // mask all signals in the handler
+  // 请求携带来源信息，一次性模式在系统递送时重置处置，无需等业务回调执行。
   act.sa_flags = SA_SIGINFO | (oneshot ? SA_RESETHAND : 0);
+  // 安装失败触发断言，此处没有回滚已发布槽位的分支。
   int ret = sigaction(signum, &act, &oldact);
   ceph_assert(ret == 0);
 }
 
+// 先停止后续系统投递，再与分发线程协调摘除并释放注册项。
 void SignalHandler::unregister_handler(int signum, signal_handler_t handler)
 {
   ceph_assert(signum >= 0 && signum < 32);
+  // 取槽和身份校验发生在加锁前，同号注册和注销需由调用方协调。
   safe_handler *h = handlers[signum];
   ceph_assert(h);
+  // 要求传回原函数，防止用其他回调的身份注销该编号。
   ceph_assert(h->handler == handler);
 
   // restore to default
+  // 恢复默认动作而非安装前的旧动作，这一步不会等待已进入的钩子返回。
   signal(signum, SIG_DFL);
 
   // _then_ remove our handlers entry
+  // 等正在持锁执行的回调结束后再清空槽位。
   lock.lock();
+  // 后续扫描会跳过此编号，管道内尚未消费的字节不再分发。
   handlers[signum] = NULL;
   lock.unlock();
 
   // this will wake up select() so that worker thread sees our handler is gone
+  // 摘除后关闭两端并释放对象，调用者还需避免无锁投递与回收并发。
   close(h->pipefd[0]);
   close(h->pipefd[1]);
   delete h;
@@ -671,37 +757,44 @@ void SignalHandler::unregister_handler(int signum, signal_handler_t handler)
 
 // -------
 
+// 创建进程级分发器，重复初始化会触发断言。
 void init_async_signal_handler()
 {
   ceph_assert(!g_signal_handler);
   g_signal_handler = new SignalHandler;
 }
 
+// 调用方逐项注销后再销毁分发器，析构只负责停止并等待线程。
 void shutdown_async_signal_handler()
 {
   ceph_assert(g_signal_handler);
   delete g_signal_handler;
+  // 线程退出后清空全局入口，后续使用须重新初始化。
   g_signal_handler = NULL;
 }
 
+// 向现有槽位主动投递，例如 OSD 借此把关闭工作移到另一线程。
 void queue_async_signal(int signum)
 {
   ceph_assert(g_signal_handler);
   g_signal_handler->queue_signal(signum);
 }
 
+// 选择持续注册模式，适合可多次触发的日志重开请求。
 void register_async_signal_handler(int signum, signal_handler_t handler)
 {
   ceph_assert(g_signal_handler);
   g_signal_handler->register_handler(signum, handler, false);
 }
 
+// 选择一次性系统处置，OSD 用它接收中断和终止信号。
 void register_async_signal_handler_oneshot(int signum, signal_handler_t handler)
 {
   ceph_assert(g_signal_handler);
   g_signal_handler->register_handler(signum, handler, true);
 }
 
+// 在分发器仍然存在时按编号和函数指针撤销注册。
 void unregister_async_signal_handler(int signum, signal_handler_t handler)
 {
   ceph_assert(g_signal_handler);
