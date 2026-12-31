@@ -73,7 +73,7 @@ MonitorDBStore *Paxos::get_store()
   return mon.store;
 }
 
-// 同步接收端把已存的版本逐个还原成操作，交给调用方统一提交。
+// 全量同步在收尾时重放，增量同步每收一块就重放，提交上界都由调用者写入。
 void Paxos::read_and_prepare_transactions(MonitorDBStore::TransactionRef tx,
 					  version_t first, version_t last)
 {
@@ -97,7 +97,7 @@ void Paxos::read_and_prepare_transactions(MonitorDBStore::TransactionRef tx,
 void Paxos::init()
 {
   // load paxos variables from stable storage
-  // 数值键缺失按零处理，本机发过的最大编号限制下次选号。
+  // 数值键缺失按零处理，其他读取错误会终止进程，不能当成空库重新选号。
   last_pn = get_store()->get(get_name(), "last_pn");
   // 恢复此前承诺的编号，以便拒绝较旧的提案。
   accepted_pn = get_store()->get(get_name(), "accepted_pn");
@@ -309,7 +309,7 @@ void Paxos::handle_collect(MonOpRequestRef op)
   // 只提高承诺，相等或更小的请求也会收到当前编号。
   if (collect->pn > accepted_pn) {
     // ok, accept it
-    // 记录新的承诺及消息携带的起点。
+    // 主节点设置了 pn 但未设置 pn_from，后者沿用默认零值，不能据此推断提交点。
     accepted_pn = collect->pn;
     accepted_pn_from = collect->pn_from;
     dout(10) << "accepting pn " << accepted_pn << " from " 
@@ -905,7 +905,7 @@ void Paxos::handle_begin(MonOpRequestRef op)
   logger->inc(l_paxos_begin_bytes, t->get_bytes());
 
   auto start = ceph::coarse_mono_clock::now();
-  // 同步写库返回后才允许回复接受，写失败由存储层终止进程。
+  // 同步提交成功后才回复接受，实际同步保证取决于后端，RocksDB 禁用 WAL 时不设同步写标志。
   get_store()->apply_transaction(t);
   auto end = ceph::coarse_mono_clock::now();
 
@@ -966,7 +966,7 @@ void Paxos::handle_accept(MonOpRequestRef op)
   // stale state.
   // FIXME: we can improve this with an additional lease revocation message
   // that doesn't block for the persist.
-  // 即使已超过全体监视器的一半，也要等当前选举集合全员接受并停用旧租约。
+  // 等当前 quorum 全员接受，确保所有从节点都已撤销旧读租约，主节点在提交回调中才撤销。
   if (accepted == mon.get_quorum()) {
     // yay, commit!
     dout(10) << " got majority, committing, done with update" << dendl;
@@ -1054,7 +1054,7 @@ void Paxos::commit_start()
   // 用单调时钟记录从排队到回调处理的耗时起点。
   commit_start_stamp = ceph::coarse_mono_clock::now();
 
-  // 工作线程负责实际写库，完成回调还需取得当前持有的监视器锁。
+  // 存储队列持有事务引用并接管回调，写库返回后回调须先取得此处仍持有的监视器锁。
   get_store()->queue_transaction(t, new C_Committed(this));
 
   // 写入期间保留旧值恢复标记，继续限制对外读取。
@@ -1078,7 +1078,7 @@ void Paxos::commit_start()
   }
 }
 
-// 主节点在本地提交持久化且重新持锁后公布新版本。
+// 主节点在本地同步提交接口成功返回且重新持锁后公布新版本。
 void Paxos::commit_finish()
 {
   dout(20) << __func__ << " " << (last_committed+1) << dendl;
@@ -1134,14 +1134,14 @@ void Paxos::commit_finish()
   // among other things, this lets do_refresh() -> mon.bootstrap() ->
   // wait_for_paxos_write() know that it doesn't need to flush the store
   // queue. and it should not, as we are in the async completion thread now!
-  // 普通写入与续提写入在这里汇合，刷新期间仍不能直接发起新轮。
+  // 先退出写入态，避免刷新触发 bootstrap 时让当前存储线程等待自己的队列排空。
   ceph_assert(is_writing() || is_writing_previous());
   state = STATE_REFRESH;
   // 先结清数据库写入计数，再进入可能触发重新引导的服务刷新。
   ceph_assert(commits_started > 0);
   --commits_started;
 
-  // 刷新要求重新引导时跳过本轮正常完成路径。
+  // 刷新要求重新引导时保留已写入的版本，跳过本轮成功通知和续租。
   if (do_refresh()) {
     // 服务已读到新状态，此时才完成绑定在本提案上的回调。
     commit_proposal();
@@ -1302,7 +1302,7 @@ void Paxos::commit_proposal()
   // 回调运行时仍处于刷新态，新积累的提案要等本轮结束。
   ceph_assert(is_refresh());
 
-  // 仅完成已随本轮编码的回调，下一批仍留在待提议队列。
+  // 本轮服务回调清除 proposing 后调用 _active，刷新态下会转入等待激活的队列。
   finish_contexts(g_ceph_context, committing_finishers);
 }
 
@@ -1333,7 +1333,7 @@ void Paxos::finish_round()
     trim();
   }
 
-  // 回调可能已改变状态，必须仍然活跃且有积压事务才能继续。
+  // 回调可能已发起下一轮，仍活跃且有积压时直接提议，此处不检查 plugged。
   if (is_active() && pending_proposal) {
     // 将刷新、回调或裁剪期间积累的操作合并发出。
     propose_pending();
@@ -1416,7 +1416,7 @@ void Paxos::handle_lease_ack(MonOpRequestRef op)
     dout(10) << "handle_lease_ack from " << ack->get_source()
 	     << " -- stray (probably since revoked)" << dendl;
 
-  // 一个确认窗口内同一来源只计一次，此处未逐条匹配租约时间戳。
+  // 每次发放都重建确认集合，只按来源去重，未核对回复对应哪次发放。
   } else if (acked_lease.count(from) == 0) {
     acked_lease.insert(from);
     // 仅在对方附带统计时更新该成员的会话特性。
@@ -1530,7 +1530,7 @@ void Paxos::trim()
   }
   // 删除操作和新下界一起提交，不能提前修改内存下界。
   t->put(get_name(), "first_committed", end);
-  // 按配置追加压缩请求，底层在写入成功后异步执行压缩。
+  // 写库成功后才向后端请求异步压缩，裁剪回调不等压缩完成。
   if (g_conf()->mon_compact_on_trim) {
     dout(10) << " compacting trimmed range" << dendl;
     t->compact_range(get_name(), stringify(first_committed - 1), stringify(end));
@@ -1732,7 +1732,7 @@ void Paxos::restart()
   // 未发出的修改交由服务重建，不沿用原事务。
   pending_proposal.reset();
 
-  // 提案和激活等待者收到可重试结果，区别于永久关闭。
+  // 只给排空后仍未完成的提案和激活等待者返回重试结果。
   reset_pending_committing_finishers();
   finish_contexts(g_ceph_context, waiting_for_active, -EAGAIN);
 
@@ -1744,7 +1744,7 @@ void Paxos::reset_pending_committing_finishers()
 {
   // 把待发队列接在在途队列之后，转移节点并清空来源。
   committing_finishers.splice(committing_finishers.end(), pending_finishers);
-  // 重选使本轮通知失效，返回可重试结果并不表示磁盘回滚。
+  // 服务提案回调收到 -EAGAIN 只清除 proposing，这里不会自动重发原事务。
   finish_contexts(g_ceph_context, committing_finishers, -EAGAIN);
 }
 
@@ -1854,7 +1854,7 @@ bool Paxos::read(version_t v, bufferlist &bl)
 // 使用当前提交点查库，返回的版本号取决于下层布尔结果。
 version_t Paxos::read_current(bufferlist &bl)
 {
-  // 即使缓冲已填充，只要读取函数返回假，这里也会返回零。
+  // 查库成功时返回零，缺键时反而返回当前版本号，不能据此判断缓冲有效。
   if (read(last_committed, bl))
     return last_committed;
   return 0;

@@ -33,7 +33,7 @@ concept HasEphemeral = requires {
 };
 
 
-// 为服务分开保存当前状态和主节点准备提交的状态。
+// 分开保存服务已解码的状态和主节点待编码的修改，提交后由服务刷新当前状态。
 template<typename Mon, typename Service, typename T>
 class PaxosMap {
   // 即使临时性策略返回假，也不能同时提供版本递增接口。
@@ -63,7 +63,7 @@ protected:
 
   // 按类型策略准备下一份状态，由调用者填充后续修改。
   T& create_pending() {
-    // 创建待提交内容只要求主节点身份，和常规写访问的检查不同。
+    // 服务先创建待提交状态再置位 have_pending，此时只能检查主节点身份。
     ceph_assert(mon.is_leader());
     // 有版本接口时直接操作已有待提交对象，不先复制当前状态。
     if constexpr (HasEpoch<T>) {
@@ -73,7 +73,7 @@ protected:
     } else if constexpr (HasEphemeral<T>) {
       // 策略为真时从空白对象重建，为假时保留原有待提交内容。
       if constexpr (T::is_ephemeral()) {
-        // 服务的临时健康检查在此重置，避免沿用上一轮告警。
+        // PaxosService 在这里清空临时健康检查，编码时再与当前状态比较。
         pending_map = T();
       }
     } else {
@@ -89,7 +89,7 @@ protected:
     using ceph::decode;
     // 从调用方给定的位置解码当前对象，迭代器随之推进。
     decode(map, blp);
-    // 解码完成后清空旧副本，避免将刷新前的修改混入下一轮。
+    // 旧待提交对象被重置，先前取得的成员引用也会看到重置后的内容。
     pending_map = T(); /* nuke it to catch invalid access */
   }
 

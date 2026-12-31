@@ -402,7 +402,7 @@ private:
    *
    * This has NO SEMANTIC MEANING, and is there only for the debug output.
    */
-  // 记录承诺关联的起点信息，选择候选时不比较此字段。
+  // 主节点本地记收集起点，从节点照抄请求的 pn_from，候选比较不依赖它。
   version_t accepted_pn_from;
   /**
    * Map holding the first committed version by each quorum member.
@@ -596,7 +596,7 @@ private:
    * participants has accepted the proposal), and when to extend the lease
    * (when all the quorum members have accepted the proposal).
    */
-  // 已接受本轮值的成员编号集合，提交前须与选举集合相等。
+  // 主节点写库前先登记自己，从节点写库后才回复，多成员提交要求集合与 quorum 相等。
   std::set<int>   accepted;
   /**
    * Callback to trigger a new election if the proposal is not accepted by the
@@ -946,7 +946,7 @@ private:
    * @pre We are on STATE_UPDATING
    * @post Triggered fresh elections
    */
-  // 接受等待超时后放弃本轮，由新一轮收集恢复已保存的候选。
+  // 接受超时后重新引导，后续收集仍可能选中已保存的候选。
   void accept_timeout();
   /**
    * @}
@@ -973,7 +973,7 @@ private:
    */
   // 将服务操作与提交点一起排队，返回时写入可能尚未完成。
   void commit_start();
-  // 本地持久化完成后推进内存版本并向其他成员发送提交消息。
+  // 本地写库成功且未进入关闭态时推进内存版本，广播后不等待从节点应用。
   void commit_finish();   ///< finish a commit after txn becomes durable
   // 关闭期间跳过广播，递减计数并按需唤醒关闭线程。
   void abort_commit();    ///< Handle commit finish after shutdown started
@@ -1456,7 +1456,7 @@ public:
    *
    * @return 'true' if we are writeable; 'false' otherwise.
    */
-  // 只有租约有效的活跃主节点可以开始新写入。
+  // 检查共识层写权限，服务能否准备下一批修改另由 PaxosService 判断。
   bool is_writeable();
   /**
    * Add c to the list of callbacks waiting for us to become writeable.
@@ -1493,7 +1493,7 @@ public:
    * This completion will get triggered when the pending proposal
    * transaction commits.
    */
-  // 登记属于待发批次的非空回调，提案启动时一起移交。
+  // 接管非空回调，随本批提案完成，重置或关闭时也会收到结果。
   void queue_pending_finisher(Context *onfinished);
 
   /**
@@ -1503,7 +1503,7 @@ public:
    * is not active (e.g., because it is already in the midst of committing
    * something) that will be deferred (e.g., until the current round finishes).
    */
-  // 返回真表示本次立即启动提案，持久化结果另由回调通知。
+  // 返回真只表示立即启动提案，服务的成功回调还要等写库和刷新完成。
   bool trigger_propose();
   /**
    * @}
