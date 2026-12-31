@@ -15,6 +15,7 @@ struct ImageCtx;
 namespace api {
 namespace util {
 
+// 按接口语言和选项结构大小创建加密格式对象，成功后由调用者接管。
 template <typename ImageCtxT = librbd::ImageCtx>
 int create_encryption_format(
         CephContext* cct, encryption_format_t format,
