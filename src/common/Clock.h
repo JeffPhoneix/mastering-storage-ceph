@@ -20,8 +20,10 @@
 
 #include <time.h>
 
+// 读取墙上时间，适合时间戳，校时可能使相邻读数倒退。
 static inline utime_t ceph_clock_now()
 {
+// Linux 取实时时钟的秒和纳秒，其他平台从微秒精度的时间值转换。
 #if defined(__linux__)
   struct timespec tp;
   clock_gettime(CLOCK_REALTIME, &tp);
@@ -31,11 +33,14 @@ static inline utime_t ceph_clock_now()
   gettimeofday(&tv, nullptr);
   utime_t n(&tv);
 #endif
+  // 两条路径都返回按秒和纳秒表示的时间。
   return n;
 }
 
+// 计算间隔时应使用同一时钟来源的两个采样值。
 static inline utime_t mono_clock_now()
 {
+// Linux 使用单调时钟，其他平台回退到墙上时间，仍可能受校时影响。
 #if defined(__linux__)
   struct timespec tp;
   clock_gettime(CLOCK_MONOTONIC, &tp);
@@ -45,6 +50,7 @@ static inline utime_t mono_clock_now()
   gettimeofday(&tv, nullptr);
   utime_t n(&tv);
 #endif
+  // 统一返回类型并不意味着两种实现具有相同的时间原点。
   return n;
 }
 
