@@ -23,30 +23,41 @@
 
 #include <random>
 
+// 每次调用都用局部随机源生成新的 UUID，调用间不共享生成器状态。
 void uuid_d::generate_random() {
   random_device_t rng;
+  // 随机源先于生成器构造，直到生成器析构后才释放。
   boost::uuids::basic_random_generator gen(rng);
+  // 生成成功后才覆盖对象原来的标识。
   uuid = gen();
 }
 
+// 调用方传入以空字符结尾的文本，文件末尾的换行需在调用前去掉。
 bool uuid_d::parse(const char *s) {
   try {
     boost::uuids::string_generator gen;
+    // 先由 Boost 解析整个字符串，抛出异常时赋值尚未发生。
     uuid = gen(s);
+    // 成功只表示格式可解析，全零值也能通过。
     return true;
   } catch (std::runtime_error& e) {
+    // 将解析器的运行时错误交给调用方判定，其他异常继续向外传播。
     return false;
   }
 }
 
+// 在临时字符串销毁前把完整文本复制到调用方的缓冲区。
 void uuid_d::print(char *s) const {
+  // 32 个十六进制数字加 4 个连字符，最后一个字节存放终止符。
   memcpy(s, boost::uuids::to_string(uuid).c_str(), 37);
 }
 
+// 用 Boost 统一生成带连字符的文本，供字符串比较和字段输出复用。
 std::string uuid_d::to_string() const {
   return boost::uuids::to_string(uuid);
 }
 
+// 将标识作为名为 uuid 的文本字段写入调用方提供的格式化器。
 void uuid_d::dump(ceph::Formatter *f) const
 {
   f->dump_stream("uuid") << to_string();
