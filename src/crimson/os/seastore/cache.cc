@@ -30,28 +30,35 @@ SET_SUBSYS(seastore_cache);
 
 namespace crimson::os::seastore {
 
+// 为单个分片绑定放置管理器，缓存与事务管理器共用同一套设备映射。
 Cache::Cache(
   ExtentPlacementManager &epm,
   store_index_t store_index)
   : epm(epm),
+    // 覆写阈值大于零时，读路径须考虑随机块设备上的原地增量更新。
     delta_based_overwrite_enabled(
       crimson::common::get_conf<Option::size_t>(
         "seastore_data_delta_based_overwrite") > 0),
+    // 独立开关决定是否连普通元数据的每次增量也计算整块校验值。
     delta_crc_check(
       crimson::common::get_conf<bool>("seastore_delta_crc_check")),
     force_backref(crimson::common::get_conf<bool>(
         "seastore_lbc_test_stress")),
+    // 逻辑地址索引直接借用成员桶数组，桶的寿命必须覆盖索引。
     laddr_index(laddr_extent_index_t::bucket_traits(
         laddr_index_buckets, LADDR_INDEX_BUCKETS)),
+    // 用分片的驻留容量配置创建干净区间的缓存管理器。
     pinboard(create_extent_pinboard(
       crimson::common::get_conf<Option::size_t>(
        "seastore_cachepin_size_pershard"),
       &epm))
 {
   register_metrics(store_index);
+  // 先把设备号对应的段信息提供者置空，组装后端时再注入。
   segment_providers_by_device_id.resize(DEVICE_ID_MAX, nullptr);
 }
 
+// 销毁时启动索引应已清空，残留挂钩说明仍有区间没有脱离索引。
 Cache::~Cache()
 {
   LOG_PREFIX(Cache::~Cache);
@@ -61,6 +68,7 @@ Cache::~Cache()
   ceph_assert(extents_index.empty());
 }
 
+// 按原映射类型构造退役占位对象，把初始化回调移交给唯一命中的分支。
 CachedExtentRef Cache::retire_absent_extent_addr_by_type(
   Transaction &t,
   laddr_t laddr,
@@ -69,6 +77,7 @@ CachedExtentRef Cache::retire_absent_extent_addr_by_type(
   extent_types_t type,
   extent_init_func_t &&extent_init_func)
 {
+  // 逻辑节点和数据块各自保留具体类型，退役本身无需读回旧内容。
   switch (type) {
   case extent_types_t::ROOT_META:
     return retire_absent_extent_addr<RootMetaBlock>(
@@ -97,6 +106,7 @@ CachedExtentRef Cache::retire_absent_extent_addr_by_type(
   case extent_types_t::TEST_BLOCK:
     return retire_absent_extent_addr<TestBlock>(
       t, laddr, addr, length, std::move(extent_init_func));
+  // 缺失类型无法确定如何构造区间，不能把它当成普通缓存未命中。
   case extent_types_t::NONE: {
     ceph_assert(0 == "NONE is an invalid extent type");
     return CachedExtentRef();
@@ -901,51 +911,63 @@ void Cache::register_metrics(store_index_t store_index)
   );
 }
 
+// 仅在启动阶段维护物理地址索引，便于重放找到先前增量生成的版本。
 void Cache::add_extent(CachedExtentRef ref)
 {
   assert(ref->is_valid());
+  // 已进入共享缓存的区间不应再携带本次放置的提示和重写代次。
   assert(ref->user_hint == PLACEMENT_HINT_NULL);
   assert(ref->rewrite_generation == NULL_GENERATION);
   assert(ref->get_paddr().is_absolute() ||
          ref->get_paddr().is_root());
+  // 挂载完成后由树链接和事务视图定位区间，不再往这个索引插入。
   if (booting) {
     extents_index.insert(*ref);
   }
 }
 
+// 重放首次修改时把干净区间转交脏链表持有。
 void Cache::mark_dirty(CachedExtentRef ref)
 {
   assert(ref->get_paddr().is_absolute());
+  // 已脏说明前面的增量已经排好位置，重复入队会改变最早依赖顺序。
   if (ref->is_stable_dirty()) {
     assert(ref->is_linked_to_list());
     return;
   }
 
+  // 先退出干净缓存，避免淘汰策略释放仍依赖日志的版本。
   pinboard->remove(*ref);
   ref->state = CachedExtent::extent_state_t::DIRTY;
+  // 重放没有发起写入的事务来源，跳过按来源统计的流入量。
   add_to_dirty(ref, nullptr);
 }
 
+// 把完整脏区间挂到队尾，链表显式持有一份引用直到移除。
 void Cache::add_to_dirty(
     CachedExtentRef ref,
     const Transaction::src_t* p_src)
 {
   assert(ref->is_stable_dirty());
   assert(!ref->is_linked_to_list());
+  // 缺少修改时间或只加载了部分内容的区间不能作为完整重写来源。
   ceph_assert(ref->get_modify_time() != NULL_TIME);
   assert(ref->is_fully_loaded());
   assert(ref->get_paddr().is_absolute() ||
          ref->get_paddr().is_root());
 
+  // 侵入式链表只链接对象，必须另外增加引用计数。
   intrusive_ptr_add_ref(&*ref);
   dirty.push_back(*ref);
 
+  // 按区间全长计算占用字节，日志里可能只记录很短的增量。
   auto extent_length = ref->get_length();
   stats.dirty_bytes += extent_length;
   get_by_ext(
     stats.dirty_sizes_by_ext,
     ref->get_type()
   ).account_in(extent_length);
+  // 只有带来源的非根写入才计入脏数据流量。
   if (p_src != nullptr) {
     assert(!is_root_type(ref->get_type()));
     stats.dirty_io.in_sizes.account_in(extent_length);
@@ -956,6 +978,7 @@ void Cache::add_to_dirty(
   }
 }
 
+// 从脏链表撤下区间，扣除驻留量并释放入队时取得的引用。
 void Cache::remove_from_dirty(
     CachedExtentRef ref,
     const Transaction::src_t* p_src)
@@ -966,12 +989,14 @@ void Cache::remove_from_dirty(
   assert(ref->get_paddr().is_absolute() ||
          ref->get_paddr().is_root());
 
+  // 按入队时的完整长度抵扣，不能按最后一次修改的长度扣减。
   auto extent_length = ref->get_length();
   stats.dirty_bytes -= extent_length;
   get_by_ext(
     stats.dirty_sizes_by_ext,
     ref->get_type()
   ).account_out(extent_length);
+  // 有事务来源时一并记录出队版本数，反映整块写回前积累的修改。
   if (p_src != nullptr) {
     assert(!is_root_type(ref->get_type()));
     stats.dirty_io.out_sizes.account_in(extent_length);
@@ -983,10 +1008,12 @@ void Cache::remove_from_dirty(
     dirty_stats.out_versions += ref->get_version();
   }
 
+  // 先摘下侵入式挂钩，再放弃链表对对象的所有权。
   dirty.erase(dirty.s_iterator_to(*ref));
   intrusive_ptr_release(&*ref);
 }
 
+// 用新脏版本原位替换旧版本，保留日志裁剪所依赖的排序。
 void Cache::replace_dirty(
     CachedExtentRef next,
     CachedExtentRef prev,
@@ -996,11 +1023,13 @@ void Cache::replace_dirty(
   ceph_assert(prev->is_linked_to_list());
   assert(prev->is_fully_loaded());
 
+  // 接替者必须已完整且尚未挂链，才能复用原位置。
   assert(next->is_stable_dirty());
   assert(!next->is_linked_to_list());
   ceph_assert(next->get_modify_time() != NULL_TIME);
   assert(next->is_fully_loaded());
 
+  // 最早增量、长度和类型不变，替换不增减脏字节。
   assert(prev->get_dirty_from() == next->get_dirty_from());
   assert(prev->get_length() == next->get_length());
   assert(!is_root_type(next->get_type()));
@@ -1011,16 +1040,20 @@ void Cache::replace_dirty(
     get_by_src(stats.dirty_io_by_src_ext, src),
     next->get_type()).num_replace += 1;
 
+  // 在旧位置前插入再删除旧项，避免把早期日志依赖挪到队尾。
   auto prev_it = dirty.iterator_to(*prev);
   dirty.insert(prev_it, *next);
   dirty.erase(prev_it);
+  // 两个参数仍持有对象，此处只转移链表的引用。
   intrusive_ptr_release(&*prev);
   intrusive_ptr_add_ref(&*next);
 }
 
+// 关闭缓存时逐个释放脏引用，此处不发起写回。
 void Cache::clear_dirty()
 {
   for (auto i = dirty.begin(); i != dirty.end(); ) {
+    // 保存当前对象地址，以便推进迭代器后释放原对象。
     auto ptr = &*i;
     assert(ptr->is_stable_dirty());
     ceph_assert(ptr->is_linked_to_list());
@@ -1033,12 +1066,14 @@ void Cache::clear_dirty()
       ptr->get_type()
     ).account_out(extent_length);
 
+    // 擦除会使当前位置失效，先取下一项再释放当前项。
     dirty.erase(i++);
     intrusive_ptr_release(ptr);
   }
   assert(stats.dirty_bytes == 0);
 }
 
+// 按区间当前的驻留方式解除缓存关系，失效由调用者另行决定。
 void Cache::remove_extent(
     CachedExtentRef ref,
     const Transaction::src_t* p_src)
@@ -1046,29 +1081,36 @@ void Cache::remove_extent(
   assert(ref->is_valid());
   assert(ref->get_paddr().is_absolute() ||
          ref->get_paddr().is_root());
+  // 脏区间由链表保活，干净区间则交给驻留管理器移除。
   if (ref->is_stable_dirty()) {
     remove_from_dirty(ref, p_src);
   } else {
     assert(ref->get_paddr().is_absolute());
     pinboard->remove(*ref);
   }
+  // 启动结束后物理索引已清空，只摘仍在其中的对象。
   if (ref->is_linked_to_index()) {
     extents_index.erase(*ref);
   }
 }
 
+// 提交准备阶段撤销旧映射的缓存可见性，空间记账留给日志完成回调。
 void Cache::commit_retire_extent(
     Transaction& t,
     CachedExtentRef ref)
 {
   const auto t_src = t.get_src();
+  // 趁状态仍有效时按原状态出队。
   remove_extent(ref, &t_src);
 
+  // 退役后该对象不再限制脏日志尾。
   ref->dirty_from = JOURNAL_SEQ_NULL;
+  // 先断开逻辑地址入口，再通知旧对象其版本已失效。
   laddr_index_erase(t, ref);
   invalidate_extent(t, *ref);
 }
 
+// 接替稳定版本时同步切换索引和脏链表，旧读者仍可能持有原对象。
 void Cache::commit_replace_extent(
     Transaction& t,
     CachedExtentRef next,
@@ -1080,36 +1122,44 @@ void Cache::commit_replace_extent(
   const auto t_src = t.get_src();
 
   if (booting) {
+    // 启动期间按对象更新物理索引，重写可能改变物理地址。
     extents_index.erase(*prev);
     extents_index.insert(*next);
   }
 
   if (is_root_type(prev->get_type())) {
+    // 根的最新增量自成恢复起点，移除旧根后按最新顺序重新入队。
     assert(prev->is_stable_dirty());
     assert(prev->is_linked_to_list());
     // add the new dirty root to front
     remove_from_dirty(prev, nullptr/* exclude root */);
     add_to_dirty(next, nullptr/* exclude root */);
   } else if (prev->is_stable_dirty()) {
+    // 普通脏块必须保留第一次变脏的位置。
     replace_dirty(next, prev, t_src);
   } else {
+    // 从干净转为脏时，先退出可淘汰集合再增加脏引用。
     pinboard->remove(*prev);
     add_to_dirty(next, &t_src);
   }
 
+  // 逻辑地址仍指向同一内容的新版，切换后才使旧版失效。
   laddr_index_replace(next, prev);
   invalidate_extent(t, *prev);
 
 }
 
+// 使旧视图失效并提示并发读事务在下次验证时复查已读对象。
 void Cache::invalidate_extent(
     Transaction& t,
     CachedExtent& extent)
 {
   extent.set_invalid(t);
+  // 代数变化只触发复查，是否重试取决于读者具体持有的区间。
   ++invalidation_epoch;
 }
 
+// 事务析构回调核对只读事务未产生待提交的写入。
 void Cache::on_transaction_destruct(Transaction& t)
 {
   LOG_PREFIX(Cache::on_transaction_destruct);
@@ -1121,6 +1171,7 @@ void Cache::on_transaction_destruct(Transaction& t)
     }
     SUBDEBUGT(seastore_t, "done {} read", t, read_stat);
 
+    // 弱读不做版本验证，读到失效对象的尝试也不算成功读取。
     if (!t.is_weak() && !t.is_reader_stale()) {
       ++stats.success_read_efforts.num_trans;
       stats.success_read_efforts.read.increment_stat(read_stat);
@@ -1140,6 +1191,7 @@ void Cache::on_transaction_destruct(Transaction& t)
   }
 }
 
+// 在放行共享读者前核对完整内容与映射中的校验值。
 void Cache::check_full_extent_integrity(
   uint32_t ref_crc, uint32_t pin_crc)
 {
@@ -1147,6 +1199,7 @@ void Cache::check_full_extent_integrity(
   DEBUG("checksum in the lba tree: 0x{:x}, actual checksum: 0x{:x}",
     pin_crc,
     ref_crc);
+  // 校验不一致直接终止，不能作为可重试的读冲突返回。
   if (unlikely(pin_crc != ref_crc)) {
     ERROR("extent checksum inconsistent, recorded: 0x{:x}, actual: 0x{:x}",
       pin_crc,
@@ -1155,6 +1208,7 @@ void Cache::check_full_extent_integrity(
   }
 }
 
+// 重映射只为已有物理内容创建新的逻辑视图。
 CachedExtentRef Cache::alloc_remapped_extent_by_type(
   Transaction &t,
   extent_types_t type,
@@ -1164,6 +1218,7 @@ CachedExtentRef Cache::alloc_remapped_extent_by_type(
   extent_len_t remap_length,
   const std::optional<ceph::bufferptr> &original_bptr)
 {
+  // 物理树节点没有可供此路径重设的逻辑地址。
   ceph_assert(is_logical_type(type));
   switch (type) {
   case extent_types_t::ROOT_META:
@@ -1196,6 +1251,7 @@ CachedExtentRef Cache::alloc_remapped_extent_by_type(
   }
 }
 
+// 按运行时元数据类型选择节点实现，单次分配返回一个区间。
 CachedExtentRef Cache::alloc_new_non_data_extent_by_type(
   Transaction &t,        ///< [in, out] current transaction
   extent_types_t type,   ///< [in] type tag
@@ -1210,8 +1266,10 @@ CachedExtentRef Cache::alloc_new_non_data_extent_by_type(
   SUBDEBUGT(seastore_cache, "allocate {} 0x{:x}B, hint={}, gen={}",
             t, type, length, hint, rewrite_gen_printer_t{gen});
   ceph_assert(get_extent_category(type) == data_category_t::METADATA);
+  // 把放置提示、代次、跟踪选项和候选物理地址一起交给放置层。
   auto opt = alloc_option_t{hint, gen, is_tracked, paddr_hint};
   switch (type) {
+  // 根由初始化和增量维护，不走普通元数据分配。
   case extent_types_t::ROOT:
     ceph_assert(0 == "ROOT is never directly alloc'd");
     return CachedExtentRef();
@@ -1250,6 +1308,7 @@ CachedExtentRef Cache::alloc_new_non_data_extent_by_type(
   }
 }
 
+// 数据分配允许拆成多个区间，按放置层返回的顺序交给调用者。
 std::vector<CachedExtentRef> Cache::alloc_new_data_extents_by_type(
   Transaction &t,        ///< [in, out] current transaction
   extent_types_t type,   ///< [in] type tag
@@ -1265,6 +1324,7 @@ std::vector<CachedExtentRef> Cache::alloc_new_data_extents_by_type(
   switch (type) {
   case extent_types_t::OBJECT_DATA_BLOCK:
     {
+      // 对象数据沿用调用者指定的写策略。
       auto extents = alloc_new_data_extents<
 	ObjectDataBlock>(t, length, std::move(opt));
       res.insert(res.begin(), extents.begin(), extents.end());
@@ -1283,6 +1343,7 @@ std::vector<CachedExtentRef> Cache::alloc_new_data_extents_by_type(
   }
 }
 
+// 以字节为单位截取源缓冲区，按共享许可和页对齐情况决定是否复制。
 ceph::bufferptr Cache::maybe_page_aligned_bptr(
   const ceph::bufferptr &src,
   extent_len_t offset,
@@ -1295,6 +1356,7 @@ ceph::bufferptr Cache::maybe_page_aligned_bptr(
   )
 {
   LOG_PREFIX(Cache::maybe_page_aligned_bptr);
+  // 截取范围必须完全落在原缓冲区内。
   ceph_assert(offset + length <= src.length());
 
   const auto block_size = get_block_size();
@@ -1305,10 +1367,12 @@ ceph::bufferptr Cache::maybe_page_aligned_bptr(
   // Sample nref before the slice: ptr(src, offset, length) shares the same
   // raw and bumps the ref
   const unsigned nref = src.raw_nref();
+  // 切片本身也会持有底层内存，独占判断必须使用切片前的计数。
   const bool unique = nref == 1;
   ceph::bufferptr slice(src, offset, length);
   const bool page_aligned =
     slice.is_page_aligned() && slice.is_n_page_sized();
+  // 起点和长度都按页对齐后，只有允许共享或原先独占才可复用。
   const bool skip = page_aligned && (share_ok || unique);
 
   DEBUG("block_size=0x{:x} page_size=0x{:x} "
@@ -1322,6 +1386,7 @@ ceph::bufferptr Cache::maybe_page_aligned_bptr(
         offset, length, nref, share_ok,
         page_aligned, skip);
 
+  // 满足复用条件就保留切片对原内存的引用。
   if (skip) {
   #ifdef CRIMSON_DETAILED_SAMPLING
     ++skip_counter;
@@ -1331,11 +1396,13 @@ ceph::bufferptr Cache::maybe_page_aligned_bptr(
 #ifdef CRIMSON_DETAILED_SAMPLING
   ++copy_counter;
 #endif
+  // 其余情况只复制指定字节范围，隔离后续写入。
   auto nbp = create_extent_ptr_rand(length);
   src.copy_out(offset, length, nbp.c_str());
   return nbp;
 }
 
+// 为当前事务取得可写版本，区分新建、重映射和已有稳定对象。
 CachedExtentRef Cache::duplicate_for_write(
   Transaction &t,
   CachedExtentRef i) {
@@ -1350,18 +1417,22 @@ CachedExtentRef Cache::duplicate_for_write(
   }
 #endif
 
+  // 已是可写副本时沿用原对象，避免重复增加版本和登记增量。
   if (i->is_mutable()) {
     return i;
   }
 
+  // 重映射对象已属于本事务，可直接转为待修改状态。
   if (i->is_exist_clean()) {
     assert(i->is_logical());
     i->version++;
     i->state = CachedExtent::extent_state_t::EXIST_MUTATION_PENDING;
+    // 修改之前保存原内容的校验值，供增量描述前一版本。
     i->last_committed_crc = i->calc_crc32c();
     // EXIST_CLEAN extents may share a parent raw (e.g. remapped leftovers).
     // Copy before mutating unless this ptr is already unique and page-aligned.
     auto &bp = i->get_bptr();
+    // 禁止共享写入，防止修改重映射切片时污染其他视图。
     auto nbp = maybe_page_aligned_bptr(
       bp,
       0,
@@ -1372,6 +1443,7 @@ CachedExtentRef Cache::duplicate_for_write(
       , stats.exist_mutate_bptr_skip
 #endif
       );
+    // 替换缓冲区后再把同一个对象列入增量列表。
     i->set_bptr(std::move(nbp));
 
     t.add_mutated_extent(i);
@@ -1380,22 +1452,27 @@ CachedExtentRef Cache::duplicate_for_write(
     return i;
   }
 
+  // 稳定对象仍供其他事务读取，派生私有副本并保留原版本。
   auto ret = i->duplicate_for_write(t);
   ret->t = &t;
   ret->set_prior_instance(i);
   if (!is_root_type(ret->get_type())) {
     assert(ret->get_paddr().is_absolute());
   }
+  // 按事务标识挂入原对象的视图集合，同一事务只能有一个副本。
   auto [iter, inserted] = i->mutation_pending_extents.insert(*ret);
   ceph_assert(inserted);
+  // 根通过事务专用指针访问，其他区间继承上次提交的校验值。
   if (is_root_type(ret->get_type())) {
     t.root = ret->cast<RootBlock>();
   } else {
     ret->last_committed_crc = i->last_committed_crc;
   }
 
+  // 新版本先处于事务私有状态，到准备提交时才切换共享视图。
   ret->version++;
   ret->state = CachedExtent::extent_state_t::MUTATION_PENDING;
+  // 逻辑副本继承原键，后续替换索引时无需重新查找映射。
   if (i->is_logical()) {
     auto& stable_extent = static_cast<LogicalCachedExtent&>(*i);
     assert(ret->is_logical());
@@ -1404,11 +1481,13 @@ CachedExtentRef Cache::duplicate_for_write(
     assert(mutate_extent.is_seen_by_users());
   }
 
+  // 登记一次即可让准备阶段提取这份副本积累的全部增量。
   t.add_mutated_extent(ret);
   DEBUGT("{} -> {}", t, *i, *ret);
   return ret;
 }
 
+// 在写流水线的准备阶段组装日志记录，同时给尚待提交的共享版本设置等待点。
 record_t Cache::prepare_record(
   Transaction &t,
   const journal_seq_t &journal_head,
@@ -1419,30 +1498,37 @@ record_t Cache::prepare_record(
             t, journal_head, journal_dirty_tail);
 
   auto trans_src = t.get_src();
+  // 弱事务和只读事务都不能发布写入。
   assert(!t.is_weak());
   assert(trans_src != Transaction::src_t::READ);
 
   auto& efforts = get_by_src(stats.committed_efforts_by_src,
                              trans_src);
 
+  // 后续按修改、新建和退役列表遍历，先解除事务写集的索引关系。
   t.write_set.clear();
 
+  // 一笔记录承载本次增量、内联内容和分配变化。
   record_t record(record_type_t::JOURNAL, trans_src);
+  // 为同一批修改及没有原始时间的新块取统一时间。
   auto commit_time = seastar::lowres_system_clock::now();
 
   // Add new copy of mutated blocks, set_io_wait to block until written
   record.deltas.reserve(t.mutated_block_list.size());
   io_stat_t delta_stat;
+  // 逐个提取修改副本，事务内又被丢弃的版本不写增量。
   for (auto &i: t.mutated_block_list) {
     if (!i->is_valid()) {
       DEBUGT("invalid mutated extent -- {}", t, *i);
       continue;
     }
+    // 除就地转为待修改的既有映射外，副本必须保留被替换对象。
     assert(i->is_exist_mutation_pending() ||
     i->prior_instance);
     get_by_ext(efforts.mutate_by_ext,
                i->get_type()).increment(i->get_length());
 
+    // 取出该类型编码的增量，记录的字节数只包含变化内容。
     auto delta_bl = i->get_delta();
     auto delta_length = delta_bl.length();
     i->set_modify_time(commit_time);
@@ -1450,6 +1536,7 @@ record_t Cache::prepare_record(
 	   t, delta_length, *i);
     assert(delta_length);
 
+   // 只有存在旧版本的副本才需要对齐基准版本号。
    if (i->is_mutation_pending()) {
       DEBUGT("commit replace extent ... -- {}, prior={}",
         t, *i, *i->prior_instance);
@@ -1459,6 +1546,7 @@ record_t Cache::prepare_record(
       //
       // This leads to a version mismatch below, thus we resync the
       // version to i->prior_instance->version + 1 in this case.
+      // 重写可能已改变稳定版本，日志前驱必须与提交时的原对象相符。
       if (i->version != i->prior_instance->version + 1) {
         assert(i->prior_instance->is_stable());
         i->version = i->prior_instance->version + 1;
@@ -1467,21 +1555,26 @@ record_t Cache::prepare_record(
       assert(i->is_exist_mutation_pending());
     }
 
+    // 先由区间完成写前准备，再按当前事务整理提交所需的链接。
     i->prepare_write();
     i->prepare_commit(t);
 
     if (i->is_mutation_pending()) {
+      // 普通修改要接替旧实例的树关系，既有映射没有这个接替步骤。
       i->on_replace_prior(t);
     } // else, is_exist_mutation_pending():
       // - it doesn't have prior_instance to replace
 
     assert(i->get_version() > 0);
+    // 根用专用地址和前一版本编码，不引用普通数据区间。
     if (is_root_type(i->get_type())) {
       SUBTRACET(seastore_t, "writing out root delta {}B -- {}",
                 t, delta_length, *i);
       assert(t.root == i);
+      // 缓存根切换到事务根，稍后为它设置提交等待。
       root = t.root;
       assert(root->get_paddr().is_root());
+      // 记录根增量供挂载时直接恢复根对象。
       record.push_back(
 	delta_info_t{
 	  extent_types_t::ROOT,
@@ -1496,13 +1589,16 @@ record_t Cache::prepare_record(
 	  std::move(delta_bl)
 	});
     } else {
+      // 不适用段信息的地址保留空段序号和类型。
       auto sseq = NULL_SEG_SEQ;
       auto stype = segment_type_t::NULL_SEG;
 
       // FIXME: This is specific to the segmented implementation
+      // 分段地址额外记录目标段身份，重放时可识别已被复用的段。
       if (i->get_paddr().is_absolute_segmented()) {
         auto sid = i->get_paddr().as_seg_paddr().get_segment_id();
         auto sinfo = get_segment_info(sid);
+        // 只有该设备提供段信息时才填入当前代次和用途。
         if (sinfo) {
           sseq = sinfo->seq;
           stype = sinfo->type;
@@ -1514,12 +1610,15 @@ record_t Cache::prepare_record(
       // is enabled. Always compute CRC for inplace-rewritable data extents
       // because cold reads of RBM delta-overwritten data blocks rely on
       // replay_delta() CRC verification (see Cache::_read_extent()).
+      // 可原地重写的类型总要记录校验值，其他类型取决于增量校验开关。
       const bool compute_delta_crc =
         delta_crc_check || can_inplace_rewrite(i->get_type());
+      // 前值来自上次提交，后值按当前完整内容计算，省略时两者都写空标记。
       const checksum_t prev_crc =
         compute_delta_crc ? i->last_committed_crc : CRC_NULL;
       const checksum_t final_crc =
         compute_delta_crc ? i->calc_crc32c() : CRC_NULL;
+      // 同时写入物理地址、可选逻辑键、整块长度和应用增量所需的前驱版本。
       record.push_back(
 	delta_info_t{
 	  i->get_type(),
@@ -1535,15 +1634,18 @@ record_t Cache::prepare_record(
 	  stype,
 	  std::move(delta_bl)
 	});
+      // 让后续修改以这次记录的结果作为校验基准。
       i->last_committed_crc = final_crc;
     }
 
     get_by_ext(efforts.delta_bytes_by_ext,
                i->get_type()) += delta_length;
     delta_stat.increment(delta_length);
+    // 从原对象的事务视图集合摘下副本，接下来按共享版本管理。
     i->trans_view_hook.unlink();
   }
 
+  // 先让已确定放置方式的新块完成树链接调整，重写节点此时仍能访问旧实例。
   t.for_each_finalized_fresh_block([&t](auto &e) {
     // fresh blocks' `prepare_commit` must be invoked before
     // retiering extents, this is because logical linked tree
@@ -1558,6 +1660,7 @@ record_t Cache::prepare_record(
    * - on_replace_prior()
    * - prepare_commit()
    */
+  // 所有链接就绪后再遍历有效副本，避免提前使其依赖的旧节点失效。
   for (auto &i: t.mutated_block_list) {
     if (!i->is_valid()) {
       continue;
@@ -1565,7 +1668,9 @@ record_t Cache::prepare_record(
 
     if (i->is_mutation_pending()) {
       // Block the new extent readers until the journal commit completes.
+      // 先建立共享等待再替换旧对象，读者即使找到新版本也要等日志完成。
       i->set_io_wait(CachedExtent::extent_state_t::DIRTY);
+      // 保留旧引用直到完成回调，当前只切换缓存和脏链表。
       commit_replace_extent(t, i, i->prior_instance);
       // else, is_exist_mutation_pending():
       // - it doesn't have prior_instance to replace
@@ -1579,7 +1684,9 @@ record_t Cache::prepare_record(
   std::vector<alloc_delta_t> alloc_deltas;
   alloc_delta_t rel_delta;
   backref_entry_refs_t backref_entries;
+  // 先编码解除映射，再编码新分配，使同址重映射可按顺序恢复。
   rel_delta.op = alloc_delta_t::op_types_t::CLEAR;
+  // 遍历本事务最终退役的稳定区间，保留地址和长度供完成阶段记账。
   for (auto &i: t.retired_set) {
     auto &extent = i.extent;
     get_by_ext(efforts.retire_by_ext,
@@ -1587,9 +1694,11 @@ record_t Cache::prepare_record(
     retire_stat.increment(extent->get_length());
     DEBUGT("retired and remove extent {}~0x{:x} -- {}",
 	   t, extent->get_paddr(), extent->get_length(), *extent);
+    // 现在撤下缓存入口，尚不能据此把物理空间交给分配器。
     commit_retire_extent(t, extent);
 
     // Note: commit extents and backref allocations in the same place
+    // 普通反向映射对象需要在日志中标明被清除的物理范围。
     if (is_backref_mapped_type(extent->get_type())) {
       DEBUGT("backref_entry free {}~0x{:x}",
 	     t,
@@ -1600,6 +1709,7 @@ record_t Cache::prepare_record(
 	  extent->get_paddr(),
 	  extent->get_length(),
 	  extent->get_type()));
+      // 即使省略反向索引，前面的退役记录仍会写入日志。
       if (!can_drop_backref()) {
         backref_entries.emplace_back(
           backref_entry_t::create_retire(
@@ -1607,6 +1717,7 @@ record_t Cache::prepare_record(
             extent->get_length(),
             extent->get_type()));
       }
+    // 反向树节点单独管理，环形日志重放也需要其退役范围来排除旧增量。
     } else if (is_backref_node(extent->get_type())) {
       // The retire alloc deltas are used to identify the invalid backref extent
       // deltas during replay when using CircularBoundedJournal, see
@@ -1617,20 +1728,25 @@ record_t Cache::prepare_record(
 	  extent->get_length(),
 	  extent->get_type()));
       if (!can_drop_backref()) {
+        // 从节点位置集合移除旧地址，避免回收扫描再次选中。
         remove_backref_extent(extent->get_paddr());
       }
     } else {
+      // 退役对象必须能归入普通映射或反向树节点。
       ERRORT("Got unexpected extent type: {}", t, *extent);
       ceph_abort_msg("imposible");
     }
   }
+  // 先封存整批清除操作，后续分配使用独立的增量。
   alloc_deltas.emplace_back(std::move(rel_delta));
 
   record.extents.reserve(t.inline_block_list.size());
   io_stat_t fresh_stat;
   io_stat_t fresh_invalid_stat;
   alloc_delta_t alloc_delta;
+  // 新建和重映射区间的有效范围统一归入本次分配。
   alloc_delta.op = alloc_delta_t::op_types_t::SET;
+  // 内联区间按列表顺序占用记录空间，失效项也保留原布局。
   for (auto &i: t.inline_block_list) {
     if (!i->is_valid()) {
       DEBUGT("invalid fresh inline extent -- {}", t, *i);
@@ -1650,18 +1766,22 @@ record_t Cache::prepare_record(
 #endif
 
     bufferlist bl;
+    // 写前整理完整内容，随后把缓冲区接到日志数据部分。
     i->prepare_write();
     bl.append(i->get_bptr());
+    // 根只写增量，不允许混入内联新块。
     if (is_root_type(i->get_type())) {
       ceph_assert(0 == "ROOT never gets written as a fresh block");
     }
 
     assert(bl.length() == i->get_length());
     auto modify_time = i->get_modify_time();
+    // 重写沿用已有修改时间，首次写入缺省时使用本次提交时间。
     if (modify_time == NULL_TIME) {
       modify_time = commit_time;
     }
     laddr_t fresh_laddr;
+    // 逻辑块记录自身地址，逻辑地址树节点记录所覆盖键域的下界。
     if (i->is_logical()) {
       fresh_laddr = i->cast<LogicalCachedExtent>()->get_laddr();
     } else if (is_lba_node(i->get_type())) {
@@ -1669,6 +1789,7 @@ record_t Cache::prepare_record(
     } else {
       fresh_laddr = L_ADDR_NULL;
     }
+    // 将内容与修改时间一起交给记录，保留后续块的相对偏移。
     record.push_back(extent_t{
 	i->get_type(),
 	fresh_laddr,
@@ -1676,9 +1797,11 @@ record_t Cache::prepare_record(
       },
       modify_time);
 
+    // 无效内联块只占记录位置，不建立分配关系，也没有读者需要唤醒。
     if (!i->is_valid()) {
       continue;
     }
+    // 只为需要反向映射的类型生成物理到逻辑的分配描述。
     if (is_backref_mapped_type(i->get_type())) {
       laddr_t alloc_laddr;
       if (i->is_logical()) {
@@ -1696,11 +1819,13 @@ record_t Cache::prepare_record(
 	  i->get_length(),
 	  i->get_type()));
     }
+    // 内容随日志写入，先标为待完成的干净版本，绝对地址要等记录定位。
     i->set_io_wait(CachedExtent::extent_state_t::CLEAN);
     // Note, paddr is known until complete_commit(),
     // so add_extent() later.
   }
 
+  // 外置新块已完成数据写入，只需把绝对地址对应的分配变化纳入日志。
   for (auto &i: t.ool_block_list) {
     TRACET("fresh ool extent -- {}", t, *i);
     ceph_assert(i->is_valid());
@@ -1709,6 +1834,7 @@ record_t Cache::prepare_record(
                i->get_type()).increment(i->get_length());
     if (is_backref_mapped_type(i->get_type())) {
       laddr_t alloc_laddr;
+      // 分配的反查键取逻辑地址或逻辑地址树节点的起始键。
       if (i->is_logical()) {
         alloc_laddr = i->cast<LogicalCachedExtent>()->get_laddr();
       } else {
@@ -1722,11 +1848,13 @@ record_t Cache::prepare_record(
 	  i->get_length(),
 	  i->get_type()));
     }
+    // 即使已知物理位置，外置新块仍须等待引用它的日志提交。
     i->set_io_wait(CachedExtent::extent_state_t::CLEAN);
     // Note, paddr is (can be) known until complete_commit(),
     // so add_extent() later.
   }
 
+  // 原地重写沿用原对象，跳过事务内已经失效的项。
   for (auto &i: t.inplace_ool_block_list) {
     if (!i->is_valid()) {
       continue;
@@ -1735,14 +1863,18 @@ record_t Cache::prepare_record(
     assert(i->version > 0);
     assert(i->t == nullptr);
     assert(!i->prior_instance);
+    // 完整内容已写回原位置，移除旧增量对日志尾的约束。
     remove_from_dirty(i, &trans_src);
     // set the version to zero because the extent state is now clean
     // in order to handle this transparently
+    // 清零版本让下次修改重新建立首条增量依赖。
     i->version = 0;
     // no set_io_wait(), skip complete_commit()
     assert(!i->is_pending_io());
+    // 此路径不设日志等待，直接恢复干净状态。
     i->state = CachedExtent::extent_state_t::CLEAN;
     assert(i->is_logical());
+    // 清除局部修改范围，再按本次缓存提示登记完整区间。
     i->clear_modified_region();
     touch_extent_fully(*i, &trans_src, t.get_cache_hint());
     DEBUGT("inplace rewrite ool block is commmitted -- {}", t, *i);
@@ -1755,12 +1887,14 @@ record_t Cache::prepare_record(
 	 existing_stats.valid_num,
 	 existing_stats.clean_num,
 	 existing_stats.mutated_num);
+  // 逐一接纳重映射等操作保留的已有物理内容。
   for (auto &i: t.existing_block_list) {
     assert(is_logical_type(i->get_type()));
     if (!i->is_valid()) {
       continue;
     }
 
+    // 未修改的既有映射不依赖新增内容写入，可直接解除事务归属。
     if (i->is_exist_clean()) {
       assert(i->version == 0);
       assert(!i->prior_instance || t.get_src() == transaction_type_t::DEMOTE);
@@ -1770,6 +1904,7 @@ record_t Cache::prepare_record(
       i->state = CachedExtent::extent_state_t::CLEAN;
     } else {
       assert(i->is_exist_mutation_pending());
+      // 修改过的既有映射仍需等日志中的增量，由修改列表负责唤醒。
       i->set_io_wait(CachedExtent::extent_state_t::DIRTY);
     }
 
@@ -1777,14 +1912,17 @@ record_t Cache::prepare_record(
     // exist mutation pending extents must be in t.mutated_block_list.
     // A DEMOTE replacement lands here too: its prior was retired above, so
     // nothing holds the laddr until this is added.
+    // 此时旧映射已退役，可以登记接替它的既有区间。
     add_extent(i);
     const auto t_src = t.get_src();
+    // 有增量的版本由脏链表保活，干净版本按缓存提示决定驻留。
     if (i->is_stable_dirty()) {
       add_to_dirty(i, &t_src);
     } else {
       touch_extent_fully(*i, &t_src, t.get_cache_hint());
     }
 
+    // 既有内容也要记录新映射，与上面的清除操作共同提交。
     alloc_delta.alloc_blk_ranges.emplace_back(
       alloc_blk_t::create_alloc(
 	i->get_paddr(),
@@ -1792,6 +1930,7 @@ record_t Cache::prepare_record(
 	i->get_length(),
 	i->get_type()));
 
+    // 可省略反向引用时只保留日志分配描述。
     if (can_drop_backref()) {
       continue;
     }
@@ -1799,6 +1938,7 @@ record_t Cache::prepare_record(
     // Note: commit extents and backref allocations in the same place
     // Note: remapping is split into 2 steps, retire and alloc, they must be
     //       committed atomically together
+    // 已知绝对地址，可在准备阶段与退役项一起构造反向记录。
     backref_entries.emplace_back(
       backref_entry_t::create_alloc(
 	i->get_paddr(),
@@ -1809,6 +1949,7 @@ record_t Cache::prepare_record(
 
   alloc_deltas.emplace_back(std::move(alloc_delta));
 
+  // 按清除、设置的先后顺序分别编码为分配信息增量。
   for (auto b : alloc_deltas) {
     bufferlist bl;
     encode(b, bl);
@@ -1818,24 +1959,29 @@ record_t Cache::prepare_record(
     record.push_back(std::move(delta));
   }
 
+  // 后台事务还要把两类恢复起点写入日志。
   if (is_background_transaction(trans_src)) {
     assert(journal_head != JOURNAL_SEQ_NULL);
     assert(journal_dirty_tail != JOURNAL_SEQ_NULL);
     journal_seq_t dirty_tail;
+    // 脏链表为空时当前日志头是可用的恢复起点。
     auto maybe_dirty_tail = get_oldest_dirty_from();
     if (!maybe_dirty_tail.has_value()) {
       dirty_tail = journal_head;
       SUBINFOT(seastore_t, "dirty_tail all trimmed, set to head {}, src={}",
                t, dirty_tail, trans_src);
+    // 队首尚未取得提交序号时沿用旧尾，防止越过未定位的增量。
     } else if (*maybe_dirty_tail == JOURNAL_SEQ_NULL) {
       dirty_tail = journal_dirty_tail;
       SUBINFOT(seastore_t, "dirty_tail is pending, set to {}, src={}",
                t, dirty_tail, trans_src);
     } else {
+      // 队首有序号时保留从该条增量开始的日志。
       dirty_tail = *maybe_dirty_tail;
     }
     ceph_assert(dirty_tail != JOURNAL_SEQ_NULL);
     journal_seq_t alloc_tail;
+    // 反向映射另算恢复起点，不能沿用脏数据的尾部。
     auto maybe_alloc_tail = get_oldest_backref_dirty_from();
     if (!maybe_alloc_tail.has_value()) {
       // FIXME: the replay point of the allocations requires to be accurate.
@@ -1844,12 +1990,14 @@ record_t Cache::prepare_record(
       alloc_tail = journal_head;
       SUBINFOT(seastore_t, "alloc_tail all trimmed, set to head {}, src={}",
                t, alloc_tail, trans_src);
+    // 已按序号归档的反向条目不允许出现未提交哨兵。
     } else if (*maybe_alloc_tail == JOURNAL_SEQ_NULL) {
       ceph_abort_msg("impossible");
     } else {
       alloc_tail = *maybe_alloc_tail;
     }
     ceph_assert(alloc_tail != JOURNAL_SEQ_NULL);
+    // 将分配尾与脏数据尾按编码顺序放入同一条尾部记录。
     auto tails = journal_tail_delta_t{alloc_tail, dirty_tail};
     SUBDEBUGT(seastore_t, "update tails as delta {}", t, tails);
     bufferlist bl;
@@ -1861,10 +2009,13 @@ record_t Cache::prepare_record(
   }
 
   if (!can_drop_backref()) {
+    // 先按物理地址提供查询，事务暂持这些条目直到回调给出日志序号。
     apply_backref_mset(backref_entries);
+    // 把所有权移入事务，避免局部容器销毁后侵入式索引失去对象。
     t.set_backref_entries(std::move(backref_entries));
   }
 
+  // 核对新块总数时也要计入分配过程中被取消的项。
   ceph_assert(t.get_fresh_block_stats().num ==
               t.inline_block_list.size() +
               t.ool_block_list.size() +
@@ -1872,9 +2023,11 @@ record_t Cache::prepare_record(
 	      t.num_allocated_invalid_extents);
 
   auto& ool_stats = t.get_ool_write_stats();
+  // 外置写入量同时涵盖异址新块和原地重写。
   ceph_assert(ool_stats.extents.num == t.ool_block_list.size() +
     t.inplace_ool_block_list.size());
 
+  // 空记录不能伴随树更新或外置写入工作。
   if (record.is_empty()) {
     SUBINFOT(seastore_t,
         "record to submit is empty, src={}", t, trans_src);
@@ -1885,6 +2038,7 @@ record_t Cache::prepare_record(
     assert(ool_stats.is_clear());
   }
 
+  // 没有块贡献修改时间时补上提交时间，重放要求时间有效。
   if (record.modify_time == NULL_TIME) {
     record.modify_time = commit_time;
   }
@@ -1965,9 +2119,11 @@ record_t Cache::prepare_record(
   }
 
   cursor_stats.apply(t.cursor_stats);
+  // 将记录交还事务管理器提交，此时等待中的区间尚未完成。
   return record;
 }
 
+// 以日志起始序号持有反向条目，供后续按批合并及裁剪。
 void Cache::apply_backref_byseq(
   backref_entry_refs_t&& backref_entries,
   const journal_seq_t& seq)
@@ -1976,9 +2132,11 @@ void Cache::apply_backref_byseq(
   DEBUG("backref_entry apply {} entries at {}",
 	backref_entries.size(), seq);
   assert(seq != JOURNAL_SEQ_NULL);
+  // 空批次不占序号，避免无实际变化的记录阻碍分配尾推进。
   if (backref_entries.empty()) {
     return;
   }
+  // 首批直接建立最早依赖，之后只允许按序追加。
   if (backref_entryrefs_by_seq.empty()) {
     backref_entryrefs_by_seq.insert(
       backref_entryrefs_by_seq.end(),
@@ -1987,12 +2145,14 @@ void Cache::apply_backref_byseq(
   }
   auto last = backref_entryrefs_by_seq.rbegin();
   assert(last->first <= seq);
+  // 同一序号可能分次送来退役和新分配，按到达顺序并入同一组。
   if (last->first == seq) {
     last->second.insert(
       last->second.end(),
       std::make_move_iterator(backref_entries.begin()),
       std::make_move_iterator(backref_entries.end()));
   } else {
+    // 更大的序号另开一组，使裁剪可直接移除有序前缀。
     assert(last->first < seq);
     backref_entryrefs_by_seq.insert(
       backref_entryrefs_by_seq.end(),
@@ -2000,6 +2160,7 @@ void Cache::apply_backref_byseq(
   }
 }
 
+// 日志回调给出数据基址和起始序号后，落实空间变化并完成等待。
 void Cache::complete_commit(
   Transaction &t,
   paddr_t final_block_start,
@@ -2008,12 +2169,14 @@ void Cache::complete_commit(
   LOG_PREFIX(Cache::complete_commit);
   SUBTRACET(seastore_t, "final_block_start={}, start_seq={}",
             t, final_block_start, start_seq);
+  // 先按旧范围登记释放，随后再登记重映射保留的部分。
   for (auto &i: t.retired_set) {
     auto &extent = i.extent;
     epm.mark_space_free(extent->get_paddr(), extent->get_length());
   }
 
   backref_entry_refs_t backref_entries;
+  // 逐个完成内联和外置新块，已失效的占位内容不计为有效分配。
   t.for_each_finalized_fresh_block([&](const CachedExtentRef &i) {
     if (!i->is_valid()) {
       return;
@@ -2021,6 +2184,7 @@ void Cache::complete_commit(
 
     assert(i->is_stable_clean_pending());
     bool is_inline = false;
+    // 以内联块在记录中的偏移加数据基址，外置块沿用原绝对地址。
     if (i->is_inline()) {
       is_inline = true;
       i->set_paddr(final_block_start.add_relative(i->get_paddr()));
@@ -2032,9 +2196,11 @@ void Cache::complete_commit(
       assert(i->get_last_committed_crc() == CRC_NULL);
     }
 #endif
+    // 解除事务归属后让具体类型完成初次写入后的地址修正。
     i->t = nullptr;
     i->on_initial_write();
     const auto t_src = t.get_src();
+    // 提升事务要把影子关系传回正在提升的旧逻辑节点。
     if (i->is_logical() && t.get_src() == transaction_type_t::PROMOTE) {
       // the prior keeps the shadow set up by PROMOTE
       auto &lprior = static_cast<LogicalChildNode&>(*i->get_prior_instance());
@@ -2042,33 +2208,41 @@ void Cache::complete_commit(
       auto &lext = static_cast<LogicalChildNode&>(*i);
       auto shadow = lext.get_shadow();
       assert(shadow && shadow->is_shadow_extent());
+      // 旧节点接管影子后才离开提升中状态。
       lprior.set_shadow(shadow);
       lprior.set_pin_state(extent_pin_state_t::Fresh);
     }
     TRACET("add extent as fresh, inline={} -- {}", t, is_inline, *i);
+    // 清除只在分配期间有效的提示，再按稳定区间登记缓存。
     i->invalidate_hints();
     add_extent(i);
     touch_extent_fully(*i, &t_src, t.get_cache_hint());
     // index newly created onode/coll/log nodes and omap roots so the
     // first read by laddr can skip the LBA walk
+    // 允许按逻辑地址定位的新节点在首次读取之前就建立入口。
     if (LogicalCachedExtent::can_be_laddr_indexed(i->get_type())) {
       laddr_index_insert(
         i->cast<LogicalCachedExtent>()->get_laddr(), i);
     }
+    // 先解除旧版本依赖，再通知等待本次新写入的读者。
     i->reset_prior_instance();
     i->complete_io();
+    // 按最终物理地址确认新块所占的字节范围。
     epm.commit_space_used(i->get_paddr(), i->get_length());
 
+    // 省略反向引用只跳过本块的反向登记，不跳过空间确认。
     if (can_drop_backref()) {
       return;
     }
     // Note: commit extents and backref allocations in the same place
+    // 新块到此才统一具备绝对地址，可生成反向映射。
     if (is_backref_mapped_type(i->get_type())) {
       DEBUGT("backref_entry alloc {}~0x{:x}",
 	     t,
 	     i->get_paddr(),
 	     i->get_length());
       laddr_t alloc_laddr;
+      // 反查逻辑区间用自身地址，反查逻辑地址树用节点下界。
       if (i->is_logical()) {
 	alloc_laddr = i->cast<LogicalCachedExtent>()->get_laddr();
       } else if (is_lba_node(i->get_type())) {
@@ -2084,47 +2258,57 @@ void Cache::complete_commit(
 	  i->get_length(),
 	  i->get_type()));
     } else if (is_backref_node(i->get_type())) {
+	// 反向树本身的节点位置另存，不能递归地为其创建普通反向映射。
 	add_backref_extent(
 	  i->get_paddr(),
 	  i->cast<backref::BackrefNode>()->get_node_meta().begin,
 	  i->get_type());
     } else {
+      // 无法识别的节点不能留下缺少回收依据的分配。
       ERRORT("{}", t, *i);
       ceph_abort_msg("not possible");
     }
   });
 
   // Add new copy of mutated blocks, set_io_wait to block until written
+  // 修改列表包含普通副本和修改过的既有映射，失效项没有提交等待。
   for (auto &i: t.mutated_block_list) {
     if (!i->is_valid()) {
       continue;
     }
     assert(i->is_stable_dirty());
     assert(i->is_pending_io());
+    // 等待前的状态用于区分有旧实例的副本与既有映射。
     assert(i->io_wait->from_state == CachedExtent::extent_state_t::EXIST_MUTATION_PENDING
            || (i->io_wait->from_state == CachedExtent::extent_state_t::MUTATION_PENDING
                && i->prior_instance));
+    // 普通块只在首次修改时记起点，根每次都可从最新记录恢复。
     if (i->version == 1 || is_root_type(i->get_type())) {
       i->dirty_from = start_seq;
       DEBUGT("commit extent done, become dirty -- {}", t, *i);
     } else {
       DEBUGT("commit extent done -- {}", t, *i);
     }
+    // 用实际记录基址修正增量内的相对引用。
     i->on_delta_write(final_block_start);
 
+    // 解除事务和旧实例的引用，避免后续读者再沿旧版本回溯。
     i->t = nullptr;
     i->reset_prior_instance();
     assert(i->version > 0);
+    // 兑现共享等待后清空本轮增量，为下次修改准备。
     i->complete_io();
     i->clear_delta();
   }
 
+  // 既有区间复用原物理内容，在退役记账之后重新标记保留范围。
   for (auto &i: t.existing_block_list) {
     if (!i->is_valid()) {
       continue;
     }
     epm.mark_space_used(i->get_paddr(), i->get_length());
     assert(i->is_logical());
+    // 降层完成后解除旧节点的影子关联和替代关系。
     if (t.get_src() == transaction_type_t::DEMOTE) {
       auto &prior = static_cast<LogicalChildNode&>(*i->get_prior_instance());
       if (prior.get_shadow()) {
@@ -2136,6 +2320,7 @@ void Cache::complete_commit(
                  trans_view.t->get_trans_id() == t.get_trans_id());
         }
 #endif
+        // 仅在仍挂着影子时释放该引用。
         prior.reset_shadow();
       }
       i->reset_prior_instance();
@@ -2144,11 +2329,13 @@ void Cache::complete_commit(
     // (move_region() relocating an omap root or a log node) or replacing a
     // retired prior (DEMOTE), so it must be indexed like a fresh extent.
     // Otherwise a later mutation or retire of it finds it unlinked.
+    // 迁移后的既有节点也要建立逻辑地址入口，后续替换或退役会用到它。
     if (LogicalCachedExtent::can_be_laddr_indexed(i->get_type())) {
       laddr_index_insert(
         i->cast<LogicalCachedExtent>()->get_laddr(), i);
     }
   }
+  // 预先占位但最终无效的区间仍需把空间退还给放置层。
   for (auto &i: t.pre_alloc_list) {
     if (!i->is_valid()) {
       epm.mark_space_free(i->get_paddr(), i->get_length());
@@ -2156,7 +2343,9 @@ void Cache::complete_commit(
   }
 
   if (!can_drop_backref()) {
+    // 准备阶段已按地址入索引的条目只补序号，避免重复插入。
     apply_backref_byseq(t.move_backref_entries(), start_seq);
+    // 新块的反向条目现在才同时进入地址索引和序号分组。
     commit_backref_entries(std::move(backref_entries), start_seq);
   }
 
@@ -2164,38 +2353,46 @@ void Cache::complete_commit(
   stats.write_hit_cold += t.write_hit_cold;
 }
 
+// 为格式化或挂载建立常驻脏根，随后由事务或重放填充内容。
 void Cache::init()
 {
   LOG_PREFIX(Cache::init);
+  // 格式化后紧接挂载会再次初始化，先释放上次根的缓存关系。
   if (root) {
     // initial creation will do mkfs followed by mount each of which calls init
     DEBUG("remove extent -- prv_root={}", *root);
     remove_extent(root, nullptr);
     root = nullptr;
   }
+  // 清掉旧逻辑入口，防止跨初始化复用旧节点。
   laddr_index_clear();
   root = CachedExtent::make_cached_extent_ref<RootBlock>();
   // Make it simpler to keep root dirty
+  // 根使用专用地址，不参加普通设备的区间放置。
   root->init(CachedExtent::extent_state_t::DIRTY,
              P_ADDR_ROOT,
              PLACEMENT_HINT_NULL,
              NULL_GENERATION,
              nullptr,
 	     write_policy_t::WRITE_BACK);
+  // 补足入脏链表所要求的时间，再登记启动索引和脏引用。
   root->set_modify_time(seastar::lowres_system_clock::now());
   INFO("init root -- {}", *root);
   add_extent(root);
   add_to_dirty(root, nullptr);
 }
 
+// 格式化只在给定事务内准备根修改，提交由上层负责。
 Cache::mkfs_iertr::future<> Cache::mkfs(Transaction &t)
 {
   LOG_PREFIX(Cache::mkfs);
   INFOT("create root", t);
+  // 等根可访问后取得可写副本，使首次日志记录包含根增量。
   return get_root(t).si_then([this, &t](auto croot) {
     duplicate_for_write(t, croot);
     return mkfs_iertr::now();
   }).handle_error_interruptible(
+    // 向上传递接口允许的错误，其他错误违反格式化路径的约定。
     mkfs_iertr::pass_further{},
     crimson::ct_error::assert_all(
       "Invalid error in Cache::mkfs"
@@ -2203,6 +2400,7 @@ Cache::mkfs_iertr::future<> Cache::mkfs(Transaction &t)
   );
 }
 
+// 关闭时释放缓存持有的对象，调用者须先结束仍使用它们的操作。
 Cache::close_ertr::future<> Cache::close()
 {
   LOG_PREFIX(Cache::close);
@@ -2216,15 +2414,19 @@ Cache::close_ertr::future<> Cache::close()
        pinboard->get_current_size_bytes(),
        extents_index.size(),
        extents_index.get_bytes());
+  // 先断开根与逻辑索引入口，再释放脏链表持有的引用。
   root.reset();
   laddr_index_clear();
   clear_dirty();
+  // 清除反向树位置和按日志序号持有的映射变化。
   backref_extents.clear();
   backref_entryrefs_by_seq.clear();
+  // 最后释放干净缓存的驻留引用，此处没有等待设备写回。
   pinboard->clear();
   return close_ertr::now();
 }
 
+// 挂载时逐条判断增量是否仍有效，分别恢复分配关系与区间内容。
 Cache::replay_delta_ret
 Cache::replay_delta(
   journal_seq_t journal_seq,
@@ -2236,6 +2438,7 @@ Cache::replay_delta(
 {
   LOG_PREFIX(Cache::replay_delta);
   assert(dirty_tail != JOURNAL_SEQ_NULL);
+  // 需要维护反向映射时，分配恢复起点也必须有效。
   if (!can_drop_backref()) {
     assert(alloc_tail != JOURNAL_SEQ_NULL);
   }
@@ -2249,12 +2452,15 @@ Cache::replay_delta(
    * safetly skip these deltas because the extent must already
    * have been rewritten.
    */
+  // 只有分段物理地址能通过当前段信息检测地址复用。
   if (delta.paddr.is_absolute_segmented()) {
     auto& seg_addr = delta.paddr.as_seg_paddr();
     auto seg_info = get_segment_info(seg_addr.get_segment_id());
+    // 没有段提供者时无法用这项条件排除记录。
     if (seg_info) {
       auto delta_paddr_segment_seq = seg_info->seq;
       auto delta_paddr_segment_type = seg_info->type;
+      // 段序号或用途任一不符都跳过，不能把旧增量写到复用该地址的新段。
       if (delta_paddr_segment_seq != delta.ext_seq ||
           delta_paddr_segment_type != delta.seg_type) {
         DEBUG("delta is obsolete, delta_paddr_segment_seq={},"
@@ -2268,6 +2474,7 @@ Cache::replay_delta(
     }
   }
 
+  // 日志尾已由挂载流程处理，这里不产生恢复对象。
   if (delta.type == extent_types_t::JOURNAL_TAIL) {
     // this delta should have been dealt with during segment cleaner mounting
     return replay_delta_ertr::make_ready_future<std::pair<bool, CachedExtentRef>>(
@@ -2275,12 +2482,15 @@ Cache::replay_delta(
   }
 
   // replay alloc
+  // 分配信息使用独立的日志尾，不受下面脏区间起点控制。
   if (delta.type == extent_types_t::ALLOC_INFO) {
+    // 后端允许省略反向引用时，无需在缓存重建这批条目。
     if (can_drop_backref()) {
       return replay_delta_ertr::make_ready_future<
         std::pair<bool, CachedExtentRef>>(std::make_pair(false, nullptr));
     }
 
+    // 只跳过严格早于分配尾的记录，等于尾部仍需应用。
     if (journal_seq < alloc_tail) {
       DEBUG("journal_seq {} < alloc_tail {}, don't replay {}",
 	journal_seq, alloc_tail, delta);
@@ -2289,9 +2499,11 @@ Cache::replay_delta(
     }
 
     alloc_delta_t alloc_delta;
+    // 解码出本批物理范围，逐项重建尚未并入树的分配或退役条目。
     decode(alloc_delta, delta.bl);
     backref_entry_refs_t backref_entries;
     for (auto &alloc_blk : alloc_delta.alloc_blk_ranges) {
+      // 反向树自身的空间由挂载扫描重建，不写入普通反向索引。
       if (is_backref_node(alloc_blk.type)) {
 	// On startup, BackrefManager::scan_mapped_space() will scan all
 	// mappings and internal entries to rebuild the space management.
@@ -2300,6 +2512,7 @@ Cache::replay_delta(
 	// to skip invalid deltas for RBM backends.
 	continue;
       }
+      // 内联范围以记录数据起点为基准，外置范围必须已经是绝对地址。
       if (alloc_blk.paddr.is_record_relative()) {
 	alloc_blk.paddr = record_base.add_relative(alloc_blk.paddr);
       } else {
@@ -2310,12 +2523,15 @@ Cache::replay_delta(
       backref_entries.emplace_back(
 	backref_entry_t::create(alloc_blk));
     }
+    // 同步恢复按地址查询与按序号裁剪的两套索引。
     commit_backref_entries(std::move(backref_entries), journal_seq);
+    // 分配增量已处理但不对应单个缓存对象，因此成功标志可与空引用并存。
     return replay_delta_ertr::make_ready_future<std::pair<bool, CachedExtentRef>>(
       std::make_pair(true, nullptr));
   }
 
   // replay dirty
+  // 其余内容增量只需从脏日志尾开始恢复。
   if (journal_seq < dirty_tail) {
     DEBUG("journal_seq {} < dirty_tail {}, don't replay {}",
       journal_seq, dirty_tail, delta);
@@ -2323,17 +2539,21 @@ Cache::replay_delta(
       std::make_pair(false, nullptr));
   }
 
+  // 根有专用对象，每次应用后按这条记录重新定位脏链表位置。
   if (is_root_type(delta.type)) {
     TRACE("replay root delta at {} {}, remove extent ... -- {}, prv_root={}",
           journal_seq, record_base, delta, *root);
     ceph_assert(delta.paddr.is_root());
+    // 先移除旧位置，避免在挂链状态下改变排序键。
     remove_extent(root, nullptr);
+    // 用记录基址解析根中相对地址，根的恢复起点随本条更新。
     root->apply_delta_and_adjust_crc(record_base, delta.bl);
     root->dirty_from = journal_seq;
     root->state = CachedExtent::extent_state_t::DIRTY;
     root->version = 1; // shouldn't be 0 as a dirty extent
     DEBUG("replayed root delta at {} {}, add extent -- {}, root={}",
           journal_seq, record_base, delta, *root);
+    // 沿用日志修改时间，重新登记物理索引和脏引用。
     root->set_modify_time(modify_time);
     add_extent(root);
     add_to_dirty(root, nullptr);
@@ -2341,11 +2561,13 @@ Cache::replay_delta(
       std::make_pair(true, root));
   } else {
     ceph_assert(delta.paddr.is_absolute());
+    // 后续增量只允许接在已缓存的前驱上，不能重新读盘拼接缺失的历史。
     auto _get_extent_if_cached = [this](paddr_t addr)
       -> get_extent_ertr::future<CachedExtentRef> {
       // replay is not included by the cache hit metrics
       auto ret = query_cache(addr);
       if (ret) {
+        // 持有命中对象直到已有读写完成，再向重放返回该版本。
         return ret->wait_io().then([ret] {
           return ret;
         });
@@ -2353,6 +2575,7 @@ Cache::replay_delta(
         return seastar::make_ready_future<CachedExtentRef>();
       }
     };
+    // 前驱版本为零才允许从盘上加载基块，其他版本只查启动索引。
     auto extent_fut = (delta.pversion == 0 ?
       do_get_caching_extent_by_type(
         delta.type,
@@ -2362,6 +2585,7 @@ Cache::replay_delta(
         [](CachedExtent &) {},
         [this, laddr=delta.laddr](CachedExtent &ext) {
           assert(ext.is_logical() == (laddr != L_ADDR_NULL));
+          // 逻辑区间先补齐逻辑键，驻留管理器才能按该键追踪访问。
           if (ext.is_logical()) {
             // ExtentPinboardTwoQ requires the laddr is set for warm out queue.
             ext.cast<LogicalCachedExtent>()->set_laddr(laddr);
@@ -2373,12 +2597,14 @@ Cache::replay_delta(
       _get_extent_if_cached(
 	delta.paddr)
     ).handle_error(
+      // 基块读取的输入输出错误沿重放接口上报，其他错误触发断言。
       replay_delta_ertr::pass_further{},
       crimson::ct_error::assert_all(
 	"Invalid error in Cache::replay_delta"
       )
     );
     return extent_fut.safe_then([=, this, &delta](auto extent) {
+      // 后续增量找不到前驱时返回未应用，不构造缺少基准的版本。
       if (!extent) {
 	DEBUG("replay extent is not present, so delta is obsolete at {} {} -- {}",
 	      journal_seq, record_base, delta);
@@ -2390,18 +2616,23 @@ Cache::replay_delta(
       DEBUG("replay extent delta at {} {} ... -- {}, prv_extent={}",
             journal_seq, record_base, delta, *extent);
 
+      // 分段地址或不能原地重写的类型应与日志前驱严格衔接。
       if (delta.paddr.is_absolute_segmented() ||
 	  !can_inplace_rewrite(delta.type)) {
+	// 只有日志携带前值时才核对应用前内容。
 	if (delta.prev_crc != CRC_NULL) {
 	  ceph_assert_always(extent->last_committed_crc == delta.prev_crc);
 	}
 	assert(extent->version == delta.pversion);
+	// 应用增量并调整校验值，再恢复日志中的修改时间。
 	extent->apply_delta_and_adjust_crc(record_base, delta.bl);
 	extent->set_modify_time(modify_time);
+	// 有结果校验值时立即比对，不一致会中止恢复。
 	if (delta.final_crc != CRC_NULL) {
 	  ceph_assert_always(extent->last_committed_crc == delta.final_crc);
 	}
       } else {
+	// 随机块原地重写可能已改变磁盘基线，这里不逐条断言前驱版本。
 	assert(delta.paddr.is_absolute_random_block());
 	// see prepare_record(), inplace rewrite might cause version mismatch
 	extent->apply_delta_and_adjust_crc(record_base, delta.bl);
@@ -2409,6 +2640,7 @@ Cache::replay_delta(
 	// crc will be checked after journal replay is done
       }
 
+      // 每次应用推进一版，首次变脏才记录恢复所需的最早序号。
       extent->version++;
       if (extent->version == 1) {
 	extent->dirty_from = journal_seq;
@@ -2418,6 +2650,7 @@ Cache::replay_delta(
         DEBUG("replayed extent delta at {} {} -- {}, extent={}" ,
               journal_seq, record_base, delta, *extent);
       }
+      // 将首次修改的区间移入脏链表，后续修改保持原位。
       mark_dirty(extent);
       return replay_delta_ertr::make_ready_future<std::pair<bool, CachedExtentRef>>(
 	std::make_pair(true, extent));
@@ -2425,6 +2658,7 @@ Cache::replay_delta(
   }
 }
 
+// 为日志裁剪挑选早于目标序号的一批脏区间，实际重写由调用者安排。
 Cache::get_next_dirty_extents_ret Cache::get_next_dirty_extents(
   Transaction &t,
   journal_seq_t seq,
@@ -2440,29 +2674,35 @@ Cache::get_next_dirty_extents_ret Cache::get_next_dirty_extents(
   }
   std::vector<CachedExtentRef> cand;
   size_t bytes_so_far = 0;
+  // 按最早增量从旧到新扫描，字节预算在选择下一整块之前检查。
   for (auto i = dirty.begin();
        i != dirty.end() && bytes_so_far < max_bytes;
        ++i) {
     auto dirty_from = i->get_dirty_from();
     //dirty extents must be fully loaded
     assert(i->is_fully_loaded());
+    // 此处要求候选已有有效日志位置，未定序号会直接中止。
     if (unlikely(dirty_from == JOURNAL_SEQ_NULL)) {
       ERRORT("got dirty extent with JOURNAL_SEQ_NULL -- {}", t, *i);
       ceph_abort();
     }
+    // 目标序号本身不在本批，遇到它或更晚的项即可停止。
     if (dirty_from < seq) {
       TRACET("next extent -- {}", t, *i);
+      // 若依赖顺序倒退，就不能安全地按队首推断日志尾。
       if (!cand.empty() && cand.back()->get_dirty_from() > dirty_from) {
 	ERRORT("dirty extents are not ordered by dirty_from -- last={}, next={}",
                t, *cand.back(), *i);
         ceph_abort();
       }
+      // 整块计入后才检查下一轮，因此最后一块可使总量超过预算。
       bytes_so_far += i->get_length();
       cand.push_back(&*i);
     } else {
       break;
     }
   }
+  // 用独立引用保存候选和结果，异步等待期间不再持有链表迭代器。
   return seastar::do_with(
     std::move(cand),
     decltype(cand)(),
@@ -2471,14 +2711,17 @@ Cache::get_next_dirty_extents_ret Cache::get_next_dirty_extents(
 	cand,
 	[FNAME, this, &t, &ret](auto &ext) {
 	  TRACET("waiting on extent -- {}", t, *ext);
+	  // 等待当前区间的在途操作，并允许事务在继续前被中断。
 	  return trans_intr::make_interruptible(
 	    ext->wait_io()
 	  ).then_interruptible([FNAME, this, ext, &t, &ret] {
+	    // 等待期间可能已有新版本接替，失效的旧引用不再交给重写。
 	    if (!ext->is_valid()) {
 	      return;
 	    }
 
 	    DEBUGT("adding dirty extent {}", t, *ext);
+	    // 根还须绑定到裁剪事务，已持有根时不允许再次走这条路径。
 	    if (is_root_type(ext->get_type())) {
 	      if (t.root) {
 		assert(&*t.root == &*ext);
@@ -2488,6 +2731,7 @@ Cache::get_next_dirty_extents_ret Cache::get_next_dirty_extents(
 		t.root = root;
 	      }
 	    }
+	    // 仅保留等待后仍有效的候选，全部处理完再移交给调用方。
 	    ret.push_back(ext);
 	  });
 	}).then_interruptible([&ret] {
@@ -2496,9 +2740,11 @@ Cache::get_next_dirty_extents_ret Cache::get_next_dirty_extents(
     });
 }
 
+// 为事务固定根视图，即便已取得引用也要等它的在途操作结束。
 Cache::get_root_ret Cache::get_root(Transaction &t)
 {
   LOG_PREFIX(Cache::get_root);
+  // 重复访问沿用本事务的根，可能已经是写副本。
   if (t.root) {
     TRACET("root already on t -- {}", t, *t.root);
     return t.root->wait_io().then([&t] {
@@ -2507,6 +2753,7 @@ Cache::get_root_ret Cache::get_root(Transaction &t)
     });
   } else {
     DEBUGT("root not on t -- {}", t, *root);
+    // 首次访问记住当前根并登记读取，等待期间由回调保留这一版。
     t.root = root;
     t.add_to_read_set(root);
     return root->wait_io().then([root=root] {
@@ -2516,6 +2763,7 @@ Cache::get_root_ret Cache::get_root(Transaction &t)
   }
 }
 
+// 已知地址缺失时按运行时类型创建区间并发起整块读取。
 Cache::get_extent_by_type_ret
 Cache::_get_absent_extent_by_type(
   Transaction &t,
@@ -2544,6 +2792,7 @@ Cache::_get_absent_extent_by_type(
 
   // partial read
   CachedExtentRef ret;
+  // 类型决定读完后的解释方式，专用根不能通过普通物理地址读取。
   switch (type) {
   case extent_types_t::ROOT:
     ceph_assert(0 == "ROOT is never directly read");
@@ -2597,12 +2846,14 @@ Cache::_get_absent_extent_by_type(
     ret = CachedExtent::make_cached_extent_ref<
       log_manager::LogNode>(length);
     break;
+  // 没有具体区间类型就不能选择读取后的解析逻辑。
   case extent_types_t::NONE:
     ceph_assert(0 == "NONE is an invalid extent type");
     break;
   default:
     ceph_assert(0 == "impossible");
   }
+  // 此处只建立干净对象及地址，实际内容仍待设备读取。
   ret->init(CachedExtent::extent_state_t::CLEAN,
 	    offset,
 	    PLACEMENT_HINT_NULL,
@@ -2611,6 +2862,7 @@ Cache::_get_absent_extent_by_type(
 	    write_policy_t::WRITE_BACK);
   DEBUGT("{} length=0x{:x} is absent, add extent ... -- {}",
     t, type, length, *ret);
+  // 先登记对象并执行调用者提供的初始化，再交给事务跟踪。
   add_extent(ret);
   extent_init_func(*ret);
   cache_access_stats_t& access_stats = get_by_ext(
@@ -2618,8 +2870,10 @@ Cache::_get_absent_extent_by_type(
     type);
   ++access_stats.load_absent;
   ++stats.access.load_absent;
+  // 在异步让出之前登记读者和缓存访问，便于发现期间发生的失效。
   t.add_to_read_set(CachedExtentRef(ret));
   touch_extent_fully(*ret, &t_src, t.get_cache_hint());
+  // 按整块长度读取并传入映射校验值，成功后才为逻辑对象设置地址。
   return trans_intr::make_interruptible(
     read_extent(std::move(ret), 0, length, &t_src, pin_crc
     ).safe_then([laddr](auto extent) {
@@ -2631,6 +2885,7 @@ Cache::_get_absent_extent_by_type(
   );
 }
 
+// 将运行时类型转成具体读取模板，初始化和每次命中的回调分别移交。
 Cache::get_extent_ertr::future<CachedExtentRef>
 Cache::do_get_caching_extent_by_type(
   extent_types_t type,
@@ -2642,6 +2897,7 @@ Cache::do_get_caching_extent_by_type(
   const Transaction::src_t* p_src)
 {
   switch (type) {
+  // 根只能经根视图访问，不能从普通设备地址装入。
   case extent_types_t::ROOT:
     ceph_assert(0 == "ROOT is never directly read");
     return get_extent_ertr::make_ready_future<CachedExtentRef>();
@@ -2649,6 +2905,7 @@ Cache::do_get_caching_extent_by_type(
     return do_get_caching_extent<backref::BackrefInternalNode>(
       offset, length, std::move(extent_init_func), std::move(on_cache), p_src
     ).safe_then([](auto extent) {
+      // 分离具体类型指针后由基类引用接管原计数，后续分支同理。
       return CachedExtentRef(extent.detach(), false /* add_ref */);
     });
   case extent_types_t::BACKREF_LEAF:
@@ -2723,6 +2980,7 @@ Cache::do_get_caching_extent_by_type(
     ).safe_then([](auto extent) {
       return CachedExtentRef(extent.detach(), false /* add_ref */);
     });
+  // 空标签不能指定有效的缓存对象，按调用契约错误终止。
   case extent_types_t::NONE: {
     ceph_assert(0 == "NONE is an invalid extent type");
     return get_extent_ertr::make_ready_future<CachedExtentRef>();
