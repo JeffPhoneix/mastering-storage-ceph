@@ -21,7 +21,7 @@
 
 namespace rgw { namespace sal {
 
-// 随机缓存版本取 32 个字符，调用方另留字符串终止位。
+// 随机串生成器把传入长度的最后一位留给终止符，这里实际生成 31 个字符。
 static constexpr uint8_t OBJ_INSTANCE_LEN = 32;
 
 // 复制时只剥掉当前一层桶包装，允许缺省桶指针。
@@ -101,11 +101,12 @@ int D4NFilterDriver::initialize(CephContext *cct, const DoutPrefixProvider *dpp)
   conn->async_run(cfg, {}, net::consign(net::detached, conn));
 #endif
 
-  // 初始化过滤基类后再启用本地分区和后台策略。
+  // 基类包装下层的区域信息，供通过本过滤器访问区域配置的请求使用。
   FilterDriver::initialize(cct, dpp);
 
+  // 管理模式跳过分区目录的创建和启动清理，此处未检查 SSD 初始化返回值。
   cacheDriver->initialize(dpp);
-  // 策略先从分区恢复记录，开启写缓存时启动清理线程并用下一层驱动回写。
+  // LFUDA 恢复分区记录，启用写缓存时通过 next 回写，初始化错误未向上传递。
   policyDriver->get_cache_policy()->init(cct, dpp, io_context, next);
 
   //setting the connection pool size and other parameters
@@ -220,10 +221,10 @@ int D4NFilterBucket::list(const DoutPrefixProvider* dpp, ListParams& params, int
         }
         //filter elements before marker (exclude marker from output)
         std::string last_element_processed;
-        // 先保留完整名字，随后分隔符折叠或移动字符串都会改变原值。
+        // 折叠公共前缀或把名字移入普通条目之前，先保留完整名字用于续列。
         for (auto it = temp_objects.begin(); it != temp_objects.end(); it++) {
           last_element_processed = *it;
-          // 小于等于标记的名字进入此分支，版本展开位于外层的另一分支。
+          // 列版本时若名字相同且带实例标记，虽不执行 continue，也进不了下方展开版本的 else。
           if (!params.marker.name.empty() && *it <= params.marker.name) {
             if (*it != params.marker.name || !params.list_versions || params.marker.instance.empty()) {
               continue;
@@ -282,11 +283,10 @@ int D4NFilterBucket::list(const DoutPrefixProvider* dpp, ListParams& params, int
                   return ret;
                 }
               } //params.list_version
-              // 没有版本成员时仍按普通对象名生成候选项。
               if (!temp_versions.empty()) {
               for (auto version_it = temp_versions.begin(); version_it != temp_versions.end(); version_it++) {
                 std::string version = *(version_it);
-                // 在移动版本字符串之前记住最后一项。
+                // 记住本批最后一个实例，供跨名字分页时设置标记。
                 if (std::next(version_it) == temp_versions.end()) {
                   last_version = *version_it;
                 }
@@ -298,7 +298,7 @@ int D4NFilterBucket::list(const DoutPrefixProvider* dpp, ListParams& params, int
                 } else {
                   entry.flags |= rgw_bucket_dir_entry::FLAG_VER_MARKER;
                 }
-                // 名字也被移走，同名后续版本不能假定原字符串保持不变。
+                // rgw_obj_key 的双参数构造按常量引用复制，两处 move 不会清空源字符串。
                 rgw_obj_key key{std::move(*it), std::move(*version_it)};
                 entry.key = std::move(key);
                 entries.emplace_back(entry);
@@ -490,7 +490,7 @@ int D4NFilterBucket::list(const DoutPrefixProvider* dpp, ListParams& params, int
                 } else {
                   entry.flags |= rgw_bucket_dir_entry::FLAG_VER_MARKER;
                 }
-                // 移动名字后仍会在分页分支访问原字符串，原值不再有保证。
+                // 构造函数复制名字和实例，分页时仍可从原迭代器取同名对象的名字。
                 rgw_obj_key key{std::move(*it), std::move(*version_it)};
                 entry.key = std::move(key);
                 entries.emplace_back(entry);
@@ -646,7 +646,7 @@ int D4NFilterBucket::list(const DoutPrefixProvider* dpp, ListParams& params, int
   /* Cache requests are indicated with the x-rgw-cache-request custom header during S3 ops so users can interact
    * only with the cache. If the object is found in the cache, the request succeeds. If it is only in the backend,
    * the request returns -ENOENT. */
-  // 仅查缓存时即使没有对象也返回成功和缓存页。
+  // 仅查缓存时不取后端页，关闭写缓存时这里直接返回空页。
   if (cache_request) {
     results = std::move(cache_results);
     return 0;
@@ -743,7 +743,7 @@ int D4NFilterBucket::list(const DoutPrefixProvider* dpp, ListParams& params, int
     results.objs = std::move(objs);
   }
 
-  // 合并前缀从后端结果取，其中已预填缓存侧的公共前缀。
+  // 仅当前缀表非空时才在下方合并两侧截断标志，纯对象归并可能丢失上游分页信息。
   if (!store_results.common_prefixes.empty()) {
     results.common_prefixes = std::move(store_results.common_prefixes);
     //results next_marker is not set at this point which means result.objs is empty
@@ -1728,7 +1728,7 @@ int D4NFilterObject::set_head_obj_dir_entry(const DoutPrefixProvider* dpp, std::
       }
       std::string object_version;
       //add an entry to ordered set for both versioned and non versioned bucket
-      // 未开启或已暂停版本控制的桶在版本集合中只用 null 成员。
+      // 未版本化或暂停时本次写入使用 null 成员，暂停前的历史实例仍可留在集合中。
       if (!this->get_bucket()->versioned() || !this->get_bucket()->versioning_enabled()) {
         object_version = "null";
       } else {
@@ -1753,7 +1753,7 @@ int D4NFilterObject::set_head_obj_dir_entry(const DoutPrefixProvider* dpp, std::
         ldpp_dout(dpp, 10) << "D4NFilterObject::" << __func__ << "(): Failed to add object to ordered set with error: " << ret << dendl;
         return ret;
       }
-      // 此处忽略执行返回码，命令排入成功不能证明目录已更新。
+      // 流水线没有用事务把头和两个集合绑定在一起，执行错误也未传回写入器。
       p.execute(dpp, y);
     } else { //for clean/non-dirty objects
       rgw::d4n::CacheBlock latest = block;
@@ -2145,7 +2145,7 @@ int D4NFilterObject::modify_obj_attrs(const char* attr_name, bufferlist& attr_va
   rgw::d4n::CacheBlock block;
   // 已定位本地头时只更新缓存中的这个属性。
   if (check_head_exists_in_cache_get_oid(dpp, head_oid_in_cache, attrs, block, y)) {
-    // 本地更新错误直接返回，不再向后端重复提交。
+    // 查头时的引用已归还，这里直接更新属性，失败不再向后端重复提交。
     if (auto ret = driver->get_cache_driver()->update_attrs(dpp, head_oid_in_cache, update, y); ret < 0) {
       ldpp_dout(dpp, 0) << "D4NFilterObject::" << __func__ << "(): CacheDriver update_attrs method failed with ret: " << ret << dendl;
       return ret;
@@ -2251,7 +2251,7 @@ std::unique_ptr<Writer> D4NFilterDriver::get_atomic_writer(const DoutPrefixProvi
 							   owner, ptail_placement_rule,
 							   olh_epoch, unique_tag);
 
-  // 包装持有下层写入器，同时借用外层对象读取缓存请求标志。
+  // 包装接管下层写入器并借用目标对象，PUT 在工厂返回后才按请求头设置仅缓存标志。
   return std::make_unique<D4NFilterWriter>(std::move(writer), this, obj, dpp, true, y);
 }
 
@@ -2262,7 +2262,7 @@ void D4NFilterDriver::shutdown()
   // 按值捕获连接使其存活到取消调用，派发后没有同步等待完成。
   boost::asio::dispatch(conn->get_executor(), [c = conn] { c->cancel(); });
 
-  // 释放分区、目录和策略，调用者不能再用借出的组件指针。
+  // LFUDA 借用分区指针，显式停机却先释放分区，直到销毁策略时才等待后台线程退出。
   cacheDriver.reset();
   objDir.reset();
   blockDir.reset();
@@ -2465,7 +2465,7 @@ int D4NFilterObject::D4NFilterReadOp::drain(const DoutPrefixProvider* dpp, optio
   int r = flush(dpp, std::move(c), y);
   std::string version = source->get_object_version();
   std::string prefix = source->get_prefix();
-  // 正常交付的记录已移除，这里只遍历仍占引用的块。
+  // 已交付的记录已移除，余项在此减引用后仍留在表中，重复排空会再次遍历。
   for (auto it : blocks_info) {
     std::pair<uint64_t, uint64_t> ofs_len_pair = it.second;
     uint64_t ofs = ofs_len_pair.first;
@@ -2475,7 +2475,7 @@ int D4NFilterObject::D4NFilterReadOp::drain(const DoutPrefixProvider* dpp, optio
     // 归还未交付块的引用，使淘汰策略可再次选择它。
     source->driver->get_policy_driver()->get_cache_policy()->update_refcount_if_key_exists(dpp, oid_in_cache, rgw::d4n::RefCount::DECR, y);
   }
-  // 排空收尾后保留最初的交付错误。
+  // 此处只检查 flush 的返回码，队首偏移有缺口时即使还有未交付结果也可能返回零。
   if (r < 0) {
     cancel();
     return r;
@@ -2512,7 +2512,7 @@ int D4NFilterObject::D4NFilterReadOp::flush(const DoutPrefixProvider* dpp, rgw::
     // 复制请求可没有客户端，普通请求则按顺序交付数据。
     if (client_cb) {
       int r = client_cb->handle_data(bl, 0, bl.length());
-      // 回调拒收时立即停止，剩余引用由排空路径回收。
+      // 拒收时队首数据已移出但节点未弹出，外层 drain 再次调用 flush 时仍会遇到它。
       if (r < 0) {
         return r;
       }
@@ -2685,7 +2685,7 @@ int D4NFilterObject::D4NFilterReadOp::iterate(const DoutPrefixProvider* dpp, int
       if (policy->update_refcount_if_key_exists(dpp, oid_in_cache, rgw::d4n::RefCount::INCR, y) > 0) {
         ldpp_dout(dpp, 20) << "D4NFilterObject::iterate:: " << __func__ << "(): " << __LINE__ << ": READ FROM CACHE: oid_in_cache=" << oid_in_cache << dendl;
         // Read From Cache
-        // 提交当前块时可能收回此前完成的其他块。
+        // SSD 回调借用限流器和结果节点，填好数据及错误码后用 put 将节点转入完成队列。
         auto completed = cache_driver->get_async(dpp, y, aio.get(), oid_in_cache, read_ofs, len_to_read, cost, id);
         // 先记录当前编号对应的完整块，再处理可能已包含它的结果。
         this->blocks_info.insert(std::make_pair(id, std::make_pair(adjusted_start_ofs, part_len)));
@@ -2702,7 +2702,7 @@ int D4NFilterObject::D4NFilterReadOp::iterate(const DoutPrefixProvider* dpp, int
         int r = -1;
         // 本地策略未命中时再查共享目录的版本和持有者。
         if ((ret = block_dir->get(dpp, &block, y)) == 0) {
-          // 目录版本不同则先收完已提交数据，再从当前块切换到后端。
+          // 版本不符时排空后从当前块回源，已交付的前缀不会撤回，也没有要求重试整次读。
           if (block.version != version) {
             // TODO: If data has already been returned for any older versioned block, then return ‘retry’ error
             ldpp_dout(dpp, 20) << "D4NFilterObject::iterate:: " << __func__ << "(): Info: Version mismatch, draining data for oid: " << oid_in_cache << dendl;
@@ -2723,7 +2723,7 @@ int D4NFilterObject::D4NFilterReadOp::iterate(const DoutPrefixProvider* dpp, int
               hostsListSize = hostsListSize - 1;
             }
           }
-          // 尚有持有者时这里只预留远端读取分支，没有实际取回数据。
+          // 持有者计数非零时没有发起远端读，也没有跳出循环回源，交付序列可能留下缺口。
           if (hostsListSize > 0) { /* Remote copy */
             ldpp_dout(dpp, 20) << "D4NFilterObject::iterate:: " << __func__ << "(): Block with oid=" << oid_in_cache << " found in remote cache." << dendl;
             // TODO: Retrieve remotely
@@ -3155,7 +3155,7 @@ int D4NFilterObject::D4NFilterDeleteOp::delete_obj(const DoutPrefixProvider* dpp
       // 此处比较目录名与原始名字，版本桶的同名最新头留给删除标记路径。
       if (!source->get_bucket()->versioned() || (block.cacheObj.objName != source->get_name())) {
         ldpp_dout(dpp, 10) << "D4NFilterObject::" << __func__ << "(): calling invalidate_dirty_object for: " << head_oid_in_cache << dendl;
-        // 策略在清理锁内检查任务状态，无法使之失效时改走干净对象路径。
+        // 已在回写的任务要等到移出队列，等待期间释放清理锁，返回假后按干净对象继续删除。
         if (!source->driver->get_policy_driver()->get_cache_policy()->invalidate_dirty_object(dpp, head_oid_in_cache)) {
           objDirty = false;
         }
@@ -3203,7 +3203,7 @@ int D4NFilterObject::D4NFilterDeleteOp::delete_obj(const DoutPrefixProvider* dpp
           //add watch on latest entry, as it can be modified by a put or another del
           rgw::d4n::CacheBlock latest_block = block;
           latest_block.cacheObj.objName = objName;
-          // 最多执行三轮，只有特定内部错误会显式继续重试。
+          // 最多重读三次最新头，此处没有执行 WATCH 来排除并发覆盖。
           int retry = 3;
           while(retry) {
             retry--;
@@ -3226,7 +3226,7 @@ int D4NFilterObject::D4NFilterDeleteOp::delete_obj(const DoutPrefixProvider* dpp
                 if (ret < 0) {
                   ldpp_dout(dpp, 0) << "D4NFilterObject::" << __func__ << "(): Failed to create a delete marker for: " << block.cacheObj.objName << ", ret=" << ret << dendl;
                   //ERR_INTERNAL_ERROR is returned when exec_responses are empty which means the watched key has been modified, hence retry
-                  // 仅这个错误码触发重新读头，其他创建失败立即返回。
+                  // 仅该错误码触发重读，建标记路径并未检查空的执行响应来判定冲突。
                   if (ret == -ERR_INTERNAL_ERROR) {
                     continue;
                   } else {
@@ -3603,7 +3603,7 @@ int D4NFilterWriter::process(bufferlist&& data, uint64_t offset)
         // 空缓冲为流结束信号，不新建零长度正文文件。
         if (bl.length() > 0) {          
           ldpp_dout(dpp, 10) << "D4NFilterWriter::" << __func__ << "(): oid_in_cache is: " << oid_in_cache << dendl;
-          // 写入本地正文，失败会直接返回分区错误。
+          // SSD 写通过协程让出或阻塞等待完成，失败原样返回 ec.value()，正值不会触发上层的负值检查。
           ret = driver->get_cache_driver()->put(dpp, oid_in_cache, bl, bl.length(), attrs, y);
           if (ret == 0) {
 	    if (!object->is_cache_request()) {
@@ -3659,7 +3659,7 @@ int D4NFilterWriter::complete(size_t accounted_size, const std::string& etag,
      cache is enabled, the head will be cached as dirty. */
   // 写缓存路径不调用下层完成接口，在本层检查写入条件。
   if (d4n_writecache) {
-    // 此时正文可能已写入本地，查询旧头用于校验前置条件。
+    // 即使没有条件头也会按当前实例查属性，版本开启时该实例可能已是本次新分配的版本。
     auto ret = object->get_obj_attrs(y, dpp);
     if (if_match) {
       // 通配匹配只在明确不存在时失败，其他查询错误未在此统一返回。
@@ -3680,14 +3680,14 @@ int D4NFilterWriter::complete(size_t accounted_size, const std::string& etag,
         } else {
           bl = iter->second;
         }
-        // 按旧标签长度比较，不匹配就尝试移除新正文。
+        // 按旧标签长度比较，不匹配时若已读回旧对象大小，清理范围可能与新正文不符。
         if (strncmp(if_match, bl.c_str(), bl.length()) != 0) {
           object->delete_data_block_cache_entries(dpp, y, this->version, true);
           return -ERR_PRECONDITION_FAILED;
         }
       }
     }
-    // 排除条件单独判断，仍然使用先前读取的旧头。
+    // 排除条件复用同一次查询结果，不在两次条件检查之间重新读头。
     if (if_nomatch) {
       if (strcmp(if_nomatch, "*") == 0) {
         // 通配排除要求明确返回不存在，其他结果均拒绝写入。
@@ -3720,7 +3720,7 @@ int D4NFilterWriter::complete(size_t accounted_size, const std::string& etag,
     object->set_obj_size(size);
 
     //update data block entries in directory
-    // 先发布正文块位置，这里固定传真，即使请求只访问缓存。
+    // 正文目录一律标脏，仅缓存请求的头却保持干净，不会触发下面的名字登记和回写。
     ret = object->set_data_block_dir_entries(dpp, y, this->version, true);
     // 目录失败时尚未写新头，本地正文可能已经存在。
     if (ret < 0) {
@@ -3822,16 +3822,16 @@ int D4NFilterWriter::complete(size_t accounted_size, const std::string& etag,
         auto creationTime = ceph::real_clock::to_double(object->get_mtime());
         ldpp_dout(dpp, 20) << "D4NFilterWriter::" << __func__ << "(): key=" << key << dendl;
         ldpp_dout(dpp, 20) << "D4NFilterWriter::" << __func__ << "(): obj->get_key()=" << obj->get_key() << dendl;
-        // LFUDA 在清理锁内登记对象并在解锁后通知清理线程，此处不等待后端提交。
+        // LFUDA 在清理锁内复制键和回写参数，解锁后通知线程，后台另建下层写入器并从 SSD 取正文。
         driver->get_policy_driver()->get_cache_policy()->update_dirty_object(dpp, key, version, false, accounted_size, creationTime, std::get<rgw_user>(obj->get_bucket()->get_owner()), objEtag, obj->get_bucket()->get_name(), obj->get_bucket()->get_bucket_id(), obj->get_key(), rgw::d4n::RefCount::NOOP, y);
-        // 新任务登记后才尝试使旧头失效，未检查失效操作的返回值。
+        // 旧任务尚未开始时标为失效，已在回写时等它出队，此处忽略返回值。
         if (!prev_oid_in_cache.empty()) {
           driver->get_policy_driver()->get_cache_policy()->invalidate_dirty_object(dpp, prev_oid_in_cache);
         }
       }
     } else { //if get_cache_driver()->put()
       ldpp_dout(dpp, 0) << "D4NFilterWriter::" << __func__ << "(): put failed for head_oid_in_cache, ret=" << ret << dendl;
-      // 头文件写失败向上传递，已经写入的正文未在此删除。
+      // 原样返回 SSD 错误值，不清理正文，也不撤销直写路径已经完成的下层操作。
       return ret;
     }
   } else {
@@ -3839,7 +3839,7 @@ int D4NFilterWriter::complete(size_t accounted_size, const std::string& etag,
     // 空间申请失败也会使完成接口报错。
     return ret;
   }
-  // 写缓存返回成功时，后端桶索引仍可能尚未更新。
+  // 写缓存不等新版本回写，后台 complete 返回负值时会移除任务，不会在队列中自动重试。
   return 0;
 }
 
@@ -3872,7 +3872,7 @@ int D4NFilterMultipartUpload::complete(const DoutPrefixProvider *dpp,
   D4NFilterObject* d4n_target_obj = dynamic_cast<D4NFilterObject*>(target_obj);
   /* we want to always load latest object state from store
      to avoid reading stale state in case of object overwrites. */
-  // 强制重新加载合并后的状态，防止复用覆盖前的缓存头。
+  // 绕过缓存重读合并后的状态，加载失败也会继续使用句柄中的属性。
   d4n_target_obj->set_load_obj_from_store(true);
   d4n_target_obj->load_obj_state(dpp, y);
   rgw::sal::Attrs attrs = d4n_target_obj->get_attrs();
@@ -3902,7 +3902,7 @@ int D4NFilterMultipartUpload::complete(const DoutPrefixProvider *dpp,
     ret = driver->get_cache_driver()->put(dpp, head_oid_in_cache, bl, 0, attrs, y);
     if (ret == 0) {
       ldpp_dout(dpp, 20) << "D4NFilterMultipartUpload::" << __func__ << " version stored in update method is: " << d4n_target_obj->get_object_version() << dendl;
-      // 该头已有后端副本，因此登记为可淘汰的干净条目。
+      // 下层已经合并分段，缓存头按干净条目登记，无需排队回写。
       driver->get_policy_driver()->get_cache_policy()->update(dpp, head_oid_in_cache, 0, bl.length(), version, false, rgw::d4n::RefCount::NOOP, y);
       // 目录更新失败只记录日志，与本地头写失败的处理不同。
       ret = d4n_target_obj->set_head_obj_dir_entry(dpp, nullptr, y, true);

@@ -96,7 +96,7 @@ class D4NFilterDriver : public FilterDriver {
     // 以返回码判定是否加载成功，失败时输出也可能已有包装。
     int load_bucket(const DoutPrefixProvider* dpp, const rgw_bucket& b,
                   std::unique_ptr<Bucket>* bucket, optional_yield y) override;
-    // 创建同时持有下层写入器和 D4N 对象上下文的原子写入器。
+    // 返回的写入器独占下层写入器，借用的目标对象须在写入期间保持有效。
     virtual std::unique_ptr<Writer> get_atomic_writer(const DoutPrefixProvider *dpp,
 				  optional_yield y,
 				  rgw::sal::Object* obj,
@@ -151,7 +151,7 @@ class D4NFilterBucket : public FilterBucket {
     };
     // 从所属驱动取得各目录和淘汰策略。
     D4NFilterDriver* filter;
-    // 置位后列桶只返回缓存一侧的结果。
+    // 置位后跳过下层列举，只有启用写缓存才会从目录填充结果。
     bool cache_request{false};
     // 删桶前开启，要求列举时留下头记录。
     bool return_blocks{false}; // indicates whether dir_blocks should be populated
@@ -248,7 +248,7 @@ class D4NFilterObject : public FilterObject {
 	    optional_yield* y;
       // 对齐区间内从零开始的块序号和总块数。
       int part_num{0}, num_parts{0};
-      // 累计转发的字节数，末块用它计算裁剪量。
+      // 仅累计本回调在末段裁剪前转发的字节，不含已从本地命中的前段。
       int len_sent = 0;
       // 分别暂存源和目标成功写入的块，收尾时批量登记。
       std::vector<rgw::d4n::CacheBlock> blocks, dest_blocks;
@@ -309,11 +309,11 @@ class D4NFilterObject : public FilterObject {
 	RGWGetDataCB* client_cb;
 	// 下层迭代借用此回调，对齐的数据由它拆分和缓存。
 	std::unique_ptr<D4NFilterGetCB> cb;
-        // 以在途字节开销限制本次缓存读。
+        // 限流器拥有在途节点，SSD 完成回调借用它和节点，退出迭代前须排空。
         std::unique_ptr<rgw::Aio> aio;
 	// 下一次可交付的绝对字节位置，首块可能从中间开始。
 	uint64_t offset = 0; // next offset to write to client
-        // 暂存先完成的后续区间，等前面的缺口补齐。
+        // 接管乱序完成的节点，连续交付后逐个释放，余项随列表析构。
         rgw::AioResultList completed; // completed read results, sorted by offset
 	// 以交付偏移为键，记录实际缓存块的起点和长度供归还引用。
 	std::unordered_map<uint64_t, std::pair<uint64_t,uint64_t>> blocks_info;
@@ -322,7 +322,7 @@ class D4NFilterObject : public FilterObject {
 	int flush(const DoutPrefixProvider* dpp, rgw::AioResultList&& results, optional_yield y);
 	// 排空在途请求并丢弃这一批结果。
 	void cancel();
-	// 最后一次交付后归还未被消费的块引用。
+	// 等待在途读结束并归还剩余引用，返回零不保证所有偏移都已连续交付。
 	int drain(const DoutPrefixProvider* dpp, optional_yield y);
     };
 
@@ -450,7 +450,7 @@ class D4NFilterObject : public FilterObject {
     int create_delete_marker(const DoutPrefixProvider* dpp, optional_yield y);
     // 查询本句柄是否正在表示删除标记。
     bool is_delete_marker() { return delete_marker; }
-    // 已记录本地存在时直接返回真，否则询问下层。
+    // 取得过本地头引用即返回真，不能据此排除删除标记或属性读取失败。
     bool exists(void) override { if (exists_in_cache) { return true;} return next->exists(); };
     // 查看状态加载是否强制回源。
     bool load_obj_from_store() { return load_from_store; }
@@ -502,7 +502,7 @@ class D4NFilterWriter : public FilterWriter {
     virtual int prepare(optional_yield y);
     // 按字节偏移接收正文，空缓冲用于结束数据流。
     virtual int process(bufferlist&& data, uint64_t offset) override;
-    // 检查写条件并完成所选路径，写缓存成功后仍可能等待回写。
+    // 直写先完成下层再缓存头，普通写缓存只登记回写任务，仅缓存请求不排队。
     virtual int complete(size_t accounted_size, const std::string& etag,
 			 ceph::real_time *mtime, ceph::real_time set_mtime,
 			 std::map<std::string, bufferlist>& attrs,
