@@ -241,7 +241,7 @@ public:
   int get_params(optional_yield y) override;
   // 按是否已发送进度决定发完整响应还是只收尾。
   void send_response() override;
-  // 接收通用复制进度队列传来的字节偏移。
+  // 进度队列只传递字节偏移，复制的最终结果由 copy_object 返回。
   void send_partial_response(off_t ofs) override;
 };
 
@@ -351,9 +351,9 @@ class RGWFormPost : public RGWPostObj_ObjStore {
   std::string get_current_filename() const override;
   // 仅返回当前文件段自己的媒体类型。
   std::string get_current_content_type() const override;
-  // 解析单文件字节上限，缺失或解析失败时返回零。
+  // 解析表单声明的字节上限，缺失或解析失败时返回零，非空文件会超限。
   std::size_t get_max_file_size() /*const*/;
-  // 上一文件提交后探测紧邻的下一段，真值表示已换入新文件头。
+  // 上一文件提交后探测下一段，读头失败和正常结束都返回假。
   bool is_next_file_to_upload() override;
   // 使用桶所有者的非空临时密钥逐一验证表单。
   bool is_integral();
@@ -386,13 +386,13 @@ public:
             req_state* s,
             RGWHandler* dialect_handler) override;
 
-  // 读至首个文件头并完成期限和签名校验。
+  // 读至首个文件头并校验期限和签名，成功后仍须检查请求长度和写权限。
   int get_params(optional_yield y) override;
   // 返回本块字节数或负错误，续读标志仅针对当前文件。
   int get_data(ceph::bufferlist& bl, bool& again) override;
   // 提前中止时提供表单专用错误正文并保留错误码。
   int error_handler(int err_no, std::string *error_content, optional_yield y) override;
-  // 完成阶段按已解析的重定向字段构造回包。
+  // 进入完成阶段后，非空重定向地址会覆盖操作结果，提前中止则走 error_handler。
   void send_response() override;
 
   // 仅供 POST 分派判断表单类型和边界参数是否存在。
@@ -437,7 +437,7 @@ public:
       handler(handler) {
   }
 
-  // 返回零时外层无需再发送默认错误。
+  // 返回零会抑制外层默认错误响应，不能据此断定错误文档已成功读出。
   int error_handler(const int err_no,
                     std::string* const error_content,
 		    optional_yield y);
@@ -538,7 +538,7 @@ public:
   // 将容器错误交给站点规则判断是否接管。
   int error_handler(int err_no, std::string *error_content, optional_yield y) override;
 
-  // 权限读取前允许将容器请求改派为目录相关操作。
+  // 桶权限初始化后允许改派，后续按新目标读取对象权限。
   int retarget(RGWOp* op, RGWOp** new_op, optional_yield) override {
     return website_handler->retarget_bucket(op, new_op);
   }

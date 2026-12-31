@@ -163,7 +163,7 @@ std::unique_ptr<RGWFormPost::SignatureHelper> RGWFormPost::SignatureHelper::get_
   }
   // 只截取首个冒号前的算法名，比较时仍使用完整输入。
   std::string_view type { x.substr(0,pos) };
-  // 仅接受下列小写算法名并选用带名称的 Base64 形式。
+  // 仅识别下列小写算法名，计算结果保留算法前缀并使用 URL 安全的 Base64 编码。
   if (type == "sha1") {
     return std::make_unique<SignatureHelper_x<ceph::crypto::HMACSHA1,rgw::auth::swift::SignatureFlavor::NAMED_BASE64>>();
   } else if (type == "sha256") {
@@ -1355,7 +1355,7 @@ int RGWPutObj_ObjStore_SWIFT::get_params(optional_yield y)
     ofs = slo_info->raw_data.length();
   }
 
-  // Swift 专有参数处理完毕后继续执行通用 PUT 检查。
+  // 基类在这里仅保存 Content-MD5 头，实际内容校验留到写入阶段。
   return RGWPutObj_ObjStore::get_params(y);
 }
 
@@ -1821,9 +1821,10 @@ int RGWCopyObj_ObjStore_SWIFT::get_params(optional_yield y)
   return 0;
 }
 
-// 进度消费者取出字节偏移并释放队列锁后调用这里。
+// RADOS 在源桶跨区域组或指定源区域时启动拉取，只有收到进度偏移才调用这里。
 void RGWCopyObj_ObjStore_SWIFT::send_partial_response(off_t ofs)
 {
+  // 消费者已在锁内弹出偏移并解锁，写响应期间远端拉取仍可继续入队。
   // 首次进度只发一次响应头，后续回调不再改变 HTTP 状态。
   if (! sent_header) {
     // 零结果先转为创建状态，不能据此判断后端复制已经结束。
@@ -1846,7 +1847,7 @@ void RGWCopyObj_ObjStore_SWIFT::send_partial_response(off_t ofs)
     // 后续进度写入本次收到的字节偏移。
     s->formatter->dump_int("ofs", (uint64_t)ofs);
   }
-  // 刷新当前进度后返回队列消费循环，远端复制结束且队列排空才退出循环。
+  // 刷新后继续消费，拉取协程置位 done 且队列排空后，copy_object 才返回拉取结果。
   rgw_flush_formatter(s, s->formatter);
 }
 
@@ -1889,7 +1890,7 @@ void RGWCopyObj_ObjStore_SWIFT::send_response()
     end_header(s, this, !content_type.empty() ? content_type.c_str()
 	       : "binary/octet-stream");
   } else {
-    // 已发进度时只关闭并刷新格式化段，不重发状态。
+    // 首次进度已发出状态，即使复制最终失败，这里也只关闭并刷新格式化段。
     s->formatter->close_section();
     rgw_flush_formatter(s, s->formatter);
   }
@@ -2245,7 +2246,7 @@ void RGWBulkUploadOp_ObjStore_SWIFT::send_response()
     rgw_err err;
 
     const auto last_err = { failures.back().err };
-    // 此处在单元素序列中查找整个终止错误序列，不能直接解读为成员判断。
+    // 在仅含末项错误的序列中查找连续的 -EACCES 和 -EPERM，长度不足使条件恒假。
     if (boost::algorithm::contains(last_err, terminal_errors)) {
       /* The terminal errors are affecting the status of the whole upload. */
       set_req_state_err(err, failures.back().err, s->prot_flags);
@@ -2539,7 +2540,7 @@ void RGWFormPost::init(rgw::sal::Driver* const driver,
   return RGWPostObj_ObjStore::init(driver, s, dialect_handler);
 }
 
-// 把控制字段转换为单个文件的字节上限。
+// 把表单声明的 max_file_size 转换为写入循环使用的字节上限。
 std::size_t RGWFormPost::get_max_file_size() /*const*/
 {
   // 未提供大小时采用与签名输入一致的零值。
@@ -2591,7 +2592,7 @@ bool RGWFormPost::is_non_expired()
 // 从目标桶所有者取得临时密钥，任一非空密钥验证通过即可。
 bool RGWFormPost::is_integral()
 {
-  // 保留客户端原文供各候选计算器比较。
+  // get_part_str 去掉字段首尾空白，各把密钥都与这份签名文本比较。
   const std::string form_signature = get_part_str(ctrl_parts, "signature");
   bool r = false;
 
@@ -2622,7 +2623,7 @@ bool RGWFormPost::is_integral()
       continue;
     }
 
-    // 每轮重新选取计算器，按原始请求 URI 和控制字段计算。
+    // 路径取 request_uri，其余四项去掉首尾空白，只有缺失的数值字段才补成文本 0。
     auto sig_helper{ RGWFormPost::SignatureHelper::get_sig_helper(form_signature) };
     sig_helper->calc(temp_url_key,
                     s->info.request_uri,
@@ -2734,11 +2735,11 @@ auto RGWFormPost::get_owner_info(const req_state* const s) const
   return user;
 }
 
-// 通用上传在权限检查前调用此处，先读控制字段再验证表单。
+// RGWPostObj::init_processing 在读取权限信息后解析表单，此时尚未校验写权限。
 int RGWFormPost::get_params(optional_yield y)
 {
   /* The parentt class extracts boundary info from the Content-Type. */
-  // 基类按需先发继续传输响应，再解析分隔符，失败时不继续消费正文。
+  // 基类按需先发 100 Continue，再区分大小写复核媒体类型并解析边界。
   int ret = RGWPostObj_ObjStore::get_params(y);
   if (ret < 0) {
     return ret;
@@ -2812,7 +2813,7 @@ int RGWFormPost::get_params(optional_yield y)
     }
   } while (! stream_done);
 
-  // 允许空文件，单文件上限交给通用写入循环检查。
+  // 允许空文件，通用循环按累计偏移 ofs 检查上限，切换文件时没有将它归零。
   min_len = 0;
   max_len = get_max_file_size();
 
@@ -2834,7 +2835,7 @@ int RGWFormPost::get_params(optional_yield y)
     return -EPERM;
   }
 
-  // 验签成功后仍须通过通用上传操作的写权限检查。
+  // 返回后基类先校验整个请求的声明长度，稍后才检查 s3PutObject 权限。
   return 0;
 }
 
@@ -2871,7 +2872,7 @@ std::string RGWFormPost::get_current_content_type() const
   return std::string();
 }
 
-// 通用写入器完成当前文件并尝试发布通知后，才探测紧邻的下一段。
+// 当前文件写入器完成后才探测下一段，通知发布失败只记日志，仍会检查下一文件。
 bool RGWFormPost::is_next_file_to_upload()
 {
   // 读到最终边界后不再从连接取头部。
@@ -2880,7 +2881,7 @@ bool RGWFormPost::is_next_file_to_upload()
     struct post_form_part part;
     // 读取下一段时同时更新整份表单的结束标志。
     int r = read_form_part_header(&part, stream_done);
-    // 此接口只能返回布尔值，读头失败会结束文件循环。
+    // 读头失败与没有下一文件都返回假，不把本次错误写入 op_ret，也不重试。
     if (r < 0) {
       return false;
     }
@@ -2965,7 +2966,7 @@ bool RGWFormPost::is_formpost_req(req_state* const s)
   parse_boundary_params(s->info.env->get("CONTENT_TYPE", ""),
                         content_type, params);
 
-  // 类型比较忽略大小写，边界只检查键是否存在。
+  // 分派忽略媒体类型大小写且只检查边界键，命中后仍可能被基类的精确比较拒绝。
   return boost::algorithm::iequals(content_type, "multipart/form-data") &&
          params.count("boundary") > 0;
 }
@@ -3064,7 +3065,7 @@ int RGWSwiftWebsiteHandler::serve_errordoc(const int http_ret,
   // 将栈上的读操作借给子请求，调用结束后不再持有它。
   RGWOp* newop = &get_errpage_op;
   RGWRequest req(0);
-  // 最后一个参数跳过再次改派，仍进入权限读取和操作校验。
+  // 跳过再次改派但仍要校验权限，返回零只说明分派走完，未检查读操作的 op_ret。
   return rgw_process_authenticated(handler, newop, &req, s, y, driver, true);
 }
 
@@ -3332,7 +3333,7 @@ bool RGWSwiftWebsiteHandler::is_index_present(const std::string& index) const
   return obj->exists();
 }
 
-// 桶级请求在读取权限之前决定是否替换原操作。
+// 桶权限初始化后、读取对象权限前，决定是否替换原操作。
 int RGWSwiftWebsiteHandler::retarget_bucket(RGWOp* op, RGWOp** new_op)
 {
   ldpp_dout(s, 10) << "Starting retarget" << dendl;
@@ -3386,7 +3387,7 @@ int RGWSwiftWebsiteHandler::retarget_object(RGWOp* op, RGWOp** new_op)
     const auto& ws_conf = s->bucket->get_info().website_conf;
     const auto& index = s->bucket->get_info().website_conf.get_index_doc();
 
-    // 目录先补斜杠，再按配置名探测索引，最后尝试列表。
+    // 探测时只用配置的索引名，选中后 get_ws_index_op 才拼入当前子目录前缀。
     if (s->decoded_uri.back() != '/') {
       op_override = get_ws_redirect_op();
     } else if (! index.empty() && is_index_present(index)) {
@@ -3856,7 +3857,7 @@ int RGWHandler_REST_SWIFT::init(rgw::sal::Driver* driver, req_state* s,
 
   s->dialect = "swift";
 
-  // PUT 可通过复制头提供源路径，URI 仍指向目标。
+  // 不论请求方法都先解析非空的 X-Copy-From，显式 COPY 稍后会重设源端。
   std::string copy_source = s->info.env->get("HTTP_X_COPY_FROM", "");
   if (! copy_source.empty()) {
     rgw_obj_key key;
