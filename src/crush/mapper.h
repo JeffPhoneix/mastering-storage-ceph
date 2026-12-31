@@ -10,7 +10,7 @@
 
 #include "crush.h"
 
-// 按规则把放置种子映射到原始成员数组，返回可读槽数，其中可能有缺位。
+// 同步返回原始结果的可读槽数，缺位也占一槽，返回零时即使已写入部分结果也不可取用。
 /** @ingroup API
  *
  * Map __x__ to __result_max__ items and store them in the __result__
@@ -89,7 +89,7 @@
  *
  * @return 0 on error or the size of __result__ on success
  */
-// 调用者须选用已存在的规则并独占已初始化的工作区，逐桶覆盖参数可以为空。
+// 调用期间须独占已初始化的工作区，规则槽须存在，choose_args 为空时 straw2 使用桶内权重和编号。
 extern int crush_do_rule(const struct crush_map *map,
 			 int ruleno,
 			 int x, int *result, int result_max,

@@ -56,7 +56,7 @@ static int bucket_perm_choose(const struct crush_bucket *bucket,
 			      struct crush_work_bucket *work,
 			      int x, int r)
 {
-	// 调用方须提供非空桶，重试序号绕过桶大小后会再次访问同一位置。
+	// 桶必须非空，选择序号对桶大小取模后定位到排列中的一项。
 	unsigned int pr = r % bucket->size;
 	unsigned int i, s;
 
@@ -183,7 +183,7 @@ static int height(int n)
 	return h;
 }
 
-// 内部节点向左偏移半个子树跨度即可定位左孩子。
+// 高度为 h 的内部节点向左偏移 2^(h-1) 就是左孩子，例如节点 4 的左孩子是 2。
 static int left(int x)
 {
 	int h = height(x);
@@ -203,7 +203,7 @@ static int terminal(int x)
 	return x & 1;
 }
 
-// 在桶内的二叉权重树逐层抽取，直到得到一个成员下标。
+// 沿桶内权重树选到叶节点，再用叶节点对应的下标取出成员编号。
 static int bucket_tree_choose(const struct crush_bucket_tree *bucket,
 			      int x, int r)
 {
@@ -697,7 +697,7 @@ reject:
 					if (collide && flocal <= local_retries)
 						/* retry locally a few times */
 						retry_bucket = 1;
-					// 回退窗口还允许在本桶继续尝试，覆盖一轮排列所需的位置。
+					// 回退开启时，非碰撞失败也可留在本桶重试，是否改用排列由下一次抽取判断。
 					else if (local_fallback_retries > 0 &&
 						 flocal <= in->size + local_fallback_retries)
 						/* exhaustive bucket search */
@@ -937,7 +937,7 @@ static void crush_choose_indep(const struct crush_map *map,
 		if (out[rep] == CRUSH_ITEM_UNDEF) {
 			out[rep] = CRUSH_ITEM_NONE;
 		}
-		// 叶子数组独立收尾，只有仍为 UNDEF 的槽才会被替换。
+		// 叶子数组只清理 UNDEF，直接选到设备后若被权重拒绝，已写入的编号不会在这里清除。
 		if (out2 && out2[rep] == CRUSH_ITEM_UNDEF) {
 			out2[rep] = CRUSH_ITEM_NONE;
 		}
@@ -1039,7 +1039,7 @@ static int crush_do_rule_no_retry(
 			break;
 
 		case CRUSH_RULE_SET_CHOOSE_TRIES:
-			// 正数直接指定后续总尝试次数，不再加一。
+			// 正数直接设定 INDEP 的轮数上限，FIRSTN 仅在局部重试结束后才检查此值。
 			if (curstep->arg1 > 0)
 				choose_tries = curstep->arg1;
 			break;
@@ -1051,7 +1051,7 @@ static int crush_do_rule_no_retry(
 			break;
 
 		case CRUSH_RULE_SET_CHOOSE_LOCAL_TRIES:
-			// 零可关闭因碰撞而进行的局部重抽，负数保持原值。
+			// 零只关闭碰撞专用的重试分支，启用回退时仍可在原桶重抽。
 			if (curstep->arg1 >= 0)
 				choose_local_retries = curstep->arg1;
 			break;
@@ -1476,7 +1476,7 @@ static int crush_msr_leaf_vec_populated(
 }
 
 /// Returns try value to pass to crush based on index, tries, and local_tries
-// 把整轮重试、组内位置和局部碰撞次数组合成桶选择序号。
+// 把下降轮次、当前父区间内的组号和局部碰撞次数组合成桶选择序号。
 static unsigned crush_msr_get_retry_value(
 	const unsigned result_max,
 	const unsigned index,
@@ -2365,7 +2365,7 @@ void crush_init_workspace(const struct crush_map *m, void *v) {
  * @weight_max: size of weight vector
  * @cwin: Pointer to at least map->working_size bytes of memory or NULL.
  */
-// 同步计算原始放置结果，OSDMap 在返回后另行应用映射覆盖和存活状态。
+// 同步计算原始放置结果，OSDMap 在求 up 时再应用 upmap 并筛除离线设备。
 int crush_do_rule(const struct crush_map *map,
 		  int ruleno, int x, int *result, int result_max,
 		  const __u32 *weight, int weight_max,
