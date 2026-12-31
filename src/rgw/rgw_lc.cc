@@ -293,7 +293,7 @@ bool RGWLifecycleConfiguration::_add_rule(const LCRule& rule)
       = rgw_placement_rule::get_canonical_storage_class(elem.first);
     op.transitions.emplace(elem.first, std::move(action));
   }
-  // 历史迁移同时读取天数与日期，执行时非负天数优先。
+  // 历史迁移直接取天数，空串也转为零，因此不会沿用按日期判断的负哨兵。
   for (const auto &elem : rule.get_noncur_transitions()) {
     transition_action action;
     action.days = elem.second.get_days();
@@ -349,7 +349,7 @@ int RGWLifecycleConfiguration::check_and_add_rule(const LCRule& rule)
   // 先保存供持久化的原始配置。
   rule_map.insert(pair<string, LCRule>(id, rule));
 
-  // 展开失败会返回请求错误，这里没有撤销原始表插入。
+  // 当前展开实现总返回真，若改为可失败，这里不会撤销原始表插入。
   if (!_add_rule(rule)) {
     return -ERR_INVALID_REQUEST;
   }
@@ -624,7 +624,7 @@ struct op_env {
   LCWorker* worker;
   // 桶由外层扫描持有，供构造版本对象。
   rgw::sal::Bucket* bucket;
-  // 规则入组前从列举器提取版本位置。
+  // 只在前缀循环内借用列举器取快照，派发的规则副本可能比列举器活得更久。
   LCObjsLister& ol;
 
   // 复制参数但不接管驱动、线程和桶的所有权。
@@ -831,7 +831,7 @@ static void send_log_record(const DoutPrefixProvider* dpp,
 }
 
 /* do all zones in the zone group process LC? */
-// 根据区域组内所有区域的层类型决定能否省去操作日志。
+// 根据各区的层类型判断能否省去 FLAG_LOG_OP，与单独提交的桶访问日志无关。
 static bool zonegroup_lc_check(const DoutPrefixProvider *dpp, rgw::sal::Zone* zone)
 {
   auto& zonegroup = zone->get_zonegroup();
@@ -1145,7 +1145,7 @@ int RGWLC::handle_multipart_expiration(rgw::sal::Bucket* target,
 
       // take the completion's lock, as AbortMultipartUpload does. a
       // completion that holds it may have written a head over these parts
-      // 定位额外数据池内的上传元对象，和完成请求竞争同一把锁。
+      // 标明上传元对象位于额外数据池，RADOS 用它与完成请求竞争同一把锁。
       auto meta_obj = mpu->get_meta_obj();
       meta_obj->set_in_extra_data(true);
       // 上传锁的租期按秒配置，与生命周期分片锁分开。
@@ -1160,9 +1160,9 @@ int RGWLC::handle_multipart_expiration(rgw::sal::Bucket* target,
             << " now, its lock is held or gone, ret=" << ret << dendl;
         return ret;
       }
-      // 只有持锁者才在此调用存储层中止上传。
+      // 序列化器返回成功才尝试中止，DBStore 在此只设置本地标志。
       ret = mpu->abort(this, cct, y);
-      // 无论中止结果如何都先释放锁，再做通知和计数。
+      // 中止返回后先尝试解锁，解锁结果不覆盖中止结果。
       serializer->unlock(this, y);
       // 只有中止成功才发布事件并记录标准桶日志。
       if (ret == 0) {
@@ -1213,7 +1213,7 @@ int RGWLC::handle_multipart_expiration(rgw::sal::Bucket* target,
       }
     );
 
-  // 按前缀保存指向外层配置的规则指针。
+  // 上传分组只看启用状态和中止天数，未调用普通对象路径的区域检查。
   std::map<std::string, std::vector<const lc_op*>> grouped_mp_ops;
   for (auto& prefix_entry : prefix_map) {
     // 禁用规则和缺少正中止天数的规则不参与本次列举。
@@ -1251,7 +1251,7 @@ int RGWLC::handle_multipart_expiration(rgw::sal::Bucket* target,
           return ret;
       }
 
-      // 每个元数据项提交一个协程，规则指针数组和目录项按值捕获。
+      // 协程复制目录项和规则指针数组，指针指向的桶配置保留到外层等待结束。
       for (auto obj_iter = results.objs.begin(); obj_iter != results.objs.end(); ++obj_iter, ++offset) {
         const auto obj = *obj_iter;
         workpool.spawn([pf, ops = prefix_iter->second, obj, batch_counters]
@@ -2655,7 +2655,7 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
         }
       }
     );
-  // 后声明的守卫优先等待已提交协程，提前返回也要收回在途工作。
+  // 提前返回也先等已派发的协程结束，此时桶、配置和计数器仍在作用域内。
   auto stack_guard = make_scope_guard(
     [&workpool]
       {
@@ -2667,7 +2667,7 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
   // 只用本地区域筛选普通对象规则，记录操作日志另查整个区域组。
   rgw::sal::Zone* zone = driver->get_zone();
 
-  // 单项任务只记录执行错误，该局部函数对象的作用域先于等待守卫结束。
+  // 单项动作的负返回值只记日志，不改变桶结果，也不在此重试。
   auto pf = [&bucket_name, &batch_counters](const DoutPrefixProvider* dpp, optional_yield y,
                            LCOpRule& op_rule, rgw_bucket_dir_entry& o,
                            const RGWObjTags* cached_tags) {
@@ -2767,7 +2767,7 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
       // 绑定桶、线程和当前前缀的列举环境。
       op_env oenv(*op, driver, worker, bucket.get(), ol);
       rules.emplace_back(oenv);
-      // 按配置顺序建立动作，供同一规则内比较到期时间。
+      // 按 build 的固定顺序加入动作，生效时间相同则先加入者优先。
       rules.back().build(); // why can't ctor do it?
     }
 
@@ -2797,7 +2797,7 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
          */
         for (auto& entry : key_group) {
           // Spawn one coroutine per object to process all rules
-          // 规则和目录项移入协程，按引用捕获的单项处理函数却声明在等待守卫之后。
+          // 规则和目录项移入协程，但 pf 按引用捕获，桶函数退出时它先于等待守卫析构。
           workpool.spawn([&pf, &batch_counters, dpp=this,
                           rules_copy=std::move(entry.rules),
                           obj=std::move(entry.obj), bucket=bucket.get()]
@@ -2945,7 +2945,7 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
                         &batch_counters, tags[r.ei].ptr, skip_olh, y);
                   },
                   [&](const rgw_obj_key& key, boost::asio::yield_context y) {
-                    // 有中间更新被跳过时，调度器在末次删除后额外请求应用逻辑头。
+                    // 同键有多次硬删除时，即使末次删除返回错误也会尝试补更新逻辑头。
                     uint32_t flags = zonegroup_lc_check(dpp, dpp->driver->get_zone())
                                      ? 0 : rgw::sal::FLAG_LOG_OP;
                     // 用不带实例的逻辑键更新，返回码未汇入桶结果。
@@ -3040,7 +3040,7 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
     }
     // 即使推进后已经没有下一项，也要消费最后一次异常提示。
     drop_skipped_key_group();
-    // 续页失败或空截断页使尾组不可靠，不再派发。
+    // 续页失败或空截断页只丢弃未派发的尾组，错误码不会传回桶调用者。
     if (ol.stopped_mid_object()) {
       drop_key_group();
     }
@@ -3322,9 +3322,9 @@ int RGWLC::process(LCWorker* worker,
     }
   }
 
-  // 遍历结束后另行触发驱动的过期对象处理。
+  // RADOS 在此另扫对象过期分片，DBStore 的实现直接返回零。
   ret = driver->process_expired_objects(this, null_yield);
-  // 驱动过期处理失败只记录，不改变本轮返回值。
+  // 驱动接口返回布尔值，转成整数只能是零或一，无法进入负值分支。
   if (ret < 0) {
     ldpp_dout(this, 5) << "RGWLC::process_expired_objects: failed, "
 	          << " worker ix: " << worker->ix << dendl;
@@ -3544,7 +3544,7 @@ inline int RGWLC::advance_head(const std::string& lc_shard,
   int ret{0};
   rgw::sal::LCEntry next_entry;
 
-  // 从当前桶键之后取一条，末尾由空桶键表示。
+  // RADOS 取当前键之后的首项，DBStore 和 POSIX 共用的查询只回填开始时间非零的条目。
   ret = sal_lc->get_next_entry(this, null_yield, lc_shard,
                                entry.bucket, next_entry);
   // 查找失败时不写入推测的下一位置。
@@ -3645,7 +3645,7 @@ int RGWLC::process(int index, int max_lock_secs, LCWorker* worker,
 	  << "index: " << index << " worker ix: " << worker->ix
 	  << dendl;
 
-  // 当前工作线程以线程名作为该分片的锁标识。
+  // RADOS 按分片获取有租期的排他锁，DBStore 和 POSIX 的生命周期锁接口直接返回成功。
   std::unique_ptr<rgw::sal::LCSerializer> lock =
     sal_lc->get_serializer(lc_index_lock_name, lc_shard, worker->thr_name());
 
@@ -3727,7 +3727,7 @@ int RGWLC::process(int index, int max_lock_secs, LCWorker* worker,
 			 << dendl;
 
       /* fetches the entry pointed to by head.bucket */
-      // 未进入轮转分支时按现有标记直接查条目。
+      // 未获准轮转的空游标也会传给后端查键，下面按查键结果决定是否推进。
       ret = sal_lc->get_entry(this, null_yield, lc_shard,
                               head.marker, entry);
       // 游标指向的桶已被移除时，以旧键为起点寻找后继。
@@ -3838,7 +3838,7 @@ int RGWLC::process(int index, int max_lock_secs, LCWorker* worker,
 
     /* postamble */
     //bucket_lc_post(index, max_lock_secs, entry, ret, worker);
-    // 回写前重新竞争分片锁，耗尽后直接返回且不补写结果。
+    // 回写取锁耗尽后直接返回零，桶可能仍标为处理中，后续接管要通过会话检查。
     if (! shard_lock.wait_backoff(lock_lambda)) {
       ldpp_dout(this, 0) << "RGWLC::process(): failed to acquire lock on "
 			 << lc_shard << " after " << shard_lock.get_retries()
@@ -3883,7 +3883,7 @@ int RGWLC::process(int index, int max_lock_secs, LCWorker* worker,
     if (check_if_shard_done(lc_shard, head, worker->ix) != 0) {
       break;
     }
-  // 单次模式或停机请求都会阻止继续领取。
+  // 单次模式每分片只走一轮，即使本轮只跳过一个桶，continue 也会检查这里。
   } while(1 && !once && !going_down());
 
   // 所有持锁跳出路径在此释放锁，分片函数统一返回零。

@@ -31,7 +31,7 @@
 #define MAX_ID_LEN 255
 // 各调度对象以此前缀和十进制分片号命名。
 static std::string lc_oid_prefix = "lc";
-// 配置变更和后台领桶使用同一分片锁名。
+// 配置变更和后台领桶共用锁名，是否互斥取决于驱动的序列化器。
 static std::string lc_index_lock_name = "lc_process";
 
 // 桶任务状态值可直接作为名称表下标。
@@ -49,7 +49,7 @@ typedef enum {
   lc_processing,
   // 桶级错误允许后续遍历重新尝试。
   lc_failed,
-  // 本轮桶处理正常返回，个别对象仍可能失败。
+  // 桶处理返回非负值即可记为完成，预算耗尽时可能还有未扫描的对象。
   lc_complete,
 } LC_BUCKET_STATUS;
 
@@ -711,6 +711,7 @@ public:
     // 对每条已存规则直接展开，不重走请求校验。
     for (iter = rule_map.begin(); iter != rule_map.end(); ++iter) {
       LCRule& rule = iter->second;
+      // 这里忽略展开结果，当前实现插入前缀表后总返回真。
       _add_rule(rule);
     }
     DECODE_FINISH(bl);
@@ -800,8 +801,9 @@ class LCObjsLister {
   obj_iter_type obj_iter;
   // 换页前复制上一版本，用它的修改时间确定被替代时刻。
   rgw_bucket_dir_entry pre_obj;
-  // 翻页节流使用毫秒，零表示不休眠。
+  // 每遇到新键的当前版本归零，跨页延续同名历史版本的序号。
   uint64_t num_noncurrent{0};
+  // 翻页节流使用毫秒，零表示不休眠。
   int64_t delay_ms;
   // 首次成功取页后页号从零开始。
   int64_t page_index{-1};
@@ -928,7 +930,7 @@ public:
      * post which it is discarded. */
     // 本轮已创建的云端目标桶由同一工作线程复用。
     std::set<std::string> cloud_targets;
-    // 本轮开始的纪元秒数，用于识别较早的在途会话。
+    // 后台线程在进入扫描窗口时写入轮次起点（纪元秒），构造函数未设初值。
     time_t lc_start_time;
 
    public:
@@ -987,7 +989,7 @@ public:
 		   rgw::sal::LCHead& head,
 		   const rgw::sal::LCEntry& entry,
 		   time_t start_date);
-  // 到尾返回一并尝试登记轮转时间。
+  // 本地游标为空就返回一，即使轮转时间写回失败。
   int check_if_shard_done(const std::string& lc_shard,
  			 rgw::sal::LCHead& head,
        int worker_ix);
@@ -996,9 +998,9 @@ public:
 			 rgw::sal::LCHead& head,
 			 rgw::sal::LCEntry& entry,
 			 time_t start_date, int worker_ix);
-  // 在分片锁内领取桶，在锁外执行对象动作。
+  // 领取时推进分片头，解锁后扫描桶，返回零也可能只是取锁重试耗尽。
   int process(int index, int max_lock_secs, LCWorker* worker, bool once);
-  // 指定桶直接按完整桶键领取，不推进共享游标。
+  // 指定桶按完整键领取，不刷新开始时间，也不推进共享游标。
   int process_bucket(int index, int max_lock_secs, LCWorker* worker,
 		     const std::string& bucket_entry_marker, bool once);
   // 依据自动清理开关和轮次时间判断是否允许接管。
