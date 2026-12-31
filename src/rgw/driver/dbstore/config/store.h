@@ -21,6 +21,7 @@
 namespace rgw::dbstore {
 
 // ConfigStore factory
+// 按配置库地址创建由调用方独占的 SAL 配置存储，无法识别地址时抛出异常。
 auto create_config_store(const DoutPrefixProvider* dpp, const std::string& uri)
   -> std::unique_ptr<sal::ConfigStore>;
 
