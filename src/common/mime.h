@@ -32,6 +32,7 @@ extern "C" {
  * You may call mime_encode_as_qp(input, NULL, 0) to find the size of the
  * buffer you will need.
  */
+// 按字节计算含结尾零的容量，网关先传空指针和零容量，再按返回值分配。
 signed int mime_encode_as_qp(const char *input, char *output, int outlen);
 
 /* Decode a quoted-printable buffer.
@@ -48,6 +49,7 @@ signed int mime_encode_as_qp(const char *input, char *output, int outlen);
  * buffer you will need. The output will never be longer than the input for
  * this function.
  */
+// 成功时返回含结尾零的所需字节数，负值表示编码非法，已写前缀不会回滚。
 signed int mime_decode_from_qp(const char *input, char *output, int outlen);
 
 #ifdef __cplusplus

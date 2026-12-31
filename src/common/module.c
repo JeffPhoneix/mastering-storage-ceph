@@ -20,6 +20,9 @@
 #include <sys/wait.h>
 #endif 
 
+// 非 Windows 路径同步等待命令结束，正常退出保留退出码，启动失败或异常终止返回负一。
+// 参数查询只看管道退出码是否为零，加载则将退出结果交给映射调用方。
+// 加载时空选项替换为空串，Windows 的两个占位实现均返回负一。
 #ifndef _WIN32
 /*
  * TODO: Switch to libkmod when we abandon older platforms.  The APIs
