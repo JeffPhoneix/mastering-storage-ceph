@@ -68,7 +68,7 @@ Cache::~Cache()
   ceph_assert(extents_index.empty());
 }
 
-// 按原映射类型构造退役占位对象，把初始化回调移交给唯一命中的分支。
+// 按原映射类型构造退役占位对象，选中的分支在登记退役前同步调用初始化函数。
 CachedExtentRef Cache::retire_absent_extent_addr_by_type(
   Transaction &t,
   laddr_t laddr,
@@ -1122,7 +1122,7 @@ void Cache::commit_replace_extent(
   const auto t_src = t.get_src();
 
   if (booting) {
-    // 启动期间按对象更新物理索引，重写可能改变物理地址。
+    // 启动索引链接的是具体实例，即使物理地址不变也要换掉旧挂钩。
     extents_index.erase(*prev);
     extents_index.insert(*next);
   }
@@ -1155,7 +1155,7 @@ void Cache::invalidate_extent(
     CachedExtent& extent)
 {
   extent.set_invalid(t);
-  // 代数变化只触发复查，是否重试取决于读者具体持有的区间。
+  // 普通读事务下次检查中断时才复查读集，持有失效版本才会触发 EAGAIN。
   ++invalidation_epoch;
 }
 
@@ -1171,7 +1171,7 @@ void Cache::on_transaction_destruct(Transaction& t)
     }
     SUBDEBUGT(seastore_t, "done {} read", t, read_stat);
 
-    // 弱读不做版本验证，读到失效对象的尝试也不算成功读取。
+    // 只统计通过版本验证的普通读，弱读和已失效的尝试都不计入。
     if (!t.is_weak() && !t.is_reader_stale()) {
       ++stats.success_read_efforts.num_trans;
       stats.success_read_efforts.read.increment_stat(read_stat);
@@ -1863,7 +1863,7 @@ record_t Cache::prepare_record(
     assert(i->version > 0);
     assert(i->t == nullptr);
     assert(!i->prior_instance);
-    // 完整内容已写回原位置，移除旧增量对日志尾的约束。
+    // 随机块设备已在原址写回按块对齐的修改范围，旧增量不再约束日志尾。
     remove_from_dirty(i, &trans_src);
     // set the version to zero because the extent state is now clean
     // in order to handle this transparently
@@ -1871,7 +1871,7 @@ record_t Cache::prepare_record(
     i->version = 0;
     // no set_io_wait(), skip complete_commit()
     assert(!i->is_pending_io());
-    // 此路径不设日志等待，直接恢复干净状态。
+    // 该区间直接转为干净状态，事务本身仍要提交日志。
     i->state = CachedExtent::extent_state_t::CLEAN;
     assert(i->is_logical());
     // 清除局部修改范围，再按本次缓存提示登记完整区间。
@@ -2169,9 +2169,10 @@ void Cache::complete_commit(
   LOG_PREFIX(Cache::complete_commit);
   SUBTRACET(seastore_t, "final_block_start={}, start_seq={}",
             t, final_block_start, start_seq);
-  // 先按旧范围登记释放，随后再登记重映射保留的部分。
+  // 先释放旧映射覆盖的范围，再为重映射保留的部分重新记账。
   for (auto &i: t.retired_set) {
     auto &extent = i.extent;
+    // 分段清理器扣减段内用量，随机块清理器将可管理的范围交回分配器。
     epm.mark_space_free(extent->get_paddr(), extent->get_length());
   }
 
@@ -2224,10 +2225,10 @@ void Cache::complete_commit(
       laddr_index_insert(
         i->cast<LogicalCachedExtent>()->get_laddr(), i);
     }
-    // 先解除旧版本依赖，再通知等待本次新写入的读者。
+    // 解除旧版本依赖后兑现这个区间的等待，事务流水线此时还未结束。
     i->reset_prior_instance();
     i->complete_io();
-    // 按最终物理地址确认新块所占的字节范围。
+    // 分段后端登记新占用，随机块后端确认此前预留的分配。
     epm.commit_space_used(i->get_paddr(), i->get_length());
 
     // 省略反向引用只跳过本块的反向登记，不跳过空间确认。
@@ -2292,7 +2293,7 @@ void Cache::complete_commit(
     // 用实际记录基址修正增量内的相对引用。
     i->on_delta_write(final_block_start);
 
-    // 解除事务和旧实例的引用，避免后续读者再沿旧版本回溯。
+    // 清除借用的事务指针，释放副本持有的旧实例引用。
     i->t = nullptr;
     i->reset_prior_instance();
     assert(i->version > 0);
@@ -2484,7 +2485,7 @@ Cache::replay_delta(
   // replay alloc
   // 分配信息使用独立的日志尾，不受下面脏区间起点控制。
   if (delta.type == extent_types_t::ALLOC_INFO) {
-    // 后端允许省略反向引用时，无需在缓存重建这批条目。
+    // 日志层仍可用分配记录过滤旧增量，省略反向引用只跳过缓存中的重建。
     if (can_drop_backref()) {
       return replay_delta_ertr::make_ready_future<
         std::pair<bool, CachedExtentRef>>(std::make_pair(false, nullptr));
@@ -2632,7 +2633,8 @@ Cache::replay_delta(
 	  ceph_assert_always(extent->last_committed_crc == delta.final_crc);
 	}
       } else {
-	// 随机块原地重写可能已改变磁盘基线，这里不逐条断言前驱版本。
+	// 随机块原地重写可能已改变磁盘基线，这里跳过逐条版本和校验值比对。
+	// 使用环形日志时，重放方保留每个地址最后应用的结果校验值，扫描结束后统一核对。
 	assert(delta.paddr.is_absolute_random_block());
 	// see prepare_record(), inplace rewrite might cause version mismatch
 	extent->apply_delta_and_adjust_crc(record_base, delta.bl);

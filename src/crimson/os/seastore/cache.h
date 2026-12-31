@@ -175,7 +175,7 @@ public:
     // mirror it in the laddr index; the retire commit erases it again.
     // Extents that are not is_laddr_indexed() and shadow copies are skipped
     // by laddr_index_insert.
-    // 退役提交前其他事务仍能看到旧映射，符合条件的占位对象也须可按逻辑地址找到。
+    // 初始化回调可把占位对象标为影子，此时逻辑地址入口仍留给直接映射。
     laddr_index_insert(laddr, ext);
     // 本事务从此按退役处理，空间释放要等日志回调。
     retire_extent(t, ext);
@@ -582,7 +582,7 @@ public:
       bool needs_touch = false, needs_step_2 = false;
       assert(!extent.is_pending_in_trans(t.get_trans_id()));
       // 同一分片的写事务由写门串行化，区间只需记住最后一个写者的访问标识。
-      // 普通读者可以并发访问，各自保留用于失效检查的引用。
+      // 普通读者各自保留引用，每次访问都可更新驻留顺序，弱读跳过登记。
       auto ret = t.maybe_add_to_read_set(&extent);
       // 本次需要登记访问时才考虑更新缓存驻留顺序。
       if (ret.added) {
@@ -782,7 +782,7 @@ public:
       p_extent->wait_io()
     ).then_interruptible([target_extent, needs_touch, needs_step_2, &t, this, t_src] {
       auto p_extent = target_extent.get();
-      // 在地址确定后补登记，普通读者由事务保留引用。
+      // 地址确定后再跟踪一次，普通读事务会合并对同一对象的连续登记。
       if (needs_step_2) {
 	t.maybe_add_to_read_set_step_2(p_extent);
       }
@@ -856,7 +856,7 @@ public:
     return query_cache(offset);
   }
 
-  // 主层和可选冷层均为随机块后端且未强制启用时，才可省去反向映射。
+  // 主层和可选冷层均为随机块后端且未强制保留反向映射时，挂载可直接扫描逻辑地址树。
   bool can_drop_backref() const {
     return epm.is_pure_rbm() && !force_backref;
   }
@@ -1056,7 +1056,7 @@ private:
   template <typename T>
   using read_extent_ret = get_extent_ertr::future<TCachedExtentRef<T>>;
   /// Implements exclusive call to read_extent() for the extent
-  // 串行协调同一区间的补读，每次等待结束都重新核对目标范围。
+  // 同一区间的补读共用一个等待点，前一轮结束后再判断还有哪些字节缺失。
   template <typename T>
   read_extent_ret<T> do_read_extent_maybe_partial(
     TCachedExtentRef<T>&& extent,
@@ -1557,7 +1557,7 @@ public:
         std::rethrow_exception(crimson::ct_error::enospc::exception_ptr());
       } else {
         SUBERRORT(seastore_cache, "insufficient space, wait for demoting", t);
-        // 尚未判满时抛出 EAGAIN，持写门的分配路径不能等待同样需要写门的后台事务。
+        // 尚未判满时抛出 EAGAIN，若传到 run_writer_once 会触发断言。
         std::rethrow_exception(crimson::ct_error::eagain::exception_ptr());
       }
     }
@@ -1601,7 +1601,7 @@ public:
     auto results = epm.alloc_new_data_extents(t, T::TYPE, length, opt);
     // 空结果表示本次未能分配，不能把它作为零块成功返回。
     if (results.empty()) {
-      // 已满时抛出 ENOSPC，否则抛出 EAGAIN，是否能等待后台释放空间由调用路径决定。
+      // 已满时抛出 ENOSPC，否则抛出 EAGAIN，缓存不会在这里等待降层或重试。
       if (epm.is_full()) {
         SUBERRORT(seastore_cache, "insufficient space", t);
         std::rethrow_exception(crimson::ct_error::enospc::exception_ptr());
@@ -1802,7 +1802,7 @@ public:
    * extents, fills in addresses, and calls relevant callbacks on fresh
    * and mutated exents.
    */
-  // 日志成功回调传入记录数据基址和起始序号，用于解析地址和确定恢复起点。
+  // 日志写成功并进入 finalize 后调用，记录基址用于解析内联地址，起始序号标记日志依赖。
   void complete_commit(
     Transaction &t,            ///< [in, out] current transaction
     paddr_t final_block_start, ///< [in] offset of initial block
@@ -1992,7 +1992,7 @@ public:
   // 以强引用向重写阶段移交本批仍有效的对象。
   using get_next_dirty_extents_ret = get_next_dirty_extents_iertr::future<
     std::vector<CachedExtentRef>>;
-  // 严格选取目标序号之前的脏区间，字节预算按整块累加。
+  // 只选目标序号之前的整块，普通候选由结果持有，根还要绑定到裁剪事务。
   get_next_dirty_extents_ret get_next_dirty_extents(
     Transaction &t,
     journal_seq_t seq,
@@ -2002,7 +2002,7 @@ public:
   // 最早尚未裁剪的反向条目决定分配日志的恢复起点。
   std::optional<journal_seq_t> get_oldest_backref_dirty_from() const {
     LOG_PREFIX(Cache::get_oldest_backref_dirty_from);
-    // 无分组返回空可选值，由事务管理器选择回退位置。
+    // 无分组时提交回调回退到本次起始序号，裁剪器仅在启用分配尾时采用它。
     if (backref_entryrefs_by_seq.empty()) {
       SUBDEBUG(seastore_cache, "backref_oldest: null");
       return std::nullopt;
@@ -2024,7 +2024,7 @@ public:
       SUBDEBUG(seastore_cache, "dirty_oldest: null");
       return std::nullopt;
     } else {
-      // 非空时原样返回队首值，未定序号不能被解释为已全部裁剪。
+      // 队首尚未定序时返回有值的 JOURNAL_SEQ_NULL，裁剪器保留原脏尾。
       auto oldest = dirty.begin()->get_dirty_from();
       if (oldest == JOURNAL_SEQ_NULL) {
 	SUBDEBUG(seastore_cache, "dirty_oldest: pending");
@@ -2182,7 +2182,7 @@ public:
 	     extent->state == CachedExtent::extent_state_t::CLEAN);
       absent_extents.emplace_back(ext);
     }
-    // 先等合并读取结束，再汇合先前已经启动的各项等待。
+    // 合并读取成功后才汇合先前已启动的等待，任一组失败都不能报告整批成功。
     co_await read_absent_extents_maybe_partial(t, std::move(absent_extents));
     co_await trans_intr::parallel_for_each(
       read_extent_futs, [](auto &fut) { return std::move(fut); });
@@ -2689,7 +2689,7 @@ private:
         return get_extent_ertr::make_ready_future<CachedExtentRef>(
           std::move(extent));
       },
-      // 设备读取错误向上转交，失败不会执行上面的成功回调。
+      // 设备错误沿发起者的 future 上报，此分支不会调用 complete_io 或重新下发读取。
       get_extent_ertr::pass_further{},
       crimson::ct_error::assert_all(
         "Cache::read_extent: invalid error"
@@ -2830,7 +2830,7 @@ private:
     co_await ExtentPlacementManager::read_ertr::parallel_for_each(
       futs, [](auto &fut) { return std::move(fut);
     }).handle_error(
-      // 已声明的设备错误继续上报，其他错误视为违反读取契约。
+      // 设备错误向上传播，整批跳过下方的完成循环，已读完的片段也不单独通知。
       get_extent_ertr::pass_further{},
       crimson::ct_error::assert_all(
 	"Cache::read_extent: invalid error"
