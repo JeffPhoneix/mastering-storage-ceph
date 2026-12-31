@@ -19,11 +19,15 @@ std::ostream& operator<<(std::ostream& os, const MDSPerfMetricSubKeyDescriptor &
   return os << "~/" << d.regex_str << "/";
 }
 
+// 将一个 MDS 指标的两个无符号分量连续写入分组缓冲。
 void MDSPerformanceCounterDescriptor::pack_counter(
     const PerformanceCounter &c, bufferlist *bl) const {
   using ceph::encode;
+  // 首项的含义由列决定，例如读操作总次数。
   encode(c.first, *bl);
+  // 次项也固定写入，例如对应的总字节数。
   encode(c.second, *bl);
+  // 所有支持的列共用双整数布局，类型检查发生在写入之后。
   switch(type) {
   case MDSPerformanceCounterType::CAP_HIT_METRIC:
   case MDSPerformanceCounterType::READ_LATENCY_METRIC:
@@ -51,15 +55,20 @@ void MDSPerformanceCounterDescriptor::pack_counter(
   case MDSPerformanceCounterType::SUBV_USED_BYTES_METRIC:
     break;
   default:
+    // 遇到未知列直接终止，已经追加的字节没有回滚路径。
     ceph_abort_msg("unknown counter type");
   }
 }
 
+// 从当前分组游标读出一列完整的 MDS 数值对。
 void MDSPerformanceCounterDescriptor::unpack_counter(
     bufferlist::const_iterator& bl, PerformanceCounter *c) const {
   using ceph::decode;
+  // 先还原首项，读取会推进调用方传入的游标。
   decode(c->first, bl);
+  // 即使该指标只使用首项，也要消费次项以对齐下一列。
   decode(c->second, bl);
+  // 解出两项后核对描述符是否属于已知指标。
   switch(type) {
   case MDSPerformanceCounterType::CAP_HIT_METRIC:
   case MDSPerformanceCounterType::READ_LATENCY_METRIC:
@@ -87,6 +96,7 @@ void MDSPerformanceCounterDescriptor::unpack_counter(
   case MDSPerformanceCounterType::SUBV_USED_BYTES_METRIC:
     break;
   default:
+    // 未知类型触发进程终止，不会作为缺失列返回。
     ceph_abort_msg("unknown counter type");
   }
 }
@@ -174,13 +184,19 @@ std::ostream &operator<<(std::ostream &os, const MDSPerfMetricLimit &limit) {
   return os << "[order_by=" << limit.order_by << ", max_count=" << limit.max_count << "]";
 }
 
+// 按查询声明的列顺序打包一组指标，输出长度由列数决定。
 void MDSPerfMetricQuery::pack_counters(const PerformanceCounters &counters,
                                        bufferlist *bl) const {
+  // 值迭代器只在取到真实槽位时前进。
   auto it = counters.begin();
+  // 每个描述符写一对整数，多出的输入值不写入。
   for (auto &descriptor : performance_counter_descriptors) {
+    // 输入提前耗尽时，后续每一列都需要占位。
     if (it == counters.end()) {
+      // 将缺失值写成零对，接收端仍能按描述符依次解包。
       descriptor.pack_counter(PerformanceCounter(), bl);
     } else {
+      // 让当前列描述符写出对应槽位并检查类型。
       descriptor.pack_counter(*it, bl);
       it++;
     }

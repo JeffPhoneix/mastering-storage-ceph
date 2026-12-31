@@ -7,6 +7,7 @@
 #include "mgr/MetricCollector.h"
 #include "mgr/OSDPerfMetricTypes.h"
 
+// 按订阅累计各 OSD 上报的分组增量，读取时交出当前批次。
 /**
  * OSD performance query class.
  */
@@ -14,9 +15,12 @@ class OSDPerfMetricCollector
   : public MetricCollector<OSDPerfMetricQuery, OSDPerfMetricLimit, OSDPerfMetricKey,
                            OSDPerfMetricReport> {
 public:
+  // 借用负责刷新 OSD 查询配置的监听器。
   OSDPerfMetricCollector(MetricListener &listener);
 
+  // 接收 OSD 载荷并逐列累加同键数值。
   void process_reports(const MetricPayload &payload) override;
+  // 结果对象须为 OSDPerfCollector，读取成功后该编号重新累计。
   int get_counters(PerfCollector *collector) override;
 };
 
