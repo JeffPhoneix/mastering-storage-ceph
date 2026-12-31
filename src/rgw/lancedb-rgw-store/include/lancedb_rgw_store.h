@@ -26,9 +26,16 @@
 extern "C" {
 #endif
 
+// 句柄由 Rust 分配，内部持有存储提供者的共享引用，C 调用方只传递指针。
 /* Forward declaration - defined in lancedb-c/lancedb.h */
 struct LanceDBObjectStoreProvider;
 
+// 创建供 LanceDB 会话注册的存储提供者，此时尚未打开桶、写入正文或更新桶索引。
+// create_rgw_session 实际注册的是 s3://，以免 Lance 对未知协议采用无条件覆盖清单的提交策略。
+// 提供者及其创建的对象存储都借用 driver 和 dpp，调用方须在两者使用期间保持指针有效。
+// 租户名从以空字符结尾的字符串复制，空指针或空串表示默认租户，不能仅凭桶名跨租户复用会话。
+// use_vector_bucket 为真时在向量桶命名空间查找，为假时查找同名 S3 桶，选择在会话内固定。
+// driver 或 dpp 为空、租户名不是有效的 UTF-8、SAL 包装层版本检查失败时均返回空指针。
 /**
  * Create an ObjectStoreProvider that routes S3 operations through RGW SAL.
  *
@@ -55,6 +62,8 @@ struct LanceDBObjectStoreProvider* rgw_lancedb_store_create_provider(void* drive
                                                                     const char* tenant,
                                                                     bool use_vector_bucket);
 
+// 仅在放弃注册时释放仍归调用方的句柄，空指针可直接传入。
+// 一旦传给 lancedb_registry_insert_provider，即使注册报错也不能再由调用方释放该句柄。
 /**
  * Free a provider created by rgw_lancedb_store_create_provider.
  *
@@ -69,6 +78,7 @@ void rgw_lancedb_store_free_provider(struct LanceDBObjectStoreProvider* provider
  * Version Information
  *===========================================================================*/
 
+// 返回本库编译时嵌入的包版本，调用方无需释放，创建提供者时另查 SAL 包装层版本。
 /**
  * Get the version string for this library.
  *
