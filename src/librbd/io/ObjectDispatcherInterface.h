@@ -13,16 +13,21 @@ struct Context;
 namespace librbd {
 namespace io {
 
+// 镜像持有整个对象分派链的接口，普通发送和层管理由基类提供。
 struct ObjectDispatcherInterface
   : public DispatcherInterface<ObjectDispatchInterface> {
 public:
+  // 发起所有已注册层的缓存失效遍历，结束后通知调用方。
   virtual void invalidate_cache(Context* on_finish) = 0;
+  // 父镜像关系变化后可单独重置缓存的对象存在性信息。
   virtual void reset_existence_cache(Context* on_finish) = 0;
 
+  // 广播对象内被覆盖的字节范围，携带旧事件和可为零的新事件编号。
   virtual void extent_overwritten(
       uint64_t object_no, uint64_t object_off, uint64_t object_len,
       uint64_t journal_tid, uint64_t new_journal_tid) = 0;
 
+  // 复制父数据前逐层准备快照稀疏缓冲，首个负值终止处理。
   virtual int prepare_copyup(
       uint64_t object_no,
       SnapshotSparseBufferlist* snapshot_sparse_bufferlist) = 0;
