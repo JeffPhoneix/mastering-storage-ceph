@@ -59,7 +59,7 @@ public:
 
   // 区分客户端已被封禁和普通无锁时的只读错误。
   int get_unlocked_op_error() const;
-  // 成功返回需由调用方完成的计数凭据，失败返回空并写出错误。
+  // 成功时调用方须完成返回的上下文以撤销计数，只有失败返回空时才写 ret_val。
   Context *start_op(int* ret_val);
 
 protected:
@@ -141,7 +141,7 @@ private:
 
   // 对象映射阶段结束后允许启动内部操作，日志可能尚未就绪。
   void handle_post_acquiring_lock(int r);
-  // 消费最终结果，成功才解除读写拦截并通知基类。
+  // 成功才解除读写拦截，失败也要通知基类回退对象锁。
   void handle_post_acquired_lock(int r);
 };
 

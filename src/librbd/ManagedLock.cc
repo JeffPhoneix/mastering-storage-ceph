@@ -530,7 +530,7 @@ void ManagedLock<I>::complete_active_action(State next_state, int r) {
   // 移出整组回调，重入提交的同类请求不会混入本轮结果。
   ActionContexts action_contexts(std::move(m_actions_contexts.front()));
   m_actions_contexts.pop_front();
-  // 发布目标状态，让回调中的所有权查询看到本次转换。
+  // 在解锁前发布目标状态，后续回调查询时状态可能已被先执行的回调改变。
   m_state = next_state;
 
   // 临时释放互斥锁，避免外部回调再次申请同一把锁。
@@ -553,7 +553,7 @@ template <typename I>
 bool ManagedLock<I>::is_state_shutdown() const {
   ceph_assert(ceph_mutex_is_locked(m_lock));
 
-  // 释放准备、正式关闭和终态都禁止接收新申请。
+  // 持锁关闭的准备阶段已拒绝新申请，普通释放准备仍允许申请排队。
   switch (m_state) {
   case STATE_PRE_SHUTTING_DOWN:
   case STATE_SHUTTING_DOWN:
@@ -632,7 +632,7 @@ void ManagedLock<I>::handle_pre_acquire_lock(int r) {
     m_blocklist_on_break_lock, m_blocklist_expire_seconds,
     create_context_callback<
         ManagedLock<I>, &ManagedLock<I>::handle_acquire_lock>(this));
-  // 排队后由请求查询持锁者并尝试加锁，结果回到 handle_acquire_lock。
+  // 请求先查持锁者，发现锁模式或标签不兼容就返回 -EBUSY，不尝试破锁。
   m_work_queue->queue(new C_SendLockRequest<AcquireRequest<I>>(req), 0);
 }
 
@@ -805,11 +805,11 @@ template <typename I>
 void ManagedLock<I>::release_acquire_lock() {
   assert(ceph_mutex_is_locked(m_lock));
 
-  // 已排队关闭时不再安排重新持锁，交由关闭路径清理。
+  // 若关闭已排队，等待者留在更新动作上，由调用方以零完成，随后由关闭路径清理。
   if (!is_state_shutdown()) {
     // queue a release and re-acquire of the lock since cookie cannot
     // be updated on older OSDs
-    // 仍处于更新阶段，先登记无需独立回调的释放动作。
+    // 释放和申请都会复用队列中的同类动作，已有申请不会因这次登记而移到释放之后。
     execute_action(ACTION_RELEASE_LOCK, nullptr);
 
     ceph_assert(!m_actions_contexts.empty());
@@ -958,7 +958,7 @@ void ManagedLock<I>::send_shutdown_release() {
 
   std::lock_guard locker{m_lock};
 
-  // 移交工作队列并标记正在关闭，派生类可跳过正常运行时的准备步骤。
+  // 传入关闭标志让镜像层跳过 ImageState 的准备，回调前仍处于 PRE_SHUTTING_DOWN。
   m_work_queue->queue(new LambdaContext([this](int r) {
     pre_release_lock_handler(true, create_context_callback<
         ManagedLock<I>, &ManagedLock<I>::handle_shutdown_pre_release>(this));

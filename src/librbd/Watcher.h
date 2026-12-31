@@ -77,7 +77,7 @@ public:
     std::shared_lock locker{m_watch_lock};
     return is_registered(m_watch_lock);
   }
-  // 判断能否重新注册或更换对象，过渡阶段不会返回真。
+  // 空闲且句柄为零就返回真，已提交的注销仍可能在排空底层回调。
   bool is_unregistered() const {
     std::shared_lock locker{m_watch_lock};
     return is_unregistered(m_watch_lock);

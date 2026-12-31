@@ -76,7 +76,7 @@ bool ExclusiveLock<I>::accept_request(OperationRequestType request_type,
       *ret_val = m_request_blocked_ret_val;
     }
   } else {
-    // 本端没有接单资格时不冒用阻塞方的错误，调用方仍须看布尔值。
+    // ImageWatcher 收到拒绝且返回码为零时只发空应答，不替持锁方报告操作结果。
     accept_request = false;
     *ret_val = 0;
   }
@@ -191,7 +191,7 @@ void ExclusiveLock<I>::init(uint64_t features, Context *on_init) {
       on_init->complete(r);
     });
 
-  // 查询持久写日志缓存是否启用，以决定读请求是否也需要锁。
+  // 只有编入 SSD 缓存支持且持久缓存模式未设为 disabled 时，缓存才要求读也取锁。
   bool pwl_enabled = cache::util::is_pwl_enabled(m_image_ctx);
   // 克隆读时复制可能写入子镜像，启用日志或持久写缓存时也拦截读。
   if (m_image_ctx.clone_copy_on_read ||
@@ -218,7 +218,7 @@ void ExclusiveLock<I>::shut_down(Context *on_shut_down) {
   ML<I>::shut_down(on_shut_down);
 
   // if stalled in request state machine -- abort
-  // 用零结果唤醒等待者，非等待状态下此调用无效。
+  // 零只让等待让锁的队首重走申请流程，关闭动作仍排在它之后。
   handle_peer_notification(0);
 }
 
@@ -236,7 +236,7 @@ void ExclusiveLock<I>::handle_peer_notification(int r) {
   // 试取锁不会进入请求对端让锁的等待阶段。
   ceph_assert(ML<I>::is_action_acquire_lock());
 
-  // 保存对端结果供准备阶段读取，保持原队首及其所有回调。
+  // 请求超时也会收到零以重试取锁，只有 -EROFS 会在准备阶段终止申请。
   m_acquire_lock_peer_ret_val = r;
   // 重新读取监听句柄并从取锁入口继续执行。
   ML<I>::execute_next_action();
@@ -350,7 +350,7 @@ void ExclusiveLock<I>::post_acquire_lock_handler(int r, Context *on_finish) {
       ML<I>::m_lock.unlock();
 
       // clear error if peer owns lock
-      // 试取遇到活跃持锁方或持锁者已变时可返回零，基类的目标状态仍为未持锁。
+      // 试取只消去 -EAGAIN，保留 -EBUSY，快照创建在试取返回零后仍须复查所有权。
       if (r == -EAGAIN) {
         r = 0;
       }
@@ -365,7 +365,7 @@ void ExclusiveLock<I>::post_acquire_lock_handler(int r, Context *on_finish) {
   std::lock_guard locker{ML<I>::m_lock};
   m_pre_post_callback = on_finish;
   using EL = ExclusiveLock<I>;
-  // 后处理先按需刷新和打开对象映射，再进入日志及插件准备。
+  // 刷新或打开对象映射时若已决定回退，请求会跳过中间回调并在析构时释放它。
   PostAcquireRequest<I> *req = PostAcquireRequest<I>::create(m_image_ctx,
       util::create_context_callback<EL, &EL::handle_post_acquiring_lock>(this),
       util::create_context_callback<EL, &EL::handle_post_acquired_lock>(this));
@@ -376,14 +376,14 @@ void ExclusiveLock<I>::post_acquire_lock_handler(int r, Context *on_finish) {
   }));
 }
 
-// 打开日志前公布已持锁的中间状态，供依赖锁的内部操作使用。
+// 在判断是否启用日志之前进入中间状态，此时对象映射尚未挂到镜像上。
 template <typename I>
 void ExclusiveLock<I>::handle_post_acquiring_lock(int r) {
   ldout(m_image_ctx.cct, 10) << dendl;
 
   std::lock_guard locker{ML<I>::m_lock};
 
-  // 此回调只表示进入持锁阶段，前序失败会直接走最终回调。
+  // 对象映射过大时可丢弃映射继续到这里，其他打开错误则直接走最终回调。
   ceph_assert(r == 0);
 
   // lock is owned at this point
@@ -432,7 +432,7 @@ void ExclusiveLock<I>::pre_release_lock_handler(bool shutting_down,
   ldout(m_image_ctx.cct, 10) << dendl;
   std::lock_guard locker{ML<I>::m_lock};
 
-  // 把关闭标志和镜像操作计数交给请求，排空后按需关闭日志和对象映射。
+  // 先取消异步请求并按需拦截 I/O，等 start_op 计数归零后再清理插件、缓存、日志和对象映射。
   auto req = PreReleaseRequest<I>::create(
     m_image_ctx, m_image_dispatch, shutting_down, m_async_op_tracker,
     on_finish);
@@ -493,7 +493,7 @@ void ExclusiveLock<I>::post_reacquire_lock_handler(int r, Context *on_finish) {
     m_image_ctx.image_watcher->notify_acquired_lock();
   }
 
-  // 将失败交还基类，让它安排释放后重新申请。
+  // 失败交给基类，只有关闭尚未排队时才补排释放和重新申请。
   on_finish->complete(r);
 }
 

@@ -265,7 +265,7 @@ void Watcher::unblock_notifies() {
   ldout(m_cct, 5) << "blocked_count=" << m_blocked_count << dendl;
 }
 
-// 由通知器等待外发请求计数归零，不执行底层监听注销。
+// 最后一条外发通知销账时先排入等待者，再排入该通知自己的完成回调。
 void Watcher::flush(Context *on_finish) {
   m_notifier.flush(on_finish);
 }
@@ -339,7 +339,7 @@ void Watcher::rewatch() {
       // 请求移走旧句柄并在同一监听锁下发布新句柄，复用原事件入口。
       auto req = RewatchRequest::create(m_ioctx, m_oid, m_watch_lock,
                                         &m_watch_ctx, &m_watch_handle, ctx);
-      // 启动异步撤销和重新注册，结果回到 handle_rewatch。
+      // 无旧句柄时直接注册，有旧句柄时先撤销，撤销报封禁则跳过注册。
       req->send();
       return;
     }
@@ -404,7 +404,7 @@ void Watcher::handle_rewatch(int r) {
 // 派生类处理完结果后再结束恢复，避免漏掉回调期间的新事件。
 void Watcher::handle_rewatch_callback(int r) {
   ldout(m_cct, 10) << "r=" << r << dendl;
-  // 在监听锁外运行派生逻辑，镜像监听器可能读取新句柄并更新锁标识。
+  // 在监听锁外通知派生类，例如 ImageWatcher 即使收到失败也会让现有独占锁复查句柄。
   handle_rewatch_complete(r);
 
   bool watch_error = false;

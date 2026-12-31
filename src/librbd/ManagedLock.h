@@ -68,7 +68,7 @@ public:
   void release_lock(Context *on_released);
   // 监听恢复后唤醒取锁或更新锁标识，必要时退回释放再申请。
   void reacquire_lock(Context *on_reacquired);
-  // 异步查询指定模式的持锁者，输出缓冲需保持有效到回调。
+  // 异步查询匹配模式的持锁者，共享锁也只返回一项，输出空间须保留到回调。
   void get_locker(managed_lock::Locker *locker, Context *on_finish);
   // 按所给持锁者尝试破锁，强制标志允许越过存活监听检查。
   void break_lock(const managed_lock::Locker &locker, bool force_break_lock,
@@ -220,7 +220,7 @@ private:
     STATE_LOCKED,
     // 从取锁准备到首次公布所有权前的阶段。
     STATE_ACQUIRING,
-    // 已公布所有权，尚未完成全部镜像准备。
+    // 本地查询已视为持锁，尚未向其他客户端广播取锁成功。
     STATE_POST_ACQUIRING,
     // 缺少可编码到锁标识的监听句柄。
     STATE_WAITING_FOR_REGISTER,
@@ -342,7 +342,7 @@ private:
   void send_reacquire_lock();
   // 更新成功才替换标识，否则准备回退。
   void handle_reacquire_lock(int r);
-  // 将更新动作的等待者转交后续取锁动作。
+  // 未排队关闭时才把更新等待者转交主动取锁动作。
   void release_acquire_lock();
 
   // 普通释放从镜像清理开始，已无锁则直接完成。

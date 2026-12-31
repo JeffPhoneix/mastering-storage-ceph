@@ -47,7 +47,7 @@ void TrashWatcher<I>::notify_image_added(
 
   // 将异步通知的最终结果交还调用方提供的上下文。
   librados::AioCompletion *comp = create_rados_callback(on_finish);
-  // 直接向目录对象发送，不收集各监听者的响应内容。
+  // 直接向目录对象发送，不收集响应内容，也不计入 Watcher 实例的外发通知。
   int r = io_ctx.aio_notify(RBD_TRASH, comp, bl, NOTIFY_TIMEOUT_MS, nullptr);
   // 零只代表提交成功，释放本地完成句柄引用后仍由异步回调报结果。
   ceph_assert(r == 0);
@@ -66,7 +66,7 @@ void TrashWatcher<I>::notify_image_removed(librados::IoCtx &io_ctx,
   // 移出事件只携带镜像标识，接收者无需依赖已移除的条目。
   encode(NotifyMessage{ImageRemovedPayload{image_id}}, bl);
 
-  // 将发送完成转交调用方，通知失败不在这里回滚目录变更。
+  // 删除和恢复路径都会等待通知结果，通知失败只记日志，保留已完成的目录变更。
   librados::AioCompletion *comp = create_rados_callback(on_finish);
   // 沿用目录通知超时，忽略每个监听者的响应载荷。
   int r = io_ctx.aio_notify(RBD_TRASH, comp, bl, NOTIFY_TIMEOUT_MS, nullptr);
