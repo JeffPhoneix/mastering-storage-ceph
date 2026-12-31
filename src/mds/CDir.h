@@ -254,7 +254,7 @@ public:
   // -- wait masks --
   // 用于批量取出按名称和快照等待的回调。
   static const uint64_t WAIT_DENTRY       = (1<<0);  // wait for item to be in cache
-  // 等待全量读取结束，单键返回不能满足该条件。
+  // 全读成功时唤醒，按键读发现非致命头损坏也会以 -EIO 结束这组等待。
   static const uint64_t WAIT_COMPLETE     = (1<<1);  // wait for complete dir contents
   // 等待冻结成功，取消冻结时收到失败。
   static const uint64_t WAIT_FROZEN       = (1<<2);  // auth pins removed
@@ -658,14 +658,15 @@ public:
   object_t get_ondisk_object() { 
     return file_object_t(ino(), frag);
   }
-  // 按名称及视图选择读取粒度，默认遇到冻结则延后重试。
+  // 默认受冻结限制，受阻时有回调就等解冻，无回调则放弃本次读取。
   void fetch(std::string_view dname, snapid_t last,
             MDSContext *c, bool ignore_authpinnability=false);
-  // 空名称请求整个分片，完成回调由完整事件等待表管理。
+  // 空名称请求整片，走后端时把回调挂到 WAIT_COMPLETE。
   void fetch(MDSContext *c, bool ignore_authpinnability=false) {
     fetch("", CEPH_NOSNAP, c, ignore_authpinnability);
   }
-  // 仅支持当前视图的精确键，重复键共享等待队列。
+  // 非空批次只接受当前视图的键，回调只挂一个键，重试时仍须复查其余键。
+  // 分片版本为零时可传空列表和回调，只取分片头。
   void fetch_keys(const std::vector<dentry_key_t>& keys, MDSContext *c);
 
 #if 0  // unused?
@@ -938,7 +939,7 @@ protected:
   /**
    * Go bad due to a damaged header (register with damagetable and go BADFRAG)
    */
-  // 登记分片损坏并以输入输出错误结束全片和按键等待。
+  // 非致命坏片以 -EIO 结束两类等待，只有全读才置 BADFRAG 和 COMPLETE。
   void go_bad(bool complete);
 
   // 汇集完整或局部读取结果，装载后再恢复等待者。
@@ -997,7 +998,7 @@ protected:
   // 按主链接目标计数，多个能力仍只算一个 inode。
   int num_inodes_with_caps = 0;
 
-  // 按键访问累计值，触发后台全读还需满足并发限制。
+  // 关闭前台预取后按具名当前视图请求计数，复用在途读取也算一次。
   uint8_t backend_hit_count = 0;  // hit counter for lazy bg prefetch threshold
 
   // state

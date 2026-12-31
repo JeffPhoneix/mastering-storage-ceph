@@ -333,7 +333,7 @@ bool CDir::check_rstats(bool scrub)
   return good;
 }
 
-// 首份能力加入或末份能力撤销时，按受影响的 inode 数更新打开文件表。
+// 获得首份能力、失去最后一份能力或迁移主链接时，按 inode 数调整分片跟踪。
 void CDir::adjust_num_inodes_with_caps(int d)
 {
   // FIXME: smarter way to decide if adding 'this' to open file table
@@ -549,7 +549,7 @@ CDentry* CDir::add_remote_dentry(std::string_view dname, inodeno_t ino, unsigned
   dn->dir = this;
   // 以分片投影版本初始化，并按本地身份设置权威标志。
   dn->version = get_projected_version();
-  // 远程项同样要检查起止快照次序及起点上界。
+  // 检查快照起止次序，快照客户端已同步时再核对起点上界。
   dn->check_corruption(true);
   if (is_auth()) 
     dn->state_set(CDentry::STATE_AUTH);
@@ -769,7 +769,7 @@ void CDir::unlink_inode(CDentry *dn, bool adjust_lru)
     dout(12) << __func__ << " " << *dn << dendl;
   }
 
-  // 在改变计数之前撤销目标 inode 的所有父关联。
+  // 先拆除此项对应的父关系，远程链接不改变目标的主父项。
   unlink_inode_work(dn);
 
   // 调用者允许调整时才降低非权威空项的回收优先级。
@@ -1987,7 +1987,7 @@ void CDir::fetch(std::string_view dname, snapid_t last,
 	state_set(CDir::STATE_FETCHING);
 	state_set(CDir::STATE_BACKEND_FETCH);
 	++mdcache->num_backend_fetching;
-	// 前台回调已交给按键读取，后台全量枚举独立完成。
+	// 后台全读不另带回调，若先返回也会摘走按键等待者。
 	_omap_fetch(nullptr, nullptr);
 
 	if (mdcache->mds->logger)
@@ -2000,7 +2000,7 @@ void CDir::fetch(std::string_view dname, snapid_t last,
     // prefetch enabled, backend has no effect — fall through to full fetch
   }
 
-  // 先登记完整事件，已有全读也能接纳这次请求。
+  // 空名称、历史快照和允许整片预取的请求都等全读，已有后台全读也能接纳它们。
   if (c)
     add_waiter(WAIT_COMPLETE, c);
   
@@ -2056,7 +2056,7 @@ void CDir::fetch_keys(const std::vector<dentry_key_t>& keys, MDSContext *c)
       continue;
     }
 
-    // 第一个新键接管回调，后续新键共享这次批量读取。
+    // 只把回调挂到首个新键，已有在途键可能在它之后才返回。
     if (c) {
       em.first->second.push_back(c);
       c = nullptr;
@@ -2071,7 +2071,7 @@ void CDir::fetch_keys(const std::vector<dentry_key_t>& keys, MDSContext *c)
   // 没有新增键时优先把回调并入已有请求。
   if (str_keys.empty()) {
     if (c && fallback_waiting) {
-      // 没有新键时把回调交给首个已有的等待槽，不重复发出同一批键。
+      // 全是重复键时只等首个旧槽，任一覆盖该槽的读取都能唤醒回调。
       fallback_waiting->push_back(c);
       c = nullptr;
     }
@@ -2093,8 +2093,9 @@ void CDir::fetch_keys(const std::vector<dentry_key_t>& keys, MDSContext *c)
     return;
   }
 
-  // 单独固定这次按键读取，传入非空指针以区别全量枚举。
+  // 独立持有权威引用，后台全读先取走等待者也不能提前释放本次读取的引用。
   auth_pin(this);
+  // 空键集仍会取头，不枚举目录项，未入等待表的回调随 I/O 上下文移交。
   _omap_fetch(&str_keys, c);
 
   if (mdcache->mds->logger)
@@ -2105,7 +2106,7 @@ void CDir::fetch_keys(const std::vector<dentry_key_t>& keys, MDSContext *c)
 
 // 续页上下文持有先前的头和累计键值，直到末页或整轮重读。
 class C_IO_Dir_OMAP_FetchedMore : public CDirIOContext {
-  // 可选完成回调随分页链移交，只有终止分支执行。
+  // 只有全读会续页，入口要求 fin 为空，实际请求仍在分片等待表中。
   MDSContext *fin;
 public:
   // 首次读取时记录的提交版本贯穿所有页。
@@ -2118,7 +2119,7 @@ public:
   map<string, bufferlist> omap;      ///< carry-over from before
   // 单独接收本页，合并后再找下一个起点。
   map<string, bufferlist> omap_more; ///< new batch
-  // 接收枚举子操作的返回值。
+  // 接收续页子操作结果，末页传给分片的是整体结果 r。
   int ret;
   // 续页沿用原版本标记和最终回调。
   C_IO_Dir_OMAP_FetchedMore(CDir *d, version_t v, MDSContext *f) :
@@ -2128,13 +2129,13 @@ public:
     // 已提交版本超过起始标记时丢弃旧页，从头重读。
     if (omap_version < dir->get_committed_version()) {
       omap.clear();
-      // 沿用原有读取引用和最终回调，不重复登记等待者。
+      // 沿用本轮全读的权威引用和等待表，重新取头并记录新的提交中版本。
       dir->_omap_fetch(nullptr, fin);
       return;
     }
 
     // merge results
-    // 首批可直接交换容器，否则合并本页键值。
+    // 尚无累计键值时直接接管本页，否则把新键并入已有结果。
     if (omap.empty()) {
       omap.swap(omap_more);
     } else {
@@ -2144,9 +2145,9 @@ public:
     if (more) {
       dir->_omap_fetch_more(omap_version, hdrbl, omap, fin);
     } else {
-      // 到达末页才按完整读取装载缓存并结束额外回调。
+      // 到达末页才把累计键值交给分片，统一处理全片和按键等待者。
       dir->_omap_fetched(hdrbl, omap, true, {}, r);
-      // 仅有未被等待表接管的附加回调才在这里直接完成。
+      // 当前全读入口不会传入独立回调。
       if (fin)
 	fin->complete(r);
     }
@@ -2208,7 +2209,7 @@ public:
     // 单页结果按原读取模式处理，之后再执行附加回调。
     dir->_omap_fetched(hdrbl, omap, complete, keys, r);
     if (fin)
-      // 附加回调收到对象操作结果，缓存解码异常另走损坏表路径。
+      // 单独取头的回调收到读取结果，头解码失败时这里的 r 仍可能为零。
       fin->complete(r);
   }
   void print(ostream& out) const override {
@@ -2907,7 +2908,7 @@ void CDir::go_bad(bool complete)
     mark_complete();
   }
 
-  // 此处清除全读标志并释放权威引用，未执行正常全读收尾的后台计数扣减。
+  // 按键读失败也会清除 FETCHING，但这里不清后台标志或扣减后台计数。
   state_clear(STATE_FETCHING);
   auth_unpin(this);
   /*
@@ -2918,7 +2919,7 @@ void CDir::go_bad(bool complete)
    * rejoin) OpenFileTable::_prefetch_inodes() never finishes,
    * wedging the MDS in up:rejoin.
    */
-  // 两类等待者都收到输入输出错误，路径重试回调仍会重新派发并复查损坏表。
+  // 两类等待者同步收到 -EIO，C_MDS_RetryRequest 忽略结果并重新派发，遍历时再查损坏表。
   finish_waiting(WAIT_COMPLETE | WAIT_DENTRY, -EIO);
 }
 
@@ -3085,7 +3086,7 @@ void CDir::_omap_commit_ops(int r, int op_prio, int64_t metapool, version_t vers
     return;
   }
 
-  // 每批取得一个子回调，全部结束才通过 Finisher 汇报本轮版本。
+  // 汇合器保留最先收到的负错误码，激活且所有批次都返回后才经 Finisher 通知分片。
   C_GatherBuilder gather(g_ceph_context,
                          new C_OnFinisher(new C_IO_Dir_Committed(this, version),
 			 mdcache->mds->finisher));
@@ -3129,7 +3130,7 @@ void CDir::_omap_commit_ops(int r, int op_prio, int64_t metapool, version_t vers
      * the message containing the header off last, we cannot get our header
      * into an incorrect state.
      */
-    // 依靠同一对象请求的顺序，让版本头不会先于之前各批发出。
+    // 依靠同一对象的请求顺序把头放在末批，发出前无需逐批等应答。
     if (header) {
       bufferlist header;
       // 这里读取执行时的分片头，汇合回调携带的版本则在排队前已保存。
@@ -3235,7 +3236,7 @@ void CDir::_omap_commit_ops(int r, int op_prio, int64_t metapool, version_t vers
 
   // 即使没有剩余目录项，也要发送最终的分片头。
   commit_one(true);
-  // 所有子回调已经登记，允许汇合器在最后一批完成后通知。
+  // 所有子回调已登记，若它们已全部返回，激活时就会转交完成通知。
   gather.activate();
 }
 
@@ -3510,7 +3511,7 @@ void CDir::_committed(int r, version_t v)
       dout(1) << "commit error " << r << " v " << v << dendl;
       mdcache->mds->clog->error() << "failed to commit dir " << dirfrag() << " object,"
 				<< " errno " << r;
-      // 错误分支在此结束，等待表和脏记录不会被当作成功批次核销。
+      // 交由 rank 按策略重启、转只读或忽略，本函数保留等待表和在途状态，不自行重发。
       mdcache->mds->handle_write_error(r);
       return;
     }
@@ -4417,7 +4418,7 @@ void CDir::maybe_finish_freeze()
   // we can freeze the _dir_ even with nested pins...
   // 当前分片的单片冻结与所属树的冻结分别检查。
   if (state_test(STATE_FREEZINGDIR)) {
-    // 只剩发起引用就可切换状态，解除引用后通知等待冻结的调用者。
+    // 嵌套引用已归零，直接引用只剩发起者时就完成单片冻结。
     if (auth_pins == 1) {
       _freeze_dir();
       auth_unpin(this);
@@ -4774,7 +4775,7 @@ bool CDir::should_split_fast() const
   // 落在两种快速判断之间时逐项检查投影链接。
   for (const auto &p : items) {
     const CDentry *dn = p.second;
-    // 只累计投影后非空的项，超过阈值即可提前停止。
+    // 此处遍历整个索引，历史版本的非空投影也计入阈值。
     if (!dn->get_projected_linkage()->is_null()) {
       effective_size++;
 
