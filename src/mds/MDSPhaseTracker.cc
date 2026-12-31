@@ -38,6 +38,7 @@
 #undef dout_prefix
 #define dout_prefix *_dout << "mds.phase_tracker "
 
+// 每个线程首次进入计时范围时都没有外层阶段。
 thread_local MDSPhaseTracker::Timer *MDSPhaseTracker::Timer::tl_current = nullptr;
 
 namespace {
@@ -86,6 +87,7 @@ uint64_t now_ns()
 
 } // anonymous namespace
 
+// 为同一个秩分别登记锁累计量和各阶段的时间统计。
 MDSPhaseTracker::MDSPhaseTracker(CephContext *cct, ceph::fair_mutex& mds_lock)
   : cct(cct), mds_lock(mds_lock)
 {
@@ -150,10 +152,12 @@ MDSPhaseTracker::MDSPhaseTracker(CephContext *cct, ceph::fair_mutex& mds_lock)
   plb.add_time_avg(l_mdsp_log_trim, "log_trim",
                    "Time trimming the MDS log");
 
+  // 构造完成后将计数器登记到进程集合，后续开关复用这组对象。
   logger = plb.create_perf_counters();
   cct->get_perfcounters_collection()->add(logger);
 }
 
+// 跟踪器结束时先解除集合引用再释放计数器。
 MDSPhaseTracker::~MDSPhaseTracker()
 {
   if (logger) {
@@ -163,13 +167,16 @@ MDSPhaseTracker::~MDSPhaseTracker()
   }
 }
 
+// 在配置切换时协调秩锁内部统计与外部作用域计时。
 void MDSPhaseTracker::set_enabled(bool enable)
 {
+  // 配置未变就保留已有基线和正在计时的样本。
   if (enable == is_enabled()) {
     return;
   }
   dout(5) << (enable ? "enabling" : "disabling") << " mds phase tracking"
           << dendl;
+  // 仅重新开启时建立新周期，关闭本身不会递增代数。
   if (enable) {
     reset();
   }
@@ -177,14 +184,17 @@ void MDSPhaseTracker::set_enabled(bool enable)
    * that the lock stats always cover at least the period the phase counters
    * do -- utilization is then never under-reported against them. */
   if (enable) {
+    // 先让秩锁开始记录等待和持有时间，再允许新阶段入栈。
     mds_lock.set_track_stats(true);
     enabled.store(true, std::memory_order_relaxed);
   } else {
+    // 先阻止新阶段开始采样，再关闭秩锁内部统计。
     enabled.store(false, std::memory_order_relaxed);
     mds_lock.set_track_stats(false);
   }
 }
 
+// 配置线程无需取得秩锁，使用单独的互斥锁同步采样基线。
 void MDSPhaseTracker::reset()
 {
   /* Called from handle_conf_change() without mds_lock, so Timers on other
@@ -196,19 +206,25 @@ void MDSPhaseTracker::reset()
    * so nothing charges time from before the reset into counters that are
    * supposed to describe only the period since it. */
   {
+    // 防止周期任务在计数器清零与基线重建之间发布旧增量。
     std::lock_guard l(stats_mutex);
     logger->reset();
+    // 同一次快照同时作为全周期基准和首轮增量的起点。
     const auto stats = mds_lock.get_stats();
     baseline_lock_stats = stats;
     last_lock_stats = stats;
+    // 将本轮计时起点对齐到基线重建时刻。
     since_ns = now_ns();
   }
 
+  // 发布新代数，使之后读到它的计时器能看到此前的重置。
   generation.fetch_add(1, std::memory_order_release);
 }
 
+// 按消息端口和具体类型选择计时项，供分发作用域使用。
 int MDSPhaseTracker::phase_for_message(int message_type)
 {
+  // 先用高字节识别缓存和迁移端口，覆盖端口下不同的子操作。
   switch (message_type & 0xff00) {
   case MDS_PORT_CACHE:
     return l_mdsp_cache_message;
@@ -218,20 +234,25 @@ int MDSPhaseTracker::phase_for_message(int message_type)
     break;
   }
 
+  // 端口未命中时再按完整消息号区分业务。
   switch (message_type) {
+  // 请求和回复合并统计客户端请求处理时间。
   case CEPH_MSG_CLIENT_REQUEST:
   case CEPH_MSG_CLIENT_REPLY:
     return l_mdsp_client_request;
+  // 能力释放和租约与能力消息同组，不计入秩间锁协调。
   case CEPH_MSG_CLIENT_CAPS:
   case CEPH_MSG_CLIENT_CAPRELEASE:
   case CEPH_MSG_CLIENT_LEASE:
     return l_mdsp_client_caps;
+  // 将重连和回收请求归入会话管理阶段。
   case CEPH_MSG_CLIENT_SESSION:
   case CEPH_MSG_CLIENT_RECONNECT:
   case CEPH_MSG_CLIENT_RECLAIM:
     return l_mdsp_client_session;
   case MSG_MDS_PEER_REQUEST:
     return l_mdsp_peer_request;
+  // 秩间锁操作和文件能力协调都由锁管理阶段计时。
   case MSG_MDS_LOCK:
   case MSG_MDS_INODEFILECAPS:
     return l_mdsp_locker_message;
@@ -242,13 +263,16 @@ int MDSPhaseTracker::phase_for_message(int message_type)
   case MSG_MDS_SCRUB:
   case MSG_MDS_SCRUB_STATS:
     return l_mdsp_scrub_message;
+  // 未显式列出的消息仍计入其他分发耗时。
   default:
     return l_mdsp_other_message;
   }
 }
 
+// 用一次时间累加同时记录阶段执行次数和独占耗时。
 void MDSPhaseTracker::account(int phase, ceph::timespan exclusive)
 {
+  // 排除锁统计编号和阶段末尾哨兵，避免写错计数器类型。
   ceph_assert(phase >= l_mdsp_phase_first && phase < l_mdsp_phase_last);
 
   /* The counter is the only bookkeeping: a time_avg accumulates both the sum
@@ -258,22 +282,28 @@ void MDSPhaseTracker::account(int phase, ceph::timespan exclusive)
   logger->tinc(phase, exclusive);
 }
 
+// 将公平锁的累计快照转换为本轮周期任务要发布的增量。
 void MDSPhaseTracker::update_lock_stats()
 {
+  // 关闭期间不读取锁统计，也不移动上次发布的位置。
   if (!is_enabled()) {
     return;
   }
 
   /* fair_mutex keeps running totals; publish the delta since the last call so
    * that the perf counters behave like every other Ceph counter. */
+  // 持有基线锁再取当前快照，防止并发重置使无符号差值回绕。
   std::lock_guard l(stats_mutex);
   const auto now = mds_lock.get_stats();
+  // 等待和持有分别以纳秒求差，不能把等待时间算入占用时间。
   logger->tinc(l_mdsp_lock_wait, std::chrono::nanoseconds(
                  static_cast<int64_t>(now.wait_ns - last_lock_stats.wait_ns)));
   logger->tinc(l_mdsp_lock_held, std::chrono::nanoseconds(
                  static_cast<int64_t>(now.held_ns - last_lock_stats.held_ns)));
+  // 取锁次数按次累加，与两个时长使用同一采样区间。
   logger->inc(l_mdsp_lock_acquisitions,
               now.acquisitions - last_lock_stats.acquisitions);
+  // 三项发布完再共同推进基线。
   last_lock_stats = now;
 }
 
