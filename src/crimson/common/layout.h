@@ -196,47 +196,58 @@ namespace container_internal {
 // padding).
 //
 // Requires: `N >= alignof(T)` and `N` is a power of 2.
+// 只给数组首地址指定额外对齐，数组内元素仍按原类型连续存放。
 template <class T, size_t N>
 struct Aligned;
 
 namespace internal_layout {
 
+// 普通类型沿用自身属性，下面的特化专门拦截错误的限定方式。
 template <class T>
 struct NotAligned {};
 
+// 只读限定应放在元素上，给对齐包装本身加限定会在实例化时失败。
 template <class T, size_t N>
 struct NotAligned<const Aligned<T, N>> {
   static_assert(sizeof(T) == 0, "Aligned<T, N> cannot be const-qualified");
 };
 
+// 将每个已知下标展开成一个接收元素个数的参数。
 template <size_t>
 using IntToSize = size_t;
 
+// 完整布局为每种字段类型生成一个长度参数，即使类型重复也分别计数。
 template <class>
 using TypeToSize = size_t;
 
+// 普通字段直接以原类型提供访问指针。
 template <class T>
 struct Type : NotAligned<T> {
   using type = T;
 };
 
+// 去掉对齐包装，确保指针步长仍等于实际元素大小。
 template <class T, size_t N>
 struct Type<Aligned<T, N>> {
   using type = T;
 };
 
+// 将单个元素占用的字节数保留为编译期常量。
 template <class T>
 struct SizeOf : NotAligned<T>, std::integral_constant<size_t, sizeof(T)> {};
 
+// 额外对齐只影响段间空隙，计算数组长度时仍乘原类型大小。
 template <class T, size_t N>
 struct SizeOf<Aligned<T, N>> : std::integral_constant<size_t, sizeof(T)> {};
 
 // Note: workaround for https://gcc.gnu.org/PR88115
+// 未指定额外对齐时，段首遵守元素的自然对齐。
 template <class T>
 struct AlignOf : NotAligned<T> {
   static constexpr size_t value = alignof(T);
 };
 
+// 覆盖段首对齐前先核对它是自然对齐的整数倍。
 template <class T, size_t N>
 struct AlignOf<Aligned<T, N>> {
   static_assert(N % alignof(T) == 0,
@@ -245,15 +256,18 @@ struct AlignOf<Aligned<T, N>> {
 };
 
 // Does `Ts...` contain `T`?
+// 对候选类型逐一比较，供查找时判断缺失或重复。
 template <class T, class... Ts>
 using Contains = std::disjunction<std::is_same<T, Ts>...>;
 
+// 将底层字节缓冲区的只读限制传递给返回的元素视图。
 template <class From, class To>
 using CopyConst =
     typename std::conditional_t<std::is_const_v<From>, const To, To>;
 
 // Note: We're not qualifying this with absl:: because it doesn't compile under
 // MSVC.
+// 切片仅借用连续元素，缓冲区的寿命由外部保证。
 template <class T>
 using SliceType = boost::beast::span<T>;
 
@@ -261,27 +275,34 @@ using SliceType = boost::beast::span<T>;
 // being found by ADL.
 namespace adl_barrier {
 
+// 命中后还要排除后缀中的同名类型，重复字段须按下标定位。
 template <class Needle, class... Ts>
 constexpr size_t Find(Needle, Needle, Ts...) {
   static_assert(!Contains<Needle, Ts...>(), "Duplicate element type");
   return 0;
 }
 
+// 每跳过一个不匹配字段便给后缀中的相对下标加一。
 template <class Needle, class T, class... Ts>
 constexpr size_t Find(Needle, T, Ts...) {
   return adl_barrier::Find(Needle(), Ts()...) + 1;
 }
 
+// 对正对齐值检查是否只有一位为一，此表达式本身也会接受零。
 constexpr bool IsPow2(size_t n) { return !(n & (n - 1)); }
 
 // Returns `q * m` for the smallest `q` such that `q * m >= n`.
 // Requires: `m` is a power of two. It's enforced by IsLegalElementType below.
+// 把字节位置向上取整到对齐边界，掩码算法要求对齐值为正的二次幂。
 constexpr size_t Align(size_t n, size_t m) { return (n + m - 1) & ~(m - 1); }
 
+// 对已知起点数取上限，不能越过最后一个字段。
 constexpr size_t Min(size_t a, size_t b) { return b < a ? b : a; }
 
+// 只剩一个候选时结束对齐值归约。
 constexpr size_t Max(size_t a) { return a; }
 
+// 每轮保留两个候选中较严格的对齐要求。
 template <class... Ts>
 constexpr size_t Max(size_t a, size_t b, Ts... rest) {
   return adl_barrier::Max(b < a ? a : b, rest...);
@@ -308,10 +329,12 @@ std::string TypeName() {
 
 }  // namespace adl_barrier
 
+// 通过模板替换选择首段或后续段的偏移计算。
 template <bool C>
 using EnableIf = typename std::enable_if_t<C, int>;
 
 // Can `T` be a template argument of `Layout`?
+// 排除引用和易变类型，并对解包后的元素与段首对齐继续检查。
 template <class T>
 using IsLegalElementType = std::integral_constant<
     bool, !std::is_reference_v<T> && !std::is_volatile_v<T> &&
@@ -319,6 +342,7 @@ using IsLegalElementType = std::integral_constant<
               !std::is_volatile_v<typename Type<T>::type> &&
               adl_barrier::IsPow2(AlignOf<T>::value)>;
 
+// 分别携带字段类型、已知长度下标和可定位下标。
 template <class Elements, class SizeSeq, class OffsetSeq>
 class LayoutImpl;
 
@@ -333,52 +357,65 @@ class LayoutImpl;
 // `OffsetSeq...` is `[0, NumOffsets)` where `NumOffsets` is
 // `Min(sizeof...(Elements), NumSizes + 1)` (the number of arrays for which we
 // can compute offsets).
+// 用两个独立下标序列支持只知道前几段长度的布局。
 template <class... Elements, size_t... SizeSeq, size_t... OffsetSeq>
 class LayoutImpl<std::tuple<Elements...>, std::index_sequence<SizeSeq...>,
                  std::index_sequence<OffsetSeq...>> {
  private:
+  // 首段是偏移递推的起点，空布局无法提供这个起点。
   static_assert(sizeof...(Elements) > 0, "At least one field is required");
   static_assert(std::conjunction_v<IsLegalElementType<Elements>...>,
                 "Invalid element type (see IsLegalElementType)");
 
   enum {
+    // 字段总数包括长度尚未给出的尾部数组。
     NumTypes = sizeof...(Elements),
+    // 已给出的前缀长度决定能构造多少个完整切片。
     NumSizes = sizeof...(SizeSeq),
+    // 最后一个已知长度之后还可能确定下一段的起点。
     NumOffsets = sizeof...(OffsetSeq),
   };
 
   // These are guaranteed by `Layout`.
+  // 检查偏移序列恰好覆盖可推导的所有段首。
   static_assert(NumOffsets == adl_barrier::Min(NumTypes, NumSizes + 1),
                 "Internal error");
   static_assert(NumTypes > 0, "Internal error");
 
   // Returns the index of `T` in `Elements...`. Results in a compilation error
   // if `Elements...` doesn't contain exactly one instance of `T`.
+  // 按实际元素类型查找，包装不同也不能消除同类型字段的歧义。
   template <class T>
   static constexpr size_t ElementIndex() {
+    // 先拒绝不存在的元素，再由递归查找检查唯一性。
     static_assert(Contains<Type<T>, Type<typename Type<Elements>::type>...>(),
                   "Type not found");
     return adl_barrier::Find(Type<T>(),
                              Type<typename Type<Elements>::type>()...);
   }
 
+  // 取对齐时须保留包装，因为它可能提高这一段的对齐要求。
   template <size_t N>
   using ElementAlignment =
       AlignOf<typename std::tuple_element<N, std::tuple<Elements...>>::type>;
 
  public:
   // Element types of all arrays packed in a tuple.
+  // 对外暴露解包后的类型序列，顺序与内存中的各段相同。
   using ElementTypes = std::tuple<typename Type<Elements>::type...>;
 
   // Element type of the Nth array.
+  // 按零起始下标确定指针或切片的元素类型。
   template <size_t N>
   using ElementType = typename std::tuple_element<N, ElementTypes>::type;
 
+  // 仅保存各段元素个数，实例本身不分配或持有数据区。
   constexpr explicit LayoutImpl(IntToSize<SizeSeq>... sizes)
       : size_{sizes...} {}
 
   // Alignment of the layout, equal to the strictest alignment of all elements.
   // All pointers passed to the methods of layout must be aligned to this value.
+  // 基地址必须满足所有段中最严格的对齐要求。
   static constexpr size_t Alignment() {
     return adl_barrier::Max(AlignOf<Elements>::value...);
   }
@@ -391,14 +428,18 @@ class LayoutImpl<std::tuple<Elements...>, std::index_sequence<SizeSeq...>,
   //   assert(x.Offset<1>() == 16);  // The doubles starts from 16.
   //
   // Requires: `N <= NumSizes && N < sizeof...(Ts)`.
+  // 基地址已对齐，第一段无须在前面填充。
   template <size_t N, EnableIf<N == 0> = 0>
   constexpr size_t Offset() const {
     return 0;
   }
 
+  // 后续段的起点只依赖前面各段的长度和本段对齐。
   template <size_t N, EnableIf<N != 0> = 0>
   constexpr size_t Offset() const {
+    // 缺少前一段长度时无法推出当前字节偏移。
     static_assert(N < NumOffsets, "Index out of bounds");
+    // 先将前一段元素数换算为字节并加到段首，再为当前段补齐空隙。
     return adl_barrier::Align(
         Offset<N - 1>() + SizeOf<ElementType<N - 1>>() * size_[N - 1],
         ElementAlignment<N>::value);
@@ -412,12 +453,14 @@ class LayoutImpl<std::tuple<Elements...>, std::index_sequence<SizeSeq...>,
   //   Layout<int, double> x(3, 4);
   //   assert(x.Offset<int>() == 0);      // The ints starts from 0.
   //   assert(x.Offset<double>() == 16);  // The doubles starts from 16.
+  // 按类型取得唯一字段下标后复用同一套偏移递推。
   template <class T>
   constexpr size_t Offset() const {
     return Offset<ElementIndex<T>()>();
   }
 
   // Offsets in bytes of all arrays for which the offsets are known.
+  // 只展开能确定起点的字段，结果单位为字节。
   constexpr std::array<size_t, NumOffsets> Offsets() const {
     return {{Offset<OffsetSeq>()...}};
   }
@@ -431,8 +474,10 @@ class LayoutImpl<std::tuple<Elements...>, std::index_sequence<SizeSeq...>,
   //   assert(x.Size<1>() == 4);
   //
   // Requires: `N < NumSizes`.
+  // 按下标读取元素个数，用作字节长度时还需乘元素大小。
   template <size_t N>
   constexpr size_t Size() const {
+    // 知道段首并不代表已提供这一段的长度。
     static_assert(N < NumSizes, "Index out of bounds");
     return size_[N];
   }
@@ -445,12 +490,14 @@ class LayoutImpl<std::tuple<Elements...>, std::index_sequence<SizeSeq...>,
   //   Layout<int, double> x(3, 4);
   //   assert(x.Size<int>() == 3);
   //   assert(x.Size<double>() == 4);
+  // 按唯一元素类型取出构造时传入的计数。
   template <class T>
   constexpr size_t Size() const {
     return Size<ElementIndex<T>()>();
   }
 
   // The number of elements of all arrays for which they are known.
+  // 仅返回已知前缀的元素数，不为未知段填零。
   constexpr std::array<size_t, NumSizes> Sizes() const {
     return {{Size<SizeSeq>()...}};
   }
@@ -467,16 +514,21 @@ class LayoutImpl<std::tuple<Elements...>, std::index_sequence<SizeSeq...>,
   //
   // Requires: `N <= NumSizes && N < sizeof...(Ts)`.
   // Requires: `p` is aligned to `Alignment()`.
+  // 从外部字节缓冲区取得指定数组首地址，调用方保证空间足够。
   template <size_t N, class Char>
   CopyConst<Char, ElementType<N>>* Pointer(Char* p) const {
+    // 暂时去掉只读限定以检查输入是否为单字节字符指针。
     using C = typename std::remove_const<Char>::type;
     static_assert(
         std::is_same<C, char>() || std::is_same<C, unsigned char>() ||
             std::is_same<C, signed char>(),
         "The argument must be a pointer to [const] [signed|unsigned] char");
+    // 所有段的偏移都基于已对齐的起始地址计算。
     constexpr size_t alignment = Alignment();
     (void)alignment;
+    // 偏移只能补偿段间空隙，无法修正传错的基地址。
     assert(reinterpret_cast<uintptr_t>(p) % alignment == 0);
+    // 先按字节移动，再转为保留只读属性的元素指针。
     return reinterpret_cast<CopyConst<Char, ElementType<N>>*>(p + Offset<N>());
   }
 
@@ -493,6 +545,7 @@ class LayoutImpl<std::tuple<Elements...>, std::index_sequence<SizeSeq...>,
   //   double* doubles = x.Pointer<double>(p);
   //
   // Requires: `p` is aligned to `Alignment()`.
+  // 按类型访问要求唯一，固定节点中两个小端整数字段须改用下标。
   template <class T, class Char>
   CopyConst<Char, T>* Pointer(Char* p) const {
     return Pointer<ElementIndex<T>()>(p);
@@ -514,6 +567,7 @@ class LayoutImpl<std::tuple<Elements...>, std::index_sequence<SizeSeq...>,
   //
   // Note: We're not using ElementType alias here because it does not compile
   // under MSVC.
+  // 一次取出所有可定位段的指针，包括长度仍未知的下一段。
   template <class Char>
   std::tuple<CopyConst<
       Char, typename std::tuple_element<OffsetSeq, ElementTypes>::type>*...>
@@ -534,6 +588,7 @@ class LayoutImpl<std::tuple<Elements...>, std::index_sequence<SizeSeq...>,
   //
   // Requires: `N < NumSizes`.
   // Requires: `p` is aligned to `Alignment()`.
+  // 把段首和元素数配对成视图，底层存储仍归调用方。
   template <size_t N, class Char>
   SliceType<CopyConst<Char, ElementType<N>>> Slice(Char* p) const {
     return SliceType<CopyConst<Char, ElementType<N>>>(Pointer<N>(p), Size<N>());
@@ -551,6 +606,7 @@ class LayoutImpl<std::tuple<Elements...>, std::index_sequence<SizeSeq...>,
   //   Span<double> doubles = x.Slice<double>(p);
   //
   // Requires: `p` is aligned to `Alignment()`.
+  // 通过唯一类型确定切片下标，沿用按序访问的长度限制。
   template <class T, class Char>
   SliceType<CopyConst<Char, T>> Slice(Char* p) const {
     return Slice<ElementIndex<T>()>(p);
@@ -572,6 +628,7 @@ class LayoutImpl<std::tuple<Elements...>, std::index_sequence<SizeSeq...>,
   //
   // Note: We're not using ElementType alias here because it does not compile
   // under MSVC.
+  // 只为长度已知的字段展开切片，避免猜测末段边界。
   template <class Char>
   std::tuple<SliceType<CopyConst<
       Char, typename std::tuple_element<SizeSeq, ElementTypes>::type>>...>
@@ -590,8 +647,11 @@ class LayoutImpl<std::tuple<Elements...>, std::index_sequence<SizeSeq...>,
   //   unsigned char* p = new unsigned char[x.AllocSize()];  // 48 bytes
   //
   // Requires: `NumSizes == sizeof...(Ts)`.
+  // 计算容纳全部数组所需的字节数，包含段间填充。
   constexpr size_t AllocSize() const {
+    // 最后一段长度也必须给出才能确定分配终点。
     static_assert(NumTypes == NumSizes, "You must specify sizes of all fields");
+    // 末段起点已含之前的填充，末段结束后不再额外对齐。
     return Offset<NumTypes - 1>() +
            SizeOf<ElementType<NumTypes - 1>>() * size_[NumTypes - 1];
   }
@@ -659,9 +719,11 @@ class LayoutImpl<std::tuple<Elements...>, std::index_sequence<SizeSeq...>,
 
  private:
   // Arguments of `Layout::Partial()` or `Layout::Layout()`.
+  // 保存前缀中各数组的元素数，空前缀也预留一格以避免零长数组。
   size_t size_[NumSizes > 0 ? NumSizes : 1];
 };
 
+// 由已知长度数生成两组下标，可定位段最多比已知长度多一段。
 template <size_t NumSizes, class... Ts>
 using LayoutType = LayoutImpl<
     std::tuple<Ts...>, std::make_index_sequence<NumSizes>,
@@ -675,15 +737,18 @@ using LayoutType = LayoutImpl<
 // Check out the public API of internal_layout::LayoutImpl above. The type is
 // internal to the library but its methods are public, and they are inherited
 // by `Layout`.
+// 完整布局让每一段都有长度，固定键值节点据此在同一缓冲区定位五段。
 template <class... Ts>
 class Layout : public internal_layout::LayoutType<sizeof...(Ts), Ts...> {
  public:
+  // 构造前拒绝空类型序列和不适合作为数组元素的类型。
   static_assert(sizeof...(Ts) > 0, "At least one field is required");
   static_assert(
       std::conjunction_v<internal_layout::IsLegalElementType<Ts>...>,
       "Invalid element type (see IsLegalElementType)");
 
   // The result type of `Partial()` with `NumSizes` arguments.
+  // 前缀布局保留全部字段类型，仅缩短已知长度序列。
   template <size_t NumSizes>
   using PartialType = internal_layout::LayoutType<NumSizes, Ts...>;
 
@@ -713,8 +778,10 @@ class Layout : public internal_layout::LayoutType<sizeof...(Ts), Ts...> {
   //
   // Requires: `sizeof...(Sizes) <= sizeof...(Ts)`.
   // Requires: all arguments are convertible to `size_t`.
+  // 按参数个数构造部分布局，允许先用前几段取出后续长度。
   template <class... Sizes>
   static constexpr PartialType<sizeof...(Sizes)> Partial(Sizes&&... sizes) {
+    // 每个参数对应一段，超出字段数就无法匹配。
     static_assert(sizeof...(Sizes) <= sizeof...(Ts));
     return PartialType<sizeof...(Sizes)>(std::forward<Sizes>(sizes)...);
   }
@@ -727,6 +794,7 @@ class Layout : public internal_layout::LayoutType<sizeof...(Ts), Ts...> {
   //
   // Note: The sizes of the arrays must be specified in number of elements,
   // not in bytes.
+  // 完整构造按字段顺序接收元素数并传给基类保存。
   constexpr explicit Layout(internal_layout::TypeToSize<Ts>... sizes)
       : internal_layout::LayoutType<sizeof...(Ts), Ts...>(sizes...) {}
 };

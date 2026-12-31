@@ -7,6 +7,7 @@
 
 namespace std {
 
+// 让流式输出接受低分辨率系统时钟的时间点，返回同一条流以便继续写入。
 ostream& operator<<(ostream& out,
                     const seastar::lowres_system_clock::time_point& t);
 
