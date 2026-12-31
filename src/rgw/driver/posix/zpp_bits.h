@@ -226,10 +226,10 @@ struct access
     template <typename Type>
     constexpr static auto number_of_members();
 
-    // 下方展开只覆盖零至五十个成员，超界类型不能匹配访问接口。
+    // 约束检查的是推断或指定的成员数，自动探测最多尝试五十项。
     constexpr static auto max_visit_members = 50;
 
-    // 按声明顺序把成员引用一次性交给访问器，读入时可直接改写原对象。
+    // 按结构化绑定的顺序交出成员引用，桶缓存显式列出字段，不在这里展开整个目录条目。
     ZPP_BITS_INLINE constexpr static decltype(auto) visit_members(
         auto && object,
         auto && visitor) requires(0 <=
@@ -2046,7 +2046,7 @@ struct size_varint : option<size_varint>
 };
 } // namespace options
 
-// 输出归档把调用者给出的字段依次写入同一缓冲区，桶缓存另外生成 LMDB 键。
+// 桶缓存把名字和实例直接拼成 LMDB 键，值中则按顺序分别编码这两个字符串及后续字段。
 template <concepts::byte_view ByteView, typename... Options>
 class basic_out
 {
@@ -2711,7 +2711,7 @@ protected:
     std::size_t m_position{};
 };
 
-// 桶缓存使用这个外层入口，将一条目录记录编码到独立字符串。
+// 桶缓存初次填充、处理 ADD 通知和更新已有桶缓存时，都用此入口编码目录条目。
 template <concepts::byte_view ByteView = std::vector<std::byte>, typename... Options>
 class out : public basic_out<ByteView, Options...>
 {
@@ -2741,13 +2741,13 @@ public:
                       enlarger != std::tuple{1, 1}) {
             // 记住写入前的长度，避免只覆盖前部时截掉原有尾部。
             auto end = m_data.size();
-            // 桶缓存按约定从名字、实例写到 flags，正文数据不在这组实参里。
+            // 桶缓存从名字、实例写到 flags，省略独立的命名空间字段和对象正文。
             auto result = serialize_many(items...);
             // 即使中途失败也按游标判断是否收缩，不能用字符串长度代替错误码。
             if (m_position >= end) {
                 m_data.resize(m_position);
             }
-            // 返回值只反映编码结果，缓存调用者随后才执行 put 和 commit。
+            // 编码成功后调用方才执行 put，批量填充时要等目录遍历返回才提交事务。
             return result;
         } else {
             // 固定视图或关闭收缩时直接返回各字段的处理结果。
@@ -2842,7 +2842,7 @@ public:
     // 从当前偏移依次填充目标字段，不按字段名查找，也不自动跳过未知字段。
     ZPP_BITS_INLINE constexpr auto operator()(auto &&... items)
     {
-        // 列举方在成功后还要恢复修改时间，再由列表回调按版本、命名空间等条件筛选。
+        // 列举方成功后用秒和纳秒还原修改时间，列表回调再从键中解析命名空间并筛选版本。
         return serialize_many(items...);
     }
 
@@ -2907,7 +2907,7 @@ private:
     ZPP_BITS_INLINE constexpr errc serialize_many(auto && first_item,
                                                   auto &&... items)
     {
-        // 字段失败就停止，先前赋值仍然有效，调用方不能把半条记录交给列表回调。
+        // 首个错误会中断解码，已读字段和游标都不回滚，直接重试会从当前偏移开始。
         if (auto result = serialize_one(first_item); failure(result))
             [[unlikely]] {
             // 桶列表在此错误传回后终止进程，没有跳过当前条目继续读的分支。
@@ -2918,7 +2918,7 @@ private:
         return serialize_many(items...);
     }
 
-    // 实参耗尽即返回成功，这里没有要求游标正好到达输入末尾。
+    // 读完指定字段即返回成功，桶缓存读到 flags 后即使还有尾随字节也不会报错。
     ZPP_BITS_INLINE constexpr errc serialize_many()
     {
         return {};
