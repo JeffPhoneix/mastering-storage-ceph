@@ -97,6 +97,21 @@ if (do_flush)
 
 比较两个 PendingEvent 的参数。一个携带需要唤醒的人，另一个携带需要执行的刷新动作。它们都没有普通日志事件体，却不能随手丢弃。恢复过程则从 [重放线程](../../src/mds/MDLog.cc#L1935) 和可读状态重新开始，不能使用上一进程的内存队列还原历史。
 
+**[以写位置为键登记等待者 · Journaler.cc L1005–1008](../../src/osdc/Journaler.cc#L1005)**
+
+<a href="../../src/osdc/Journaler.cc#L1005">
+
+```cpp
+if (onsafe) {
+  // 后续追加不会改变这次等待的目标字节位置。
+  waitfor_safe[write_pos].push_back(wrap_finisher(onsafe));
+}
+```
+
+</a>
+
+假定 write_pos 为 200，safe_pos 为 160。这里把回调登记在 200，主动刷新还要沿[flush 的内部调用](../../src/osdc/Journaler.cc#L1023)继续读。如果两个位置已经相同，[完成回调交给 finisher](../../src/osdc/Journaler.cc#L998)，也不需要重复写入一份数据。
+
 ## 重新启动时如何读出已经写入的事件？
 
 **[读取一条记录，再按事件格式解码 · MDLog.cc L2038–2047](../../src/mds/MDLog.cc#L2038)**
@@ -143,7 +158,7 @@ le->replay(mds);
 
 ## 顺着源码复盘
 
-[在提交保护范围内分配事件序号](../../src/mds/MDLog.cc#L483) → [编码后取得当前追加位置](../../src/mds/MDLog.cc#L789) → [让等待动作排在已有事件后面](../../src/mds/MDLog.cc#L873) → [刷新请求同样可以经队列交接](../../src/mds/MDLog.cc#L901) → [读取一条记录，再按事件格式解码](../../src/mds/MDLog.cc#L2038) → [重新取得 MDS 锁后确认守护进程仍可继续](../../src/mds/MDLog.cc#L2142)
+[在提交保护范围内分配事件序号](../../src/mds/MDLog.cc#L483) → [编码后取得当前追加位置](../../src/mds/MDLog.cc#L789) → [让等待动作排在已有事件后面](../../src/mds/MDLog.cc#L873) → [刷新请求同样可以经队列交接](../../src/mds/MDLog.cc#L901) → [以写位置为键登记等待者](../../src/osdc/Journaler.cc#L1005) → [读取一条记录，再按事件格式解码](../../src/mds/MDLog.cc#L2038) → [重新取得 MDS 锁后确认守护进程仍可继续](../../src/mds/MDLog.cc#L2142)
 
 E 已经取得序号，进度查询却还看不到对应字节，是否矛盾？不矛盾。沿提交线程观察编码、追加、等待登记和实际通知，才能判断 E 走到了哪里。
 

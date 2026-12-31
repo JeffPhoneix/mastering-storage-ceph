@@ -45,7 +45,7 @@ ObjectStore::Transaction::collect_contexts(
 
 </a>
 
-在这里选取的分支里，先排除调试选项，再将 data_size 与当时取到的阈值严格比较。即便比较值恰好为 4096，阈值若也是 4096，就不会从这个分支创建延迟操作。
+先在[写入版本分派](../../src/os/bluestore/BlueStore.cc#L15445)核对 use_write_v2。本段只解释经典分配写入器。另一条实现会使用[第二版 Writer](../../src/os/bluestore/BlueStore.cc#L15406)，判断延迟写时需要另行追踪。在经典分支里，先排除调试选项，再将 data_size 与当时取到的阈值严格比较。即便比较值恰好为 4096，阈值若也是 4096，就不会从这个分支创建延迟操作。
 
 **[给延迟事务编号并编码进键值事务 · BlueStore.cc L13132–13138](../../src/os/bluestore/BlueStore.cc#L13132)**
 

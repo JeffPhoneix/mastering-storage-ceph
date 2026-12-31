@@ -126,13 +126,34 @@ if (!repop->rep_aborted) {
 
 普通写路径有原始消息且尚未回复时，给应答加上 ACK 和 ONDISK 并递交发送。网络随后断开，客户端仍可能完全没收到。另一路 [按队头连续清理](../../src/osd/PrimaryLogPG.cc#L13651) 处理成功动作和聚合对象的退出，不能把所有回调都解释为发包。
 
+## 所有分片都确认了同一份数据吗？
+
+**[根据目标决定是否编码空事务 · ReplicatedBackend.cc L1488–1495](../../src/osd/ReplicatedBackend.cc#L1488)**
+
+<a href="../../src/osd/ReplicatedBackend.cc#L1488">
+
+```cpp
+if (!parent->should_send_op(peer, soid)) {
+  ObjectStore::Transaction t;
+  // 对端仍要解码事务并写 PG 日志，所以空事务也要编码。
+  encode(t, wr->get_data());
+} else {
+  bufferlist p, d;
+  // 按共同特性编码对象操作，分离后的载荷和数据走不同消息段。
+  op_t.encode(p, d, get_parent()->min_peer_features());
+```
+
+</a>
+
+上述三副本例子假定每个目标都接收对象变更。若额外的恢复目标暂时不应接收这次对象操作，复制后端会编码空事务，消息仍[携带日志条目](../../src/osd/ReplicatedBackend.cc#L1508)。该目标确认了交给它的事务。等待集合清空并不能单独证明恢复目标已经补齐全部对象正文。
+
 ![三份提交的等待集合](images/wait.svg)
 
 图中换成 B、本地 A、C 依次完成。把 C 的回复移到 A 之前，观察集合清空的时刻怎样变化。
 
 ## 顺着源码复盘
 
-[取本轮实际参与的分片](../../src/osd/ReplicatedBackend.cc#L827) → [本地事务带着提交回调入队](../../src/osd/ReplicatedBackend.cc#L867) → [远端确认要带 ONDISK](../../src/osd/ReplicatedBackend.cc#L952) → [本地完成只移除自己](../../src/osd/ReplicatedBackend.cc#L901) → [聚合状态还要检查是否已经中止](../../src/osd/PrimaryLogPG.cc#L13571) → [取出应答并交给客户端连接](../../src/osd/PrimaryLogPG.cc#L5395)
+[取本轮实际参与的分片](../../src/osd/ReplicatedBackend.cc#L827) → [本地事务带着提交回调入队](../../src/osd/ReplicatedBackend.cc#L867) → [远端确认要带 ONDISK](../../src/osd/ReplicatedBackend.cc#L952) → [本地完成只移除自己](../../src/osd/ReplicatedBackend.cc#L901) → [聚合状态还要检查是否已经中止](../../src/osd/PrimaryLogPG.cc#L13571) → [取出应答并交给客户端连接](../../src/osd/PrimaryLogPG.cc#L5395) → [根据目标决定是否编码空事务](../../src/osd/ReplicatedBackend.cc#L1488)
 
 只收到 B、C 的确认时，A 能返回普通写成功吗？在这个集合中不能。若应用最终超时，也不能反推 A 一定未提交。沿第 8 章追踪本地提交点，再沿第 2 章查响应的接受条件。
 

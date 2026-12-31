@@ -132,9 +132,31 @@ auto ctx = new LambdaContext(
 
 对照 [结束事件跟踪](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1488) 和 [把这份工作真正排队](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1491)。代码中的匿名函数体先写出来，却要到排队后才有机会运行。逐行阅读时，记得把它放回实际执行顺序。
 
+## 快照回放用什么表示完成？
+
+**[最终进度写失败时终止回放 · Replayer.cc L1554–1562](../../src/tools/rbd_mirror/image_replayer/snapshot/Replayer.cc#L1554)**
+
+<a href="../../src/tools/rbd_mirror/image_replayer/snapshot/Replayer.cc#L1554">
+
+```cpp
+if (r < 0) {
+  derr << "failed to update local snapshot progress: " << cpp_strerror(r)
+       << dendl;
+  // 最终完成标记未确认时不能通知成功或解除远端起点依赖。
+  if (complete) {
+    // only fail if this was the final update
+    handle_replay_complete(r, "failed to update local snapshot progress");
+    return;
+  }
+```
+
+</a>
+
+换成基于快照的复制，这里看的是本地非主快照的进度。若只是中间更新失败，下面会[释放正在写进度的标志](../../src/tools/rbd_mirror/image_replayer/snapshot/Replayer.cc#L1573)并返回。若 complete 已置位，错误则提前结束回放，只有最终更新成功才往下[通知镜像更新](../../src/tools/rbd_mirror/image_replayer/snapshot/Replayer.cc#L1578)。不要把日志回放的 on_ready 搬到这条路径上。
+
 ## 顺着源码复盘
 
-[将旧实例逐个同目标表比对](../../src/tools/rbd_mirror/PoolReplayer.cc#L742) → [新实例完成初始化后才登记](../../src/tools/rbd_mirror/PoolReplayer.cc#L782) → [区分 on_ready 与 on_commit](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1396) → [更新处理状态并继续推进](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1432) → [根据本地提交结果通知远端日志客户端](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1455) → [在工作队列上继续调度刷新](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1474)
+[将旧实例逐个同目标表比对](../../src/tools/rbd_mirror/PoolReplayer.cc#L742) → [新实例完成初始化后才登记](../../src/tools/rbd_mirror/PoolReplayer.cc#L782) → [区分 on_ready 与 on_commit](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1396) → [更新处理状态并继续推进](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1432) → [根据本地提交结果通知远端日志客户端](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1455) → [在工作队列上继续调度刷新](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1474) → [最终进度写失败时终止回放](../../src/tools/rbd_mirror/image_replayer/snapshot/Replayer.cc#L1554)
 
 处理量持续增加，是否足以证明复制点同样前进？查同一条目的 commit_tid、提交回调结果与后续刷新。单独看到 ready 只能说明流水线能够继续。
 

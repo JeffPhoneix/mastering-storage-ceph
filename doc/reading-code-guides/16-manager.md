@@ -46,6 +46,26 @@ const bool active_in_map = map.active_gid == monc.get_global_id();
 
 还没有 active_mgr 才需要构造它。注意 background_init 和 [回调里的信标](../../src/mgr/MgrStandby.cc#L566)。刚创建对象时就宣布服务都已可用，会漏掉这段后台工作。
 
+**[决定是否在信标中公布服务地址 · MgrStandby.cc L393–401](../../src/mgr/MgrStandby.cc#L393)**
+
+<a href="../../src/mgr/MgrStandby.cc#L393">
+
+```cpp
+bool available = false;
+// 备用实例不参与初始化超时判断，始终报告尚不可用。
+if (active_mgr != nullptr) {
+  // 正常初始化未完成时才检查超时，超过期限会把主实例置为已初始化。
+  available = active_mgr->is_initialized() || active_mgr->exceeded_initialization_expiration();
+}
+
+// 只有准备通告可用时才附上服务端地址，其他情况发送空地址集。
+auto addrs = available ? active_mgr->get_server_addrs() : entity_addrvec_t();
+```
+
+</a>
+
+available 有两个成立条件。初始化正常结束时可以发布，初始化超过期限时同样可能发布。用后者作为反例，收到带地址的活动信标仍不足以断定每个管理模块都已经正常启动。
+
 ## 谁提供调节所依赖的状态？
 
 **[给一份上报确定来源身份 · DaemonServer.cc L918–925](../../src/mgr/DaemonServer.cc#L918)**
@@ -93,7 +113,7 @@ r, detail = self.execute(plan_)
 
 ## 顺着源码复盘
 
-[用全局编号判断本机角色](../../src/mgr/MgrStandby.cc#L534) → [初始化活动实例](../../src/mgr/MgrStandby.cc#L552) → [给一份上报确定来源身份](../../src/mgr/DaemonServer.cc#L918) → [依次核对运行状态和计划名](../../src/pybind/mgr/balancer/module.py#L828)
+[用全局编号判断本机角色](../../src/mgr/MgrStandby.cc#L534) → [初始化活动实例](../../src/mgr/MgrStandby.cc#L552) → [决定是否在信标中公布服务地址](../../src/mgr/MgrStandby.cc#L393) → [给一份上报确定来源身份](../../src/mgr/DaemonServer.cc#L918) → [依次核对运行状态和计划名](../../src/pybind/mgr/balancer/module.py#L828)
 
 一份计划已经执行返回，所有对象都到了新位置吗？还要核查服务端记录的映射、各端实际采用的版本和回填进度。沿第 14、3、11 章继续。
 

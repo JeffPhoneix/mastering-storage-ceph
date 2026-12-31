@@ -143,9 +143,25 @@ return (ret < 0 ? ret : s->err.ret);
 
 例如 ret 为 0 而请求错误状态中仍有负值时，process_request 会把后者交给调用者。若流程本身已经返回负值，则优先保留那个错误。这样就能解释为什么上面那段 return 0 不能独自说明 PUT 的结果。
 
+**[成功的 PUT 也可以带有内部状态编号 · rgw_rest_s3.cc L3717–3721](../../src/rgw/rgw_rest_s3.cc#L3717)**
+
+<a href="../../src/rgw/rgw_rest_s3.cc#L3717">
+
+```cpp
+    if (s->cct->_conf->rgw_s3_success_create_obj_status) {
+      op_ret = get_success_retcode(
+	s->cct->_conf->rgw_s3_success_create_obj_status);
+      // 成功状态也按内部编号的负值写入 s->err.ret，例如 HTTP 201 对应 -STATUS_CREATED。
+      set_req_state_err(s, op_ret);
+```
+
+</a>
+
+若配置成功创建对象返回 201，[状态转换](../../src/rgw/rgw_rest_s3.cc#L3700)会选取 STATUS_CREATED。[内部状态](../../src/rgw/rgw_common.cc#L384)按负值保存，[协议映射](../../src/rgw/rgw_common.cc#L51)却是 HTTP 201 Created。只看整数的正负不能判定客户端收到失败响应。
+
 ## 顺着源码复盘
 
-[缺少操作时终止请求](../../src/rgw/rgw_process.cc#L615) → [核验请求者的身份](../../src/rgw/rgw_process.cc#L639) → [参数检查通过才做预处理](../../src/rgw/rgw_process.cc#L491) → [第二处限流与授权后的脚本](../../src/rgw/rgw_process.cc#L503) → [执行操作并进入协议完成阶段](../../src/rgw/rgw_process.cc#L519) → [分开观察操作与协议状态](../../src/rgw/rgw_process.cc#L787) → [归还操作和处理器后决定函数返回值](../../src/rgw/rgw_process.cc#L813)
+[缺少操作时终止请求](../../src/rgw/rgw_process.cc#L615) → [核验请求者的身份](../../src/rgw/rgw_process.cc#L639) → [参数检查通过才做预处理](../../src/rgw/rgw_process.cc#L491) → [第二处限流与授权后的脚本](../../src/rgw/rgw_process.cc#L503) → [执行操作并进入协议完成阶段](../../src/rgw/rgw_process.cc#L519) → [分开观察操作与协议状态](../../src/rgw/rgw_process.cc#L787) → [归还操作和处理器后决定函数返回值](../../src/rgw/rgw_process.cc#L813) → [成功的 PUT 也可以带有内部状态编号](../../src/rgw/rgw_rest_s3.cc#L3717)
 
 若看到 -ERR_RATE_LIMITED，能否断定用户已经通过认证？先比较[调度器的错误转换](../../src/rgw/rgw_process.cc#L626)与上面的第二处限流。
 

@@ -81,7 +81,7 @@ if (_acting.empty() || up || up_primary) {
 
 假定本轮要求同时返回 up 和 acting。原始候选还会经过 upmap、在线筛选和主节点亲和处理。把 up 暂记作 [B,C,D]，再假设已经存在有效临时集合 [A,B,C]，临时主节点为 A。新图希望数据去 D，不等于 D 已经接管服务。
 
-**[没有临时集合时才沿用 up · OSDMap.cc L4080–4084](../../src/osd/OSDMap.cc#L4080)**
+**[过滤后的临时向量为空才沿用 up · OSDMap.cc L4080–4084](../../src/osd/OSDMap.cc#L4080)**
 
 <a href="../../src/osd/OSDMap.cc#L4080">
 
@@ -97,9 +97,30 @@ if (_acting.empty()) {
 
 如果去掉临时集合，还要问临时主节点是否已单独指定。只有对应值为 -1 时才拿 up_primary 填补。读这几行时分别画四个格子，up、up_primary、acting、acting_primary 各填一个。
 
+**[同一个下线成员有两种去向 · OSDMap.cc L3893–3902](../../src/osd/OSDMap.cc#L3893)**
+
+<a href="../../src/osd/OSDMap.cc#L3893">
+
+```cpp
+  if (p != pg_temp->end()) {
+    for (unsigned i=0; i<p->second.size(); i++) {
+      // 临时成员同样要过滤已删除和已下线的设备。
+      if (!exists(p->second[i]) || is_down(p->second[i])) {
+	// 复制池可直接跳过，纠删码池必须留下分片空槽。
+	if (pool.can_shift_osds()) {
+	  continue;
+	} else {
+	  temp.push_back(CRUSH_ITEM_NONE);
+	}
+```
+
+</a>
+
+若布局允许成员移位，三个成员全部下线可能让临时向量变空。但在保留分片位置的布局里，三个位置可以全部留下 CRUSH_ITEM_NONE。此时向量长度仍是 3，不能把所有成员都不可用等同于空向量。另查[临时主节点选择](../../src/osd/OSDMap.cc#L3910)，没有单独指定的主节点时，遍历也可能找不到合格成员。
+
 ## 顺着源码复盘
 
-[定位器可直接提供放置哈希](../../src/osd/OSDMap.cc#L3400) → [把放置输入、副本目标和权重交给规则](../../src/osd/OSDMap.cc#L3463) → [先取临时映射，再按需计算 up](../../src/osd/OSDMap.cc#L4066) → [没有临时集合时才沿用 up](../../src/osd/OSDMap.cc#L4080)
+[定位器可直接提供放置哈希](../../src/osd/OSDMap.cc#L3400) → [把放置输入、副本目标和权重交给规则](../../src/osd/OSDMap.cc#L3463) → [先取临时映射，再按需计算 up](../../src/osd/OSDMap.cc#L4066) → [过滤后的临时向量为空才沿用 up](../../src/osd/OSDMap.cc#L4080) → [同一个下线成员有两种去向](../../src/osd/OSDMap.cc#L3893)
 
 同一请求两次选择的主节点不同，先查哈希函数还是 epoch？在对象与定位参数不变的前提下，先比较映射版本和临时覆盖。接着查看 Objecter 实际使用的会话，才能知道报文发给谁。
 

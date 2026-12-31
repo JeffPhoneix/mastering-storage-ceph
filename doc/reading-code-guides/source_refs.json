@@ -340,6 +340,9 @@
   "src/crimson/os/seastore/async_cleaner.cc": {
     "1073": "2:bb76e324cce51903d814"
   },
+  "src/crimson/os/seastore/async_cleaner.h": {
+    "696": "2:50c7b66351ae6a075cfc"
+  },
   "src/crimson/os/seastore/backref/btree_backref_manager.cc": {
     "408": "2:42d67b4a810a49405e0d"
   },
@@ -452,7 +455,8 @@
     "1094": "2:e0fe3d7165c7119b1fa9",
     "1110": "2:60e20d60e0b8d8a9845e",
     "1126": "2:40d0967875e0e71b384b",
-    "1144": "2:baaa35e1c0960d138079"
+    "1144": "2:baaa35e1c0960d138079",
+    "2403": "2:e5edd2df6bd8d8e71f2b"
   },
   "src/crimson/osd/attr_cache_update.cc": {
     "14": "2:eacbf809aaa6f8902579"
@@ -492,6 +496,8 @@
   },
   "src/crimson/osd/replicated_backend.cc": {
     "175": "2:625f6960c89838c13c48",
+    "221": "2:c7ece712cacb3f3b7667",
+    "253": "2:500558913b3ae313da4f",
     "284": "2:721ef662eb23990e454d",
     "300": "2:6489cbc2a9b03f83fddf",
     "345": "2:0ff0890806220aafb519",
@@ -804,6 +810,11 @@
   "src/librbd/exclusive_lock/ImageDispatch.cc": {
     "278": "2:93c42296793ec35c18c1"
   },
+  "src/librbd/exclusive_lock/PostAcquireRequest.cc": {
+    "130": "2:977b2981a68add7c4e7b",
+    "163": "2:0c58b2ccdb5ccdaadeb5",
+    "170": "2:1114c7fbbbd3a6d1454f"
+  },
   "src/librbd/group/ListSnapshotsRequest.cc": {
     "189": "2:9b39afefe28ebedf3083"
   },
@@ -838,6 +849,9 @@
   },
   "src/librbd/io/SimpleSchedulerObjectDispatch.cc": {
     "75": "2:9c24dd9f900f33a48839"
+  },
+  "src/librbd/io/Utils.cc": {
+    "318": "2:cdbd1d628b88c6bbf63f"
   },
   "src/librbd/io/WriteBlockImageDispatch.cc": {
     "99": "2:5cda9d940184aebf800d"
@@ -986,6 +1000,7 @@
     "443": "2:ffc843486c8d5d83eea9"
   },
   "src/mds/Migrator.cc": {
+    "762": "2:25d139c6b4c16b887557",
     "1106": "2:861b06aa152998a04a26",
     "2476": "2:ce1c143edc964c9c6fc4",
     "2484": "2:8a79399aef90fb7cfc21",
@@ -1017,7 +1032,9 @@
     "2649": "2:93978f2a799e4ec820f4",
     "2655": "2:36d24499617f52cfb587",
     "2684": "2:246191916c0e5daacd93",
-    "3179": "2:4d56811bb3e6965892b3"
+    "3179": "2:4d56811bb3e6965892b3",
+    "4200": "2:af9a144bbbfe8f84c476",
+    "4228": "2:da2fdc025707e5da1833"
   },
   "src/mds/SessionMap.cc": {
     "548": "2:7476acbc4e014a59e1a5"
@@ -1111,6 +1128,7 @@
     "370": "2:86bb8550f6463241b191"
   },
   "src/mgr/MgrStandby.cc": {
+    "393": "2:bfd6d46848ff1d174879",
     "534": "2:2b819fd85400df139fa3",
     "544": "2:10b2e2449c56c86e856b",
     "552": "2:5434eb3a48b5396cb60f",
@@ -1183,7 +1201,8 @@
     "891": "2:62e0e5486c00cc4df06f",
     "1017": "2:f698a443047430bd5027",
     "1837": "2:f9d31081825f79272e77",
-    "2474": "2:6c55797d051ba29f10ea"
+    "2474": "2:6c55797d051ba29f10ea",
+    "6106": "2:dfa262707189ac7f8290"
   },
   "src/mon/OSDMonitor.h": {
     "964": "2:b68a3bb3ec2b08c19729"
@@ -1195,6 +1214,7 @@
     "757": "2:ce1ee7e6ea70ba215284",
     "937": "2:2eae51c02af3dcb188e2",
     "944": "2:f6c80dd05e822eae78ea",
+    "955": "2:95727c488f47f910f219",
     "959": "2:276183f9d9a6277e1f04",
     "970": "2:18e76a480f804164548e",
     "1038": "2:ce5684fe88a6d82af01f",
@@ -1237,6 +1257,7 @@
     "763": "2:f88a9e60d9df4db1ca14",
     "773": "2:3e0c17aff867a860d889",
     "779": "2:151e78d5c0c1ae128b1e",
+    "789": "2:5e2a74504a5526b78f8d",
     "2631": "2:1eff234170c6f11f5176"
   },
   "src/msg/async/dpdk/DPDK.cc": {
@@ -1295,7 +1316,9 @@
     "5163": "2:2c934c74021b0c336b0d",
     "5177": "2:afc15927d1a208dda3bf",
     "5191": "2:3b4d8046e6f4f39e4ab1",
-    "5203": "2:167949853c9f2bd95dc5"
+    "5203": "2:167949853c9f2bd95dc5",
+    "5229": "2:5cb42c667debb41db971",
+    "5237": "2:702a651e44b4a57a6c4c"
   },
   "src/os/bluestore/BlueFS.h": {
     "1632": "2:9eac2790dfd4e8a3c983"
@@ -1327,7 +1350,9 @@
     "13113": "2:b93bd410e4947322e4c4",
     "13132": "2:f98166d8df967bf4bddf",
     "13190": "2:2daf15d9974c63fda558",
-    "14807": "2:852f70af059633c7ea5b"
+    "14807": "2:852f70af059633c7ea5b",
+    "15406": "2:e65c605861a548de9ecd",
+    "15445": "2:0ce7d7a82f800554b8e9"
   },
   "src/os/bluestore/BlueStore.h": {
     "1492": "2:a4ebe0c76ca7e715b78e"
@@ -1377,6 +1402,10 @@
   "src/osd/ECBackend.cc": {
     "907": "2:2d39f017bacbc5403511",
     "940": "2:c590ac462602530d1c31",
+    "1027": "2:ebb697398cb786a4282c",
+    "1043": "2:1d79f487eb6eefadb87b",
+    "1053": "2:bb886aa30bf530a1cbf7",
+    "1064": "2:03bc4e3abbb79b967acb",
     "1381": "2:7bac9661650ea239ecbc",
     "1407": "2:90d6edf8e172fd611c2b",
     "1722": "2:4c2a9b98540f61ae1375"
@@ -1384,6 +1413,8 @@
   "src/osd/ECCommon.cc": {
     "1349": "2:0b2f8b81d21c5c29ec9d",
     "1356": "2:ba24a0177dfd1306679f",
+    "1510": "2:10cc05216933aee0f323",
+    "1521": "2:a9b17ad8e62154333eeb",
     "1531": "2:3200042f06d823c5997a"
   },
   "src/osd/ECExtentCache.cc": {
@@ -1412,10 +1443,13 @@
     "8739": "2:a42e54391bbebab17228",
     "8753": "2:ba7f757ddedc97f30dd5",
     "8767": "2:dc787ae13bce22936fdf",
+    "8804": "2:9ace58d58802bc12b6aa",
+    "8823": "2:c2e572189214885cd920",
     "11198": "2:f17334488d1121e3f84d",
     "11228": "2:617f56199e8c1d4d301a",
     "11236": "2:febe2a3aab0f7be4c681",
-    "11286": "2:feb3c3d27e57652c5f4e"
+    "11286": "2:feb3c3d27e57652c5f4e",
+    "12148": "2:eb27ea0befe4b36f39f4"
   },
   "src/osd/OSD.h": {
     "100": "2:f13f1ae63e49f2b5e4a2"
@@ -1428,6 +1462,8 @@
     "3385": "2:817d898dbe590076ad54",
     "3400": "2:4e00c923aabb723505a9",
     "3463": "2:fc01feda47b4a90bffb4",
+    "3893": "2:eac74f53093e099084bc",
+    "3910": "2:831fde9b29753de2c52e",
     "4066": "2:bc9b31a53ea7944c3c61",
     "4080": "2:4f2891e8ca3a6d5b61d4"
   },
@@ -1448,6 +1484,8 @@
     "969": "2:0eb4c137753b1252d39b"
   },
   "src/osd/PGLog.cc": {
+    "125": "2:82d7f5e2f4f7c70bbc07",
+    "145": "2:90b06e34af19bc0eef25",
     "508": "2:b267b2299c4a97711f99"
   },
   "src/osd/PGPeeringEvent.h": {
@@ -1463,6 +1501,8 @@
     "2065": "2:30e58780be64972340b7",
     "3262": "2:e05f77e8711170d0e6a2",
     "3267": "2:0655c7db7ab4eaf5b20c",
+    "3284": "2:b73c56c6434c6bc21d0c",
+    "3297": "2:a7b1d780e8d17dc80c11",
     "4153": "2:8638aa5e5188741cd704",
     "10113": "2:22e0be55b1651384c8b8"
   },
@@ -1499,6 +1539,7 @@
     "17044": "2:65e8ecf9f1d2382a75a3",
     "17068": "2:fc5e1ce7e011597fdcbd",
     "17076": "2:50a561c3dbbbc9648746",
+    "20094": "2:34faf3b4b0da3f4cbc80",
     "20103": "2:69c4e992d8bb4bbc1d0f",
     "20115": "2:26028b4f5765fe4f377d"
   },
@@ -1513,7 +1554,9 @@
     "879": "2:e966ff7028e7326c6d21",
     "901": "2:d60e5fef26733e2716a8",
     "952": "2:323d1e5e22f85cd77577",
-    "977": "2:7e32bcd8daf4f8a5c8f1"
+    "977": "2:7e32bcd8daf4f8a5c8f1",
+    "1488": "2:a42e54edb0734ca80683",
+    "1508": "2:55fe5cdf7e0080918684"
   },
   "src/osd/SnapMapper.cc": {
     "1297": "2:f0e19eb82edcbcfef37e"
@@ -1522,7 +1565,8 @@
     "207": "2:4d5bbdef290a629a7f2c"
   },
   "src/osd/osd_op_util.cc": {
-    "164": "2:6de97a86359181459f5e"
+    "164": "2:6de97a86359181459f5e",
+    "277": "2:abf58613ccffd87d97dd"
   },
   "src/osd/osd_perf_counters.cc": {
     "9": "2:b6f4f7b0d956b9f27d9e"
@@ -1549,9 +1593,12 @@
     "2284": "2:1dfcd1a599dc68324559"
   },
   "src/osd/scrubber/scrub_backend.cc": {
+    "968": "2:f52d82935a483ca5d5f1",
     "2158": "2:96065d2d3b1ad8167abf"
   },
   "src/osd/scrubber/scrub_machine.cc": {
+    "788": "2:de0bbcf5e47d2e4f355a",
+    "796": "2:802089a2d874e64510a2",
     "982": "2:5d2369d04818702ce7b2"
   },
   "src/osd/scrubber/scrub_reservations.cc": {
@@ -1561,7 +1608,10 @@
     "86": "2:0edc84a4ca321d0cda9c"
   },
   "src/osdc/Journaler.cc": {
-    "853": "2:f836856e025a39c3314e"
+    "853": "2:f836856e025a39c3314e",
+    "998": "2:6873dc468b2a226a7201",
+    "1005": "2:4f1855e5cf551aeb7029",
+    "1023": "2:1f849156ca72cd20a5a0"
   },
   "src/osdc/ObjectCacher.cc": {
     "1729": "2:fe5ab0c4e2f051535e95"
@@ -1579,17 +1629,24 @@
     "5972": "2:c19aac9b3626e056a59a",
     "6091": "2:48e43d5c8adc1096dd6a",
     "6112": "2:dd4d2089f243a5eae533",
-    "6116": "2:51a1f1f08eedd2c3eab2"
+    "6116": "2:51a1f1f08eedd2c3eab2",
+    "7323": "2:8d5472c8347d4bdb87c2",
+    "7340": "2:1010ff7fab9587b9ec40"
   },
   "src/osdc/Objecter.h": {
-    "1090": "2:f3967abd99109c338acd"
+    "1090": "2:f3967abd99109c338acd",
+    "5511": "2:2a31c6ca8b84b5f2377e",
+    "5521": "2:bab3b236325bc4dcb1d4",
+    "5539": "2:eacf21c3e06a982d28a8"
   },
   "src/osdc/Striper.cc": {
     "249": "2:ff4163591d7c7b379649",
     "267": "2:1c0debfbdd1322773730",
     "313": "2:c29e0027cf73429c8f60",
     "330": "2:40393cdbd61f6744b451",
-    "334": "2:6eb875be92d65e720484"
+    "334": "2:6eb875be92d65e720484",
+    "615": "2:c712ddc6c65a8c59a54c",
+    "634": "2:3a4933abd7a2b772c7cf"
   },
   "src/osdc/WritebackHandler.h": {
     "48": "2:8ce258732453fee9909c"
@@ -1779,6 +1836,7 @@
     "232": "2:ca869aeef306a470cacf"
   },
   "src/rgw/driver/rados/rgw_data_sync.cc": {
+    "2223": "2:228f007fbac28ed4499a",
     "2256": "2:4af5e6a673a31381fd52",
     "2266": "2:4f1e8241cecac2f73d3a",
     "2282": "2:82ba6915d5856aeed2f9",
@@ -1909,6 +1967,10 @@
   "src/rgw/rgw_cksum.cc": {
     "33": "2:6d23b1c4dcb8c6f93dd2"
   },
+  "src/rgw/rgw_common.cc": {
+    "51": "2:b663c0bc8cebfab19610",
+    "384": "2:622bf739a9fb68fe1648"
+  },
   "src/rgw/rgw_common.h": {
     "903": "2:9c1b5dcf4ab6bd46095b"
   },
@@ -2020,6 +2082,8 @@
     "274": "2:f106f366fb4df3dd764d"
   },
   "src/rgw/rgw_rest_s3.cc": {
+    "3700": "2:2ac77e3a17fcd7597999",
+    "3717": "2:630a894fa06924a16ba6",
     "8032": "2:934cc29e529f6119dd69"
   },
   "src/rgw/rgw_rest_s3.h": {
@@ -2164,7 +2228,10 @@
     "1491": "2:35765e409b39830f6522"
   },
   "src/tools/rbd_mirror/image_replayer/snapshot/Replayer.cc": {
-    "733": "2:25fdc3058b9e6f80a174"
+    "733": "2:25fdc3058b9e6f80a174",
+    "1554": "2:8ba6a80da818a20a6216",
+    "1573": "2:17fc2111f522db94093a",
+    "1578": "2:081888e9edea7dd2d9f5"
   },
   "src/tools/rbd_mirror/image_replayer/snapshot/Utils.cc": {
     "22": "2:718d5e624e79a31e17f3"

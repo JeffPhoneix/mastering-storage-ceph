@@ -75,6 +75,28 @@ return peers->all_committed.get_shared_future();
 
 若两条远端回复先到，本地回调就会触发 complete_write。两条路径都用 at_version 与 last_complete 完成写入，不能把某个固定来源当成最后一位。
 
+**[给不同目标选择是否携带完整事务 · replicated_backend.cc L221–231](../../src/crimson/osd/replicated_backend.cc#L221)**
+
+<a href="../../src/crimson/osd/replicated_backend.cc#L221">
+
+```cpp
+    if (pg.should_send_op(pg_shard, hoid) &&
+	!(_new_clone && pg.is_missing_on_peer(pg_shard, hoid))) {
+      // 复用已编码的载荷，所有成员共享本笔事务号。
+      m = new_repop_msg(
+	pg_shard, hoid, encoded_txn_p_bl, encoded_txn_d_bl, osd_op_p,
+	min_epoch, map_epoch, log_entries, true, tid);
+    } else {
+      // 无法直接执行时只同步日志，避免在缺少源对象时执行克隆。
+      m = new_repop_msg(
+	pg_shard, hoid, encoded_txn_p_bl, encoded_txn_d_bl, osd_op_p,
+	min_epoch, map_epoch, log_entries, false, tid);
+```
+
+</a>
+
+另取一个缺少新克隆的目标。它可以走参数为 false 的分支，仍有日志和事务标识，并在后面[登记到参与列表](../../src/crimson/osd/replicated_backend.cc#L253)。计数归零只说明交给各参与者的这笔工作已经确认。数据补齐还要看回填和恢复任务。
+
 ## 等待期间换了参与集合
 
 **[用异常结束旧的等待并清表 · replicated_backend.cc L345–355](../../src/crimson/osd/replicated_backend.cc#L345)**
@@ -101,7 +123,7 @@ void ReplicatedBackend::on_actingset_changed(bool same_primary)
 
 ## 顺着源码复盘
 
-[按事务号建立在途记录](../../src/crimson/osd/replicated_backend.cc#L175) → [未归零就等待同一个完成信号](../../src/crimson/osd/replicated_backend.cc#L300) → [记录分片落盘进度再判断是否结束](../../src/crimson/osd/replicated_backend.cc#L373) → [用异常结束旧的等待并清表](../../src/crimson/osd/replicated_backend.cc#L345)
+[按事务号建立在途记录](../../src/crimson/osd/replicated_backend.cc#L175) → [未归零就等待同一个完成信号](../../src/crimson/osd/replicated_backend.cc#L300) → [记录分片落盘进度再判断是否结束](../../src/crimson/osd/replicated_backend.cc#L373) → [给不同目标选择是否携带完整事务](../../src/crimson/osd/replicated_backend.cc#L221) → [用异常结束旧的等待并清表](../../src/crimson/osd/replicated_backend.cc#L345)
 
 只知道某个远端更新了 last_complete_ondisk，能否断定整笔写已完成？还要看减一后的 pending，另一个分片或本地事务可能仍未完成。
 

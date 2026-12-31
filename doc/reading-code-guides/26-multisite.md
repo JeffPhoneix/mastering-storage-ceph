@@ -53,7 +53,29 @@
 
 设 A 和 B 依次派发，B 先完成。[遍历位置](../../src/rgw/driver/rados/rgw_data_sync.cc#L2282)可以已经指向 B，A 仍在处理。这里没有用遍历位置直接证明任务已完成。
 
-## 遍历结束后检查所有权
+## 哪一刻检查了所有权？
+
+**[取下一页之前检查锁与竞标结果 · rgw_data_sync.cc L2223–2233](../../src/rgw/driver/rados/rgw_data_sync.cc#L2223)**
+
+<a href="../../src/rgw/driver/rados/rgw_data_sync.cc#L2223">
+
+```cpp
+if (!lease_cr->is_locked()) {
+  tn->log(1, "lease is lost, abort");
+  lost_lock = true;
+  break;
+  }
+
+// 竞标落后时让出分片，仍可在持租期间刷新已完成前缀。
+if (!sc->env->bid_manager->is_highest_bidder(shard_id)) {
+  tn->log(1, "lost bid");
+  lost_bid = true;
+  break;
+```
+
+</a>
+
+先回到取页循环的顶部。两个标志记录检查当时观察到的状态，下面的 drain_all 负责等待在途任务，紧随其后的分支没有再调用一次 is_locked。
 
 **[收回在途任务后选择如何保存进度 · rgw_data_sync.cc L2290–2302](../../src/rgw/driver/rados/rgw_data_sync.cc#L2290)**
 
@@ -77,7 +99,7 @@ if (lost_bid) {
 
 </a>
 
-若 lost_bid 为真，调用跟踪器的 flush。否则还须未丢锁才会切换状态，并取 next_step_marker 作为增量起点。[写状态对象](../../src/rgw/driver/rados/rgw_data_sync.cc#L2305)本身也可能报错，内存里换了状态并不足以证明下次能从这里恢复。
+若 lost_bid 为真，调用跟踪器的 flush。否则还须 lost_lock 为假才会切换状态，并取 next_step_marker 作为增量起点。[写状态对象](../../src/rgw/driver/rados/rgw_data_sync.cc#L2305)本身也可能报错，内存里换了状态并不足以证明下次能从这里恢复。
 
 ## 元数据日志已经裁剪怎么办？
 
@@ -136,8 +158,8 @@ int i = tag_index(tag);
 
 ## 顺着源码复盘
 
-[解析失败时尝试更新高水位后跳过](../../src/rgw/driver/rados/rgw_data_sync.cc#L2256) → [由跟踪器登记，再按并发窗口启动协程](../../src/rgw/driver/rados/rgw_data_sync.cc#L2266) → [收回在途任务后选择如何保存进度](../../src/rgw/driver/rados/rgw_data_sync.cc#L2290) → [本地历史早于远端保留范围时回到初始化](../../src/rgw/driver/rados/rgw_sync.cc#L3121) → [初始化遇忙时退避重来](../../src/rgw/driver/rados/rgw_sync.cc#L3152) → [回收链带标签与最小等待时间入队](../../src/rgw/driver/rados/rgw_gc.cc#L156)
+[解析失败时尝试更新高水位后跳过](../../src/rgw/driver/rados/rgw_data_sync.cc#L2256) → [由跟踪器登记，再按并发窗口启动协程](../../src/rgw/driver/rados/rgw_data_sync.cc#L2266) → [取下一页之前检查锁与竞标结果](../../src/rgw/driver/rados/rgw_data_sync.cc#L2223) → [收回在途任务后选择如何保存进度](../../src/rgw/driver/rados/rgw_data_sync.cc#L2290) → [本地历史早于远端保留范围时回到初始化](../../src/rgw/driver/rados/rgw_sync.cc#L3121) → [初始化遇忙时退避重来](../../src/rgw/driver/rados/rgw_sync.cc#L3152) → [回收链带标签与最小等待时间入队](../../src/rgw/driver/rados/rgw_gc.cc#L156)
 
-如果在 drain_all 期间丢锁，且 lost_bid 为假，还会写入新的增量起点吗？回到 else if 的条件，失去锁时不进入这段写入。
+如果只知道在 drain_all 期间丢了锁，能否断言不会发起状态写入？不能。要看之前的检查有没有置位 lost_lock 或 lost_bid，以及后续状态写入的实际结果。
 
 上一篇 [25 对象网关写入与索引](25-put.md)　·　[目录](README.md)　·　下一篇 [27 对象类与服务端扩展](27-cls.md)

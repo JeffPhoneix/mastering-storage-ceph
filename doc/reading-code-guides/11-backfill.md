@@ -85,9 +85,34 @@ if (pending_backfill_updates.empty() &&
 
 逐目标检查进度是否向前。推进到末尾才会构造 [FINISH 消息](../../src/osd/PrimaryLogPG.cc#L17068)，中途采用 [PROGRESS](../../src/osd/PrimaryLogPG.cc#L17076)。继续沿 [接收端生成确认](../../src/osd/PrimaryLogPG.cc#L5621) 和 [主端接收确认](../../src/osd/PrimaryLogPG.cc#L5654) 看最后一跳。
 
+## 对照巡检的完成条件
+
+**[收齐巡检图后仍然要检查抢占 · scrub_machine.cc L796–807](../../src/osd/scrubber/scrub_machine.cc#L796)**
+
+<a href="../../src/osd/scrubber/scrub_machine.cc#L796">
+
+```cpp
+if (scrbr->get_preemptor().disable_and_test()) {  // a test&set
+
+
+  dout(10) << "WaitReplicas::react(const GotReplicas&) PREEMPTED!" << dendl;
+  // 发生过抢占时跳过比图，保留原起点重新调度。
+  return transit<PendingTimer>();
+
+} else {
+  // 经典后端比较各图、处理快照映射修正、推进起点并唤醒等待写入。
+  scrbr->maps_compare_n_cleanup();
+  // 范围已经推进，仍须等本块的摘要修改收尾。
+  return transit<WaitDigestUpdate>();
+```
+
+</a>
+
+回填用有序进度确认完成范围。巡检则在[所有图已经就绪](../../src/osd/scrubber/scrub_machine.cc#L788)之后，封闭本轮抢占窗口并检查结果。若本段已经被抢占，转入 PendingTimer，未被抢占才会比较各图并等摘要更新。即使收到最后一份图，也不能直接推导修复已经完成。
+
 ## 顺着源码复盘
 
-[以每个目标自己的位置建立扫描区间](../../src/osd/PrimaryLogPG.cc#L16724) → [以最早的在途对象限制前进范围](../../src/osd/PrimaryLogPG.cc#L17019) → [结算对象统计再前移游标](../../src/osd/PrimaryLogPG.cc#L17034) → [区分已扫到末尾与可以宣告结束](../../src/osd/PrimaryLogPG.cc#L17044)
+[以每个目标自己的位置建立扫描区间](../../src/osd/PrimaryLogPG.cc#L16724) → [以最早的在途对象限制前进范围](../../src/osd/PrimaryLogPG.cc#L17019) → [结算对象统计再前移游标](../../src/osd/PrimaryLogPG.cc#L17034) → [区分已扫到末尾与可以宣告结束](../../src/osd/PrimaryLogPG.cc#L17044) → [收齐巡检图后仍然要检查抢占](../../src/osd/scrubber/scrub_machine.cc#L796)
 
 如果 K2 一直没有完成，能否据 K3 的成功更新最后完成位置为 K3？不能。要先核对在途集合和等待结算的有序前缀。巡检发现不一致与把缺失内容补齐也是两件不同的事。
 

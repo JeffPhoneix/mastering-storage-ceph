@@ -45,6 +45,22 @@ return _fsync(h, false);
 
 这里 force_dirty 为假。再看 [内部刷新](../../src/os/bluestore/BlueFS.cc#L5177) 的另一个 true，它属于 _flush_F。不要把两个参数混成同一开关。
 
+**[选择异步写时的显式等待 · BlueFS.cc L5229–5233](../../src/os/bluestore/BlueFS.cc#L5229)**
+
+<a href="../../src/os/bluestore/BlueFS.cc#L5229">
+
+```cpp
+if (!cct->_conf->bluefs_sync_write) {
+  list<aio_t> completed_ios;
+  _claim_completed_aios(h, &completed_ios);
+  _wait_for_aio(h);
+  completed_ios.clear();
+```
+
+</a>
+
+向外看一层编译条件。这里要求包含 libaio 支持且没有开启 bluefs_sync_write，才会接管完成链并显式等待。[刷新设备](../../src/os/bluestore/BlueFS.cc#L5237)在条件块之后，不能因为未走这次等待就认为跳过了设备刷新。
+
 ## 数据刷新后还欠谁一次通知？
 
 **[先处理数据再登记脏元数据 · BlueFS.cc L5177–5187](../../src/os/bluestore/BlueFS.cc#L5177)**
@@ -86,7 +102,7 @@ if (h->file->is_dirty || force_dirty) {
 
 ## 顺着源码复盘
 
-[对照 Flush 与 Sync](../../src/os/bluestore/BlueRocksEnv.cc#L298) → [写句柄加锁后走普通同步](../../src/os/bluestore/BlueFS.cc#L5163) → [先处理数据再登记脏元数据](../../src/os/bluestore/BlueFS.cc#L5177) → [比较已经稳定的序号与文件目标](../../src/os/bluestore/BlueFS.cc#L5191)
+[对照 Flush 与 Sync](../../src/os/bluestore/BlueRocksEnv.cc#L298) → [写句柄加锁后走普通同步](../../src/os/bluestore/BlueFS.cc#L5163) → [选择异步写时的显式等待](../../src/os/bluestore/BlueFS.cc#L5229) → [先处理数据再登记脏元数据](../../src/os/bluestore/BlueFS.cc#L5177) → [比较已经稳定的序号与文件目标](../../src/os/bluestore/BlueFS.cc#L5191)
 
 文件的 is_dirty 为假，能断言对应日志已经稳定吗？不能。还需要比较两个序号。上层的对象提交、这里的文件同步、底层每种设备的持久化行为，分别需要各自的证据。
 

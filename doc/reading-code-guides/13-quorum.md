@@ -95,9 +95,25 @@ last_commit_time = ceph_clock_now();
 
 再看 [向其他成员传递已提交内容](../../src/mon/Paxos.cc#L1119) 和 [刷新后结束本轮](../../src/mon/Paxos.cc#L1145)。这里用 90 和 91 表示本例的 Paxos 版本。第 14 章讨论各业务服务自己的映射版本，数字不要求一一对应。
 
+**[先检查本轮更新状态和回复来源 · Paxos.cc L955–959](../../src/mon/Paxos.cc#L955)**
+
+<a href="../../src/mon/Paxos.cc#L955">
+
+```cpp
+ceph_assert(is_updating() || is_updating_previous());
+// 重复接受会触发断言，这里没有静默忽略重复消息。
+ceph_assert(accepted.count(from) == 0);
+// 记录该成员已经完成候选写入。
+accepted.insert(from);
+```
+
+</a>
+
+不能把 accepted 理解成可以随便重复插入的集合。较早的[提议号检查](../../src/mon/Paxos.cc#L937)和旧轮次检查各有返回路径。通过这些检查后，如果同一来源已经登记过，这里会触发断言。收到 ACCEPT 也不等于这个值已经完成本轮提交。
+
 ## 顺着源码复盘
 
-[检查参选状态和支持票](../../src/mon/ElectionLogic.cc#L240) → [开始本轮时先记入自己](../../src/mon/Paxos.cc#L757) → [以当前 quorum 的成员集合为准](../../src/mon/Paxos.cc#L970) → [将下一版本和变更装入事务](../../src/mon/Paxos.cc#L1038) → [完成回调推进本地版本](../../src/mon/Paxos.cc#L1094)
+[检查参选状态和支持票](../../src/mon/ElectionLogic.cc#L240) → [开始本轮时先记入自己](../../src/mon/Paxos.cc#L757) → [以当前 quorum 的成员集合为准](../../src/mon/Paxos.cc#L970) → [将下一版本和变更装入事务](../../src/mon/Paxos.cc#L1038) → [完成回调推进本地版本](../../src/mon/Paxos.cc#L1094) → [先检查本轮更新状态和回复来源](../../src/mon/Paxos.cc#L955)
 
 三个 Monitor 的配置里暂时失去一位，是否一定无法更新？不能从配置数直接得出答案。要查选举结果、实际 quorum、当前提议和本地事务的阶段。
 

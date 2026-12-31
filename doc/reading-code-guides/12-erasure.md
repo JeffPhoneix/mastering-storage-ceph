@@ -80,9 +80,29 @@ if (ec_write_reply_op.committed) {
 
 当 [pending_commits 降为零](../../src/osd/ECBackend.cc#L940)，程序请流水线尝试结束。实际调用 [on_all_commit](../../src/osd/ECCommon.cc#L1531) 还有自己的执行位置。不能用收到任意四份回包来替换这套判断。
 
+**[队首还有第二个等待计数 · ECCommon.cc L1510–1518](../../src/osd/ECCommon.cc#L1510)**
+
+<a href="../../src/osd/ECCommon.cc#L1510">
+
+```cpp
+void ECCommon::RMWPipeline::try_finish_rmw() {
+  while (waiting_commit.size() > 0) {
+    // 取一份强引用，出队及回调期间仍可访问操作。
+    OpRef op = waiting_commit.front();
+
+    // 缓存准备未完时提交计数也可能为零，必须同时检查两者。
+    if (op->pending_commits != 0 || op->pending_cache_ops != 0) {
+      return;
+    }
+```
+
+</a>
+
+即使后面的写请求全部确认，只要队首 pending_cache_ops 仍为 1，循环就直接返回。必须轮到本操作且这两个计数都为零，才会[弹出队首并交给 finish_rmw](../../src/osd/ECCommon.cc#L1521)。
+
 ## 缺片时换一个问题
 
-**[把需要的片与可用的片交给编码实现 · ECBackend.cc L1722–1728](../../src/osd/ECBackend.cc#L1722)**
+**[巡检检查可用集合能否解码 · ECBackend.cc L1722–1728](../../src/osd/ECBackend.cc#L1722)**
 
 <a href="../../src/osd/ECBackend.cc#L1722">
 
@@ -98,11 +118,25 @@ return (r == 0);
 
 </a>
 
-在本章的参数假设下，六片里四片完好且版本一致，理论上可以还原内容。实现把可用集合交给插件判断。即使这个判断通过，也没说明刚才那次写的提交计数已经归零，更没说明丢失的两个分片已经写回。
+这段函数可从[巡检摘要检查](../../src/osd/scrubber/scrub_backend.cc#L968)进入。它用来判断现有分片能否满足解码要求。在本章的参数假设下，六片里四片完好且版本一致，理论上可以还原内容。实现把可用集合交给插件判断。即使这个判断通过，也没说明刚才那次写的提交计数已经归零，更没说明丢失的两个分片已经写回。
+
+**[读回复检查本次所需分片 · ECBackend.cc L1064–1066](../../src/osd/ECBackend.cc#L1064)**
+
+<a href="../../src/osd/ECBackend.cc#L1064">
+
+```cpp
+if (attrs_satisfied && omap_satisfied) {
+  // 目标取本次请求的分片，实际解码留给客户端读或恢复读各自的完成器。
+  err = ec_impl->minimum_to_decode(want_to_read, have, dummy_minimum);
+```
+
+</a>
+
+实际读回复根据[这次想读的分片](../../src/osd/ECBackend.cc#L1027)准备 want_to_read，并单独检查[所需属性是否已取得](../../src/osd/ECBackend.cc#L1043)以及[指定的 OMAP 来源是否报错](../../src/osd/ECBackend.cc#L1053)。少量数据可恢复时，这笔请求若还需要未取得的属性，仍不能跨过这道判断。
 
 ## 顺着源码复盘
 
-[同时构造成员并依据池属性选择](../../src/osd/ECSwitch.h#L51) → [将完成处理和请求身份交给读改写操作](../../src/osd/ECBackend.cc#L1381) → [空事务也可能登记一次等待](../../src/osd/ECCommon.cc#L1356) → [只有 committed 分支扣减](../../src/osd/ECBackend.cc#L907) → [把需要的片与可用的片交给编码实现](../../src/osd/ECBackend.cc#L1722)
+[同时构造成员并依据池属性选择](../../src/osd/ECSwitch.h#L51) → [将完成处理和请求身份交给读改写操作](../../src/osd/ECBackend.cc#L1381) → [空事务也可能登记一次等待](../../src/osd/ECCommon.cc#L1356) → [只有 committed 分支扣减](../../src/osd/ECBackend.cc#L907) → [队首还有第二个等待计数](../../src/osd/ECCommon.cc#L1510) → [巡检检查可用集合能否解码](../../src/osd/ECBackend.cc#L1722) → [读回复检查本次所需分片](../../src/osd/ECBackend.cc#L1064)
 
 一个分片不含本次更新的数据，是否就可以不等它？先看写计划是否真的跳过该事务，再看计数与回复。只检查分片字节数会漏掉携带其他状态的事务。
 

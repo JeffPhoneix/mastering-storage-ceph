@@ -67,6 +67,20 @@ if (p->second.is_incomplete())
 
 注意第三个实参。第一遍启用[非主分片资格过滤](../../src/osd/PeeringState.cc#L2055)，第二遍放开这个过滤。两个结果可以指向同一个分片，但含义不同。任何一边都没有候选时，[失败分支](../../src/osd/PeeringState.cc#L3267) 还要根据 up 与 acting 的差异决定是否请求撤下临时映射。
 
+**[是否需要改变本轮取日志的来源 · PeeringState.cc L3284–3286](../../src/osd/PeeringState.cc#L3284)**
+
+<a href="../../src/osd/PeeringState.cc#L3284">
+
+```cpp
+if ((repeat_getlog != nullptr) &&
+    (info.last_update < auth_log_shard->second.last_update) &&
+    pool.info.is_nonprimary_shard(get_log_shard->first.shard)) {
+```
+
+</a>
+
+若调用者允许记录重选、本地落后于权威候选，且初选的日志来源属于非主分片，[本轮先改选权威候选](../../src/osd/PeeringState.cc#L3297)，同时置位 repeat_getlog。这样就能分别理解本轮向谁取、后面是否还需再选。三个前提缺一时不能照搬这条路线。
+
 ## 取到日志就能立即拼起来吗？
 
 **[发现本地更新与对端日志之间有缺口 · PeeringState.cc L10113–10118](../../src/osd/PeeringState.cc#L10113)**
@@ -103,7 +117,7 @@ ceph_assert(log.head >= olog.tail && olog.head >= log.tail);
 
 ## 顺着源码复盘
 
-[先求历史与更新下界](../../src/osd/PeeringState.cc#L2022) → [排除历史过旧或不完整的项](../../src/osd/PeeringState.cc#L2044) → [区分权威候选与日志来源](../../src/osd/PeeringState.cc#L3262) → [发现本地更新与对端日志之间有缺口](../../src/osd/PeeringState.cc#L10113) → [核对本地历史与送来历史的范围](../../src/osd/PGLog.cc#L508)
+[先求历史与更新下界](../../src/osd/PeeringState.cc#L2022) → [排除历史过旧或不完整的项](../../src/osd/PeeringState.cc#L2044) → [区分权威候选与日志来源](../../src/osd/PeeringState.cc#L3262) → [是否需要改变本轮取日志的来源](../../src/osd/PeeringState.cc#L3284) → [发现本地更新与对端日志之间有缺口](../../src/osd/PeeringState.cc#L10113) → [核对本地历史与送来历史的范围](../../src/osd/PGLog.cc#L508)
 
 一个分片已经被选作日志来源，是否代表它持有所有对象的最新正文？不能从这个选择推出结论。日志描述版本要求，真正让各分片补齐还要有恢复和回填流程。
 

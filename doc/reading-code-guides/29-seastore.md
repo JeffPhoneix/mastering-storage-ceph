@@ -177,9 +177,28 @@ co_await journal->submit_record(
 
 回调用 start_seq 推进日志头，并把记录基址和序号交给缓存。紧跟着[更新日志尾部](../../src/crimson/os/seastore/transaction_manager.cc#L1126)时，普通脏数据和反向引用各有自己的最早位置。两条记录的保留需求可能不同。
 
+**[两种尾部位置何时共同约束回收 · async_cleaner.h L696–703](../../src/crimson/os/seastore/async_cleaner.h#L696)**
+
+<a href="../../src/crimson/os/seastore/async_cleaner.h#L696">
+
+```cpp
+journal_seq_t get_journal_tail() const {
+  // 任一类记录仍被依赖就必须保留，取两个尾中较早者。
+  if (tail_include_alloc) {
+    return std::min(get_alloc_tail(), get_dirty_tail());
+  } else {
+    // 无需保留分配记录时只看脏尾。
+    return get_dirty_tail();
+  }
+```
+
+</a>
+
+假设分配尾为 80，脏数据尾为 100。只有开启 tail_include_alloc 才取较早的 80，关闭时使用 100。[构造日志回收器](../../src/crimson/os/seastore/transaction_manager.cc#L2403)会看缓存与数据后端是不是纯随机块布局，还会检查是否强制启用相应行为。看到两个位置都被更新，不代表两者都在限制回收。
+
 ## 顺着源码复盘
 
-[新建 OSD 的后端配置与候选值](../../src/common/options/global.yaml.in#L4227) → [将有效配置和数据目录交给工厂](../../src/crimson/osd/main.cc#L251) → [按名称直接构造原生后端](../../src/crimson/os/futurized_store.cc#L20) → [进入预留阶段后重新估算用量](../../src/crimson/os/seastore/transaction_manager.cc#L833) → [分别计算三个维度的正差](../../src/crimson/os/seastore/transaction_manager.cc#L848) → [尝试补足失败时记录超量](../../src/crimson/os/seastore/transaction_manager.cc#L866) → [等外置写结束再更新逻辑映射](../../src/crimson/os/seastore/transaction_manager.cc#L1053) → [从提交结果提取日志序号和记录基址](../../src/crimson/os/seastore/transaction_manager.cc#L1110)
+[新建 OSD 的后端配置与候选值](../../src/common/options/global.yaml.in#L4227) → [将有效配置和数据目录交给工厂](../../src/crimson/osd/main.cc#L251) → [按名称直接构造原生后端](../../src/crimson/os/futurized_store.cc#L20) → [进入预留阶段后重新估算用量](../../src/crimson/os/seastore/transaction_manager.cc#L833) → [分别计算三个维度的正差](../../src/crimson/os/seastore/transaction_manager.cc#L848) → [尝试补足失败时记录超量](../../src/crimson/os/seastore/transaction_manager.cc#L866) → [等外置写结束再更新逻辑映射](../../src/crimson/os/seastore/transaction_manager.cc#L1053) → [从提交结果提取日志序号和记录基址](../../src/crimson/os/seastore/transaction_manager.cc#L1110) → [两种尾部位置何时共同约束回收](../../src/crimson/os/seastore/async_cleaner.h#L696)
 
 能否在外置写结束时直接完成流水线句柄？回查[句柄完成的位置](../../src/crimson/os/seastore/transaction_manager.cc#L1144)，它位于等待日志提交和处理返回结果之后。
 

@@ -73,6 +73,53 @@ ex->buffer_extents.emplace_back(cur - offset + buffer_offset, x_len);
 
 对象 0 的 8 KiB 要分给用户缓冲区的首尾两处，对象 1 再填中间。[Filer 交给 Objecter](../../src/osdc/Filer.cc#L86) 时还携带截断边界与序号，避免把一次布局换算当成读取的全部约束。
 
+## 两个对象的错误会怎样交回？
+
+**[只有一段时直接交出原回调 · Objecter.h L5521–5526](../../src/osdc/Objecter.h#L5521)**
+
+<a href="../../src/osdc/Objecter.h#L5521">
+
+```cpp
+    if (extents.size() == 1) {
+      // 截断大小来自该段，截断序列由整次调用提供。
+      read_trunc(extents[0].oid, extents[0].oloc, extents[0].offset,
+		 extents[0].length, snap, bl, flags, extents[0].truncate_size,
+		 trunc_seq, onfinish, 0, 0, op_flags);
+    } else {
+```
+
+</a>
+
+当前算例有两段对象区间，会为每一段分配一份结果，并由[汇聚回调](../../src/osdc/Objecter.h#L5539)统一收尾。对照下面这个参数 r 的去向。
+
+**[进入组装时没有传下汇总错误码 · Objecter.h L5511–5513](../../src/osdc/Objecter.h#L5511)**
+
+<a href="../../src/osdc/Objecter.h#L5511">
+
+```cpp
+void finish(int r) override {
+  objecter->_sg_read_finish(extents, resultbl, bl, onfinish);
+}
+```
+
+</a>
+
+**[依据缓冲区间合并，末尾不主动补零 · Objecter.cc L7323–7327](../../src/osdc/Objecter.cc#L7323)**
+
+<a href="../../src/osdc/Objecter.cc#L7323">
+
+```cpp
+  r.add_partial_result(cct, *bit, eit->buffer_extents);
+}
+bl->clear();
+// 清空原输出后按条带布局组装，单片段则直接移交缓冲区。
+r.assemble_result(cct, *bl, false);
+```
+
+</a>
+
+假设对象 0 的首尾结果完整，对象 1 没有返回数据。[组装器](../../src/osdc/Striper.cc#L615)在后面遇到实际数据时才填上前面的空缺，所以两个 4 KiB 片段中间可补出 64 KiB 的零。若末尾也没有后续数据，[尾部开关](../../src/osdc/Striper.cc#L634)为假，空缺不会在这一步补齐。最终回调收到[组装后的字节数](../../src/osdc/Objecter.cc#L7340)，不能认为所有子读错误都会原样传到文件层。
+
 ## 某一段没有对象怎么办？
 
 **[等待读取结果并单独处理不存在 · Client.cc L13370–13378](../../src/client/Client.cc#L13370)**
@@ -93,7 +140,7 @@ auto wait_and_copy = [&](C_SaferCond &onfinish, bufferlist &tbl, int wanted) {
 
 </a>
 
-这里把 -ENOENT 当成零长度再判断，其他负值直接返回。若出现短读，还要看[当前有效文件长度](../../src/client/Client.cc#L13390)。只凭对象缺失不能区分空洞和文件末尾。
+若文件层确实收到了负值，这里把 -ENOENT 当成零长度再判断，其他负值直接返回。这个判断对单区间直接回调尤其重要。若出现短读，还要看[当前有效文件长度](../../src/client/Client.cc#L13390)。只凭对象缺失不能区分空洞和文件末尾。
 
 **[保留已读前缀，重新取文件长度 · Client.cc L13031–13040](../../src/client/Client.cc#L13031)**
 
@@ -118,7 +165,7 @@ if (checkeof) {
 
 ## 顺着源码复盘
 
-[用条带号和槽位计算对象号](../../src/osdc/Striper.cc#L267) → [不同对象或不连续范围新建一项](../../src/osdc/Striper.cc#L313) → [单独保存每段的缓冲区目标](../../src/osdc/Striper.cc#L334) → [等待读取结果并单独处理不存在](../../src/client/Client.cc#L13370) → [保留已读前缀，重新取文件长度](../../src/client/Client.cc#L13031)
+[用条带号和槽位计算对象号](../../src/osdc/Striper.cc#L267) → [不同对象或不连续范围新建一项](../../src/osdc/Striper.cc#L313) → [单独保存每段的缓冲区目标](../../src/osdc/Striper.cc#L334) → [只有一段时直接交出原回调](../../src/osdc/Objecter.h#L5521) → [进入组装时没有传下汇总错误码](../../src/osdc/Objecter.h#L5511) → [依据缓冲区间合并，末尾不主动补零](../../src/osdc/Objecter.cc#L7323) → [等待读取结果并单独处理不存在](../../src/client/Client.cc#L13370) → [保留已读前缀，重新取文件长度](../../src/client/Client.cc#L13031)
 
 若只把条带数改为 1，还能按原表演算吗？先看 [单条带的特殊处理](../../src/osdc/Striper.cc#L249)，此时会把计算用的单元大小改成对象大小。
 

@@ -94,9 +94,29 @@ if (!op_has_sufficient_caps(op)) {
 
 此处已经具备发送明确拒绝的条件，与请求发出后没有任何响应的超时不同。若客户端收到这条 -EPERM，沿刚才的条件检查授权范围即可。第 7 章的副本提交集合还没有在这个分支建立。
 
+**[从连接取出权限并决定如何建立会话能力 · OSD.cc L8804–8812](../../src/osd/OSD.cc#L8804)**
+
+<a href="../../src/osd/OSD.cc#L8804">
+
+```cpp
+auto& caps_info = con->get_peer_caps_info();
+// 显式全权授权无需再解析权限串。
+if (caps_info.allow_all) {
+  s->caps.set_allow_all();
+  return true;
+// 普通授权必须先从二进制载荷解出字符串。
+} else if (caps_info.caps.length() > 0) {
+  bufferlist::const_iterator p = caps_info.caps.cbegin();
+  string str;
+```
+
+</a>
+
+显式 allow_all 在这里直接生效。普通权限串还需解码并[解析为会话权限](../../src/osd/OSD.cc#L8823)，解析失败和未提供有效权限串各有返回 false 的出口。身份核验完成后，仍需完成这次会话初始化，才能继续沿上面的对象权限判断阅读。
+
 ## 顺着源码复盘
 
-[由收到消息的连接取出会话](../../src/osd/PG.cc#L419) → [组合定位信息和当前操作所需权限](../../src/osd/PG.cc#L432) → [逐项检查会话持有的授权](../../src/osd/OSDCap.cc#L485) → [在主 PG 把未获许可转换成错误回复](../../src/osd/PrimaryLogPG.cc#L2524)
+[由收到消息的连接取出会话](../../src/osd/PG.cc#L419) → [组合定位信息和当前操作所需权限](../../src/osd/PG.cc#L432) → [逐项检查会话持有的授权](../../src/osd/OSDCap.cc#L485) → [在主 PG 把未获许可转换成错误回复](../../src/osd/PrimaryLogPG.cc#L2524) → [从连接取出权限并决定如何建立会话能力](../../src/osd/OSD.cc#L8804)
 
 为什么“已连上集群”和“可以修改某个对象”不能相互替代？连接给出当前会话，操作给出本次所需能力。两份信息到 PG 才在同一处比较。
 

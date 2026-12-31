@@ -88,11 +88,28 @@ if (!last) {
 
 </a>
 
-[接收方把 is_last 传入收尾函数](../../src/mds/Migrator.cc#L3940)。若它是假，进入 IMPORT_FINISHING 后立即返回。最后一条才会继续经过 [提交 EImportFinish](../../src/mds/Migrator.cc#L4027)、延迟过期处理和[解冻子树](../../src/mds/Migrator.cc#L4035)。这里能确认调用顺序，不能把 submit_entry 直接当成等待持久化结束。
+[接收方把 is_last 传入收尾函数](../../src/mds/Migrator.cc#L3940)。若它是假，进入 IMPORT_FINISHING 后立即返回。正常收取 Finish 消息时，最后一条才会继续经过 [提交 EImportFinish](../../src/mds/Migrator.cc#L4027)、延迟过期处理和[解冻子树](../../src/mds/Migrator.cc#L4035)。这里能确认调用顺序，不能把 submit_entry 直接当成等待持久化结束。
+
+**[对端退出时对已进入收尾的导入继续处理 · Migrator.cc L762–767](../../src/mds/Migrator.cc#L762)**
+
+<a href="../../src/mds/Migrator.cc#L762">
+
+```cpp
+      case IMPORT_FINISHING:
+	ceph_assert(dir);
+	dout(10) << "import state=finishing : finishing import on " << *dir << dendl;
+	// 已收到首轮结束消息，源端退出也可在本地完成接管并通知副本。
+	import_finish(dir, true);
+	break;
+```
+
+</a>
+
+若导出方在两条消息之间退出，导入方已处于 IMPORT_FINISHING，故障处理会直接调用 import_finish(dir, true)。这里依靠本地状态决定是否继续，已经没有必要等待原导出方补发最后一条消息。其他导入状态有各自的处置分支。
 
 ## 顺着源码复盘
 
-[导出前先检查文件系统与集群状态](../../src/mds/Migrator.cc#L1106) → [按目录、阶段和迁移编号核对确认](../../src/mds/Migrator.cc#L2484) → [更新权威关系并登记完成回调](../../src/mds/Migrator.cc#L2522) → [非末次通知保留导入状态](../../src/mds/Migrator.cc#L3999)
+[导出前先检查文件系统与集群状态](../../src/mds/Migrator.cc#L1106) → [按目录、阶段和迁移编号核对确认](../../src/mds/Migrator.cc#L2484) → [更新权威关系并登记完成回调](../../src/mds/Migrator.cc#L2522) → [非末次通知保留导入状态](../../src/mds/Migrator.cc#L3999) → [对端退出时对已进入收尾的导入继续处理](../../src/mds/Migrator.cc#L762)
 
 日志出现 ExportAck 可以宣布迁移完成吗？要继续查看导出方的日志回调和通知阶段，再到导入方核对末次标记、子树状态与解冻。
 

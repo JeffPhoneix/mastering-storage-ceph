@@ -57,7 +57,27 @@ return 0;
 
 </a>
 
-从准备参数里圈出 off、len、snapc、bl。同时记下两个后续会写回的字段，tid 用来关联操作，objver 留给对象版本。函数在 op_submit 之后直接返回 0。这里找不到等待三个 OSD 完成的条件。图按常见异步顺序展开，函数返回与回调执行之间没有由这个返回语句建立的先后保证。
+从准备参数里圈出 off、len、snapc、bl。同时记下两个正常路径会用到的字段，tid 用来关联操作，objver 留给对象版本。函数在 op_submit 之后直接返回 0。这里找不到等待三个 OSD 完成的条件。图按常见异步顺序展开，函数返回与回调执行之间没有由这个返回语句建立的先后保证。
+
+**[有完成处理时，池错误可直接交还给调用者 · Objecter.cc L4017–4025](../../src/osdc/Objecter.cc#L4017)**
+
+<a href="../../src/osdc/Objecter.cc#L4017">
+
+```cpp
+case RECALC_OP_TARGET_POOL_EIO:
+  // 只有存在接收方时才分派错误，资源回收与是否有回调无关。
+  if (op->has_completion()) {
+    op->complete(make_error_code(osdc_errc::pool_eio), -EIO,
+                 service.get_executor());
+  }
+  // 此时尚未挂入会话，按实际取得的预算和名额清理。
+  _finish_unsent_op(op);
+  return;
+```
+
+</a>
+
+如果首次定位已经判定池处于 I/O 错误状态，Objecter 可以在发包前以 -EIO 完成并回收未发送的操作。这一支连正常发送路径的 tid 回填都没有走到。看到外层返回 0，不能据此断定已经有可以在网络上查找的请求。
 
 ## 一次 flush 要等后来发出的写吗？
 
@@ -170,7 +190,7 @@ if (r == 0 && c->blp && c->blp->length() > 0) {
 
 ## 顺着源码复盘
 
-[长度检查和负载封装](../../src/librados/librados_c.cc#L3088) → [写入登记、提交和立即返回](../../src/librados/IoCtxImpl.cc#L1299) → [在同一把锁下分配序号并登记](../../src/librados/IoCtxImpl.cc#L392) → [按进入时的序号划定等待范围](../../src/librados/IoCtxImpl.cc#L477) → [写回返回值并发出通知](../../src/librados/IoCtxImpl.cc#L2689) → [记录接收地址，同时建立借用外部内存的缓冲视图](../../src/librados/IoCtxImpl.cc#L1131) → [区分直接填充、需要拷贝与无法交付](../../src/librados/IoCtxImpl.cc#L2700)
+[长度检查和负载封装](../../src/librados/librados_c.cc#L3088) → [写入登记、提交和立即返回](../../src/librados/IoCtxImpl.cc#L1299) → [有完成处理时，池错误可直接交还给调用者](../../src/osdc/Objecter.cc#L4017) → [在同一把锁下分配序号并登记](../../src/librados/IoCtxImpl.cc#L392) → [按进入时的序号划定等待范围](../../src/librados/IoCtxImpl.cc#L477) → [写回返回值并发出通知](../../src/librados/IoCtxImpl.cc#L2689) → [记录接收地址，同时建立借用外部内存的缓冲视图](../../src/librados/IoCtxImpl.cc#L1131) → [区分直接填充、需要拷贝与无法交付](../../src/librados/IoCtxImpl.cc#L2700)
 
 假设 A 返回了错误，B 成功，C 仍未结束。flush 可以返回吗？可以，只要前两次写的登记已撤下。要找 A 的结果，用 A 的完成对象，继续沿下一章的 tid 查找响应。
 

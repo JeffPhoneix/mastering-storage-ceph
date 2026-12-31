@@ -52,7 +52,9 @@ if (got) {
 
 设旧请求对应版本 v。若已经可以交付，连同原先的结果一起回复。否则重复到达者挂到 waiting_for_ondisk[v]，随后返回。此处返回结束的是这次分派，重复请求仍在等。
 
-## v 对应的那一项已交齐，为什么还要看队头？
+## 重复请求对应的版本 v 已交齐，为什么还要看队头？
+
+这里讨论已经查到请求记录、需要判断旧操作是否完成的路径。[already_complete](../../src/osd/PrimaryLogPG.cc#L20094)按队列检查截至 v 的在途记录。第 7 章首次写入在 eval_repop 中选取回包时机，不能把这次前缀检查套用到每一笔普通应答。
 
 **[跳过空版本并在越过 v 时停止 · PrimaryLogPG.cc L20103–20112](../../src/osd/PrimaryLogPG.cc#L20103)**
 
@@ -175,9 +177,24 @@ int r = pgbackend->objects_read_sync(
 
 [复制后端的读取实现](../../src/osd/ReplicatedBackend.cc#L395)把集合句柄、对象标识、偏移、长度和标志传到本地存储。第 8 章继续跟这个调用。这里不走上一节为写入建立的副本确认集合，纠删池则另有分片读取分支。
 
+**[额外请求的精简记录保留哪些结果 · PGLog.cc L145–148](../../src/osd/PGLog.cc#L145)**
+
+<a href="../../src/osd/PGLog.cc#L145">
+
+```cpp
+dups.push_back(pg_log_dup_t(e.version, extra.second,
+			    extra.first, return_code));
+// 将附带请求也纳入后续重发查询。
+index(dups.back());
+```
+
+</a>
+
+从完整日志裁剪出重复请求记录时，[主请求](../../src/osd/PGLog.cc#L125)和额外请求使用不同的构造参数。额外请求保留版本、标识与返回码，这里没有一起传递逐操作的 op_returns。命中记录和能复现全部子操作输出是两个问题。
+
 ## 顺着源码复盘
 
-[按请求身份取出历史结果](../../src/osd/PrimaryLogPG.cc#L2788) → [直接应答或排入版本等待表](../../src/osd/PrimaryLogPG.cc#L2802) → [跳过空版本并在越过 v 时停止](../../src/osd/PrimaryLogPG.cc#L20103) → [创建副本操作编号并提交](../../src/osd/PrimaryLogPG.cc#L5422) → [给等在同一版本上的重复请求发回结果](../../src/osd/PrimaryLogPG.cc#L13626) → [核对截断序号和请求指定的截断位置](../../src/osd/PrimaryLogPG.cc#L7056) → [先判断起点，再裁剪右端](../../src/osd/PrimaryLogPG.cc#L7066) → [普通复制池把调整后的范围和输出缓冲交给后端](../../src/osd/PrimaryLogPG.cc#L7142)
+[按请求身份取出历史结果](../../src/osd/PrimaryLogPG.cc#L2788) → [直接应答或排入版本等待表](../../src/osd/PrimaryLogPG.cc#L2802) → [跳过空版本并在越过 v 时停止](../../src/osd/PrimaryLogPG.cc#L20103) → [创建副本操作编号并提交](../../src/osd/PrimaryLogPG.cc#L5422) → [给等在同一版本上的重复请求发回结果](../../src/osd/PrimaryLogPG.cc#L13626) → [核对截断序号和请求指定的截断位置](../../src/osd/PrimaryLogPG.cc#L7056) → [先判断起点，再裁剪右端](../../src/osd/PrimaryLogPG.cc#L7066) → [普通复制池把调整后的范围和输出缓冲交给后端](../../src/osd/PrimaryLogPG.cc#L7142) → [额外请求的精简记录保留哪些结果](../../src/osd/PGLog.cc#L145)
 
 相同偏移、相同长度、相同内容，是否足够辨认重复写？不够。先要有可匹配的请求身份和仍可查到的记录，再结合版本是否已经完成判断等待或应答。
 

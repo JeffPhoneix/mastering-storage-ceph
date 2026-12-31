@@ -79,9 +79,28 @@ bool ExclusiveLock<I>::accept_ops(const ceph::mutex &lock) const {
 
 没有进入关停的前提下，这里还接受 post_acquiring。假如进入该状态后，内部初始化工作也必须等到管理请求完全放行，完成获取所需的工作就可能迟迟无法推进。具体哪项工作能进入，还要核对调用点选择了哪种接口。
 
+**[获取后的中间通知先于日志开启 · PostAcquireRequest.cc L130–137](../../src/librbd/exclusive_lock/PostAcquireRequest.cc#L130)**
+
+<a href="../../src/librbd/exclusive_lock/PostAcquireRequest.cc#L130">
+
+```cpp
+void PostAcquireRequest<I>::send_open_journal() {
+  // alert caller that we now own the exclusive lock
+  // 独占锁由此进入可接受内部操作的阶段，尚未解除此前的读写限制。
+  m_on_acquire->complete(0);
+  // 完成操作已消费回调，析构时不得再次销毁。
+  m_on_acquire = nullptr;
+
+  bool journal_enabled;
+```
+
+</a>
+
+若需要开启日志，[创建日志对象](../../src/librbd/exclusive_lock/PostAcquireRequest.cc#L163)、应用状态和[提交打开请求](../../src/librbd/exclusive_lock/PostAcquireRequest.cc#L170)都在这个中间回调之后。内部工作获准推进时，面向普通调用者的后续初始化可能还没有完成。
+
 ## 顺着源码复盘
 
-[核对特性、只读、快照和已有锁](../../src/librbd/image/RefreshRequest.cc#L1094) → [保存期望状态，再把后处理排队](../../src/librbd/ManagedLock.cc#L654) → [普通管理请求还要核对阻塞策略](../../src/librbd/ExclusiveLock.cc#L65) → [内部操作可在获取后阶段进入](../../src/librbd/ExclusiveLock.cc#L100)
+[核对特性、只读、快照和已有锁](../../src/librbd/image/RefreshRequest.cc#L1094) → [保存期望状态，再把后处理排队](../../src/librbd/ManagedLock.cc#L654) → [普通管理请求还要核对阻塞策略](../../src/librbd/ExclusiveLock.cc#L65) → [内部操作可在获取后阶段进入](../../src/librbd/ExclusiveLock.cc#L100) → [获取后的中间通知先于日志开启](../../src/librbd/exclusive_lock/PostAcquireRequest.cc#L130)
 
 只检查 is_lock_owner 能否推断快照或克隆请求一定立即获准？还得检查镜像是否是可写头、锁状态、阻塞计数和操作策略。锁的存在只是判断的起点。
 

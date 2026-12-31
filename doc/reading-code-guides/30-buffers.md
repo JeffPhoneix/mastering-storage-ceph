@@ -65,7 +65,7 @@ void buffer::list::substr_of(const list& other, unsigned off, unsigned len)
 
 </a>
 
-在这个例子中，结束位置为 11，小于总长 13。若改成取 11 字节，结束位置变成 14，先抛出 end_of_buffer，原目标还没被清空。
+这里的 off 与 len 都是无符号数，推演以它们的和可表示为前提。在这个例子中，结束位置为 11，小于总长 13。若改成取 11 字节，结束位置变成 14，先抛出 end_of_buffer，原目标还没被清空。
 
 **[取到当前节点末尾后将偏移归零 · buffer.cc L2032–2040](../../src/common/buffer.cc#L2032)**
 

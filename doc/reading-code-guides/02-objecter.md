@@ -51,6 +51,8 @@ if ((op->target.flags & CEPH_OSD_FLAG_EC_DIRECT_READ) == 0 ||
 
 假设进入时为 epoch 91，[解锁换锁](../../src/osdc/Objecter.cc#L4037) 时发布了 92。旧映射算出主 OSD 为 A，新映射却要求发给 B。重算后若还拿着旧会话，代码会放掉这份引用，把结果改成 -EAGAIN。这里的重试用于内部选择会话，还没有证据证明业务数据包已发到 A。
 
+注意重算处保存的是与 RECALC_OP_TARGET_POOL_DNE 比较后的布尔值。把第 1 章的[首次定位错误出口](../../src/osdc/Objecter.cc#L4017)同这里对照，重算语句没有在原地再次执行整套 switch。想判断重算后何时结束请求，需要继续看会话释放和重试。
+
 ## 关联到了 tid，为什么还要核对轮次？
 
 **[给报文填写本次尝试号 · Objecter.cc L5408–5408](../../src/osdc/Objecter.cc#L5408)**

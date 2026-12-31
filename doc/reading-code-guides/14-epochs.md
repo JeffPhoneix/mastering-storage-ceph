@@ -38,7 +38,7 @@ ceph_assert(version > osdmap.epoch);
 
 </a>
 
-版本相等时直接退出。落后时还得把内存状态追上来。沿 [应用增量](../../src/mon/OSDMonitor.cc#L1017) 看如何把编码的记录变成可用的映射。在这里前进的首先是服务端自己的状态。
+版本相等时直接退出这一次回放。落后时还得把内存状态追上来。沿 [应用增量](../../src/mon/OSDMonitor.cc#L1017) 看如何把编码的记录变成可用的映射。在这里前进的首先是服务端自己的状态。
 
 ## 客户端先收到 93 的增量，能跨过 92 吗？
 
@@ -95,9 +95,35 @@ if (osdmap->get_epoch() == e-1 &&
 
 当缺失的 e 不低于消息给出的裁剪下界，请求更多映射并退出本次循环。低于下界时还需读后面的处理，不能保证任意老的增量都保留在集群里。
 
+**[新订阅可以立即取得当前映射 · OSDMonitor.cc L6106–6120](../../src/mon/OSDMonitor.cc#L6106)**
+
+<a href="../../src/mon/OSDMonitor.cc#L6106">
+
+```cpp
+if (sub->next <= osdmap.get_epoch()) {
+  // 正起点请求从该版补齐，增量单批限制由连接能力决定。
+  if (sub->next >= 1)
+    // 把增量单批选项传给发送器，正起点早于裁剪边界时仍可先收到全图。
+    send_incremental(sub->next, sub->session, sub->incremental_onetime);
+  else
+    // 零起点直接推送最新全图，跳过会话增量游标。
+    sub->session->con->send_message(build_latest_full(sub->session->con_features));
+  // 无论发送器是否提前返回，这里都按订阅的一次性标志决定去留。
+  if (sub->onetime)
+    // 从会话表摘除后当前订阅对象不再供本轮遍历使用。
+    mon.session_map.remove_sub(sub);
+  else
+    // 持续订阅等待当前图的下一版，这里没有等待接收方确认。
+    sub->next = osdmap.get_epoch() + 1;
+```
+
+</a>
+
+服务端已在 93，假设之前的订阅者已经追到最新。一个新客户端从 0 订阅，走发送全图的分支，不必等到 94。若是持续订阅，发送之后才把 next 设为 94。比较版本时先问清楚正在比较的是服务版本还是某一个订阅者的起点。
+
 ## 顺着源码复盘
 
-[在同一事务中登记增量和版本](../../src/mon/OSDMonitor.cc#L2474) → [比较持久版本与手中的映射](../../src/mon/OSDMonitor.cc#L891) → [应用增量先核对相邻关系](../../src/osdc/Objecter.cc#L1781) → [完整映射可以替换现有对象](../../src/osdc/Objecter.cc#L1794) → [缺失版本仍在可请求范围内时补取](../../src/osdc/Objecter.cc#L1807)
+[在同一事务中登记增量和版本](../../src/mon/OSDMonitor.cc#L2474) → [比较持久版本与手中的映射](../../src/mon/OSDMonitor.cc#L891) → [应用增量先核对相邻关系](../../src/osdc/Objecter.cc#L1781) → [完整映射可以替换现有对象](../../src/osdc/Objecter.cc#L1794) → [缺失版本仍在可请求范围内时补取](../../src/osdc/Objecter.cc#L1807) → [新订阅可以立即取得当前映射](../../src/mon/OSDMonitor.cc#L6106)
 
 收到 93 的报文足以证明所有在途写已经发给新主节点吗？先看客户端实际装入哪个 epoch，再查第 2 章换锁后的重算和重发。先前已经发出的消息不会因新的映射到达而消失。
 
