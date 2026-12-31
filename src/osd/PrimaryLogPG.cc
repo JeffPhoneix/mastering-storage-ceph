@@ -126,7 +126,7 @@ static ostream& _prefix(std::ostream *_dout, T *pg) {
  * The implementer is responsible for making sure that the CopyCallback
  * can associate itself with the correct copy operation.
  */
-// 复制引擎把状态码和结果指针一起交给回调，具体存储归属要看完成调用点。
+// 本文件的完成点传入 CopyOp 内嵌的 results，回调只能借用，不能单独删除。
 class PrimaryLogPG::CopyCallback : public GenContext<CopyCallbackResults> {
 protected:
   // 只允许具体复制用途派生实现，由发起者把实例交给复制引擎。
@@ -137,7 +137,7 @@ protected:
    * results.get<1>() is a pointer to a CopyResults object, which you are
    * responsible for deleting.
    */
-  // 派生类按成功、取消和其他错误决定是否继续原请求。
+  // complete 在 finish 返回后删除回调本身，复制结果仍由 CopyOp 持有。
   void finish(CopyCallbackResults results_) override = 0;
 
 public:
@@ -152,7 +152,7 @@ class PrimaryLogPG::BlessedGenContext : public GenContext<T> {
   PrimaryLogPGRef pg;
   // 尚未移交给 complete 的内层回调随包装对象销毁。
   unique_ptr<GenContext<T>> c;
-  // 记录派发时的地图纪元，后续只检查是否发生过 PG 重置。
+  // PG 已删除或最近一次重置晚于此纪元时，派发的工作失效。
   epoch_t e;
 public:
   // 接管调用方传入的回调，同时保留 PG 与此次派发的纪元。
@@ -168,7 +168,7 @@ public:
       // 先放弃所有权，让 complete 接管内层回调的生命周期。
       c.release()->complete(t);
   }
-  // 同步路径直接沿用调用方的执行环境，不再加锁或检查纪元。
+  // GenContext 的 complete 只调用 finish，不会自动选用这个同步方法。
   bool sync_finish(T t) {
     // we assume here all blessed/wrapped Contexts can complete synchronously.
     c.release()->complete(t);
@@ -183,7 +183,7 @@ GenContext<ThreadPool::TPHandle&> *PrimaryLogPG::bless_gencontext(
     this, c, get_osdmap_epoch());
 }
 
-// 供自行安排加锁的工作使用，检查纪元和执行回调之间没有这层锁保护。
+// 恢复任务由调度器持 PG 锁调用，包装层不能重复加锁。
 template <typename T>
 class PrimaryLogPG::UnlockedBlessedGenContext : public GenContext<T> {
   // 持有 PG 只延长其寿命，不能阻止期间发生重置。
@@ -196,15 +196,15 @@ public:
   // 把工作对象所有权移入包装，调用方不再单独释放。
   UnlockedBlessedGenContext(PrimaryLogPG *pg, GenContext<T> *c, epoch_t e)
     : pg(pg), c(c), e(e) {}
-  // 异步入口只筛掉已知过期的任务。
+  // pg_has_reset_since 要求调用方已持锁，PGRecoveryContext 在 complete 返回后才解锁。
   void finish(T t) override {
     if (pg->pg_has_reset_since(e))
       c.reset();
     else
-      // 将线程池句柄传给内层任务，由它安排后续同步。
+      // 内层任务沿用当前 PG 锁和线程池句柄。
       c.release()->complete(t);
   }
-  // 同步完成直接消费内层回调并报告已处理。
+  // 直接调用此方法会绕过纪元检查，恢复队列走的是上面的 finish。
   bool sync_finish(T t) {
     // we assume here all blessed/wrapped Contexts can complete synchronously.
     c.release()->complete(t);
@@ -223,7 +223,7 @@ GenContext<ThreadPool::TPHandle&> *PrimaryLogPG::bless_unlocked_gencontext(
 class PrimaryLogPG::BlessedContext : public Context {
   // 保持 PG 存活到回调被执行或丢弃。
   PrimaryLogPGRef pg;
-  // 只有有效回调才会从这里转交给 complete。
+  // 异步路径若发现 PG 已失效，就在锁内销毁尚未执行的回调。
   unique_ptr<Context> c;
   // 比较的是派发后的重置记录，地图更新本身不会取消回调。
   epoch_t e;
@@ -240,7 +240,7 @@ public:
     else
       c.release()->complete(r);
   }
-  // 同步入口沿用当前上下文，直接转交结果码。
+  // 同步入口直接转交结果码，包装层不取锁也不检查重置。
   bool sync_finish(int r) override {
     // we assume here all blessed/wrapped Contexts can complete synchronously.
     c.release()->complete(r);
@@ -2062,7 +2062,7 @@ bool PrimaryLogPG::get_rw_locks(bool write_ordered, OpContext *ctx)
   // 要按写排序的读还需区分是否会访问对象数据。
   if (write_ordered && ctx->op->may_read()) {
     // In EC, reads can overtake writes unless the RWEXCL lock is held
-    // 混合读写涉及数据时必须独占，纠删码还要计入其特有的数据读取。
+    // 即使是强制按写排序的纯读，读取数据也要独占，防止越过在途写。
     if (ctx->op->may_read_data() ||
         (pool.info.is_erasure() && ctx->op->may_read_data_for_ec())) {
       ctx->lock_type = RWState::RWEXCL;
@@ -2784,7 +2784,7 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
     // promote ops, but we can't possible have both in our log where
     // the original request is still not stable on disk, so for our
     // purposes here it doesn't matter which one we get.
-    // 内部版本用于匹配提交，用户版本和子操作结果用于还原应答。
+    // 刷回或提升可携带旧请求号，这里拿到的是匹配记录的版本，未必是最新版本。
     eversion_t version;
     // 客户端可见版本与内部纪元序号分开保存，复制对象时二者可以不同。
     version_t user_version;
@@ -5272,7 +5272,7 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
     return;
   }
 
-  // 重试分支只释放本次资源，是否已有等待队列取决于产生该错误的路径。
+  // 此处不再回包或排队，读修复可能已保留请求，满池丢弃则要等客户端重发。
   if (result == -EAGAIN) {
     // clean up after the ctx
     close_op_ctx(ctx);
@@ -7098,7 +7098,7 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
     if (ctx->op->ec_direct_read()) {
       int r = pgbackend->objects_read_local(
         soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata);
-      // 本地读错误交给修复入口判断能否由本 PG 处理。
+      // 纠删码直读遇到介质错误时由修复入口回复 EAGAIN，让客户端改投主分片。
       if (r == -EIO) {
         r = rep_repair_primary_object(soid, ctx);
       }
@@ -7112,7 +7112,7 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
         result = r;
       }
       dout(20) << " EC local read for " << soid << " result=" << result << dendl;
-    // 同步纠删码读取向后端传递协程句柄，供等待数据时挂起。
+    // 同步纠删码读要求优化后端和协程句柄，缺任一项时 ECSwitch 返回 EOPNOTSUPP。
     } else if (ctx->op->ec_sync_read()) {
       result = pgbackend->objects_read_sync(
         soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata,
@@ -7163,7 +7163,7 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
     if (r >= 0) {
       op.extent.length = r;
       bytes_read = r;
-    // 重试保留原范围，其他失败清零有效长度。
+    // 重试保留裁剪后的长度，其他失败清零有效长度。
     } else if (r == -EAGAIN) {
       result = -EAGAIN;
     } else {
@@ -10590,7 +10590,7 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
   int result = do_osd_ops(ctx, *ctx->ops);
   if (ctx->op->may_write() || ctx->op->may_cache()) {
     // an EC CALL can yield in do_osd_ops, so take the version after it
-    // 取当前地图纪元和预记序号加一作为候选版本，此时尚未推进预记位置。
+    // 对象类调用可能挂起，恢复后才用当前纪元和预记序号加一计算候选版本。
     ctx->at_version = get_next_version();
     dout(10) << __func__ << " av " << ctx->at_version << dendl;
   }
@@ -11547,9 +11547,10 @@ void PrimaryLogPG::process_copy_chunk(hobject_t oid, ceph_tid_t tid, int r)
         } else {
           OpContextUPtr ctx = simple_opc_create(head_obc);
 
-          // 把复制通知和解除阻塞推迟到裁剪事务收尾。
+          // 裁剪准备失败时 close_op_ctx 也会运行此回调，进入这里并不证明事务已提交。
           ctx->register_on_finish(
               [this, cop, hoid]() {
+                // 取消复制会清空 obc，不能再次完成已被消费的复制回调。
                 if (cop->obc) {
                   ObjectContextRef& cobc = cop->obc;
                   cop->results.clone_trimmed_on_target = true;
@@ -11568,7 +11569,6 @@ void PrimaryLogPG::process_copy_chunk(hobject_t oid, ceph_tid_t tid, int r)
             ctx->op_t->remove(cop->results.temp_oid);
             ctx->op_t->add_obc(tempobc);
           }
-          // 在同一上下文加入克隆裁剪，失败时不继续正常数据安装。
           if (add_trim_to_ctx(ctx.get(), oid, oid.snap, cobc, head_obc, pool) < 0) {
             // Trim failed - cluster error logged
             close_op_ctx(ctx.release());
@@ -12502,7 +12502,7 @@ void PrimaryLogPG::cancel_copy(CopyOpRef cop, bool requeue,
   cop->obc->stop_block();
 
   kick_object_context_blocked(cop->obc);
-  // 将是否重排的决定传回原请求持有者。
+  // COPY_FROM 仅在 ECANCELED 时按此标志重排，迁移传入的 EBUSY 会直接回给请求方。
   cop->results.should_requeue = requeue;
   CopyCallbackResults result(r, &cop->results);
   cop->cb->complete(result);
@@ -13547,7 +13547,7 @@ void PrimaryLogPG::cancel_cls_gather_ops(bool requeue, vector<ceph_tid_t> *tids)
 // ========================================================================
 // rep op gather
 
-// 后端汇总提交完成后通过这个回调返回主 PG。
+// 复制池在本地和对端的提交等待集合清空后，通过这个回调通知主 PG。
 class C_OSD_RepopCommit : public Context {
   // 持有 PG 直到后端释放回调。
   PrimaryLogPGRef pg;
@@ -13556,7 +13556,7 @@ class C_OSD_RepopCommit : public Context {
 public:
   C_OSD_RepopCommit(PrimaryLogPG *pg, PrimaryLogPG::RepGather *repop)
     : pg(pg), repop(repop) {}
-  // 回调到达本身代表后端完成信号，后续由 PG 判断能否继续。
+  // 后端以调用本身通知提交齐备，整数参数不会写入 repop 的操作结果。
   void finish(int) override {
     pg->repop_all_committed(repop.get());
   }
@@ -13606,7 +13606,7 @@ void PrimaryLogPG::eval_repop(RepGather *repop)
     << (repop->op && repop->op->get_req<MOSDOp>() ? "" : " (no op)") << dendl;
 
   // ondisk?
-  // 后端刚接收事务时通常还未全部提交，此轮检查不会发回复。
+  // 首次调用和后端回调共用此入口，只有本项提交齐备才能发送下方应答。
   if (repop->all_committed) {
     dout(10) << " commit: " << *repop << dendl;
     // 已提交的源端删除不再限制迁移水位，唤醒等待重定向的请求。
@@ -13615,7 +13615,7 @@ void PrimaryLogPG::eval_repop(RepGather *repop)
       requeue_ops(waiting_for_pool_migration_commit,
                   OpWaitingList::POOL_MIGRATION_COMMIT);
     }
-    // 先消费本项提交回调，普通写在这里给原请求应答。
+    // 普通写在这里回复原请求，此时尚未检查本项是否位于复制队首。
     for (auto p = repop->on_committed.begin();
 	 p != repop->on_committed.end();
 	 repop->on_committed.erase(p++)) {
@@ -13647,7 +13647,7 @@ void PrimaryLogPG::eval_repop(RepGather *repop)
     dout(10) << " removing " << *repop << dendl;
     ceph_assert(!repop_queue.empty());
     dout(20) << "   q front is " << *repop_queue.front() << dendl;
-    // 仅队首有权推进出队，后项即使提交也必须等待前项。
+    // 队首检查约束成功回调和解锁，不能用它判断上面的应答是否已经发送。
     if (repop_queue.front() == repop) {
       RepGather *to_remove = nullptr;
       // 一次收走连续已提交的前缀，遇到第一项未完成就停止。
@@ -13690,7 +13690,7 @@ void PrimaryLogPG::issue_repop(RepGather *repop, OpContext *ctx)
     ctx->op_t->add_obc(ctx->head_obc);
   }
 
-  // 交给后端的回调另持复制记录引用，提交完成后再回到 PG。
+  // 优化纠删码按队首等提交和缓存操作都结束，旧纠删码还检查待应用集合。
   Context *on_all_commit = new C_OSD_RepopCommit(this, repop);
   // 有日志时才推进预记位置，禁止版本倒退。
   if (!(ctx->log.empty())) {
@@ -13707,7 +13707,7 @@ void PrimaryLogPG::issue_repop(RepGather *repop, OpContext *ctx)
     soid,
     ctx->log,
     ctx->at_version);
-  // 后端接管事务与日志，返回只表示本次调用结束，完成另由回调报告。
+  // 后端接管事务与日志，提交完成另由上面的回调报告。
   pgbackend->submit_transaction(
     soid,
     ctx->delta_stats,
@@ -13757,7 +13757,7 @@ boost::intrusive_ptr<PrimaryLogPG::RepGather> PrimaryLogPG::new_repop(
   OpRequestRef &&op,
   std::optional<std::function<void(void)> > &&on_complete)
 {
-  // 这里的完成函数登记到成功队列，须等前面的记录一并退出。
+  // 仅记日志时 r 保存原操作结果，完成函数随成功队列按序执行。
   RepGather *repop = new RepGather(
     std::move(manager),
     std::move(op),
@@ -13812,12 +13812,12 @@ PrimaryLogPG::OpContextUPtr PrimaryLogPG::simple_opc_create(ObjectContextRef obc
   return ctx;
 }
 
-// 内部事务复用普通复制队列，提交后由局部智能指针回收上下文。
+// 内部事务沿用创建上下文时分配的事务号进入复制队列。
 void PrimaryLogPG::simple_opc_submit(OpContextUPtr ctx)
 {
   RepGather *repop = new_repop(ctx.get(), ctx->reqid.tid);
   dout(20) << __func__ << " " << repop << dendl;
-  // 先移交事务再检查完成条件，最后释放调用方的复制引用。
+  // 锁和回调已移给复制记录，函数返回即可销毁内部上下文，无需等待后端提交。
   issue_repop(repop, ctx.get());
   eval_repop(repop);
   recovery_state.update_trim_to();
@@ -13837,7 +13837,7 @@ void PrimaryLogPG::submit_log_entries(
   ceph_assert(is_primary());
 
   eversion_t version;
-  // 非空批次以末条日志版本推进预记上界。
+  // 此处只推进版本上界，日志内容要等下方有序回调合并后才能从 PG 日志查到。
   if (!entries.empty()) {
     ceph_assert(entries.rbegin()->version >= projected_last_update);
     version = projected_last_update = entries.rbegin()->version;
@@ -20120,7 +20120,7 @@ bool PrimaryLogPG::already_complete(eversion_t v)
     }
   }
   dout(20) << __func__ << ": returning true" << dendl;
-  // 没有相关未提交项才允许立即回复重复请求。
+  // 原记录已出队也能通过检查，无需在复制队列里再次找到版本 v。
   return true;
 }
 
