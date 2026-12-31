@@ -12,6 +12,18 @@
  * Foundation.  See file COPYING.
  *
  */
+// HealthMonitor 通过 PaxosService 接收成员报告和静默命令，主节点汇总后交给基类发布。
+// rebuild_health_checks 按 MonMap 还原成员名称，health_checks_are_current 在副本上核对已提交汇总。
+// version 在编码时递增，回读时以已提交版本为准，quorum_checks 按成员编号保存报告，leader_checks 保存全局检查。
+// mutes 按告警码查询已提交静默，pending_mutes 供命令和到期检查修改，is_muted 只读前者。
+// pending_location_netsplits 和 pending_mon_netsplits 按位置对和成员对记录首次发现的单调时刻。
+// current_location_netsplits 和 current_mon_netsplits 记录转为告警的时刻，四张计时表均留在本机。
+// tick 驱动成员上报和主节点复核，gather_all_health_checks 合并各服务结果，get_health_status 排除静默项后定级。
+// preprocess_query 返回假才进入写路径，prepare_update 返回真才由框架安排提案。
+// preprocess_command 检查会话和参数，prepare_command 暂存静默策略，prepare_health_checks 接收成员快照。
+// init 和 create_initial 不预置告警，update_from_paxos 恢复已提交输入，create_pending 复制静默表。
+// encode_pending 写入服务状态并重建汇总，encode_full 留空，get_trim_to 给出服务版本裁剪界限。
+// check_member_health 可向主节点发报告，check_leader_health 和 check_mutes 只在主节点更新待写状态。
 #ifndef CEPH_HEALTH_MONITOR_H
 #define CEPH_HEALTH_MONITOR_H
 
