@@ -86,7 +86,7 @@ void ApplyImageStateRequest<I>::rename_image() {
   auto ctx = create_context_callback<
     ApplyImageStateRequest<I>,
     &ApplyImageStateRequest<I>::handle_rename_image>(this);
-  // 使用快照保存的名称异步改名，结果交给改名回调。
+  // 按目标快照中的名称改名，若本地禁用操作，入口可直接回调 -EROFS。
   m_local_image_ctx->operations->execute_rename(m_image_state.name, ctx);
 }
 
@@ -149,7 +149,7 @@ void ApplyImageStateRequest<I>::update_features() {
   auto ctx = create_context_callback<
     ApplyImageStateRequest<I>,
     &ApplyImageStateRequest<I>::handle_update_features>(this);
-  // 把位集合和统一的开关方向交给本地映像操作。
+  // 整批特性共用一个开关方向，末参零表示没有传入已有的日志操作编号。
   m_local_image_ctx->operations->execute_update_features(
     feature_updates, enabled, ctx, 0U);
 }
@@ -178,7 +178,7 @@ void ApplyImageStateRequest<I>::get_image_meta() {
   auto ctx = create_context_callback<
     ApplyImageStateRequest<I>,
     &ApplyImageStateRequest<I>::handle_get_image_meta>(this);
-  // 空起始键和前缀不限定键范围，结果写入请求持有的表。
+  // 从头分页读取，不限总条数，过滤 .rbd 前缀的内部键以免将其列入待删集合。
   auto req = librbd::image::GetMetadataRequest<I>::create(
     m_local_image_ctx->md_ctx, m_local_image_ctx->header_oid, true, "", "", 0U,
     &m_metadata, ctx);
@@ -186,7 +186,7 @@ void ApplyImageStateRequest<I>::get_image_meta() {
   req->send();
 }
 
-// 只有完整读取成功才进入键值比较。
+// 下层将 -ENOENT 和 -EOPNOTSUPP 转为成功，此时按已收集的键值比较。
 template <typename I>
 void ApplyImageStateRequest<I>::handle_get_image_meta(int r) {
   dout(15) << "r=" << r << dendl;
@@ -456,7 +456,7 @@ template <typename I>
 void ApplyImageStateRequest<I>::handle_remove_snapshot(int r) {
   dout(15) << "r=" << r << dendl;
 
-  // 删除失败直接结束本请求，包括目标已经消失的情况。
+  // 即使返回 -ENOENT 也会跳过后续保护和改名，由回放器决定是否写完成位。
   if (r < 0) {
     derr << "failed to remove snapshot " << m_snap_name << ": "
          << cpp_strerror(r) << dendl;

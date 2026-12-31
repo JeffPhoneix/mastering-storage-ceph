@@ -140,7 +140,7 @@ void CreateLocalImageRequest<I>::add_mirror_image() {
 
   // use 'creating' to track a partially constructed image. it will
   // be switched to 'enabled' once the image is fully created
-  // 用创建中状态标明副本尚未就绪，便于识别中途退出。
+  // 若下次引导仍看到 CREATING，PrepareLocalImageRequest 会尝试将残留副本移入回收站。
   cls::rbd::MirrorImage mirror_image{
     cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT, m_global_image_id,
     cls::rbd::MIRROR_IMAGE_STATE_CREATING};
@@ -191,7 +191,7 @@ void CreateLocalImageRequest<I>::create_local_image() {
   auto ctx = create_context_callback<
     CreateLocalImageRequest<I>,
     &CreateLocalImageRequest<I>::handle_create_local_image>(this);
-  // 指明远端镜像站点和快照模式，由通用请求处理父映像等创建条件。
+  // 指定快照模式，无父映像时直接创建，有父映像时由子请求定位本地父快照并克隆。
   auto request = CreateImageRequest<I>::create(
     m_threads, m_local_io_ctx, m_global_image_id,
     m_state_builder->remote_mirror_uuid, image_name,
@@ -205,7 +205,7 @@ template <typename I>
 void CreateLocalImageRequest<I>::handle_create_local_image(int r) {
   dout(10) << "r=" << r << dendl;
 
-  // 此处的错误码表示候选标识已被使用。
+  // 普通创建和克隆都用 -EBADF 表示标识占用，同名冲突 -EEXIST 不换标识重试。
   if (r == -EBADF) {
     dout(5) << "image id " << m_state_builder->local_image_id << " "
             << "already in-use" << dendl;
@@ -224,7 +224,7 @@ void CreateLocalImageRequest<I>::handle_create_local_image(int r) {
     return;
   }
 
-  // 成功后引导方按共享状态中的标识重新打开本地映像。
+  // 引导方接着打开本地映像，首次启用登记要等回放器建好第一个非主快照。
   finish(0);
 }
 

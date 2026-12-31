@@ -94,7 +94,7 @@ BaseRequest* StateBuilder<I>::create_local_image_request(
     PoolMetaCache* pool_meta_cache,
     ProgressContext* progress_ctx,
     Context* on_finish) {
-  // 传入当前状态，使登记、重试和重新打开使用同一个本地标识。
+  // 创建请求会在标识冲突时改写共享状态，引导方按最终成功的标识打开映像。
   return CreateLocalImageRequest<I>::create(
     threads, local_io_ctx, this->remote_image_ctx, global_image_id,
     pool_meta_cache, progress_ctx, this, on_finish);

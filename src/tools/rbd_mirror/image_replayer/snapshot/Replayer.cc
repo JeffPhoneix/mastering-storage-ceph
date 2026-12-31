@@ -447,7 +447,7 @@ void Replayer<I>::load_local_image_meta() {
   m_state_builder->local_image_meta->load(ctx);
 }
 
-// 允许本地还没有镜像元数据记录。
+// 复用的 ImageMeta 遇到 -ENOENT 会保留原有重同步标志，后续仍会检查它。
 template <typename I>
 void Replayer<I>::handle_load_local_image_meta(int r) {
   dout(10) << "r=" << r << dendl;
@@ -605,7 +605,7 @@ void Replayer<I>::scan_local_mirror_snapshots(
           // a candidate for removal
           prune_snap_ids.insert(local_snap_id);
         }
-      // 仅当已有旧基线且未记录对象进度时才重建未完成快照。
+      // 已有完整基线且进度为零时，先删除可能缺少映像状态的未完成终点。
       } else if (mirror_ns->last_copied_object_number == 0 &&
                  m_local_snap_id_start > 0) {
         // snapshot might be missing image state, object-map, etc, so just
@@ -622,7 +622,7 @@ void Replayer<I>::scan_local_mirror_snapshots(
       } else {
         // start snap will be last complete mirror snapshot or initial
         // image revision
-        // 有进度或属于首个非主快照时保留终点，从本地保存的状态接续。
+        // 有进度或没有旧基线时保留终点，待远端候选完整后读取本地状态。
         m_local_snap_id_end = local_snap_id;
         break;
       }
@@ -886,7 +886,7 @@ void Replayer<I>::scan_remote_mirror_snapshots(
       // need anymore
       auto remote_snap_id = *unlink_snap_ids.begin();
       dout(10) << "unlinking from remote snapshot " << remote_snap_id << dendl;
-      // 这里只移除本站对该远端快照的依赖。
+      // 补做旧关联清理，无需再复制对象或改写本地完成位。
       unlink_peer(remote_snap_id);
       return;
     }
@@ -1307,7 +1307,7 @@ void Replayer<I>::handle_update_mirror_image_state(int r) {
 // 先判定区间内是否有数据变化，只有需要复制对象时才申请同步名额。
 template <typename I>
 void Replayer<I>::request_sync() {
-  // 目标记录的数据未变起点恰好等于本轮起点时可省去深复制。
+  // 目标记录的 clean_since_snap_id 必须与远端起点相等，才能跳过名额申请和对象复制。
   if (m_remote_mirror_snap_ns.clean_since_snap_id == m_remote_snap_id_start) {
     dout(10) << "skipping unnecessary image copy: "
              << "remote_snap_id_start=" << m_remote_snap_id_start << ", "
@@ -1341,7 +1341,7 @@ void Replayer<I>::handle_request_sync(int r) {
 
   // 在状态锁下协调关闭与同步名额的占用标记。
   std::unique_lock locker{m_lock};
-  // 等待许可期间若已关闭，优先恢复注销流程。
+  // 许可回调排队期间可能已请求关闭，此时直接注销，不设置同步占用标志。
   if (is_replay_interrupted(&locker)) {
     return;
   // 申请被取消时按取消原因结束，不启动深复制。
@@ -1490,7 +1490,7 @@ template <typename I>
 void Replayer<I>::handle_apply_image_state(int r) {
   dout(10) << "r=" << r << dendl;
 
-  // 此处统一容忍记录不存在，其余错误终止回放并保留未完成状态。
+  // 属性应用即使因 -ENOENT 提前结束也继续写完成位，其他负值才终止回放。
   if (r < 0 && r != -ENOENT) {
     derr << "failed to apply remote image state to local image: "
          << cpp_strerror(r) << dendl;
@@ -1618,7 +1618,7 @@ void Replayer<I>::unlink_peer(uint64_t remote_snap_id) {
 
   auto ctx = create_context_callback<
     Replayer<I>, &Replayer<I>::handle_unlink_peer>(this);
-  // 使用远端池分配给本站的对等端标识，向指定远端快照请求解除关联。
+  // 先禁止直接删快照，若解除最后一个关联返回 -ERESTART，子请求会刷新并允许清理旧快照。
   auto req = librbd::mirror::snapshot::UnlinkPeerRequest<I>::create(
     m_state_builder->remote_image_ctx, remote_snap_id,
     m_remote_mirror_peer_uuid, false, ctx);
