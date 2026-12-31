@@ -25,24 +25,31 @@
 #include <cstdint>
 #include <cstdlib>
 
+// 对齐量须为非零的二次幂，调用方还需确保加法不会溢出。
 template <typename T>
 inline constexpr T align_up(T v, T align) {
+  // 先跨过不足一组的余量，再清低位，已对齐的长度保持不变。
   return (v + align - 1) & ~(align - 1);
 }
 
+// 按字节向高地址取整，不负责扩大底层缓冲区。
 template <typename T>
 inline constexpr T* align_up(T* v, size_t align) {
+  // 限制元素宽度，避免把元素个数当作字节偏移。
   static_assert(sizeof(T) == 1, "align byte pointers only");
   return reinterpret_cast<T*>(align_up(reinterpret_cast<uintptr_t>(v), align));
 }
 
+// 用二次幂边界的低位掩码舍去末尾不足一组的长度。
 template <typename T>
 inline constexpr T align_down(T v, T align) {
   return v & ~(align - 1);
 }
 
+// 返回不超过原地址的对齐字节指针。
 template <typename T>
 inline constexpr T* align_down(T* v, size_t align) {
+  // 只对单字节元素按整数地址运算。
   static_assert(sizeof(T) == 1, "align byte pointers only");
   return reinterpret_cast<T*>(align_down(reinterpret_cast<uintptr_t>(v), align));
 }

@@ -27,19 +27,27 @@
 
 // unordered_map implemented as a simple array
 
+// 用稠密整数键直接定位固定槽，例如 IPv4 用协议号选择上层处理器。
 template <typename Value, size_t Max>
 class array_map {
+  // 未显式登记的指针槽值初始化为空。
   std::array<Value, Max> _a {};
  public:
+  // 初始化列表的键须小于 Max，构造路径不做边界检查。
   array_map(std::initializer_list<std::pair<size_t, Value>> i) {
+    // 按给定顺序填表，重复键以后一次为准。
     for (auto kv : i) {
       _a[kv.first] = kv.second;
     }
   }
+  // 已知键合法时可直接替换槽中对象。
   Value& operator[](size_t key) { return _a[key]; }
+  // 只读查询同样依赖调用者保证下标有效。
   const Value& operator[](size_t key) const { return _a[key]; }
 
+  // 对未经范围约束的键提供带检查的访问。
   Value& at(size_t key) {
+    // 上界本身已越界，异常同时给出键值和容量。
     if (key >= Max) {
       throw std::out_of_range(std::to_string(key) + " >= " + std::to_string(Max));
     }

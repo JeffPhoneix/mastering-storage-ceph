@@ -25,18 +25,25 @@
 
 #include <stdint.h>
 
+// IP 首部用一个字节选择上层协议，255 在此表示未使用。
 enum class ip_protocol_num : uint8_t {
   icmp = 1, tcp = 6, unused = 255
 };
 
+// 以太网类型按主机序列出，写入帧头时再转网络序。
 enum class eth_protocol_num : uint16_t {
   ipv4 = 0x0800, arp = 0x0806, ipv6 = 0x86dd
 };
 
+// 两个 MAC 地址和类型字段共占十四字节，不含 VLAN 标签。
 const uint8_t eth_hdr_len = 14;
+// TCP 固定首部的字节数，选项另计。
 const uint8_t tcp_hdr_len_min = 20;
+// IPv4 未携带选项时的首部字节数。
 const uint8_t ipv4_hdr_len_min = 20;
+// IPv6 基本首部的字节数，不含扩展首部。
 const uint8_t ipv6_hdr_len_min = 40;
+// IPv4 总长度字段可表示的最大字节数，包含 IP 首部。
 const uint16_t ip_packet_len_max = 65535;
 
 #endif
