@@ -37,15 +37,22 @@
  *
  * TODO: similar arguments hold for field and method IDs; we should cache them centrally too.
  */
+// 这些类引用由所有挂载实例共享，使用前须完成本地库初始化。
 struct JniConstants {
+    // 用加载线程的 JNI 环境建立全局引用，调用者负责安排初始化时机。
     static void init(JNIEnv* env);
 
+    // 对应接收十六字节地址和作用域编号的 IPv6 工厂。
     static jclass inet6AddressClass;
+    // 对应接收四字节地址的 InetAddress 工厂。
     static jclass inetAddressClass;
+    // 保留包含端口的套接字地址类型，区别于单独的 IP 地址。
     static jclass inetSocketAddressClass;
+    // 保存 java.lang.String 的类句柄，引用本身不含字符串数据。
     static jclass stringClass;
 };
 
+// 将 Java 方法名、描述符与按命名约定拼出的本地函数地址组成注册项。
 #define NATIVE_METHOD(className, functionName, signature) \
     { #functionName, signature, reinterpret_cast<void*>(className ## _ ## functionName) }
 
