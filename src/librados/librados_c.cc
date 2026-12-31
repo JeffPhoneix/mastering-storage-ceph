@@ -183,7 +183,7 @@ extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_create2)(
   tracepoint(librados, rados_create2_enter, clustername, name, flags);
   // 只有解析成功才写出新句柄，失败时调用方不能使用输出值。
   if (retval == 0) {
-    // 只有解析成功才写出句柄，客户端自行增持上下文，连接仍需另行建立。
+    // 客户端另持上下文引用，后续仍需调用 rados_connect 建立连接。
     *pcluster = reinterpret_cast<rados_t>(new librados::RadosClient(cct));
   }
   tracepoint(librados, rados_create2_exit, retval, *pcluster);
@@ -1353,13 +1353,13 @@ extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_ioctx_pool_stat)(
   }
 
   ::pool_stat_t& r = rawresult[pool_name];
-  // 已分配空间合并对象数据与 OMAP 两部分。
+  // 有分池统计时合计数据和 OMAP 分配量，否则取 PG 的对象、命中集归档和 OMAP 字节数。
   uint64_t allocated_bytes = r.get_allocated_data_bytes(per_pool) +
     r.get_allocated_omap_bytes(per_pool);
   // FIXME: raw_used_rate is unknown hence use 1.0 here
   // meaning we keep net amount aggregated over all replicas
   // Not a big deal so far since this field isn't exposed
-  // 用户数据按系数 1.0 汇总，与已分配字节数分开记录。
+  // 分池统计按系数 1.0 保留各副本汇总量，旧口径直接使用 PG 统计。
   uint64_t user_bytes = r.get_user_data_bytes(1.0, per_pool) +
     r.get_user_omap_bytes(1.0, per_pool);
 
@@ -1432,7 +1432,7 @@ extern "C" rados_config_t LIBRADOS_C_API_DEFAULT_F(rados_ioctx_cct)(
 }
 LIBRADOS_C_API_BASE_DEFAULT(rados_ioctx_cct);
 
-// 设置后续读取的快照视图，选中历史快照会限制普通写入。
+// 传零恢复 CEPH_NOSNAP，选中历史快照时普通异步写会在入队前返回 -EROFS。
 extern "C" void LIBRADOS_C_API_DEFAULT_F(rados_ioctx_snap_set_read)(
   rados_ioctx_t io,
   rados_snap_t seq)
@@ -1459,7 +1459,7 @@ extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_ioctx_selfmanaged_snap_set_write_c
   for (int i=0; i<num_snaps; i++) {
     snv[i] = (snapid_t)snaps[i];
   }
-  // 将序列和列表一起交给上下文校验并返回设置结果。
+  // 校验失败返回 -EINVAL 并保留原 snapc，成功也不会切换读快照。
   int retval = ctx->set_snap_write_context((snapid_t)seq, snv);
   tracepoint(librados, rados_ioctx_selfmanaged_snap_set_write_ctx_exit, retval);
   return retval;
@@ -1796,7 +1796,7 @@ extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_ioctx_pool_get_auid)(
 }
 LIBRADOS_C_API_BASE_DEFAULT(rados_ioctx_pool_get_auid);
 
-// 从当前池的属性判断写入是否需要对齐。
+// 未启用覆盖写的纠删码池要求对齐追加，此旧接口在查询失败时也返回零。
 extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_ioctx_pool_requires_alignment)(
   rados_ioctx_t io)
 {
@@ -1816,7 +1816,7 @@ extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_ioctx_pool_requires_alignment2)(
   tracepoint(librados, rados_ioctx_pool_requires_alignment_enter2, io);
   librados::IoCtxImpl *ctx = (librados::IoCtxImpl *)io;
   bool requires_alignment;
-  // 从上下文提取池编号并让客户端填充布尔结果。
+  // 客户端从 OSDMap 查池，池不存在时返回 -ENOENT，未填充局部布尔值。
   int retval = ctx->client->pool_requires_alignment2(ctx->get_id(), 
   	&requires_alignment);
   tracepoint(librados, rados_ioctx_pool_requires_alignment_exit2, retval, 
@@ -1828,7 +1828,7 @@ extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_ioctx_pool_requires_alignment2)(
 }
 LIBRADOS_C_API_BASE_DEFAULT(rados_ioctx_pool_requires_alignment2);
 
-// 直接返回当前池要求的对齐字节数。
+// 返回池的条带宽度（字节），旧接口将查询错误折为零。
 extern "C" uint64_t LIBRADOS_C_API_DEFAULT_F(rados_ioctx_pool_required_alignment)(
   rados_ioctx_t io)
 {
@@ -2887,7 +2887,7 @@ extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_aio_create_completion)(
   // 只安装非空回调，完成对象在自身锁下保存函数和参数。
   if (cb_complete)
     c->set_complete_callback(cb_arg, cb_complete);
-  // 两个槽共享同一用户参数，普通写完成时先调用 complete 再调用 safe。
+  // 两个槽借用同一参数，普通写依次调用 complete 和 safe，调用方须保留参数直到回调结束。
   if (cb_safe)
     c->set_safe_callback(cb_arg, cb_safe);
   // 输出句柄供提交、等待和读取结果使用，最后由调用方释放。
@@ -3035,7 +3035,7 @@ extern "C" void LIBRADOS_C_API_DEFAULT_F(rados_aio_release)(
   rados_completion_t c)
 {
   tracepoint(librados, rados_aio_release_enter, c);
-  // 在途请求和已排队的回调各自持有引用，最后一次 put 才销毁对象。
+  // 普通读写由 C_aio_Complete 增持引用，有回调时 CB_AioComplete 另持一份直到清空回调槽。
   ((librados::AioCompletionImpl*)c)->put();
   tracepoint(librados, rados_aio_release_exit);
 }
@@ -3049,9 +3049,9 @@ extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_aio_read)(
 {
   tracepoint(librados, rados_aio_read_enter, io, o, completion, len, off);
   librados::IoCtxImpl *ctx = (librados::IoCtxImpl *)io;
-  // 请求长度超过 INT_MAX 时下层会同步返回 EDOM 错误，未进入读取完成路径。
   object_t oid(o);
-  // 同时传入目标地址和容量，最终读取字节数从完成对象取得。
+  // len 超过 INT_MAX 时同步返回 -EDOM，否则下层借用 buf 并在完成时报告实际字节数或错误。
+  // 成功且有数据时，连续结果按需拷回原地址，带外部目标的非连续结果报 -ERANGE。
   int retval = ctx->aio_read(oid, (librados::AioCompletionImpl*)completion,
 		       buf, len, off, ctx->snap_seq);
   tracepoint(librados, rados_aio_read_exit, retval);
@@ -3098,7 +3098,8 @@ extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_aio_write)(
   int retval = ctx->aio_write(oid, (librados::AioCompletionImpl*)completion,
 			bl, len, off);
   tracepoint(librados, rados_aio_write_exit, retval);
-  // 负值表示同步拒绝，已提交写由 C_aio_Complete 持锁发布结果，再排队回调并摘除在途项。
+  // 快照写被拒绝时没有完成通知。返回零时，请求也可能已在发送前因池错误以 -EIO 完成。
+  // C_aio_Complete 持锁写入结果，按需排队回调并摘除在途项，随后解锁供等待者读取。
   return retval;
 }
 LIBRADOS_C_API_BASE_DEFAULT(rados_aio_write);
@@ -3213,7 +3214,7 @@ extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_aio_flush_async)(
 {
   tracepoint(librados, rados_aio_flush_async_enter, io, completion);
   librados::IoCtxImpl *ctx = (librados::IoCtxImpl *)io;
-  // 在写链表锁下截取序号，已有写未清完时按序号挂起，否则直接排队完成通知。
+  // 链表非空时按锁内截取的序号保存等待者并增持引用，队首越过该序号或链表清空时交给执行器。
   ctx->flush_aio_writes_async((librados::AioCompletionImpl*)completion);
   tracepoint(librados, rados_aio_flush_async_exit, 0);
   // 这里返回零仅表示已安排等待，即使没有在途写，完成通知也由执行器派发。
@@ -3221,7 +3222,7 @@ extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_aio_flush_async)(
 }
 LIBRADOS_C_API_BASE_DEFAULT(rados_aio_flush_async);
 
-// 同步等待调用时已登记的写离开在途链表。
+// 同步等待取锁时已登记的写出队，范围由锁内读取的写序号划定。
 extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_aio_flush)(rados_ioctx_t io)
 {
   tracepoint(librados, rados_aio_flush_enter, io);
@@ -3369,7 +3370,7 @@ extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_aio_getxattrs)(
   // call async getxattrs of IoCtx
   librados::IoCtxImpl *ctx = (librados::IoCtxImpl *)io;
   object_t obj(oid);
-  // 将迭代器持有的映射作为异步填充目标。
+  // 下层仅在成功时将临时映射中的属性复制到迭代器，成功和失败都由本层回调收尾。
   int ret = ctx->aio_getxattrs(obj, c, cdata->it->attrset);
   tracepoint(librados, rados_aio_getxattrs_exit, ret, cdata->it);
   return ret;
@@ -3466,7 +3467,8 @@ extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_aio_cancel)(
 {
   // 取消与正常应答可能竞争，原操作的最终状态仍应从完成对象读取。
   librados::IoCtxImpl *ctx = (librados::IoCtxImpl *)io;
-  // Objecter 命中请求时以 ECANCELED 错误完成它，未找到事务也可能返回零。
+  // 普通请求命中时以 -ECANCELED 完成，拆分读则逐个取消子请求，由子请求汇总收尾。
+  // 允许重试的 -EAGAIN 可让 Objecter 换号重提，按原 tid 未找到请求也可能返回零。
   return ctx->aio_cancel((librados::AioCompletionImpl*)completion);
 }
 LIBRADOS_C_API_BASE_DEFAULT(rados_aio_cancel);
@@ -3613,7 +3615,7 @@ extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_aio_watch2)(
       reinterpret_cast<librados::AioCompletionImpl*>(completion);
     // 适配器随监听记录存活，注册请求结束后仍可能接收通知。
     C_WatchCB2 *wc = new C_WatchCB2(watchcb, watcherrcb, arg);
-    // 下层先分配监听标识再异步注册，须检查完成结果判断注册是否成功。
+    // 下层先写出标识，注册失败时排队撤销监听但不清零标识，须检查完成结果。
     ret = ctx->aio_watch(oid, c, cookie, NULL, wc, timeout, true);
   }
   tracepoint(librados, rados_aio_watch2_exit, ret, handle ? *handle : 0);
@@ -3673,7 +3675,7 @@ extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_aio_unwatch)(
   librados::IoCtxImpl *ctx = (librados::IoCtxImpl *)io;
   librados::AioCompletionImpl *c =
     reinterpret_cast<librados::AioCompletionImpl*>(completion);
-  // 注销提交与已排队监听回调的清空需要分别确认。
+  // 找不到监听时提交仍返回零，完成对象收到 -ENOTCONN。已排队的监听回调另用 rados_watch_flush 等待。
   int retval = ctx->aio_unwatch(cookie, c);
   tracepoint(librados, rados_aio_unwatch_exit, retval);
   return retval;
@@ -3847,7 +3849,7 @@ extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_aio_notify)(
   }
   librados::AioCompletionImpl *c =
     reinterpret_cast<librados::AioCompletionImpl*>(completion);
-  // 提交时带上毫秒超时和应答槽位，最终状态由完成对象报告。
+  // 下层分别记录发起应答和通知收尾，在锁内保留首个负值，两者到齐才发布完成状态。
   int ret = ctx->aio_notify(oid, c, bl, timeout_ms, NULL, reply_buffer,
                             reply_buffer_len);
   tracepoint(librados, rados_aio_notify_exit, ret);

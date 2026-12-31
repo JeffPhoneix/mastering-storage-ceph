@@ -12,9 +12,9 @@ namespace __librados_base {
 
 // 旧版调用方只为以下字段分配空间，兼容入口从新版统计中逐项复制。
 struct rados_pool_stat_t {
-  // 对象数据与 OMAP 合计的已分配字节数。
+  // 分池统计取数据和 OMAP 的分配量，旧口径用 PG 汇总值估算。
   uint64_t num_bytes;
-  // 已分配字节数向上折算为 KiB 的结果。
+  // 将同一口径的 num_bytes 向上取整到 KiB。
   uint64_t num_kb;
   // 池统计汇总的对象数量。
   uint64_t num_objects;
