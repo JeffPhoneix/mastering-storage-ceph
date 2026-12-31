@@ -6,6 +6,7 @@
 #include "include/ceph_fs.h" // for CEPH_CON_MODE_*
 #include "include/msgr.h" // for CEPH_ENTITY_TYPE_*
 
+// 实体名构造时将协议类型转换为点号之前的固定前缀。
 const char *ceph_entity_type_name(int type)
 {
 	switch (type) {
@@ -15,6 +16,7 @@ const char *ceph_entity_type_name(int type)
 	case CEPH_ENTITY_TYPE_MGR: return "mgr";
 	case CEPH_ENTITY_TYPE_CLIENT: return "client";
 	case CEPH_ENTITY_TYPE_AUTH: return "auth";
+	// 无法识别的类型仍返回有效的静态字符串。
 	default: return "unknown";
 	}
 }
@@ -74,6 +76,7 @@ const char *ceph_osd_state_name(int s)
 	}
 }
 
+// 发行版名称与反向查找共用这些精确拼写。
 const char *ceph_release_name(int r)
 {
 	switch (r) {
@@ -122,80 +125,103 @@ const char *ceph_release_name(int r)
 	case CEPH_RELEASE_VAMPIRE:
             return "vampire";
 	default:
+		// 直接传入的负编号表示未指定，其他未收录编号归为未知。
 		if (r < 0)
 			return "unspecified";
 		return "unknown";
 	}
 }
 
+// 监视器提高最低兼容客户端版本前，按发行顺序累计必须具备的特性。
 uint64_t ceph_release_features(int r)
 {
+	// 从空掩码开始，每个版本区间保留此前的全部要求。
 	uint64_t req = 0;
 
+	// 最早一组版本只检查第一代 CRUSH 可调参数。
 	req |= CEPH_FEATURE_CRUSH_TUNABLES;
 	if (r <= CEPH_RELEASE_CUTTLEFISH)
 		return req;
 
+	// 到 Emperor 为止还要支持第二代参数和按池散列。
 	req |= CEPH_FEATURE_CRUSH_TUNABLES2 |
 		CEPH_FEATURE_OSDHASHPSPOOL;
 	if (r <= CEPH_RELEASE_EMPEROR)
 		return req;
 
+	// Firefly 与 Giant 加入第三代参数、主副本亲和性和缓存池要求。
 	req |= CEPH_FEATURE_CRUSH_TUNABLES3 |
 		CEPH_FEATURE_OSD_PRIMARY_AFFINITY |
 		CEPH_FEATURE_OSD_CACHEPOOL;
 	if (r <= CEPH_RELEASE_GIANT)
 		return req;
 
+	// Hammer 和 Infernalis 继续要求第四版 CRUSH 特性。
 	req |= CEPH_FEATURE_CRUSH_V4;
 	if (r <= CEPH_RELEASE_INFERNALIS)
 		return req;
 
+	// Jewel 增加第五代可调参数要求。
 	req |= CEPH_FEATURE_CRUSH_TUNABLES5;
 	if (r <= CEPH_RELEASE_JEWEL)
 		return req;
 
+	// Kraken 开始要求支持新版消息地址。
 	req |= CEPH_FEATURE_MSG_ADDR2;
 	if (r <= CEPH_RELEASE_KRAKEN)
 		return req;
 
+	// Luminous 到 Quincy 共用同一组选择参数特性要求。
 	req |= CEPH_FEATUREMASK_CRUSH_CHOOSE_ARGS; // and overlaps
 	if (r <= CEPH_RELEASE_QUINCY)
 		return req;
 
+	// Reef 通过服务端特性掩码表示主副本重映射支持。
 	req |= CEPH_FEATUREMASK_SERVER_REEF; // upmap-primary
 	if (r <= CEPH_RELEASE_REEF)
 		return req;
 
+	// Squid 到 Umbrella 都以支持多步重试规则为新增门槛。
 	req |= CEPH_FEATUREMASK_CRUSH_MSR;
 	if (r <= CEPH_RELEASE_UMBRELLA) // tentacle and umbrella added nothing
 		return req;
 
+	// Vampire 再要求池迁移相关特性。
 	req |= CEPH_FEATUREMASK_POOL_MIGRATION; // and pools over zones
 	if (r <= CEPH_RELEASE_VAMPIRE)
 		return req;
 
+	// 更大的编号沿用目前已知的全部要求。
 	return req;
 }
 
 /* return oldest/first release that supports these features */
+// 从连接掩码推断兼容版本，多个发行版可能无法仅凭特性区分。
 int ceph_release_from_features(uint64_t features)
 {
+	// 从首个正式编号开始逐级试探。
 	int r = 1;
 	while (true) {
+		// 取当前候选版本要求的全部位，连接可以额外支持其他特性。
 		uint64_t need = ceph_release_features(r);
+		// 首次缺少必需位或遇到上界哨兵即停止上探。
 		if ((need & features) != need ||
 		    r == CEPH_RELEASE_MAX) {
+			// 退到上一档，若第一档就不满足则得到零。
 			r--;
+			// 重新取得回退后版本的要求，用于合并特性相同的相邻发行版。
 			need = ceph_release_features(r);
 			/* we want the first release that looks like this */
+			// 沿相同掩码向前回溯，返回能代表这一组的最早版本。
 			while (r > 1 && ceph_release_features(r - 1) == need) {
 				r--;
 			}
 			break;
 		}
+		// 当前要求全部满足时再尝试更高的门槛。
 		++r;
 	}
+	// 结果描述连接所表现的兼容能力，不能据此确定安装版本。
 	return r;
 }
 

@@ -17,6 +17,10 @@
 // like a full memory barrier stalling execution till CPU's store and
 // load buffers are drained.
 
+// 仅同时满足启用 Crimson 且未启用 BlueStore 时，公共原子类型才映射到普通值包装器。
+// 该分支的读写忽略内存序，整型增减也没有跨线程互斥，使用方必须保证没有并发冲突。
+// 包装器禁用复制构造，前置增减返回新值，后置返回旧值，无锁标记不提供线程间同步。
+// 其他构建使用标准原子类型，缓冲区引用计数可借此判断何时由最后一个持有者释放存储。
 #if defined(WITH_CRIMSON) && !defined(WITH_BLUESTORE)
 
 #include <concepts>
