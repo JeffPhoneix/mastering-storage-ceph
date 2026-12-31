@@ -8,6 +8,7 @@ namespace mirror {
 namespace image_sync {
 namespace util {
 
+// 返回包含末尾分隔点的前缀，供同步快照命名和远端父镜像检查共用。
 std::string get_snapshot_name_prefix(const std::string& local_mirror_uuid);
 
 } // namespace util
