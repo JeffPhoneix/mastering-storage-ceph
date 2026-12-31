@@ -95,7 +95,7 @@ if (!index_op->is_prepared()) {
 
 头对象操作和索引更新分属两次调用。这里看到的是索引完成请求的调用边界，不能据此推出任何一次并发 LIST 的观测时刻。
 
-**[超时分支跳过主动取消 · rgw_rados.cc L4211–4220](../../src/rgw/driver/rados/rgw_rados.cc#L4211)**
+**[超时分支保留待定项 · rgw_rados.cc L4211–4221](../../src/rgw/driver/rados/rgw_rados.cc#L4211)**
 
 <a href="../../src/rgw/driver/rados/rgw_rados.cc#L4211">
 
@@ -110,15 +110,18 @@ if (r != -ETIMEDOUT) {
 
   // 即使后面把竞争错误转成成功，写入器仍能据此识别本次取消。
   meta.canceled = true;
+}
 ```
 
 </a>
 
-到达这个出口时，-ETIMEDOUT 会跳过 cancel，仍然设置 meta.canceled。这个本地标志既不能证明索引取消成功，也不能证明头对象从未写入。
+先找最后的右花括号。到达这个出口时，-ETIMEDOUT 会跳过整个条件块，既不调用 cancel，也不在这里设置 meta.canceled。网关此时无法确定对象操作是否生效，保留待定索引项，留给后续列举核对磁盘状态。
+
+反过来，若进入非超时分支，即使 cancel 自身失败，代码仍会设置 meta.canceled。所以观察到这个标志只能说明走过本地取消分支，不能证明索引取消成功。
 
 ## 顺着源码复盘
 
-[过滤器成功后才增加偏移](../../src/rgw/rgw_op.cc#L5842) → [完成阶段带入条件头与属性](../../src/rgw/rgw_op.cc#L6083) → [已有准备记录时不重复准备](../../src/rgw/driver/rados/rgw_rados.cc#L4082) → [用池号、版本和对象属性完成索引](../../src/rgw/driver/rados/rgw_rados.cc#L4144) → [超时分支跳过主动取消](../../src/rgw/driver/rados/rgw_rados.cc#L4211)
+[过滤器成功后才增加偏移](../../src/rgw/rgw_op.cc#L5842) → [完成阶段带入条件头与属性](../../src/rgw/rgw_op.cc#L6083) → [已有准备记录时不重复准备](../../src/rgw/driver/rados/rgw_rados.cc#L4082) → [用池号、版本和对象属性完成索引](../../src/rgw/driver/rados/rgw_rados.cc#L4144) → [超时分支保留待定项](../../src/rgw/driver/rados/rgw_rados.cc#L4211)
 
 若头对象操作已有结果而索引完成调用超时，应在记录中区分哪两件事？保留头对象已返回的版本信息，把索引最终状态标为待核实。
 
