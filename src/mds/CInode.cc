@@ -67,24 +67,30 @@ using namespace std;
 using ceph::encode_contiguous;
 using ceph::raw_bytes;
 
+// 把单个池的反向路径更新组装进对象操作，提交由调用方负责。
 void CInodeCommitOperation::update(ObjectOperation &op, inode_backtrace_t &bt) {
   using ceph::encode;
 
+  // 沿用本次写回的优先级，允许目标对象已经存在。
   op.priority = priority;
   op.create(false);
 
   bufferlist parent_bl;
+  // 将祖先链和池信息一起写入 parent 属性。
   encode(bt, parent_bl);
   op.setxattr("parent", parent_bl);
 
   // for the old pool there is no need to update the layout and symlink
+  // 仅需指向新池的操作到此结束，保留对象原有布局。
   if (!update_layout_symlink)
     return;
 
   bufferlist layout_bl;
+  // 按准备操作时保存的特性位编码布局。
   encode(_layout, layout_bl, _features);
   op.setxattr("layout", layout_bl);
 
+  // 只有携带目标路径时才追加符号链接属性。
   if (!_symlink.empty()) {
     bufferlist symlink_bl;
     encode(_symlink, symlink_bl);
@@ -92,39 +98,53 @@ void CInodeCommitOperation::update(ObjectOperation &op, inode_backtrace_t &bt) {
   }
 }
 
+// 对象存储回调经由 inode 找到所属 MDS，基类取得 mds_lock 后才进入常规完成路径。
 class CInodeIOContext : public MDSIOContextBase
 {
 protected:
+  // 这里只保存裸指针，异步期间须由外层维持 inode 的生命期。
   CInode *in;
+  // 回调归属与该缓存对象所在的 rank 一致。
   MDSRank *get_mds() override {return in->mdcache->mds;}
 public:
+  // 后续取 rank 要解引用 inode，构造时拒绝空指针。
   explicit CInodeIOContext(CInode *in_) : in(in_) {
     ceph_assert(in != NULL);
   }
 };
 
+// 未投影快照域用独立哨兵表示，空指针另表示合并掉现有域。
 sr_t* const CInode::projected_inode::UNDEF_SRNODE = (sr_t*)(unsigned long)-1;
 
+// 静默锁协调暂停修改，版本锁协调同一 inode 上的版本推进。
 const LockType CInode::quiescelock_type(CEPH_LOCK_IQUIESCE);
 const LockType CInode::versionlock_type(CEPH_LOCK_IVERSION);
+// 权属、链接数和目录分片树分别同步，避免把各字段当作同一份锁状态。
 const LockType CInode::authlock_type(CEPH_LOCK_IAUTH);
 const LockType CInode::linklock_type(CEPH_LOCK_ILINK);
 const LockType CInode::dirfragtreelock_type(CEPH_LOCK_IDFT);
+// 文件锁也承载目录直属统计，扩展属性另行同步。
 const LockType CInode::filelock_type(CEPH_LOCK_IFILE);
 const LockType CInode::xattrlock_type(CEPH_LOCK_IXATTR);
+// 快照域与递归统计各有锁，后者可由多个分片分别累积。
 const LockType CInode::snaplock_type(CEPH_LOCK_ISNAP);
 const LockType CInode::nestlock_type(CEPH_LOCK_INEST);
+// 文件范围锁记录与目录布局等策略使用不同的锁类型。
 const LockType CInode::flocklock_type(CEPH_LOCK_IFLOCK);
 const LockType CInode::policylock_type(CEPH_LOCK_IPOLICY);
 
+// 销毁前拆除从属缓存，并核对仍需此对象的工作都已退出。
 CInode::~CInode() {
+  // 逐片解除目录引用，再处理快照域关系和文件锁记录。
   close_dirfrags();
   close_snaprealm();
   clear_file_locks();
+  // 投影域、需跟踪的能力及迁移计数都必须已由各自路径结清。
   ceph_assert(num_projected_srnodes == 0);
   ceph_assert(num_caps_notable == 0);
   ceph_assert(num_subtree_roots == 0);
   ceph_assert(num_exporting_dirs == 0);
+  // 批处理队列不能再持有等待此 inode 的操作。
   ceph_assert(batch_ops.empty());
 }
 
@@ -165,12 +185,14 @@ ostream& CInode::print_db_line_prefix(ostream& out) const
 /*
  * write caps and lock ids
  */
+// 按锁列出可能让客户端修改对应字段的能力位。
 struct cinode_lock_info_t cinode_lock_info[] = {
   { CEPH_LOCK_IFILE, CEPH_CAP_ANY_FILE_WR },
   { CEPH_LOCK_IAUTH, CEPH_CAP_AUTH_EXCL },
   { CEPH_LOCK_ILINK, CEPH_CAP_LINK_EXCL },
   { CEPH_LOCK_IXATTR, CEPH_CAP_XATTR_EXCL },
 };
+// 快照写回收尾按此长度逐锁归还写锁。
 int num_cinode_locks = sizeof(cinode_lock_info) / sizeof(cinode_lock_info[0]);
 
 ostream& operator<<(ostream& out, const CInode& in)
@@ -347,17 +369,24 @@ ostream& operator<<(ostream& out, const CInode& in)
   return out;
 }
 
+// 为缓存中的一个快照区间建立独立的队列节点和锁实例。
 CInode::CInode(MDCache *c, bool auth, snapid_t f, snapid_t l) :
+    // 首尾快照号限定该版本覆盖的区间。
     mdcache(c), first(f), last(l),
+    // 脏元数据、客户端能力和打开文件可同时挂在不同链表上。
     item_dirty(this),
     item_caps(this),
     item_open_file(this),
+    // 反向路径与三种分散锁的待写回状态分别跟踪。
     item_dirty_parent(this),
     item_dirty_dirfrag_dir(this),
     item_dirty_dirfrag_nest(this),
     item_dirty_dirfrag_dirfragtree(this),
+    // Locker 用此节点排队等待旧版本的客户端快照刷回。
     item_to_flush(this),
+    // 访问热度按缓存配置的速率衰减。
     pop(c->decayrate),
+    // 每把锁都能反查所属 inode，锁类型决定其状态机。
     quiescelock(this, &quiescelock_type),
     versionlock(this, &versionlock_type),
     authlock(this, &authlock_type),
@@ -370,6 +399,7 @@ CInode::CInode(MDCache *c, bool auth, snapid_t f, snapid_t l) :
     flocklock(this, &flocklock_type),
     policylock(this, &policylock_type)
 {
+  // 副本构造时不设置本地权威标志。
   if (auth)
     state_set(STATE_AUTH);
 }
@@ -379,10 +409,12 @@ void CInode::print(ostream& out) const
   out << *this;
 }
 
+// 在头版本按快照号登记尚需回传快照数据的客户端。
 void CInode::add_need_snapflush(CInode *snapin, snapid_t snapid, client_t client)
 {
   dout(10) << __func__ << " client." << client << " snapid " << snapid << " on " << snapin << dendl;
 
+  // 第一笔待刷记录同时固定头版本的缓存和权威归属。
   if (client_need_snapflush.empty()) {
     get(CInode::PIN_NEEDSNAPFLUSH);
 
@@ -392,29 +424,37 @@ void CInode::add_need_snapflush(CInode *snapin, snapid_t snapid, client_t client
   }
 
   auto &clients = client_need_snapflush[snapid];
+  // 同一快照的客户端共享一次旧版本权威固定。
   if (clients.empty())
+    // 每个快照号独立固定一次，即使几个快照共用同一旧 inode。
     snapin->auth_pin(this);  // ...and pin snapped/old inode!
   
+  // 集合去重，重复登记不会增加待完成数。
   clients.insert(client);
 }
 
+// 按快照和客户端配对撤销待刷登记，移除记录本身不代表日志写完。
 void CInode::remove_need_snapflush(CInode *snapin, snapid_t snapid, client_t client)
 {
   dout(10) << __func__ << " client." << client << " snapid " << snapid << " on " << snapin << dendl;
   auto it = client_need_snapflush.find(snapid);
+  // 快照已清空时没有可释放的引用。
   if (it == client_need_snapflush.end()) {
     dout(10) << " snapid not found" << dendl;
     return;
   }
   size_t n = it->second.erase(client);
+  // 该客户端不在集合中时也不能扣减固定计数。
   if (n == 0) {
     dout(10) << " client not found" << dendl;
     return;
   }
+  // 最后一个客户端完成后才释放这个快照对应的旧版本。
   if (it->second.empty()) {
     client_need_snapflush.erase(it);
     snapin->auth_unpin(this);
 
+    // 待刷表清空即可解除头版本固定，旧版本的刷回仍可能在途。
     if (client_need_snapflush.empty()) {
       put(CInode::PIN_NEEDSNAPFLUSH);
       auth_unpin(this);
@@ -422,50 +462,63 @@ void CInode::remove_need_snapflush(CInode *snapin, snapid_t snapid, client_t cli
   }
 }
 
+// 写时复制拆分区间后，分别返回新旧两段是否仍需刷回。
 pair<bool,bool> CInode::split_need_snapflush(CInode *cowin, CInode *in)
 {
   dout(10) << __func__ << " [" << cowin->first << "," << cowin->last << "] for " << *cowin << dendl;
   bool cowin_need_flush = false;
   bool orig_need_flush = false;
+  // 从新副本的首个快照起，只迁移原版本新下界以前的记录。
   auto it = client_need_snapflush.lower_bound(cowin->first);
   while (it != client_need_snapflush.end() && it->first < in->first) {
     ceph_assert(!it->second.empty());
+    // 落在副本区间的记录改由副本承担权威固定。
     if (cowin->last >= it->first) {
       cowin->auth_pin(this);
       cowin_need_flush = true;
       ++it;
     } else {
+      // 两个区间之间的空洞已无对应版本，删除后接着检查下一项。
       it = client_need_snapflush.erase(it);
     }
+    // 每条移走或删除的记录都要归还原版本的一次固定。
     in->auth_unpin(this);
   }
 
+  // 有序表中下一项若仍在原区间内，就无需继续扫描。
   if (it != client_need_snapflush.end() && it->first <= in->last)
     orig_need_flush = true;
 
   return make_pair(cowin_need_flush, orig_need_flush);
 }
 
+// 把尚未向上汇总的递归统计挂到投影父目录。
 void CInode::mark_dirty_rstat()
 {
+  // 重复修改共享一个脏引用和一个链表节点。
   if (!state_test(STATE_DIRTYRSTAT)) {
     dout(10) << __func__ << dendl;
     state_set(STATE_DIRTYRSTAT);
     get(PIN_DIRTYRSTAT);
+    // 重命名在途时应按预期生效的父目录归集增量。
     CDentry *pdn = get_projected_parent_dn();
     if (pdn->is_auth()) {
       CDir *pdir = pdn->dir;
+      // 先让父分片能找到子项，再通知 Locker 推进递归统计锁。
       pdir->dirty_rstat_inodes.push_back(&dirty_rstat_item);
       mdcache->mds->locker->mark_updated_scatterlock(&pdir->inode->nestlock);
     } else {
       // under cross-MDS rename.
       // DIRTYRSTAT flag will get cleared when rename finishes
+      // 非权威父项仅允许出现在归属未决的过渡期。
       ceph_assert(state_test(STATE_AMBIGUOUSAUTH));
     }
   }
 }
+// 撤掉递归统计的脏标志、缓存引用和父分片队列成员。
 void CInode::clear_dirty_rstat()
 {
+  // 未标脏时没有对应引用，重复清理不会再次扣减。
   if (state_test(STATE_DIRTYRSTAT)) {
     dout(10) << __func__ << dendl;
     state_clear(STATE_DIRTYRSTAT);
@@ -474,17 +527,22 @@ void CInode::clear_dirty_rstat()
   }
 }
 
+// 为一次元数据变更准备可写版本，后来的变更接续队尾状态。
 CInode::projected_inode CInode::project_inode(const MutationRef& mut,
 					      bool xattr, bool snap)
 {
+  // 同一变更再次访问时复用投影，不能在这里临时追加属性或快照副本。
   if (mut && mut->is_projected(this)) {
     ceph_assert(!xattr && !snap);
+    // 只返回可写 inode，调用者不会再拿到新的属性映射。
     auto _inode = std::const_pointer_cast<mempool_inode>(projected_nodes.back().inode);
     return projected_inode(std::move(_inode), xattr_map_ptr());
   }
 
+  // 从最新投影复制，避免覆盖前一笔尚未应用的修改。
   auto pi = allocate_inode(*get_projected_inode());
 
+  // 把积压的巡检时间和版本带入本次写回，随后释放可回收的辅助状态。
   if (scrub_infop && scrub_infop->last_scrub_dirty) {
     pi->last_scrub_stamp = scrub_infop->last_scrub_stamp;
     pi->last_scrub_version = scrub_infop->last_scrub_version;
@@ -494,6 +552,7 @@ CInode::projected_inode CInode::project_inode(const MutationRef& mut,
 
   const auto& ox = get_projected_xattrs();
   xattr_map_ptr px;
+  // 仅写扩展属性时复制映射，普通投影可共享旧映射。
   if (xattr) {
     px = allocate_xattr_map();
     if (ox)
@@ -501,12 +560,15 @@ CInode::projected_inode CInode::project_inode(const MutationRef& mut,
   }
 
   sr_t* ps = projected_inode::UNDEF_SRNODE;
+  // 需要修改快照域时才分配独立节点并计入待应用数。
   if (snap) {
     ps = prepare_new_srnode(0);
     ++num_projected_srnodes;
   }
 
+  // 队尾保存完整视图，调用者只拿到请求写入的属性副本。
   projected_nodes.emplace_back(pi, xattr ? px : ox , ps);
+  // 有变更对象时登记 inode，供其应用阶段按序取回。
   if (mut)
     mut->add_projected_node(this);
   dout(15) << __func__ << " " << pi->ino << dendl;
@@ -514,49 +576,61 @@ CInode::projected_inode CInode::project_inode(const MutationRef& mut,
 }
 
 // for quarantine inode on replica
+// 仅应用队首 inode 并撤销变更登记，适用于无需登记日志段脏项的副本。
 void CInode::pop_and_apply_projected_inode(const MutationRef& mut)
 {
+  // 从队首消费已轮到应用的版本，队尾可能还有更新的操作。
   auto front = std::move(projected_nodes.front());
   projected_nodes.pop_front();
   mut->remove_projected_node(this);
   reset_inode(std::move(front.inode));
 }
 
+// 按日志顺序应用最早的投影，把后续写回责任交给对应日志段。
 void CInode::pop_and_dirty_projected_inode(LogSegmentRef const& ls, const MutationRef& mut)
 {
   ceph_assert(!projected_nodes.empty());
 
+  // 出队前比较投影与当前扩展属性中的均衡范围。
   bool bal_rank_mask_updated = get_bal_rank_mask_from_xattrs(true) != get_bal_rank_mask_from_xattrs(false);
 
+  // 取出队首后保留其余投影，不能把整个队列一并清空。
   auto front = std::move(projected_nodes.front());
   dout(15) << __func__ << " v" << front.inode->version << dendl;
 
   projected_nodes.pop_front();
+  // 显式传入变更时由这里移除登记。
   if (mut)
     mut->remove_projected_node(this);
 
+  // 替换当前值前辨别换池与目录放置策略变化。
   bool pool_updated = get_inode()->layout.pool_id != front.inode->layout.pool_id;
   bool pin_updated = (get_inode()->export_pin != front.inode->export_pin) ||
 		     (get_inode()->get_ephemeral_distributed_pin() !=
 		      front.inode->get_ephemeral_distributed_pin());
 
   reset_inode(std::move(front.inode));
+  // 共享同一映射时无需替换扩展属性。
   if (front.xattrs != get_xattrs())
     reset_xattrs(std::move(front.xattrs));
 
+  // 跳过未改动或已提前应用的域，防止重复消费节点。
   if (front.snapnode != projected_inode::UNDEF_SRNODE) {
     --num_projected_srnodes;
     pop_projected_snaprealm(front.snapnode, false);
   }
 
+  // 登记 inode 写回，反向路径有更新时再单独跟踪父链。
   mark_dirty(ls);
   if (get_inode()->is_backtrace_updated())
     mark_dirty_parent(ls, pool_updated);
 
+  // 放置约束发生变化时重新评估已有分片。
   if (pin_updated || bal_rank_mask_updated)
     maybe_export_pin(true);
 }
 
+// 复制最近的快照域状态，首次建域则补齐继承边界。
 sr_t *CInode::prepare_new_srnode(snapid_t snapid)
 {
   const sr_t *cur_srnode = get_projected_srnode();
@@ -565,11 +639,13 @@ sr_t *CInode::prepare_new_srnode(snapid_t snapid)
   if (cur_srnode) {
     new_srnode = new sr_t(*cur_srnode);
   } else {
+    // 零表示未指定创建序号，取全局域当前最新值。
     if (snapid == 0)
       snapid = mdcache->get_global_snaprealm()->get_newest_seq();
     new_srnode = new sr_t();
     new_srnode->seq = snapid;
     new_srnode->created = snapid;
+    // 从最老可见快照起继承父域，并延续原有变更计数。
     new_srnode->current_parent_since = get_oldest_snap();
     SnapRealm *sr = find_snaprealm();
     dout(20) << __func__ << ": inheriting change_attr from " << *sr
@@ -579,35 +655,42 @@ sr_t *CInode::prepare_new_srnode(snapid_t snapid)
   return new_srnode;
 }
 
+// 由新向旧找最近一次显式投影，包含明确撤销域的空值。
 const sr_t *CInode::get_projected_srnode() const {
   if (num_projected_srnodes > 0) {
     for (auto it = projected_nodes.rbegin(); it != projected_nodes.rend(); ++it)
       if (it->snapnode != projected_inode::UNDEF_SRNODE)
 	return it->snapnode;
   }
+  // 没有覆盖时回退到已应用的本地域。
   if (snaprealm)
     return &snaprealm->srnode;
   else
     return NULL;
 }
 
+// 将快照域修改附加到队尾，每个投影只能登记一次。
 void CInode::project_snaprealm(sr_t *new_srnode)
 {
   dout(10) << __func__ << " " << new_srnode << dendl;
+  // 哨兵和空指针含义不同，已安排撤销的投影也不能被覆盖。
   ceph_assert(projected_nodes.back().snapnode == projected_inode::UNDEF_SRNODE);
   projected_nodes.back().snapnode = new_srnode;
   ++num_projected_srnodes;
 }
 
+// 非目录改用全局域时暂存原父域的起始快照。
 void CInode::mark_snaprealm_global(sr_t *new_srnode)
 {
   ceph_assert(!is_dir());
   // 'last_destroyed' is no longer used, use it to store origin 'current_parent_since'
   new_srnode->last_destroyed = new_srnode->current_parent_since;
+  // 新的继承范围从当前全局序号之后开始。
   new_srnode->current_parent_since = mdcache->get_global_snaprealm()->get_newest_seq() + 1;
   new_srnode->mark_parent_global();
 }
 
+// 恢复原父域边界并把域序号推进到全局进度。
 void CInode::clear_snaprealm_global(sr_t *new_srnode)
 {
   // restore 'current_parent_since'
@@ -617,6 +700,7 @@ void CInode::clear_snaprealm_global(sr_t *new_srnode)
   new_srnode->clear_parent_global();
 }
 
+// 判断后续变更将看到的父域类型。
 bool CInode::is_projected_snaprealm_global() const
 {
   const sr_t *srnode = get_projected_srnode();
@@ -625,6 +709,7 @@ bool CInode::is_projected_snaprealm_global() const
   return false;
 }
 
+// 在可写域副本中记录换父之前仍可见的快照。
 void CInode::project_snaprealm_past_parent(SnapRealm *newparent)
 {
   sr_t *new_snap = project_snaprealm();
@@ -634,75 +719,93 @@ void CInode::project_snaprealm_past_parent(SnapRealm *newparent)
 
 /* if newparent != parent, add parent to past_parents
  if parent DNE, we need to find what the parent actually is and fill that in */
+// 切换普通父域时保存旧父域贡献的历史快照。
 void CInode::record_snaprealm_past_parent(sr_t *new_snap, SnapRealm *newparent)
 {
   ceph_assert(!new_snap->is_parent_global());
   SnapRealm *oldparent;
+  // 没有独立域时从祖先查找，否则取本地域的直接父域。
   if (!snaprealm) {
     oldparent = find_snaprealm();
   } else {
     oldparent = snaprealm->parent;
   }
 
+  // 同域移动不切断现有继承区间。
   if (newparent != oldparent) {
     snapid_t oldparentseq = oldparent->get_newest_seq();
+    // 旧域序号覆盖继承起点时才有历史需要检查。
     if (oldparentseq + 1 > new_snap->current_parent_since) {
       // copy old parent's snaps
       const set<snapid_t>& snaps = oldparent->get_snaps();
+      // 排除挂入该父域之前的快照。
       auto p = snaps.lower_bound(new_snap->current_parent_since);
       if (p != snaps.end())
 	new_snap->past_parent_snaps.insert(p, snaps.end());
+      // 本域序号不能落后于已纳入的旧父域。
       if (oldparentseq > new_snap->seq)
 	new_snap->seq = oldparentseq;
     }
+    // 新父域只贡献切换之后的快照。
     new_snap->current_parent_since = mdcache->get_global_snaprealm()->get_newest_seq() + 1;
   }
 }
 
+// 全局父域下按硬链接各自的有效期补录快照。
 void CInode::record_snaprealm_parent_dentry(sr_t *new_snap, SnapRealm *oldparent,
 					    CDentry *dn, bool primary_dn)
 {
   ceph_assert(new_snap->is_parent_global());
 
+  // 未提供旧域时从该目录项所在目录查找。
   if (!oldparent)
     oldparent = dn->get_dir()->inode->find_snaprealm();
   auto& snaps = oldparent->get_snaps();
 
+  // 次链接只从自身出现时开始贡献快照。
   if (!primary_dn) {
     auto p = snaps.lower_bound(dn->first);
     if (p != snaps.end())
       new_snap->past_parent_snaps.insert(p, snaps.end());
   } else {
     // 'last_destroyed' is used as 'current_parent_since'
+    // 主链接使用切入全局域时暂存的继承起点。
     auto p = snaps.lower_bound(new_snap->last_destroyed);
     if (p != snaps.end())
       new_snap->past_parent_snaps.insert(p, snaps.end());
+    // 已记录的主链接区间不再参与下一轮收集。
     new_snap->last_destroyed = mdcache->get_global_snaprealm()->get_newest_seq() + 1;
   }
 }
 
+// 允许先应用队首快照域，保留同一投影的其余字段。
 void CInode::early_pop_projected_snaprealm()
 {
   ceph_assert(!projected_nodes.empty());
   if (projected_nodes.front().snapnode != projected_inode::UNDEF_SRNODE) {
     pop_projected_snaprealm(projected_nodes.front().snapnode, true);
+    // 恢复哨兵，常规出队时不再释放同一个节点。
     projected_nodes.front().snapnode = projected_inode::UNDEF_SRNODE;
     --num_projected_srnodes;
   }
 }
 
+// 消费投影节点，提前应用和正常出队共用同一套域变更。
 void CInode::pop_projected_snaprealm(sr_t *next_snaprealm, bool early)
 {
   if (next_snaprealm) {
     dout(10) << __func__ << (early ? " (early) " : " ")
 	     << next_snaprealm << " seq " << next_snaprealm->seq << dendl;
+    // 首次取得独立域时先建立内存中的父子关系。
     if (!snaprealm)
       open_snaprealm();
 
     auto old_flags = snaprealm->srnode.flags;
+    // 接管内容后释放投影副本。
     snaprealm->srnode = *next_snaprealm;
     delete next_snaprealm;
 
+    // 全局父域标志翻转才需要重新选择父域。
     if ((snaprealm->srnode.flags ^ old_flags) & sr_t::PARENT_GLOBAL) {
       snaprealm->adjust_parent();
     }
@@ -712,6 +815,7 @@ void CInode::pop_projected_snaprealm(sr_t *next_snaprealm, bool early)
   } else {
     dout(10) << __func__ << (early ? " (early) null" : " null") << dendl;
     ceph_assert(snaprealm);
+    // 显式空投影要求将已有域合并出去。
     snaprealm->merge_to(NULL);
   }
 }
@@ -721,19 +825,25 @@ void CInode::pop_projected_snaprealm(sr_t *next_snaprealm, bool early)
 
 // dirfrags
 
+// 共享只读空值供尚未装入实际元数据的存储对象使用。
 InodeStoreBase::inode_const_ptr InodeStoreBase::empty_inode = InodeStoreBase::allocate_inode();
 
+// 按目录布局指定的算法散列目录项名字节。
 __u32 InodeStoreBase::hash_dentry_name(std::string_view dn)
 {
   int which = inode->dir_layout.dl_dir_hash;
+  // 布局未指定算法时沿用 Linux 字符串散列。
   if (!which)
     which = CEPH_STR_HASH_LINUX;
+  // 算法编号必须受支持，散列输入按字节长度传递。
   ceph_assert(ceph_str_hash_valid(which));
   return ceph_str_hash(which, dn.data(), dn.length());
 }
 
+// 将名字映射到分片树当前的叶子。
 frag_t InodeStoreBase::pick_dirfrag(std::string_view dn)
 {
+  // 未分裂目录只有根片，可省去散列计算。
   if (dirfragtree.empty())
     return frag_t();          // avoid the string hash if we can.
 
@@ -741,6 +851,7 @@ frag_t InodeStoreBase::pick_dirfrag(std::string_view dn)
   return dirfragtree[h];
 }
 
+// 同时报告目标范围是否被覆盖及其中已打开的分片。
 std::pair<bool, std::vector<CDir*>> CInode::get_dirfrags_under(frag_t fg)
 {
   std::pair<bool, std::vector<CDir*>> result;
@@ -748,6 +859,7 @@ std::pair<bool, std::vector<CDir*>> CInode::get_dirfrags_under(frag_t fg)
   auto& dirs = result.second;
   all = false;
   
+  // 精确命中时单个分片就覆盖整个范围。
   if (auto it = dirfrags.find(fg); it != dirfrags.end()){
     all = true;
     dirs.push_back(it->second);
@@ -755,6 +867,7 @@ std::pair<bool, std::vector<CDir*>> CInode::get_dirfrags_under(frag_t fg)
   }
   
   int total = 0;
+  // 遍历缓存中的分片，按前缀关系区分祖先与子片。
   for(auto &[_fg, _dir] : dirfrags){
     // frag_t.bits() can indicate the depth of the partition in the directory tree
     // e.g. 
@@ -765,27 +878,32 @@ std::pair<bool, std::vector<CDir*>> CInode::get_dirfrags_under(frag_t fg)
     // so fragA.bits > fragB.bits means fragA is deeper than fragB
 
     if (fg.bits() >= _fg.bits()) {
+      // 已打开的祖先也表示完整覆盖，但不会作为子片加入结果。
       if (_fg.contains(fg)) {
 	all = true;
 	return result;
       }
     } else {
+      // 仅累加目标前缀以内的子片。
       if (fg.contains(_fg)) {
 	dirs.push_back(_dir);
 	// we can calculate how many sub slices a slice can be divided into
 	// frag_t(*) can be divided into two frags belonging to the first layer(0* 1*)
 	//           or 2^2 frags belonging to the second layer(00* 01* 10* 11*)
 	//           or (1 << (24 - frag_t(*).bits)) frags belonging to the 24th level
+	// 散列空间为 24 位，剩余位数决定子片覆盖的槽数。
 	total += 1 << (24 - _fg.bits());
       }
     }
   }
 
   // we convert all the frags into the frags of 24th layer to calculate whether all the frags are included in the memory cache
+  // 子片覆盖量等于目标容量才算齐全。
   all = ((1<<(24-fg.bits())) == total);
   return result;
 }
 
+// 检查已打开的分片是否仍与当前树的叶子对齐。
 void CInode::verify_dirfrags()
 {
   bool bad = false;
@@ -799,6 +917,7 @@ void CInode::verify_dirfrags()
   ceph_assert(!bad);
 }
 
+// 已打开分片与树不符时，按现有叶子重新对齐缓存。
 void CInode::force_dirfrags()
 {
   bool bad = false;
@@ -810,6 +929,7 @@ void CInode::force_dirfrags()
     }
   }
 
+  // 先结束旧映射的遍历，再允许缓存调整分片。
   if (bad) {
     frag_vec_t leaves;
     dirfragtree.get_leaves(leaves);
@@ -818,20 +938,24 @@ void CInode::force_dirfrags()
     }
   }
 
+  // 调整后不应再有非叶分片。
   verify_dirfrags();
 }
 
+// 在分裂或合并前后寻找可代表目标范围的已打开分片。
 CDir *CInode::get_approx_dirfrag(frag_t fg)
 {
   CDir *dir = get_dirfrag(fg);
   if (dir) return dir;
 
   // find a child?
+  // 精确查找失败先取一个子片，无需整个范围都已打开。
   auto&& p = get_dirfrags_under(fg);
   if (!p.second.empty())
     return p.second.front();
 
   // try parents?
+  // 没有子片再逐级缩短前缀，直到根片。
   while (fg.bits() > 0) {
     fg = fg.parent();
     dir = get_dirfrag(fg);
@@ -840,6 +964,7 @@ CDir *CInode::get_approx_dirfrag(frag_t fg)
   return NULL;
 }	
 
+// 查找或建立分片缓存，创建对象本身并不读取目录项。
 CDir *CInode::get_or_open_dirfrag(MDCache *mdcache, frag_t fg)
 {
   ceph_assert(is_dir());
@@ -848,6 +973,7 @@ CDir *CInode::get_or_open_dirfrag(MDCache *mdcache, frag_t fg)
   CDir *dir = get_dirfrag(fg);
   if (!dir) {
     // create it.
+    // 常规路径只有权威端能就地创建，重放允许例外。
     ceph_assert(is_auth() || mdcache->mds->is_any_replay());
     dir = new CDir(this, fg, mdcache, is_auth());
     add_dirfrag(dir);
@@ -855,38 +981,47 @@ CDir *CInode::get_or_open_dirfrag(MDCache *mdcache, frag_t fg)
   return dir;
 }
 
+// 以分片编号唯一登记目录片并继承当前保留策略。
 CDir *CInode::add_dirfrag(CDir *dir)
 {
   auto em = dirfrags.emplace(std::piecewise_construct, std::forward_as_tuple(dir->dirfrag().frag), std::forward_as_tuple(dir));
+  // 同一编号只能对应一个打开的分片对象。
   ceph_assert(em.second);
 
+  // 已有保留请求时，新片也必须立即取得固定引用。
   if (stickydir_ref > 0) {
     dir->state_set(CDir::STATE_STICKY);
     dir->get(CDir::PIN_STICKY);
   }
 
+  // 分片出现后重新检查目录是否需要迁移。
   maybe_export_pin();
 
   return dir;
 }
 
+// 关闭已登记的分片，清除缓存记账并核实无人持有。
 void CInode::close_dirfrag(frag_t fg)
 {
   dout(14) << __func__ << " " << fg << dendl;
   ceph_assert(dirfrags.count(fg));
   
   CDir *dir = dirfrags[fg];
+  // 先移除负查找留下的空目录项。
   dir->remove_null_dentries();
   
   // clear dirty flag
+  // 此处清除脏状态本身不会提交存储写入。
   if (dir->is_dirty())
     dir->mark_clean();
   
+  // 解除打开时继承的保留引用。
   if (stickydir_ref > 0) {
     dir->state_clear(CDir::STATE_STICKY);
     dir->put(CDir::PIN_STICKY);
   }
 
+  // 子树根离开映射时同步扣减计数。
   if (dir->is_subtree_root())
     num_subtree_roots--;
   
@@ -894,20 +1029,24 @@ void CInode::close_dirfrag(frag_t fg)
   for (const auto &p : dir->items)
     dout(14) << __func__ << " LEFTOVER dn " << *p.second << dendl;
 
+  // 还有外部引用时不能释放分片对象。
   ceph_assert(dir->get_num_ref() == 0);
   delete dir;
   dirfrags.erase(fg);
 }
 
+// 每次关闭都会删掉映射项，下一轮重新取首项。
 void CInode::close_dirfrags()
 {
   while (!dirfrags.empty()) 
     close_dirfrag(dirfrags.begin()->first);
 }
 
+// 查询子树根，可按主权威 rank 过滤。
 bool CInode::has_subtree_root_dirfrag(int auth)
 {
   if (num_subtree_roots > 0) {
+    // 传入负一表示接受任意权威端。
     if (auth == -1)
       return true;
     for (const auto &p : dirfrags) {
@@ -919,6 +1058,7 @@ bool CInode::has_subtree_root_dirfrag(int auth)
   return false;
 }
 
+// 迁移在途的分片也要计入目录边界判断。
 bool CInode::has_subtree_or_exporting_dirfrag()
 {
   if (num_subtree_roots > 0 || num_exporting_dirs > 0)
@@ -926,6 +1066,7 @@ bool CInode::has_subtree_or_exporting_dirfrag()
   return false;
 }
 
+// 第一个保留者同时固定 inode 和当前全部分片。
 void CInode::get_stickydirs()
 {
   if (stickydir_ref == 0) {
@@ -935,11 +1076,14 @@ void CInode::get_stickydirs()
       p.second->get(CDir::PIN_STICKY);
     }
   }
+  // 后续保留者只累加共享计数。
   stickydir_ref++;
 }
 
+// 最后一个保留者退出时才逐片撤销固定。
 void CInode::put_stickydirs()
 {
+  // 释放次数不能超过此前的保留次数。
   ceph_assert(stickydir_ref > 0);
   stickydir_ref--;
   if (stickydir_ref == 0) {
@@ -980,6 +1124,7 @@ void CInode::bad_get(int by) {
 #endif
 }
 
+// 首个引用通过主目录项维持向上的缓存路径。
 void CInode::first_get()
 {
   // pin my dentry?
@@ -987,6 +1132,7 @@ void CInode::first_get()
     parent->get(CDentry::PIN_INODEPIN);
 }
 
+// 最后一个引用退出时归还主目录项的对应固定。
 void CInode::last_put() 
 {
   // unpin my dentry?
@@ -994,18 +1140,21 @@ void CInode::last_put()
     parent->put(CDentry::PIN_INODEPIN);
 }
 
+// 只剩 inode 和父链的脏引用时，允许缓存重新评估孤置项。
 void CInode::_put()
 {
   if (get_num_ref() == (int)is_dirty() + (int)is_dirty_parent())
     mdcache->maybe_eval_stray(this, true);
 }
 
+// 所有远程硬链接的缓存目录项共享一个 inode 引用。
 void CInode::add_remote_parent(CDentry *p) 
 {
   if (remote_parents.empty())
     get(PIN_REMOTEPARENT);
   remote_parents.insert(p);
 }
+// 最后一个远程父项脱离后归还共享引用。
 void CInode::remove_remote_parent(CDentry *p) 
 {
   remote_parents.erase(p);
@@ -1016,12 +1165,14 @@ void CInode::remove_remote_parent(CDentry *p)
 
 
 
+// 返回已生效主目录项所在的分片，无父项时返回空。
 CDir *CInode::get_parent_dir()
 {
   if (parent)
     return parent->dir;
   return NULL;
 }
+// 按投影后的链接关系定位分片，供在途变更使用。
 CDir *CInode::get_projected_parent_dir()
 {
   CDentry *p = get_projected_parent_dn();
@@ -1029,6 +1180,7 @@ CDir *CInode::get_projected_parent_dir()
     return p->dir;
   return NULL;
 }
+// 通过主目录项和分片回到上一级目录 inode。
 CInode *CInode::get_parent_inode() 
 {
   if (parent) 
@@ -1036,12 +1188,15 @@ CInode *CInode::get_parent_inode()
   return NULL;
 }
 
+// 沿最早父链检查包含关系，可复用针对同一祖先的目录判定。
 bool CInode::is_ancestor_of(const CInode *other, std::unordered_map<CInode const*,bool>* visited) const
 {
   std::vector<CInode const*> my_visited = {};
   while (other) {
+    // 仅为目录缓存结果，便于同一路径下的其他查找复用。
     if (visited && other->is_dir()) {
       if (auto it = visited->find(other); it != visited->end()) {
+        // 将已知后缀的结论回填到本次新走过的目录。
         for (auto& in : my_visited) {
           (*visited)[in] = it->second;
         }
@@ -1049,6 +1204,7 @@ bool CInode::is_ancestor_of(const CInode *other, std::unordered_map<CInode const
       }
       my_visited.push_back(other);  /* N.B.: this being non-empty means visited is assumed non-null */
     }
+    // 包含自身，命中后沿途目录也都属于目标子树。
     if (other == this) {
       for (auto& in : my_visited) {
         (*visited)[in] = true;
@@ -1056,18 +1212,21 @@ bool CInode::is_ancestor_of(const CInode *other, std::unordered_map<CInode const
       return true;
     }
     const CDentry *pdn = other->get_oldest_parent_dn();
+    // 只有基础 inode 可以正常结束无父项的上溯。
     if (!pdn) {
       ceph_assert(other->is_base());
       break;
     }
     other = pdn->get_dir()->get_inode();
   }
+  // 到达链顶仍未命中，为沿途目录缓存否定结果。
   for (auto& in : my_visited) {
     (*visited)[in] = false;
   }
   return false;
 }
 
+// 从直接父目录开始检查路径上是否存在本地副本。
 bool CInode::is_any_ancestor_inode_a_replica() {
   CDentry *pdn = get_parent_dn();
   while (pdn) {
@@ -1081,6 +1240,7 @@ bool CInode::is_any_ancestor_inode_a_replica() {
   return false;
 }
 
+// 沿投影父链判断变更生效后的包含关系，同样包含自身。
 bool CInode::is_projected_ancestor_of(const CInode *other) const
 {
   while (other) {
@@ -1108,6 +1268,7 @@ bool CInode::is_projected_ancestor_of(const CInode *other) const
  * path_comp_count = path components count. default value is -1, which implies
  * generate full path.
  */
+// 从指定硬链接或主父项向上拼接路径，可选择投影视图。
 void CInode::make_path_string(string& s, bool projected,
 			      const CDentry *use_parent,
 			      int path_comp_count) const
@@ -1117,16 +1278,19 @@ void CInode::make_path_string(string& s, bool projected,
   }
 
   if (use_parent) {
+    // 负一不限层数，正数每经一层耗掉一个分量。
     if (path_comp_count == -1) {
       use_parent->make_path_string(s, projected, path_comp_count);
     } else if (path_comp_count >= 1) {
       --path_comp_count;
       use_parent->make_path_string(s, projected, path_comp_count);
+    // 预算用尽时以省略号代替更高层路径。
     } else if (path_comp_count == 0) {
       // this indicates that path has been shortened.
       s = "...";
       return;
     }
+  // 根目录提供空前缀，内部 MDS 目录则从编号还原 rank。
   } else if (is_root()) {
     s = "";
   } else if (is_mdsdir()) {
@@ -1137,6 +1301,7 @@ void CInode::make_path_string(string& s, bool projected,
     s = t;
   } else {
     char n[40];
+    // 缺少可追溯父项时以十六进制 inode 号标识起点。
     uint64_t eino(ino());
     snprintf(n, sizeof(n), "#%" PRIx64, eino);
     s += n;
@@ -1162,6 +1327,7 @@ void CInode::make_trimmed_path_string(string& s, bool projected,
   make_path_string(s, projected, use_parent, path_comp_count);
 }
 
+// 构造带基准 inode 的路径，父项选择贯穿递归过程。
 void CInode::make_path(filepath& fp, bool projected, int path_comp_count) const
 {
   const CDentry *use_parent = projected ? get_projected_parent_dn() : parent;
@@ -1169,10 +1335,12 @@ void CInode::make_path(filepath& fp, bool projected, int path_comp_count) const
     ceph_assert(!is_base());
     use_parent->make_path(fp, projected, path_comp_count);
   } else {
+    // 无父项时直接将本 inode 作为相对路径基点。
     fp = filepath(ino());
   }
 }
 
+// 孤置目录用十六进制 inode 号命名，脱离原目录后仍能定位。
 void CInode::name_stray_dentry(string& dname)
 {
   char s[20];
@@ -1180,18 +1348,22 @@ void CInode::name_stray_dentry(string& dname)
   dname = s;
 }
 
+// 在修改入日志前为投影预留与父目录项协调的版本。
 version_t CInode::pre_dirty()
 {
   version_t pv;
   CDentry* _cdentry = get_projected_parent_dn(); 
   if (_cdentry) {
+    // 以现有投影版本为下界向即将生效的父项申请版本。
     pv = _cdentry->pre_dirty(get_projected_version());
     dout(10) << "pre_dirty " << pv << " (current v " << get_inode()->version << ")" << dendl;
   } else {
+    // 基础 inode 没有父目录项，独立递增版本。
     ceph_assert(is_base());
     pv = get_projected_version() + 1;
   }
   // force update backtrace for old format inode (see mempool_inode::decode)
+  // 已应用值与投影都缺少反向路径版本时才补记本次更新。
   if (get_inode()->backtrace_version == 0 && !projected_nodes.empty()) {
     auto pi = _get_projected_inode();
     if (pi->backtrace_version == 0)
@@ -1200,19 +1372,23 @@ version_t CInode::pre_dirty()
   return pv;
 }
 
+// 首次变脏时固定缓存，后续变更可将写回责任移到更新的日志段。
 void CInode::_mark_dirty(LogSegmentRef const& ls)
 {
   if (!state_test(STATE_DIRTY)) {
     state_set(STATE_DIRTY);
     get(PIN_DIRTY);
+    // 首次挂脏必须有日志段接管，后续调用才允许省略。
     ceph_assert(ls);
   }
   
   // move myself to this segment's dirty list
+  // 未指定新段时保留原有链表归属。
   if (ls) 
     ls->dirty_inodes.push_back(&item_dirty);
 }
 
+// 权威端即使已经持有脏引用，也要向主目录项传播最新版本。
 void CInode::mark_dirty(LogSegmentRef const& ls) {
   
   dout(10) << __func__ << " " << *this << dendl;
@@ -1231,11 +1407,13 @@ void CInode::mark_dirty(LogSegmentRef const& ls) {
   _mark_dirty(ls);
 
   // mark dentry too
+  // 普通 inode 随主目录项持久化，基础 inode 没有这一步。
   if (parent)
     parent->mark_dirty(get_version(), ls);
 }
 
 
+// 清除 inode 本体的脏引用和日志段挂接，父链另行结算。
 void CInode::mark_clean()
 {
   dout(10) << __func__ << " " << *this << dendl;
@@ -1253,10 +1431,14 @@ void CInode::mark_clean()
 // per-inode storage
 // (currently for root inode only)
 
+// 保存提交时版本，供异步写回完成后辨别过期结果。
 struct C_IO_Inode_Stored : public CInodeIOContext {
+  // 版本取自本次编码的已应用 inode。
   version_t version;
+  // 上层完成通知交给版本检查路径触发。
   Context *fin;
   C_IO_Inode_Stored(CInode *i, version_t v, Context *f) : CInodeIOContext(i), version(v), fin(f) {}
+  // 将存储结果和原版本一起送回缓存对象。
   void finish(int r) override {
     in->_stored(r, version, fin);
   }
@@ -1265,20 +1447,25 @@ struct C_IO_Inode_Stored : public CInodeIOContext {
   }
 };
 
+// 用十六进制 inode 号、八位分片号和用途后缀定位对象。
 object_t InodeStoreBase::get_object_name(inodeno_t ino, frag_t fg, std::string_view suffix)
 {
   char n[60];
   snprintf(n, sizeof(n), "%llx.%08llx", (long long unsigned)ino, (long long unsigned)fg);
+  // 追加后缀前为字符串终止符留出空间。
   ceph_assert(strlen(n) + suffix.size() < sizeof n);
   strncat(n, suffix.data(), suffix.size());
   return object_t(n);
 }
 
+// 将基础 inode 完整写到元数据池的独立对象。
 void CInode::store(MDSContext *fin)
 {
   dout(10) << __func__ << " " << get_version() << dendl;
+  // 普通 inode 的存储位置由主目录项决定，不能直接走独立对象路径。
   ceph_assert(is_base());
 
+  // 编码前剔除已无快照引用的历史区间。
   if (snaprealm)
     purge_stale_snap_data(snaprealm->get_snaps());
 
@@ -1286,54 +1473,66 @@ void CInode::store(MDSContext *fin)
   bufferlist bl;
   string magic = CEPH_FS_ONDISK_MAGIC;
   using ceph::encode;
+  // 先写文件系统格式标识，读取时据此拒绝错误内容。
   encode(magic, bl);
   encode_store(bl, mdcache->mds->mdsmap->get_up_features());
 
   // write it.
   SnapContext snapc;
   ObjectOperation m;
+  // 覆盖整个对象，避免新编码短于旧编码时残留尾部。
   m.write_full(bl);
 
   object_t oid = CInode::get_object_name(ino(), frag_t(), ".inode");
   object_locator_t oloc(mdcache->mds->get_metadata_pool());
 
+  // 通过 Finisher 移交完成事件，保留提交时的版本。
   Context *newfin =
     new C_OnFinisher(new C_IO_Inode_Stored(this, get_version(), fin),
 		     mdcache->mds->finisher);
+  // 此处仅发起写入，是否清脏由回调决定。
   mdcache->mds->objecter->mutate(oid, oloc, m, snapc,
 				 ceph::real_clock::now(), 0,
 				 newfin);
 }
 
+// 按写入结果和版本决定能否解除脏引用。
 void CInode::_stored(int r, version_t v, Context *fin)
 {
   if (r < 0) {
     dout(1) << "store error " << r << " v " << v << " on " << *this << dendl;
     mdcache->mds->clog->error() << "failed to store inode " << ino()
                                 << " object: " << cpp_strerror(r);
+    // 写失败进入 MDS 错误策略并向上返回原错误，跳过清脏。
     mdcache->mds->handle_write_error(r);
     fin->complete(r);
     return;
   }
 
   dout(10) << __func__ << " " << v << " on " << *this << dendl;
+  // 即使更新仍在投影队列中，旧写入也不能替它清脏。
   if (v == get_projected_version())
     mark_clean();
 
+  // 成功只表示本次写入完成。
   fin->complete(0);
 }
 
+// 汇合反向路径与元数据本体两类独立写回。
 void CInode::flush(MDSContext *fin)
 {
   dout(10) << __func__ << " " << *this << dendl;
+  // 仅权威端且允许固定归属时才能启动。
   ceph_assert(is_auth() && can_auth_pin());
 
   MDSGatherBuilder gather(g_ceph_context);
 
+  // 父链可单独变脏，不能依赖本体的脏标志。
   if (is_dirty_parent()) {
     store_backtrace(gather.new_sub());
   }
   if (is_dirty()) {
+    // 基础 inode 独立写出，普通 inode 交给主目录项所在分片提交。
     if (is_base()) {
       store(gather.new_sub());
     } else {
@@ -1341,18 +1540,24 @@ void CInode::flush(MDSContext *fin)
     }
   }
 
+  // 所有子操作登记后再启用汇合通知。
   if (gather.has_subs()) {
     gather.set_finisher(fin);
     gather.activate();
   } else {
+    // 没有待写内容时直接完成调用者。
     fin->complete(0);
   }
 }
 
+// 两条兼容读取路径共用一个完成对象，分别保留结果缓冲区。
 struct C_IO_Inode_Fetched : public CInodeIOContext {
+  // 第一份来自旧属性，第二份来自独立对象。
   bufferlist bl, bl2;
+  // 最终结果由选中内容的解码路径交付。
   Context *fin;
   C_IO_Inode_Fetched(CInode *i, Context *f) : CInodeIOContext(i), fin(f) {}
+  // 不直接转发汇合错误，任一路径读到内容都可继续。
   void finish(int r) override {
     // Ignore 'r', because we fetch from two places, so r is usually ENOENT
     in->_fetched(bl, bl2, fin);
@@ -1362,6 +1567,7 @@ struct C_IO_Inode_Fetched : public CInodeIOContext {
   }
 };
 
+// 并发读取旧格式属性和新格式对象，等两路都结束再选择。
 void CInode::fetch(MDSContext *fin)
 {
   dout(10) << __func__  << dendl;
@@ -1374,16 +1580,20 @@ void CInode::fetch(MDSContext *fin)
 
   // Old on-disk format: inode stored in xattr of a dirfrag
   ObjectOperation rd;
+  // 读取无后缀对象上的旧 inode 属性。
   rd.getxattr("inode", &c->bl, NULL);
   mdcache->mds->objecter->read(oid, oloc, rd, CEPH_NOSNAP, (bufferlist*)NULL, 0, gather.new_sub());
 
   // Current on-disk format: inode stored in a .inode object
   object_t oid2 = CInode::get_object_name(ino(), frag_t(), ".inode");
+  // 从偏移零读取整个独立对象的当前版本。
   mdcache->mds->objecter->read(oid2, oloc, 0, 0, CEPH_NOSNAP, &c->bl2, 0, gather.new_sub());
 
+  // 两个读请求均已登记，允许汇合器调度完成回调。
   gather.activate();
 }
 
+// 优先解释独立对象，仅当它为空时尝试旧属性。
 void CInode::_fetched(bufferlist& bl, bufferlist& bl2, Context *fin)
 {
   dout(10) << __func__ << " got " << bl.length() << " and " << bl2.length() << dendl;
@@ -1394,6 +1604,7 @@ void CInode::_fetched(bufferlist& bl, bufferlist& bl2, Context *fin)
     p = bl.cbegin();
   } else {
     derr << "No data while reading inode " << ino() << dendl;
+    // 两份缓冲都为空时统一报告找不到 inode。
     fin->complete(-ENOENT);
     return;
   }
@@ -1402,18 +1613,22 @@ void CInode::_fetched(bufferlist& bl, bufferlist& bl2, Context *fin)
   // Attempt decode
   try {
     string magic;
+    // 先解码格式标识，格式错误和正文截断均由此处捕获。
     decode(magic, p);
     dout(10) << " magic is '" << magic << "' (expecting '"
              << CEPH_FS_ONDISK_MAGIC << "')" << dendl;
+    // 选定内容的标识错误直接报错，不回退到另一份。
     if (magic != CEPH_FS_ONDISK_MAGIC) {
       dout(0) << "on disk magic '" << magic << "' != my magic '" << CEPH_FS_ONDISK_MAGIC
               << "'" << dendl;
       fin->complete(-EINVAL);
     } else {
+      // 装入元数据和快照域后才通知成功。
       decode_store(p);
       dout(10) << "_fetched " << *this << dendl;
       fin->complete(0);
     }
+  // 缓冲区解码异常也按无效格式返回。
   } catch (buffer::error &err) {
     derr << "Corrupt inode " << ino() << ": " << err.what() << dendl;
     fin->complete(-EINVAL);
@@ -1421,6 +1636,7 @@ void CInode::_fetched(bufferlist& bl, bufferlist& bl2, Context *fin)
   }
 }
 
+// 从当前主目录项向上构造从近到远的反向路径。
 void CInode::build_backtrace(int64_t pool, inode_backtrace_t& bt)
 {
   bt.ino = ino();
@@ -1431,6 +1647,7 @@ void CInode::build_backtrace(int64_t pool, inode_backtrace_t& bt)
   CDentry *pdn = get_parent_dn();
   while (pdn) {
     CInode *diri = pdn->get_dir()->get_inode();
+    // 每一跳记录父目录号、项名和该层子 inode 的版本。
     bt.ancestors.push_back(inode_backpointer_t(diri->ino(), pdn->get_name(), in->get_inode()->version));
     in = diri;
     pdn = in->get_parent_dn();
@@ -1438,15 +1655,20 @@ void CInode::build_backtrace(int64_t pool, inode_backtrace_t& bt)
   bt.old_pools.reserve(get_inode()->old_pools.size());
   for (auto &p : get_inode()->old_pools) {
     // don't add our own pool id to old_pools to avoid looping (e.g. setlayout 0, 1, 0)
+    // 历史池列表排除当前目标池，避免指回自身。
     if (p != pool)
       bt.old_pools.push_back(p);
   }
 }
 
+// 将多池写入的汇合结果交给反向路径版本检查。
 struct C_IO_Inode_StoredBacktrace : public CInodeIOContext {
+  // 保存的是反向路径版本，可能与本体最新版本不同。
   version_t version;
+  // 批量提交可由外层收集结果，允许没有单独的通知。
   Context *fin;
   C_IO_Inode_StoredBacktrace(CInode *i, version_t v, Context *f) : CInodeIOContext(i), version(v), fin(f) {}
+  // 由 inode 统一判断缺池错误和清脏条件。
   void finish(int r) override {
     in->_stored_backtrace(r, version, fin);
   }
@@ -1456,12 +1678,14 @@ struct C_IO_Inode_StoredBacktrace : public CInodeIOContext {
 };
 
 
+// 将准备好的每个池操作分别提交并登记到同一个汇合器。
 void CInode::_commit_ops(int r, C_GatherBuilder &gather_bld,
                          std::vector<CInodeCommitOperation> &ops_vec,
                          inode_backtrace_t &bt)
 {
   dout(10) << __func__ << dendl;
 
+  // 前序失败时走带锁的写错误处理，不再派发对象操作。
   if (r < 0) {
     mdcache->mds->handle_write_error_with_lock(r);
     return;
@@ -1470,9 +1694,11 @@ void CInode::_commit_ops(int r, C_GatherBuilder &gather_bld,
   SnapContext snapc;
   object_t oid = get_object_name(ino(), frag_t(), "");
 
+  // 各池使用相同对象名，定位器选择实际写入池。
   for (auto &op : ops_vec) {
     ObjectOperation obj_op;
     object_locator_t oloc(op.get_pool());
+    // 按目标池用途补齐属性，每笔写入占一个子回调。
     op.update(obj_op, bt);
     mdcache->mds->objecter->mutate(oid, oloc, obj_op, snapc,
                                    ceph::real_clock::now(),
@@ -1480,28 +1706,36 @@ void CInode::_commit_ops(int r, C_GatherBuilder &gather_bld,
   }
 }
 
+// 固定权威归属并准备当前池和可选旧池的写入描述。
 void CInode::_store_backtrace(std::vector<CInodeCommitOperation> &ops_vec,
                               inode_backtrace_t &bt, int op_prio, bool ignore_old_pools)
 {
   dout(10) << __func__ << " on " << *this << dendl;
+  // 调用方必须已登记父链脏引用，写回期间另外固定权威归属。
   ceph_assert(is_dirty_parent());
 
+  // 负优先级表示使用默认消息优先级。
   if (op_prio < 0)
     op_prio = CEPH_MSG_PRIO_DEFAULT;
 
+  // 固定跨越后续异步写入，由完成路径负责释放。
   auth_pin(this);
 
   const int64_t pool = get_backtrace_pool();
+  // 让所有目标池的反向路径指向同一个当前池。
   build_backtrace(pool, bt);
 
   std::string_view slink = "";
+  // 仅启用符号链接恢复时附带链接目标。
   if (is_symlink() && mdcache->get_symlink_recovery()) {
     slink = symlink;
   }
 
+  // 当前池同时保存恢复所需的布局和编码特性。
   ops_vec.emplace_back(op_prio, pool, get_inode()->layout,
                        mdcache->mds->mdsmap->get_up_features(), slink);
 
+  // 未换池、没有历史池或调用者另行处理旧池时只准备当前池。
   if (!state_test(STATE_DIRTYPOOL) || get_inode()->old_pools.empty() || ignore_old_pools) {
     dout(20) << __func__ << ": no dirtypool or no old pools or ignore_old_pools" << dendl;
     return;
@@ -1511,35 +1745,44 @@ void CInode::_store_backtrace(std::vector<CInodeCommitOperation> &ops_vec,
   // such that anyone reading them will see the new pool ID in
   // inode_backtrace_t::pool and go read everything else from there.
   for (const auto &p : get_inode()->old_pools) {
+    // 已重新成为当前池的历史项不能再次提交。
     if (p == pool)
       continue;
 
     dout(20) << __func__ << ": updating old pool " << p << dendl;
 
+    // 旧池只更新反向路径，便于从旧位置找到新池。
     ops_vec.emplace_back(op_prio, p);
   }
 }
 
+// 直接提交反向路径写入，所有池共用一次版本核对。
 void CInode::store_backtrace(MDSContext *fin, int op_prio)
 {
   std::vector<CInodeCommitOperation> ops_vec;
   inode_backtrace_t bt;
+  // 记录组装前的版本，异步期间父链可能再次改变。
   auto version = get_inode()->backtrace_version;
 
   _store_backtrace(ops_vec, bt, op_prio, false);
 
+  // 等全部子写结束再由 Finisher 调用 inode 的收尾逻辑。
   C_GatherBuilder gather(g_ceph_context,
 			 new C_OnFinisher(
 			   new C_IO_Inode_StoredBacktrace(this, version, fin),
 			   mdcache->mds->finisher));
+  // 注册所有目标池的子回调，再开放汇合器完成入口。
   _commit_ops(0, gather, ops_vec, bt);
+  // 当前池至少贡献一笔写入。
   ceph_assert(gather.has_subs());
   gather.activate();
 }
 
+// 批量路径只填充描述符，提交与完成通知留给外层。
 void CInode::store_backtrace(CInodeCommitOperations &op, int op_prio,
 			     bool ignore_old_pools)
 {
+  // 保留版本和原 inode，供批量回调逐项结算。
   op.version = get_inode()->backtrace_version;
   op.in = this;
 
@@ -1547,8 +1790,10 @@ void CInode::store_backtrace(CInodeCommitOperations &op, int op_prio,
   _store_backtrace(op.ops_vec, op.bt, op_prio, ignore_old_pools);
 }
 
+// 核实当前池是否存在，并按提交版本结束反向路径写回。
 int CInode::_stored_backtrace(int r, version_t v, Context *fin)
 {
+  // 对象不存在也可能源于删池，须先查 OSDMap。
   if (r == -ENOENT) {
     const int64_t pool = get_backtrace_pool();
     bool exists = mdcache->mds->objecter->with_osdmap(
@@ -1559,6 +1804,7 @@ int CInode::_stored_backtrace(int r, version_t v, Context *fin)
     // This ENOENT is because the pool doesn't exist (the user deleted it
     // out from under us), so the backtrace can never be written, so pretend
     // to succeed so that the user can proceed to e.g. delete the file.
+    // 只有确认当前池已删除才把缺失视为可忽略。
     if (!exists) {
       dout(4) << __func__ << " got ENOENT: a data pool was deleted "
                  "beneath us!" << dendl;
@@ -1566,6 +1812,7 @@ int CInode::_stored_backtrace(int r, version_t v, Context *fin)
     }
   }
 
+  // 其他错误交给 MDS 写错误策略，提前返回会跳过下方解固定与清脏。
   if (r < 0) {
     dout(1) << "store backtrace error " << r << " v " << v << dendl;
     mdcache->mds->clog->error() << "failed to store backtrace on ino "
@@ -1580,9 +1827,12 @@ int CInode::_stored_backtrace(int r, version_t v, Context *fin)
 
   dout(10) << __func__ << " v " << v <<  dendl;
 
+  // 成功后归还本次固定，即使版本已过期也要归还。
   auth_unpin(this);
+  // 只有仍对应当前父链的写入才能清除父链脏状态。
   if (v == get_inode()->backtrace_version)
     clear_dirty_parent();
+  // 批量路径可省略单项回调，结果仍通过返回值传出。
   if (fin)
     fin->complete(0);
   return 0;
@@ -1596,9 +1846,11 @@ int CInode::_stored_backtrace(int r, version_t v, Context *fin)
  * the inode is dirty parent.  Like _stored_backtrace(), returns 0 for an
  * ENOENT from a deleted pool, else r.
  */
+// 日志段单独提交的旧池写只结算自身的权威固定。
 int CInode::_stored_old_pool_backtrace(int r, int64_t pool)
 {
   if (r == -ENOENT) {
+    // 按实际提交的旧池号检查删池，不能用当前布局代替。
     bool exists = mdcache->mds->objecter->with_osdmap(
         [pool](const OSDMap &osd_map) {
           return osd_map.have_pg_pool(pool);
@@ -1610,6 +1862,7 @@ int CInode::_stored_old_pool_backtrace(int r, int64_t pool)
     }
   }
 
+  // 未被删池检查消解的错误交给 MDS，提前返回不执行下方解固定。
   if (r < 0) {
     dout(1) << "store backtrace in old pool " << pool << " error " << r
 	    << dendl;
@@ -1622,29 +1875,36 @@ int CInode::_stored_old_pool_backtrace(int r, int64_t pool)
   }
 
   dout(10) << __func__ << " pool " << pool << dendl;
+  // 当前池可能还未写完，此处不清父链脏标志。
   auth_unpin(this);
   return 0;
 }
 
+// 由缓存按 inode 号及当前反向路径池发起异步读取。
 void CInode::fetch_backtrace(Context *fin, bufferlist *backtrace)
 {
   mdcache->fetch_backtrace(ino(), get_backtrace_pool(), *backtrace, fin);
 }
 
+// 独立跟踪反向路径写回，首次变脏才增加引用。
 void CInode::mark_dirty_parent(LogSegmentRef const& ls, bool dirty_pool)
 {
+  // 父链在不同日志段反复更新时只占一次缓存固定。
   if (!state_test(STATE_DIRTYPARENT)) {
     dout(10) << __func__ << dendl;
     state_set(STATE_DIRTYPARENT);
     get(PIN_DIRTYPARENT);
     ceph_assert(ls);
   }
+  // 后续普通父链更新不能抹掉尚未完成的换池标记。
   if (dirty_pool)
     state_set(STATE_DIRTYPOOL);
+  // 有新日志段时迁移父链写回节点。
   if (ls)
     ls->dirty_parent_inodes.push_back(&item_dirty_parent);
 }
 
+// 同时撤销父链和换池标记，归还引用并从日志段摘链。
 void CInode::clear_dirty_parent()
 {
   if (state_test(STATE_DIRTYPARENT)) {
@@ -1656,8 +1916,10 @@ void CInode::clear_dirty_parent()
   }
 }
 
+// 对稳定的权威目录核验最近一跳，必要时安排重写。
 void CInode::verify_diri_backtrace(bufferlist &bl, int err)
 {
+  // 基础对象无普通父项，待写父链和副本也不能据此判坏。
   if (is_base() || is_dirty_parent() || !is_auth())
     return;
 
@@ -1668,6 +1930,7 @@ void CInode::verify_diri_backtrace(bufferlist &bl, int err)
     using ceph::decode;
     decode(backtrace, bl);
     CDentry *pdn = get_parent_dn();
+    // 缺少祖先或名字、父目录号不匹配都视为无效。
     if (backtrace.ancestors.empty() ||
 	backtrace.ancestors[0].dname != pdn->get_name() ||
 	backtrace.ancestors[0].dirino != pdn->get_dir()->ino())
@@ -1677,6 +1940,7 @@ void CInode::verify_diri_backtrace(bufferlist &bl, int err)
   if (err) {
     MDSRank *mds = mdcache->mds;
     mds->clog->error() << "bad backtrace on directory inode " << ino();
+    // 严格模式触发断言，否则登记当前段并推动日志刷新。
     ceph_assert(!"bad backtrace" == (g_conf()->mds_verify_backtrace > 1));
 
     mark_dirty_parent(mds->mdlog->get_current_segment(), false);
@@ -1688,6 +1952,7 @@ void CInode::verify_diri_backtrace(bufferlist &bl, int err)
 // parent dir
 
 
+// 缺少扩展属性映射时仍编码零个条目以保持字段对齐。
 void InodeStoreBase::encode_xattrs(bufferlist &bl) const {
   using ceph::encode;
   if (xattrs)
@@ -1696,9 +1961,11 @@ void InodeStoreBase::encode_xattrs(bufferlist &bl) const {
     encode((__u32)0, bl);
 }
 
+// 独立解码属性值，空表恢复为无映射状态。
 void InodeStoreBase::decode_xattrs(bufferlist::const_iterator &p) {
   using ceph::decode;
   mempool_xattr_map tmp;
+  // 属性值脱离输入缓冲，避免小属性长期持有整块读取结果。
   decode_noshare(tmp, p);
   if (tmp.empty()) {
     reset_xattrs(xattr_map_ptr());
@@ -1707,6 +1974,7 @@ void InodeStoreBase::decode_xattrs(bufferlist::const_iterator &p) {
   }
 }
 
+// 按协商特性写出历史版本映射，空指针编码为空表。
 void InodeStoreBase::encode_old_inodes(bufferlist &bl, uint64_t features) const {
   using ceph::encode;
   if (old_inodes)
@@ -1715,6 +1983,7 @@ void InodeStoreBase::encode_old_inodes(bufferlist &bl, uint64_t features) const 
     encode((__u32)0, bl);
 }
 
+// 恢复快照区间映射，只有非空时才保留分配的容器。
 void InodeStoreBase::decode_old_inodes(bufferlist::const_iterator &p) {
   using ceph::decode;
   mempool_old_inode_map tmp;
@@ -1726,16 +1995,19 @@ void InodeStoreBase::decode_old_inodes(bufferlist::const_iterator &p) {
   }
 }
 
+// 按固定顺序编码不含外层版本头的 inode 内容。
 void InodeStoreBase::encode_bare(bufferlist &bl, uint64_t features,
 				 const bufferlist *snap_blob) const
 {
   using ceph::encode;
   encode(*inode, bl, features);
+  // 只有符号链接类型才占用目标字符串字段。
   if (inode->is_symlink())
     encode(symlink, bl);
   encode(dirfragtree, bl);
   encode_xattrs(bl);
 
+  // 没有独立快照域也要写空缓冲，后面的历史版本才能对齐。
   if (snap_blob)
     encode(*snap_blob, bl);
   else
@@ -1745,6 +2017,7 @@ void InodeStoreBase::encode_bare(bufferlist &bl, uint64_t features,
   encode(damage_flags, bl);
 }
 
+// 在裸内容外添加版本和兼容边界。
 void InodeStoreBase::encode(bufferlist &bl, uint64_t features,
 			    const bufferlist *snap_blob) const
 {
@@ -1753,6 +2026,7 @@ void InodeStoreBase::encode(bufferlist &bl, uint64_t features,
   ENCODE_FINISH(bl);
 }
 
+// 单独编码快照域，实际存储特性取自当前在线 MDS 集合。
 void CInode::encode_store(bufferlist& bl, uint64_t features)
 {
   bufferlist snap_blob;
@@ -1761,6 +2035,7 @@ void CInode::encode_store(bufferlist& bl, uint64_t features)
 			 &snap_blob);
 }
 
+// 按存储版本还原各字段，快照域字节交由上层解释。
 void InodeStoreBase::decode_bare(bufferlist::const_iterator &bl,
 			      bufferlist& snap_blob, __u8 struct_v)
 {
@@ -1769,16 +2044,19 @@ void InodeStoreBase::decode_bare(bufferlist::const_iterator &bl,
   auto _inode = allocate_inode();
   decode(*_inode, bl);
 
+  // 先读 inode 类型才能判断是否消费链接目标。
   if (_inode->is_symlink()) {
     std::string tmp;
     decode(tmp, bl);
     symlink = std::string_view(tmp);
   }
+  // 分片树、扩展属性和域数据依次恢复，历史版本紧跟域数据。
   decode(dirfragtree, bl);
   decode_xattrs(bl);
   decode(snap_blob, bl);
 
   decode_old_inodes(bl);
+  // 旧版目录额外保存默认布局，须按原顺序消费。
   if (struct_v == 2 && _inode->is_dir()) {
     bool default_layout_exists;
     decode(default_layout_exists, bl);
@@ -1788,6 +2066,7 @@ void InodeStoreBase::decode_bare(bufferlist::const_iterator &bl,
     }
   }
 
+  // 较新格式的尾部字段仍逐项检查剩余数据。
   if (struct_v >= 5) {
     // InodeStore is embedded in dentries without proper versioning, so
     // we consume up to the end of the buffer
@@ -1800,10 +2079,12 @@ void InodeStoreBase::decode_bare(bufferlist::const_iterator &bl,
     }
   }
 
+  // 完成字段解析后才替换主 inode 指针。
   reset_inode(std::move(_inode));
 }
 
 
+// 兼容旧版长度头，将读出的结构版本交给裸内容解码器。
 void InodeStoreBase::decode(bufferlist::const_iterator &bl, bufferlist& snap_blob)
 {
   DECODE_START_LEGACY_COMPAT_LEN(5, 4, 4, bl);
@@ -1811,6 +2092,7 @@ void InodeStoreBase::decode(bufferlist::const_iterator &bl, bufferlist& snap_blo
   DECODE_FINISH(bl);
 }
 
+// 装入基础字段后再按快照域内容建立内存关系。
 void CInode::decode_store(bufferlist::const_iterator& bl)
 {
   bufferlist snap_blob;
@@ -1821,6 +2103,7 @@ void CInode::decode_store(bufferlist::const_iterator& bl)
 // ------------------
 // locking
 
+// 将协议锁编号解析为本 inode 上的锁实例，未知编号返回空。
 SimpleLock* CInode::get_lock(int type)
 {
   switch (type) {
@@ -1839,12 +2122,14 @@ SimpleLock* CInode::get_lock(int type)
   return 0;
 }
 
+// 用 inode 号和区间末端快照号共同标识缓存版本。
 void CInode::set_object_info(MDSCacheObjectInfo &info)
 {
   info.ino = ino();
   info.snapid = last;
 }
 
+// 权属锁同步权限、属主、属组和加密授权信息。
 void CInode::encode_lock_iauth(bufferlist& bl)
 {
   ENCODE_START(2, 1, bl);
@@ -1857,6 +2142,7 @@ void CInode::encode_lock_iauth(bufferlist& bl)
   ENCODE_FINISH(bl);
 }
 
+// 副本在现有 inode 副本上覆盖权属字段，保留其他锁负责的数据。
 void CInode::decode_lock_iauth(bufferlist::const_iterator& p)
 {
   ceph_assert(!is_auth());
@@ -1865,16 +2151,19 @@ void CInode::decode_lock_iauth(bufferlist::const_iterator& p)
   decode(_inode->version, p);
   utime_t tm;
   decode(tm, p);
+  // 多把锁都会携带变更时间，只接受较新的值。
   if (_inode->ctime < tm) _inode->ctime = tm;
   decode(_inode->mode, p);
   decode(_inode->uid, p);
   decode(_inode->gid, p);
+  // 第二版起才带加密授权字段。
   if (struct_v >= 2)
     decode(_inode->fscrypt_auth, p);
   DECODE_FINISH(p);
   reset_inode(std::move(_inode));
 }
 
+// 链接锁将硬链接数与产生该值的版本一起发送。
 void CInode::encode_lock_ilink(bufferlist& bl)
 {
   ENCODE_START(1, 1, bl);
@@ -1884,6 +2173,7 @@ void CInode::encode_lock_ilink(bufferlist& bl)
   ENCODE_FINISH(bl);
 }
 
+// 副本更新链接数，避免较早的锁消息倒退变更时间。
 void CInode::decode_lock_ilink(bufferlist::const_iterator& p)
 {
   ceph_assert(!is_auth());
@@ -1898,9 +2188,11 @@ void CInode::decode_lock_ilink(bufferlist::const_iterator& p)
   reset_inode(std::move(_inode));
 }
 
+// 分片树锁双向交换树形和发送端实际负责的分片。
 void CInode::encode_lock_idft(bufferlist& bl)
 {
   ENCODE_START(1, 1, bl);
+  // 权威端发送版本，副本回报尚未完成写回的修改。
   if (is_auth()) {
     encode(get_inode()->version, bl);
   } else {
@@ -1910,11 +2202,13 @@ void CInode::encode_lock_idft(bufferlist& bl)
   }
   {
     // encode the raw tree
+    // 原始树之外还要附上发送端负责的叶子集合。
     encode(dirfragtree, bl);
 
     // also specify which frags are mine
     set<frag_t> myfrags;
     auto&& dfls = get_dirfrags();
+    // 逐片筛出本地权威叶子，供对端识别树中必须保留的边界。
     for (const auto& dir : dfls) {
       if (dir->is_auth()) {
 	frag_t fg = dir->get_frag();
@@ -1926,6 +2220,7 @@ void CInode::encode_lock_idft(bufferlist& bl)
   ENCODE_FINISH(bl);
 }
 
+// 按本端角色合并分片边界，避免覆盖已打开分片的形状。
 void CInode::decode_lock_idft(bufferlist::const_iterator& p)
 {
   inode_ptr _inode;
@@ -1934,12 +2229,14 @@ void CInode::decode_lock_idft(bufferlist::const_iterator& p)
   if (is_auth()) {
     bool replica_dirty;
     decode(replica_dirty, p);
+    // 权威端接管副本报告的待写状态。
     if (replica_dirty) {
       dout(10) << __func__ << " setting dftlock dirty flag" << dendl;
       dirfragtreelock.mark_dirty();  // ok bc we're auth and caller will handle
     }
   } else {
     _inode = allocate_inode(*get_inode());
+    // 副本才从消息头读取 inode 版本。
     decode(_inode->version, p);
   }
   {
@@ -1949,9 +2246,11 @@ void CInode::decode_lock_idft(bufferlist::const_iterator& p)
     decode(authfrags, p);
     if (is_auth()) {
       // auth.  believe replica's auth frags only.
+      // 权威端只依据对方负责的分片修正本地树。
       for (auto fg : authfrags) {
         if (!dirfragtree.is_leaf(fg)) {
           dout(10) << " forcing frag " << fg << " to leaf (split|merge)" << dendl;
+          // 强制调整叶子会改变树形，须一并登记待写。
           dirfragtree.force_to_leaf(g_ceph_context, fg);
           dirfragtreelock.mark_dirty();  // ok bc we're auth and caller will handle
         }
@@ -1961,12 +2260,14 @@ void CInode::decode_lock_idft(bufferlist::const_iterator& p)
       //  dirfrags remain leaves (they may have split _after_ this
       //  dft was scattered, or we may still be be waiting on the
       //  notify from the auth)
+      // 副本先采用权威树，再恢复本地已打开的叶子。
       dirfragtree.swap(temp);
       for (const auto &p : dirfrags) {
         if (!dirfragtree.is_leaf(p.first)) {
           dout(10) << " forcing open dirfrag " << p.first << " to leaf (racing with split|merge)" << dendl;
           dirfragtree.force_to_leaf(g_ceph_context, p.first);
         }
+	// 原树中已经对齐的本地权威片可解除树脏标记。
 	if (p.second->is_auth())
 	  p.second->state_clear(CDir::STATE_DIRTYDFT);
       }
@@ -1976,10 +2277,12 @@ void CInode::decode_lock_idft(bufferlist::const_iterator& p)
   }
   DECODE_FINISH(p);
 
+  // 只有副本从权威端接收了新的 inode 版本。
   if (_inode)
     reset_inode(std::move(_inode));
 }
 
+// 文件锁下发文件元数据，并双向携带目录分片直属统计。
 void CInode::encode_lock_ifile(bufferlist& bl)
 {
   ENCODE_START(2, 1, bl);
@@ -1989,6 +2292,7 @@ void CInode::encode_lock_ifile(bufferlist& bl)
     encode(get_inode()->mtime, bl);
     encode(get_inode()->atime, bl);
     encode(get_inode()->time_warp_seq, bl);
+    // 非目录额外同步文件布局、字节大小、截断进度和客户端写入范围。
     if (!is_dir()) {
       encode(get_inode()->layout, bl, mdcache->mds->mdsmap->get_up_features());
       encode(get_inode()->size, bl);
@@ -1999,6 +2303,7 @@ void CInode::encode_lock_ifile(bufferlist& bl)
     }
   } else {
     // treat flushing as dirty when rejoining cache
+    // 副本上报脏状态时也包含正在刷写的修改。
     bool dirty = filelock.is_dirty_or_flushing();
     encode(dirty, bl);
   }
@@ -2009,6 +2314,7 @@ void CInode::encode_lock_ifile(bufferlist& bl)
   for (const auto &p : dirfrags) {
     frag_t fg = p.first;
     CDir *dir = p.second;
+    // 权威端发送所有已打开片，副本只上报自己负责的片。
     if (is_auth() || dir->is_auth()) {
       const auto& pf = dir->get_projected_fnode();
       dout(15) << fg << " " << *dir << dendl;
@@ -2016,23 +2322,28 @@ void CInode::encode_lock_ifile(bufferlist& bl)
       dout(20) << fg << " accounted_fragstat " << pf->accounted_fragstat << dendl;
       encode(fg, tmp);
       encode(dir->first, tmp);
+      // 同时发送当前值和已入账值，接收端才能计算增量。
       encode(pf->fragstat, tmp);
       encode(pf->accounted_fragstat, tmp);
       n++;
     }
   }
+  // 实际入选片数写在临时缓冲内容之前。
   encode(n, bl);
   bl.claim_append(tmp);
+  // 加密文件信息仅随权威端的完整字段下发。
   if (is_auth())
     encode(get_inode()->fscrypt_file, bl);
   ENCODE_FINISH(bl);
 }
 
+// 区分权威端汇入分片与副本接收目录总数两条路径。
 void CInode::decode_lock_ifile(bufferlist::const_iterator& p)
 {
   inode_ptr _inode;
 
   DECODE_START(2, p);
+  // 副本先复制现有 inode，只更新文件锁负责的字段。
   if (!is_auth()) {
     _inode = allocate_inode(*get_inode());
 
@@ -2043,6 +2354,7 @@ void CInode::decode_lock_ifile(bufferlist::const_iterator& p)
     decode(_inode->mtime, p);
     decode(_inode->atime, p);
     decode(_inode->time_warp_seq, p);
+    // 目录布局由策略锁传递，这里只解码非目录布局。
     if (!is_dir()) {
       decode(_inode->layout, p);
       decode(_inode->size, p);
@@ -2054,6 +2366,7 @@ void CInode::decode_lock_ifile(bufferlist::const_iterator& p)
   } else {
     bool replica_dirty;
     decode(replica_dirty, p);
+    // 权威端把副本未完成的写回纳入本地文件锁。
     if (replica_dirty) {
       dout(10) << __func__ << " setting filelock dirty flag" << dendl;
       filelock.mark_dirty();  // ok bc we're auth and caller will handle
@@ -2062,6 +2375,7 @@ void CInode::decode_lock_ifile(bufferlist::const_iterator& p)
  
   frag_info_t dirstat;
   decode(dirstat, p);
+  // 副本可以采用总数，权威端只消费该字段以推进解码位置。
   if (!is_auth()) {
     dout(10) << " taking inode dirstat " << dirstat << " for " << *this << dendl;
     _inode->dirstat = dirstat;    // take inode summation if replica
@@ -2069,6 +2383,7 @@ void CInode::decode_lock_ifile(bufferlist::const_iterator& p)
   __u32 n;
   decode(n, p);
   dout(10) << " ...got " << n << " fragstats on " << *this << dendl;
+  // 按发送端给出的片数逐一读取区间、统计及基线。
   while (n--) {
     frag_t fg;
     snapid_t fgfirst;
@@ -2084,29 +2399,35 @@ void CInode::decode_lock_ifile(bufferlist::const_iterator& p)
 
     CDir *dir = get_dirfrag(fg);
     if (is_auth()) {
+      // 权威端必须已打开回报的分片，才能保存两份统计。
       ceph_assert(dir);                // i am auth; i had better have this dir open
       dout(10) << fg << " first " << dir->first << " -> " << fgfirst
                << " on " << *dir << dendl;
+      // 将快照起点和两份统计一起接入分片，保留其他分片元数据。
       dir->first = fgfirst;
       auto _fnode = CDir::allocate_fnode(*dir->get_fnode());
       _fnode->fragstat = fragstat;
       _fnode->accounted_fragstat = accounted_fragstat;
       dir->reset_fnode(std::move(_fnode));
+      // 两值不同表明还有增量需要在收拢文件锁时入账。
       if (!(fragstat == accounted_fragstat)) {
         dout(10) << fg << " setting filelock updated flag" << dendl;
         filelock.mark_dirty();  // ok bc we're auth and caller will handle
       }
     } else {
+      // 副本只为自己负责的已打开分片推进基线。
       if (dir && dir->is_auth()) {
         dout(10) << fg << " first " << dir->first << " -> " << fgfirst
                  << " on " << *dir << dendl;
         dir->first = fgfirst;
         const auto& pf = dir->get_projected_fnode();
+        // 使用新总数的版本检查本地投影，避免直接覆盖本地统计。
         finish_scatter_update(&filelock, dir,
                               _inode->dirstat.version, pf->accounted_fragstat.version);
       }
     }
   }
+  // 对端为权威且格式支持时才有加密尾字段。
   if (!is_auth() && struct_v >= 2)
     decode(_inode->fscrypt_file, p);
   DECODE_FINISH(p);
@@ -2115,6 +2436,7 @@ void CInode::decode_lock_ifile(bufferlist::const_iterator& p)
     reset_inode(std::move(_inode));
 }
 
+// 递归统计锁交换子树汇总、分片基线及历史快照增量。
 void CInode::encode_lock_inest(bufferlist& bl)
 {
   ENCODE_START(1, 1, bl);
@@ -2122,6 +2444,7 @@ void CInode::encode_lock_inest(bufferlist& bl)
     encode(get_inode()->version, bl);
   } else {
     // treat flushing as dirty when rejoining cache
+    // 副本在重连期间也要报告仍在写回的递归统计。
     bool dirty = nestlock.is_dirty_or_flushing();
     encode(dirty, bl);
   }
@@ -2132,6 +2455,7 @@ void CInode::encode_lock_inest(bufferlist& bl)
   for (const auto &p : dirfrags) {
     frag_t fg = p.first;
     CDir *dir = p.second;
+    // inode 副本只能代表本地权威分片提供增量。
     if (is_auth() || dir->is_auth()) {
       const auto& pf = dir->get_projected_fnode();
       dout(10) << __func__ << " " << fg << " dir " << *dir << dendl;
@@ -2142,6 +2466,7 @@ void CInode::encode_lock_inest(bufferlist& bl)
       encode(dir->first, tmp);
       encode(pf->rstat, tmp);
       encode(pf->accounted_rstat, tmp);
+      // 历史区间的未结算值须与头版本一起传输。
       encode(dir->dirty_old_rstat, tmp);
       n++;
     }
@@ -2151,6 +2476,7 @@ void CInode::encode_lock_inest(bufferlist& bl)
   ENCODE_FINISH(bl);
 }
 
+// 接收子树统计时按 inode 和分片各自的权威归属分工。
 void CInode::decode_lock_inest(bufferlist::const_iterator& p)
 {
   inode_ptr _inode;
@@ -2159,6 +2485,7 @@ void CInode::decode_lock_inest(bufferlist::const_iterator& p)
   if (is_auth()) {
     bool replica_dirty;
     decode(replica_dirty, p);
+    // 副本报告脏状态后由权威端继续推动汇总。
     if (replica_dirty) {
       dout(10) << __func__ << " setting nestlock dirty flag" << dendl;
       nestlock.mark_dirty();  // ok bc we're auth and caller will handle
@@ -2168,13 +2495,16 @@ void CInode::decode_lock_inest(bufferlist::const_iterator& p)
     decode(_inode->version, p);
   }
   nest_info_t rstat;
+  // 两端都消费总数字段，权威端仍以自己的汇总为准。
   decode(rstat, p);
+  // 仅副本用收到的汇总替换本地 inode 统计。
   if (!is_auth()) {
     dout(10) << __func__ << " taking inode rstat " << rstat << " for " << *this << dendl;
     _inode->rstat = rstat;    // take inode summation if replica
   }
   __u32 n;
   decode(n, p);
+  // 逐片读取头版本和旧快照区间的递归统计。
   while (n--) {
     frag_t fg;
     snapid_t fgfirst;
@@ -2192,6 +2522,7 @@ void CInode::decode_lock_inest(bufferlist::const_iterator& p)
     dout(10) << __func__ << " " << fg << " dirty_old_rstat " << dirty_old_rstat << dendl;
     CDir *dir = get_dirfrag(fg);
     if (is_auth()) {
+      // inode 权威端需要已有的分片对象来承接远端统计。
       ceph_assert(dir);                // i am auth; i had better have this dir open
       dout(10) << fg << " first " << dir->first << " -> " << fgfirst
                << " on " << *dir << dendl;
@@ -2200,12 +2531,14 @@ void CInode::decode_lock_inest(bufferlist::const_iterator& p)
       _fnode->rstat = rstat;
       _fnode->accounted_rstat = accounted_rstat;
       dir->reset_fnode(std::move(_fnode));
+      // 接管历史区间后，即使头版本没有增量也可能需要汇总。
       dir->dirty_old_rstat.swap(dirty_old_rstat);
       if (!(rstat == accounted_rstat) || !dir->dirty_old_rstat.empty()) {
         dout(10) << fg << " setting nestlock updated flag" << dendl;
         nestlock.mark_dirty();  // ok bc we're auth and caller will handle
       }
     } else {
+      // 本地仅负责分片时，依据权威总数版本检查自己的入账进度。
       if (dir && dir->is_auth()) {
         dout(10) << fg << " first " << dir->first << " -> " << fgfirst
                  << " on " << *dir << dendl;
@@ -2222,6 +2555,7 @@ void CInode::decode_lock_inest(bufferlist::const_iterator& p)
     reset_inode(std::move(_inode));
 }
 
+// 属性锁同时传递完整属性表及客户端缓存使用的属性版本。
 void CInode::encode_lock_ixattr(bufferlist& bl)
 {
   ENCODE_START(2, 1, bl);
@@ -2232,6 +2566,7 @@ void CInode::encode_lock_ixattr(bufferlist& bl)
   ENCODE_FINISH(bl);
 }
 
+// 在副本替换属性前后比较允许参与均衡的 rank 范围。
 void CInode::decode_lock_ixattr(bufferlist::const_iterator& p)
 {
   std::string prev_bal_rank_mask = get_bal_rank_mask_from_xattrs(false);
@@ -2242,9 +2577,11 @@ void CInode::decode_lock_ixattr(bufferlist::const_iterator& p)
   decode(_inode->version, p);
   utime_t tm;
   decode(tm, p);
+  // 其他锁可能已推进变更时间，不能以旧值覆盖。
   if (_inode->ctime < tm)
     _inode->ctime = tm;
   decode_xattrs(p);
+  // 旧格式没有独立属性版本，保留当前值。
   if (struct_v >= 2) {
     decode(_inode->xattr_version, p);
   }
@@ -2252,9 +2589,11 @@ void CInode::decode_lock_ixattr(bufferlist::const_iterator& p)
   reset_inode(std::move(_inode));
 
   std::string bal_rank_mask = get_bal_rank_mask_from_xattrs(false);
+  // 将范围是否改变传给迁移策略检查。
   maybe_export_pin(prev_bal_rank_mask != bal_rank_mask);
 }
 
+// 快照锁携带域内容和可追溯的最老快照。
 void CInode::encode_lock_isnap(bufferlist& bl)
 {
   ENCODE_START(1, 1, bl);
@@ -2264,6 +2603,7 @@ void CInode::encode_lock_isnap(bufferlist& bl)
   ENCODE_FINISH(bl);
 }
 
+// 副本按快照锁消息恢复域关系，并保留较新的变更时间。
 void CInode::decode_lock_isnap(bufferlist::const_iterator& p)
 {
   ceph_assert(!is_auth());
@@ -2278,6 +2618,7 @@ void CInode::decode_lock_isnap(bufferlist::const_iterator& p)
   reset_inode(std::move(_inode));
 }
 
+// 将文件锁记录与对应的 inode 版本一起同步。
 void CInode::encode_lock_iflock(bufferlist& bl)
 {
   ENCODE_START(1, 1, bl);
@@ -2286,6 +2627,7 @@ void CInode::encode_lock_iflock(bufferlist& bl)
   ENCODE_FINISH(bl);
 }
 
+// 副本恢复客户端文件锁记录，不触及其他字段锁的内容。
 void CInode::decode_lock_iflock(bufferlist::const_iterator& p)
 {
   ceph_assert(!is_auth());
@@ -2297,9 +2639,11 @@ void CInode::decode_lock_iflock(bufferlist::const_iterator& p)
   reset_inode(std::move(_inode));
 }
 
+// 策略锁按目录与非目录区分布局、配额和可选元数据。
 void CInode::encode_lock_ipolicy(bufferlist& bl)
 {
   ENCODE_START(4, 1, bl);
+  // 只有目录携带默认布局、配额及导出策略。
   if (is_dir()) {
     encode(get_inode()->version, bl);
     encode(get_inode()->ctime, bl);
@@ -2310,15 +2654,18 @@ void CInode::encode_lock_ipolicy(bufferlist& bl)
     encode(get_inode()->export_ephemeral_random_pin, bl);
     encode(get_inode()->optmetadata, bl);
   } else {
+    // 非目录只传策略标志和可选元数据。
     encode(get_inode()->flags, bl);
     encode(get_inode()->optmetadata, bl);
   }
   ENCODE_FINISH(bl);
 }
 
+// 副本应用策略后再通知迁移与隔离处理路径。
 void CInode::decode_lock_ipolicy(bufferlist::const_iterator& p)
 {
   ceph_assert(!is_auth());
+  // 提前保留旧隔离状态，便于识别真正的状态切换。
   const bool was_quarantined = get_inode()->has_quarantined();
   auto _inode = allocate_inode(*get_inode());
   DECODE_START(4, p);
@@ -2331,14 +2678,17 @@ void CInode::decode_lock_ipolicy(bufferlist::const_iterator& p)
     decode(_inode->layout, p);
     decode(_inode->quota, p);
     decode(_inode->export_pin, p);
+    // 第二版起目录才传标志和随机固定概率。
     if (struct_v >= 2) {
       decode(_inode->flags, p);
       decode(_inode->export_ephemeral_random_pin, p);
     }
+    // 第四版增加可选元数据。
     if (struct_v >= 4) {
       decode(_inode->optmetadata, p);
     }
   } else {
+    // 非目录直到第三版才携带策略标志。
     if (struct_v >= 3) {
       decode(_inode->flags, p);
     }
@@ -2349,12 +2699,15 @@ void CInode::decode_lock_ipolicy(bufferlist::const_iterator& p)
   DECODE_FINISH(p);
 
   const bool is_quarantined = _inode->has_quarantined();
+  // 用替换前后的显式目标和分布式固定标志判定放置变化。
   bool pin_updated = (get_inode()->export_pin != _inode->export_pin) ||
 		     (get_inode()->get_ephemeral_distributed_pin() !=
 		      _inode->get_ephemeral_distributed_pin());
   reset_inode(std::move(_inode));
+  // 先发布新 inode，迁移判断才能读到新策略。
   maybe_export_pin(pin_updated);
 
+  // 只有子卷根的隔离状态翻转才通知缓存更新。
   if (snaprealm && snaprealm->get_subvolume_ino() == ino() &&
       was_quarantined != is_quarantined) {
     mdcache->handle_quarantine_policy_update(this, was_quarantined,
@@ -2362,13 +2715,16 @@ void CInode::decode_lock_ipolicy(bufferlist::const_iterator& p)
   }
 }
 
+// 各锁共用快照区间前缀，负载按锁类型单独选择。
 void CInode::encode_lock_state(int type, bufferlist& bl)
 {
   ENCODE_START(1, 1, bl);
   encode(first, bl);
+  // 基础 inode 无主目录项，编码时省去第二个起点。
   if (!is_base())
     encode(parent->first, bl);
 
+  // 每次只发送该锁所保护的数据，接收方须使用相同类型。
   switch (type) {
   case CEPH_LOCK_IAUTH:
     encode_lock_iauth(bl);
@@ -2407,6 +2763,7 @@ void CInode::encode_lock_state(int type, bufferlist& bl)
     break;
   
   default:
+    // 本地协调锁等没有对应的同步格式，不能走此接口。
     ceph_abort();
   }
   ENCODE_FINISH(bl);
@@ -2414,6 +2771,7 @@ void CInode::encode_lock_state(int type, bufferlist& bl)
 
 /* for more info on scatterlocks, see comments by Locker::scatter_writebehind */
 
+// 先同步快照区间，再将剩余字节交给指定锁的解码器。
 void CInode::decode_lock_state(int type, const bufferlist& bl)
 {
   auto p = bl.cbegin();
@@ -2423,18 +2781,21 @@ void CInode::decode_lock_state(int type, const bufferlist& bl)
   snapid_t newfirst;
   using ceph::decode;
   decode(newfirst, p);
+  // inode 为本地权威时保留自己的区间起点。
   if (!is_auth() && newfirst != first) {
     dout(10) << __func__ << " first " << first << " -> " << newfirst << dendl;
     first = newfirst;
   }
   if (!is_base()) {
     decode(newfirst, p);
+    // 主目录项的权威归属单独判断，不能套用 inode 的角色。
     if (!parent->is_auth() && newfirst != parent->first) {
       dout(10) << __func__ << " parent first " << first << " -> " << newfirst << dendl;
       parent->first = newfirst;
     }
   }
 
+  // 按发端相同的锁编号解码，不能由剩余字节推测字段类型。
   switch (type) {
   case CEPH_LOCK_IAUTH:
     decode_lock_iauth(p);
@@ -2479,6 +2840,7 @@ void CInode::decode_lock_state(int type, const bufferlist& bl)
 }
 
 
+// 任一分散锁仍脏或正在刷写都算尚未结清。
 bool CInode::is_dirty_scattered()
 {
   return
@@ -2487,6 +2849,7 @@ bool CInode::is_dirty_scattered()
     dirfragtreelock.is_dirty_or_flushing();
 }
 
+// 同时移除直属统计、递归统计和分片树的锁内脏记录。
 void CInode::clear_scatter_dirty()
 {
   filelock.remove_dirty();
@@ -2494,6 +2857,7 @@ void CInode::clear_scatter_dirty()
   dirfragtreelock.remove_dirty();
 }
 
+// 按锁类型摘除对应的日志段节点，保留其余待写项。
 void CInode::clear_dirty_scattered(int type)
 {
   dout(10) << __func__ << " " << type << " on " << *this << dendl;
@@ -2522,6 +2886,7 @@ void CInode::clear_dirty_scattered(int type)
  * have out of date accounted_rstat/fragstat.  if so, mark the lock stale.
  */
 /* for more info on scatterlocks, see comments by Locker::scatter_writebehind */
+// 权威端开始分散更新前检查本地分片是否跟上汇总版本。
 void CInode::start_scatter(ScatterLock *lock)
 {
   dout(10) << __func__ << " " << *lock << " on " << *this << dendl;
@@ -2534,19 +2899,23 @@ void CInode::start_scatter(ScatterLock *lock)
     const auto& pf = dir->get_projected_fnode();
     dout(20) << fg << " " << *dir << dendl;
 
+    // 远端负责的分片由其权威端更新基线。
     if (!dir->is_auth())
       continue;
 
     switch (lock->get_type()) {
     case CEPH_LOCK_IFILE:
+      // 直属统计以目录汇总版本对照分片已入账版本。
       finish_scatter_update(lock, dir, pi->dirstat.version, pf->accounted_fragstat.version);
       break;
 
     case CEPH_LOCK_INEST:
+      // 递归统计使用独立版本，不能和直属统计混用。
       finish_scatter_update(lock, dir, pi->rstat.version, pf->accounted_rstat.version);
       break;
 
     case CEPH_LOCK_IDFT:
+      // 分片树没有数值基线，直接撤销分片上的待同步标志。
       dir->state_clear(CDir::STATE_DIRTYDFT);
       break;
     }
@@ -2554,12 +2923,18 @@ void CInode::start_scatter(ScatterLock *lock)
 }
 
 
+// 让分片基线变更存活到日志完成，再应用投影和释放锁。
 class C_Inode_FragUpdate : public MDSLogContextBase {
 protected:
+  // 所属 inode 提供 MDS 和完成入口。
   CInode *in;
+  // 分片在日志等待期间由变更持有权威固定。
   CDir *dir;
+  // 强引用保留投影、锁和日志段归属。
   MutationRef mut;
+  // 日志回调与分片所属缓存共用同一个 MDS。
   MDSRank *get_mds() override {return in->mdcache->mds;}
+  // 日志完成后再让分片基线生效。
   void finish(int r) override {
     in->_finish_frag_update(dir, mut);
   }    
@@ -2568,22 +2943,26 @@ public:
   C_Inode_FragUpdate(CInode *i, CDir *d, MutationRef& m) : in(i), dir(d), mut(m) {}
 };
 
+// 在分片权威端把过期入账基线推进到 inode 汇总版本。
 void CInode::finish_scatter_update(ScatterLock *lock, CDir *dir,
 				   version_t inode_version, version_t dir_accounted_version)
 {
   frag_t fg = dir->get_frag();
   ceph_assert(dir->is_auth());
 
+  // 已冻结或尚未载入的分片本轮不写基线。
   if (dir->is_frozen()) {
     dout(10) << __func__ << " " << fg << " frozen, marking " << *lock << " stale " << *dir << dendl;
   } else if (dir->get_version() == 0) {
     dout(10) << __func__ << " " << fg << " not loaded, marking " << *lock << " stale " << *dir << dendl;
   } else {
+    // 版本一致时无需另起一笔日志更新。
     if (dir_accounted_version != inode_version) {
       dout(10) << __func__ << " " << fg << " journaling accounted scatterstat update v" << inode_version << dendl;
 
       MDLog *mdlog = mdcache->mds->mdlog;
       MutationRef mut(new MutationImpl());
+      // 将后续分片投影和可能产生的脏锁归入当前段。
       mut->ls = mdlog->get_current_segment();
 
       auto pf = dir->project_fnode(mut);
@@ -2591,15 +2970,18 @@ void CInode::finish_scatter_update(ScatterLock *lock, CDir *dir,
       std::string_view ename;
       switch (lock->get_type()) {
       case CEPH_LOCK_IFILE:
+	// 以当前直属统计重新建立基线，避免下一轮重复累加。
 	pf->fragstat.version = inode_version;
 	pf->accounted_fragstat = pf->fragstat;
 	ename = "lock ifile accounted scatter stat update";
 	break;
       case CEPH_LOCK_INEST:
+	// 递归统计也先对齐，再吸收本地尚未传播的变化。
 	pf->rstat.version = inode_version;
 	pf->accounted_rstat = pf->rstat;
 	ename = "lock inest accounted scatter stat update";
 
+	// inode 为副本且锁允许分散写时，将子项增量并入权威片。
 	if (!is_auth() && lock->get_state() == LOCK_MIX) {
 	  dout(10) << __func__ << " try to assimilate dirty rstat on " 
 	    << *dir << dendl; 
@@ -2612,30 +2994,38 @@ void CInode::finish_scatter_update(ScatterLock *lock, CDir *dir,
       }
 	
       EUpdate *le = new EUpdate(mdlog, ename);
+      // 把分片及其路径上下文放入同一日志事件。
       le->metablob.add_dir_context(dir);
       le->metablob.add_dir(dir, true);
       
       ceph_assert(!dir->is_frozen());
+      // 固定分片归属直至日志回调清理变更。
       mut->auth_pin(dir);
 
       if (lock->get_type() == CEPH_LOCK_INEST && 
 	  !is_auth() && lock->get_state() == LOCK_MIX) {
         dout(10) << __func__ << " finish assimilating dirty rstat on " 
           << *dir << dendl; 
+        // 将刚吸收的子项变更也附在本次日志中。
         dir->assimilate_dirty_rstat_inodes_finish(&le->metablob);
 
+        // 吸收后仍有差额时必须保留下一轮递归汇总任务。
         if (!(pf->rstat == pf->accounted_rstat)) {
           if (!mut->is_wrlocked(&nestlock)) {
+            // 变更尚未持有递归统计写锁时补取，直到投影应用后才释放。
             mdcache->mds->locker->wrlock_force(&nestlock, mut);
           }
 
+          // 同时通知锁管理器并让日志段跟踪待归集的分片。
           mdcache->mds->locker->mark_updated_scatterlock(&nestlock);
           mut->ls->dirty_dirfrag_nest.push_back(&item_dirty_dirfrag_nest);
         }
       }
 
+      // 为此次分片更新预留版本，提交后由日志上下文接手。
       pf->version = dir->pre_dirty();
       
+      // 将变更交给日志完成上下文，不能在提交点提前放锁。
       mdlog->submit_entry(le, new C_Inode_FragUpdate(this, dir, mut));
     } else {
       dout(10) << __func__ << " " << fg << " accounted " << *lock
@@ -2644,6 +3034,7 @@ void CInode::finish_scatter_update(ScatterLock *lock, CDir *dir,
   }
 }
 
+// 日志完成后先发布投影，再放锁并清理变更的固定引用。
 void CInode::_finish_frag_update(CDir *dir, MutationRef& mut)
 {
   dout(10) << __func__ << " on " << *dir << dendl;
@@ -2671,6 +3062,7 @@ void CInode::_finish_frag_update(CDir *dir, MutationRef& mut)
  * un-stale.
  */
 /* for more info on scatterlocks, see comments by Locker::scatter_writebehind */
+// Locker 已取分散锁的写锁并投影 inode，此处汇总增量并用完整分片集校验总数。
 void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
 {
   LogChannelRef clog = mdcache->mds->clog;
@@ -2681,6 +3073,7 @@ void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
   switch (type) {
   case CEPH_LOCK_IFILE:
     {
+      // 临时树用于核对覆盖范围，不改变正式路由。
       fragtree_t tmpdft = dirfragtree;
       struct frag_info_t dirstat;
       bool dirstat_valid = true;
@@ -2691,6 +3084,7 @@ void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
 
       bool touched_mtime = false, touched_chattr = false;
       dout(20) << "  orig dirstat " << pi->dirstat << dendl;
+      // 先推进汇总版本，此轮只接受以上一版为基线的增量。
       pi->dirstat.version++;
       for (const auto &p : dirfrags) {
 	frag_t fg = p.first;
@@ -2698,6 +3092,7 @@ void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
 	dout(20) << fg << " " << *dir << dendl;
 
 	bool update;
+	// 未载入片会使全量校验失效，只有本地未冻结权威片可写。
 	if (dir->get_version() != 0) {
 	  update = dir->is_auth() && !dir->is_frozen();
 	} else {
@@ -2706,21 +3101,26 @@ void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
 	}
 
 	CDir::fnode_const_ptr pf;
+	// 可写片先固定再投影，其他片仍能提供已有统计。
 	if (update) {
 	  mut->auth_pin(dir);
 	  pf = dir->project_fnode(mut);
 	} else {
+	  // 无权修改分片时仍读取其最新投影参与差额判断。
 	  pf = dir->get_projected_fnode();
 	}
 
+	// 基线落后时跳过差额，以免重复计入此前已吸收的变化。
 	if (pf->accounted_fragstat.version == pi->dirstat.version - 1) {
 	  dout(20) << fg << "           fragstat " << pf->fragstat << dendl;
 	  dout(20) << fg << " accounted_fragstat " << pf->accounted_fragstat << dendl;
+	  // 汇总差额时同时记录时间和变更计数是否需要传播。
 	  pi->dirstat.add_delta(pf->fragstat, pf->accounted_fragstat, &touched_mtime, &touched_chattr);
 	} else {
 	  dout(20) << fg << " skipping STALE accounted_fragstat " << pf->accounted_fragstat << dendl;
 	}
 
+	// 文件或子目录计数为负时按校验配置报错，允许继续时归零。
 	if (pf->fragstat.nfiles < 0 ||
 	    pf->fragstat.nsubdirs < 0) {
 	  clog->error() << "bad/negative dir size on "
@@ -2734,6 +3134,7 @@ void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
 	    _pf->fragstat.nsubdirs = 0;
 	}
 
+	// 可写片即使跳过了过期差额也要重建基线并预留分片版本。
 	if (update) {
 	  auto _pf = const_cast<fnode_t*>(pf.get());
 	  _pf->accounted_fragstat = _pf->fragstat;
@@ -2742,9 +3143,11 @@ void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
 	  dout(10) << fg << " updated accounted_fragstat " << pf->fragstat << " on " << *dir << dendl;
 	}
 
+	// 独立累加分片总数，供增量结果交叉核对。
 	tmpdft.force_to_leaf(g_ceph_context, fg);
 	dirstat.add(pf->fragstat);
       }
+      // 只有分片增量触及相应字段时才推进目录时间或变更计数。
       if (touched_mtime)
 	pi->mtime = pi->ctime = pi->dirstat.mtime;
       if (touched_chattr)
@@ -2752,6 +3155,7 @@ void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
 
       dout(20) << " final dirstat " << pi->dirstat << dendl;
 
+      // 两种结果不一致时先检查是否缺片，部分和不能替代总数。
       if (dirstat_valid && !dirstat.same_sums(pi->dirstat)) {
         frag_vec_t leaves;
         tmpdft.get_leaves_under(frag_t(), leaves);
@@ -2762,6 +3166,7 @@ void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
 	  }
         }
 	if (dirstat_valid) {
+	  // 主动修复允许出现差异，正常汇总则按校验设置报告。
 	  if (state_test(CInode::STATE_REPAIRSTATS)) {
 	    dout(20) << " dirstat mismatch, fixing" << dendl;
 	  } else {
@@ -2770,6 +3175,7 @@ void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
 	    ceph_assert(!"unmatched fragstat" == g_conf()->mds_verify_scatter);
 	  }
 	  // trust the dirfrags for now
+	  // 全量纠正计数时保留本轮版本及较新的时间和变更计数。
 	  version_t v = pi->dirstat.version;
 	  if (pi->dirstat.mtime > dirstat.mtime)
 	    dirstat.mtime = pi->dirstat.mtime;
@@ -2780,6 +3186,7 @@ void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
 	}
       }
 
+      // 最后检查目录总数，缺片时也不能让负数继续传播。
       if (pi->dirstat.nfiles < 0 || pi->dirstat.nsubdirs < 0) {
         std::string path;
 	make_trimmed_path_string(path);
@@ -2787,6 +3194,7 @@ void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
                       << ino() << " (" << path << "), inode has " << pi->dirstat;
 	ceph_assert(!"bad/negative fragstat" == g_conf()->mds_verify_scatter);
 
+	// 非严格校验路径分别把负的文件数和子目录数截到零。
 	if (pi->dirstat.nfiles < 0)
 	  pi->dirstat.nfiles = 0;
 	if (pi->dirstat.nsubdirs < 0)
@@ -2804,12 +3212,14 @@ void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
       nest_info_t rstat;
       bool rstat_valid = true;
 
+      // 递归目录数包含自身，快照数先计入本地域创建的快照。
       rstat.rsubdirs = 1;
       if (const sr_t *srnode = get_projected_srnode(); srnode)
 	rstat.rsnaps = srnode->snaps.size();
 
       auto pi = _get_projected_inode();
       dout(20) << "  orig rstat " << pi->rstat << dendl;
+      // 单独推进递归版本，逐片核对上次已入账的递归统计。
       pi->rstat.version++;
       for (const auto &p : dirfrags) {
 	frag_t fg = p.first;
@@ -2817,6 +3227,7 @@ void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
 	dout(20) << fg << " " << *dir << dendl;
 
 	bool update;
+	// 零版本片未载入，既不能更新也不能用来验证全量结果。
 	if (dir->get_version() != 0) {
 	  update = dir->is_auth() && !dir->is_frozen();
 	} else {
@@ -2826,24 +3237,29 @@ void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
 
 	CDir::fnode_const_ptr pf;
 	if (update) {
+	  // 只有可写片需要随本次变更固定并创建投影。
 	  mut->auth_pin(dir);
 	  pf = dir->project_fnode(mut);
 	} else {
 	  pf = dir->get_projected_fnode();
 	}
 
+	// 仅基线与上一轮吻合时才传播该片的未入账差额。
 	if (pf->accounted_rstat.version == pi->rstat.version-1) {
 	  // only pull this frag's dirty rstat inodes into the frag if
 	  // the frag is non-stale and updateable.  if it's stale,
 	  // that info will just get thrown out!
 	  if (update)
+	    // 先吸收子 inode 积压的变化，随后再计算分片差额。
 	    dir->assimilate_dirty_rstat_inodes(mut);
 
 	  dout(20) << fg << "           rstat " << pf->rstat << dendl;
 	  dout(20) << fg << " accounted_rstat " << pf->accounted_rstat << dendl;
 	  dout(20) << fg << " dirty_old_rstat " << dir->dirty_old_rstat << dendl;
+	  // 头版本从分片起点一直覆盖到当前视图。
 	  mdcache->project_rstat_frag_to_inode(pf->rstat, pf->accounted_rstat,
 					       dir->first, CEPH_NOSNAP, this, true);
+	  // 旧快照差额按各自闭区间投到对应的历史版本。
 	  for (auto &p : dir->dirty_old_rstat) {
 	    mdcache->project_rstat_frag_to_inode(p.second.rstat, p.second.accounted_rstat,
 						 p.second.first, p.first, this, true);
@@ -2853,21 +3269,25 @@ void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
 	} else {
 	  dout(20) << fg << " skipping STALE accounted_rstat " << pf->accounted_rstat << dendl;
 	}
+	// 可写片对齐新基线并清空已处理的旧区间记录。
 	if (update) {
 	  auto _pf = const_cast<fnode_t*>(pf.get());
 	  _pf->accounted_rstat = pf->rstat;
 	  _pf->rstat.version = _pf->accounted_rstat.version = pi->rstat.version;
 	  _pf->version = dir->pre_dirty();
+	  // 基线更新后旧快照差额不能留给下一轮再次计算。
 	  dir->dirty_old_rstat.clear();
 	  dir->check_rstats();
 	  dout(10) << fg << " updated accounted_rstat " << pf->rstat << " on " << *dir << dendl;
 	}
 
+	// 用分片当前值另算递归总数，同时核对叶子覆盖。
 	tmpdft.force_to_leaf(g_ceph_context, fg);
 	rstat.add(pf->rstat);
       }
       dout(20) << " final rstat " << pi->rstat << dendl;
 
+      // 总数不匹配时，必须确认没有缺片才允许用重算值纠正。
       if (rstat_valid && !rstat.same_sums(pi->rstat)) {
         frag_vec_t leaves;
         tmpdft.get_leaves_under(frag_t(), leaves);
@@ -2887,6 +3307,7 @@ void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
 	    ceph_assert(!"unmatched rstat" == g_conf()->mds_verify_scatter);
 	  }
 	  // trust the dirfrag for now
+	  // 重算不能倒退递归变更时间或丢失本轮版本。
 	  version_t v = pi->rstat.version;
 	  if (pi->rstat.rctime > rstat.rctime)
 	    rstat.rctime = pi->rstat.rctime;
@@ -2895,10 +3316,12 @@ void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
 	}
       }
 
+      // 递归用量汇总后通知客户端更新配额视图。
       mdcache->broadcast_quota_to_client(this);
     }
     break;
 
+  // 分片树锁不需要数值汇总。
   case CEPH_LOCK_IDFT:
     break;
 
@@ -2907,6 +3330,7 @@ void CInode::finish_scatter_gather_update(int type, MutationRef& mut)
   }
 }
 
+// 把刚更新的入账基线和相关子项纳入同一元数据日志。
 void CInode::finish_scatter_gather_update_accounted(int type, EMetaBlob *metablob)
 {
   dout(10) << __func__ << " " << type << " on " << *this << dendl;
@@ -2914,23 +3338,28 @@ void CInode::finish_scatter_gather_update_accounted(int type, EMetaBlob *metablo
 
   for (const auto &p : dirfrags) {
     CDir *dir = p.second;
+    // 跳过未投影的远端、未载入和冻结分片。
     if (!dir->is_auth() || dir->get_version() == 0 || dir->is_frozen())
       continue;
     
     if (type == CEPH_LOCK_IDFT)
       continue;  // nothing to do.
 
+    // 递归汇总还要补入吸收过的子 inode 记录。
     if (type == CEPH_LOCK_INEST)
       dir->assimilate_dirty_rstat_inodes_finish(metablob);
 
     dout(10) << " journaling updated frag accounted_ on " << *dir << dendl;
+    // 这里消费前面准备的投影，不能在填日志时重新取一份基线。
     ceph_assert(dir->is_projected());
+    // 把可写片的投影作为脏目录写入日志体。
     metablob->add_dir(dir, true);
   }
 }
 
 // waiting
 
+// 自身冻结或父分片冻结都能阻止正常修改。
 bool CInode::is_frozen() const
 {
   if (is_frozen_inode()) return true;
@@ -2938,12 +3367,14 @@ bool CInode::is_frozen() const
   return false;
 }
 
+// 只查询从父分片继承的目录冻结状态。
 bool CInode::is_frozen_dir() const
 {
   if (parent && parent->dir->is_frozen_dir()) return true;
   return false;
 }
 
+// 同时检查 inode 和上层分片是否正在等待冻结。
 bool CInode::is_freezing() const
 {
   if (is_freezing_inode()) return true;
@@ -2951,6 +3382,7 @@ bool CInode::is_freezing() const
   return false;
 }
 
+// 按分片号排队，整张等待表共享一个缓存固定。
 void CInode::add_dir_waiter(frag_t fg, MDSContext *c)
 {
   if (waiting_on_dir.empty())
@@ -2959,6 +3391,7 @@ void CInode::add_dir_waiter(frag_t fg, MDSContext *c)
   dout(10) << __func__ << " frag " << fg << " " << c << " on " << *this << dendl;
 }
 
+// 只取走指定分片的回调，实际调度由调用者负责。
 void CInode::take_dir_waiting(frag_t fg, MDSContext::vec& ls)
 {
   if (waiting_on_dir.empty())
@@ -2971,11 +3404,13 @@ void CInode::take_dir_waiting(frag_t fg, MDSContext::vec& ls)
     ls.insert(ls.end(), waiting.begin(), waiting.end());
     waiting_on_dir.erase(it);
 
+    // 最后一个分片队列移走后才能解除等待引用。
     if (waiting_on_dir.empty())
       put(PIN_DIRWAITER);
   }
 }
 
+// 将等待者放到实际能解除阻塞的 inode 或父分片。
 void CInode::add_waiter(uint64_t tag, MDSContext *c) 
 {
   dout(10) << __func__ << " tag " << std::hex << tag << std::dec << " " << c
@@ -2985,6 +3420,7 @@ void CInode::add_waiter(uint64_t tag, MDSContext *c)
 	   << dendl;
   // wait on the directory?
   //  make sure its not the inode that is explicitly ambiguous|freezing|frozen
+  // 本地没有对应的归属歧义或冻结时，等待条件来自上层。
   if (((tag & WAIT_SINGLEAUTH) && !state_test(STATE_AMBIGUOUSAUTH)) ||
       ((tag & WAIT_UNFREEZE) &&
        !is_frozen_inode() && !is_freezing_inode() && !is_frozen_auth_pin())) {
@@ -2993,13 +3429,16 @@ void CInode::add_waiter(uint64_t tag, MDSContext *c)
     return;
   }
   dout(15) << "taking waiter here" << dendl;
+  // 本 inode 自身的阻塞由本地状态切换唤醒。
   MDSCacheObject::add_waiter(tag, c);
 }
 
+// 按事件掩码移交回调，目录事件还要排空分片专用队列。
 void CInode::take_waiting(uint64_t mask, MDSContext::vec& ls)
 {
   if ((mask & WAIT_DIR) && !waiting_on_dir.empty()) {
     // take all dentry waiters
+    // 通用目录事件不区分分片号，要把各片的回调全部移交。
     while (!waiting_on_dir.empty()) {
       auto it = waiting_on_dir.begin();
       dout(10) << __func__ << " dirfrag " << it->first << " on " << *this << dendl;
@@ -3007,41 +3446,51 @@ void CInode::take_waiting(uint64_t mask, MDSContext::vec& ls)
       ls.insert(ls.end(), waiting.begin(), waiting.end());
       waiting_on_dir.erase(it);
     }
+    // 全部分片只共享一次固定，排空后统一释放。
     put(PIN_DIRWAITER);
   }
 
   // waiting
+  // 继续收集通用等待队列中匹配的事件。
   MDSCacheObject::take_waiting(mask, ls);
 }
 
+// 权威固定减少后检查是否满足延迟冻结条件。
 void CInode::maybe_finish_freeze_inode()
 {
   CDir *dir = get_parent_dir();
+  // 仍有多余固定或父分片暂时禁止冻结时继续等待。
   if (auth_pins > auth_pin_freeze_allowance || dir->frozen_inode_suppressed)
     return;
 
   dout(10) << "maybe_finish_freeze_inode - frozen" << dendl;
   ceph_assert(auth_pins == auth_pin_freeze_allowance);
+  // 先取得冻结引用再放掉过渡引用，保持对象存活。
   get(PIN_FROZEN);
   put(PIN_FREEZING);
   state_clear(STATE_FREEZING);
   state_set(STATE_FROZEN);
 
+  // 从等待链转入父分片冻结计数后才通知等待者。
   item_freezing_inode.remove_myself();
   dir->num_frozen_inodes++;
 
   finish_waiting(WAIT_FROZEN);
 }
 
+// 尝试冻结 inode，允许发起方保留指定数量的权威固定。
 bool CInode::freeze_inode(int auth_pin_allowance)
 {
   CDir *dir = get_parent_dir();
   ceph_assert(dir);
 
+  // 保留量必须为正，且不能超过当前持有数。
   ceph_assert(auth_pin_allowance > 0);  // otherwise we need to adjust parent's nested_auth_pins
   ceph_assert(auth_pins >= auth_pin_allowance);
+  // 已达到保留量且父分片允许时可以同步完成。
   if (auth_pins == auth_pin_allowance && !dir->frozen_inode_suppressed) {
     dout(10) << "freeze_inode - frozen" << dendl;
+    // 重复检查已冻结对象不能再次增加父分片计数。
     if (!state_test(STATE_FROZEN)) {
       get(PIN_FROZEN);
       state_set(STATE_FROZEN);
@@ -3051,12 +3500,15 @@ bool CInode::freeze_inode(int auth_pin_allowance)
   }
 
   dout(10) << "freeze_inode - waiting for auth_pins to drop to " << auth_pin_allowance << dendl;
+  // 保存完成门槛并在父分片登记尚未冻结的 inode。
   auth_pin_freeze_allowance = auth_pin_allowance;
   dir->freezing_inodes.push_back(&item_freezing_inode);
 
+  // 过渡引用维持等待期间的生命期，完成冻结时换成冻结引用。
   get(PIN_FREEZING);
   state_set(STATE_FREEZING);
 
+  // 缓存的锁可能留有权威固定，先失效父分片上的相关缓存。
   if (!dir->lock_caches_with_auth_pins.empty())
     mdcache->mds->locker->invalidate_lock_caches(dir);
 
@@ -3074,6 +3526,7 @@ bool CInode::freeze_inode(int auth_pin_allowance)
     CEPH_LOCK_IPOLICY,
     0
   };
+  // 逐个检查 inode 字段锁，迫使缓存持有者归还引用。
   for (int i = 0; lock_types[i]; ++i) {
     auto lock = get_lock(lock_types[i]);
     if (lock->is_cached())
@@ -3081,25 +3534,31 @@ bool CInode::freeze_inode(int auth_pin_allowance)
   }
   // invalidate_lock_caches() may decrease dir->frozen_inode_suppressed
   // and finish freezing the inode
+  // 失效过程中可能已经完成冻结，返回当下的实际状态。
   return state_test(STATE_FROZEN);
 }
 
+// 取消在途冻结或解除已完成冻结，分别回收对应的记账。
 void CInode::unfreeze_inode(MDSContext::vec& finished) 
 {
   dout(10) << __func__ << dendl;
   if (state_test(STATE_FREEZING)) {
     state_clear(STATE_FREEZING);
     put(PIN_FREEZING);
+    // 尚在等待时只需从父分片待冻链摘除。
     item_freezing_inode.remove_myself();
   } else if (state_test(STATE_FROZEN)) {
     state_clear(STATE_FROZEN);
     put(PIN_FROZEN);
+    // 已完成冻结的对象才占用父分片冻结计数。
     get_parent_dir()->num_frozen_inodes--;
   } else 
     ceph_abort();
+  // 收集解冻等待者，交由调用方决定何时调度。
   take_waiting(WAIT_UNFREEZE, finished);
 }
 
+// 状态恢复后将回调排入 MDS 等待队列。
 void CInode::unfreeze_inode()
 {
     MDSContext::vec finished;
@@ -3107,6 +3566,7 @@ void CInode::unfreeze_inode()
     mdcache->mds->queue_waiters(finished);
 }
 
+// 在已经冻结的 inode 上额外禁止取得权威固定。
 void CInode::freeze_auth_pin()
 {
   ceph_assert(state_test(CInode::STATE_FROZEN));
@@ -3114,11 +3574,13 @@ void CInode::freeze_auth_pin()
   get_parent_dir()->num_frozen_inodes++;
 }
 
+// 撤销额外限制并归还其单独占用的父分片计数。
 void CInode::unfreeze_auth_pin()
 {
   ceph_assert(state_test(CInode::STATE_FROZENAUTHPIN));
   state_clear(CInode::STATE_FROZENAUTHPIN);
   get_parent_dir()->num_frozen_inodes--;
+  // 常规冻结仍有效时保留等待者，避免过早重试。
   if (!state_test(STATE_FREEZING|STATE_FROZEN)) {
     MDSContext::vec finished;
     take_waiting(WAIT_UNFREEZE, finished);
@@ -3126,13 +3588,16 @@ void CInode::unfreeze_auth_pin()
   }
 }
 
+// 确认权威归属唯一后提取等待这一条件的请求。
 void CInode::clear_ambiguous_auth(MDSContext::vec& finished)
 {
   ceph_assert(state_test(CInode::STATE_AMBIGUOUSAUTH));
   state_clear(CInode::STATE_AMBIGUOUSAUTH);
+  // 先清除歧义标志，再移交需要唯一权威端的请求。
   take_waiting(CInode::WAIT_SINGLEAUTH, finished);
 }
 
+// 将解除归属歧义后可重试的请求交给 MDS 调度。
 void CInode::clear_ambiguous_auth()
 {
   MDSContext::vec finished;
@@ -3141,8 +3606,10 @@ void CInode::clear_ambiguous_auth()
 }
 
 // auth_pins
+// 检查本地和父链是否允许取得权威固定，可选返回阻塞原因。
 bool CInode::can_auth_pin(int *err_ret) const {
   int err;
+  // 副本无权固定，权威端处于冻结阶段则报告导出阻塞。
   if (!is_auth()) {
     dout(20) << __func__ << ": error - no auth" << dendl;
     err = ERR_NOT_AUTH;
@@ -3150,18 +3617,22 @@ bool CInode::can_auth_pin(int *err_ret) const {
     dout(20) << __func__ << ": error - exporting inode" << dendl;
     err = ERR_EXPORTING_INODE;
   } else {
+    // 本地通过仍要检查父目录项所在子树的限制。
     if (parent)
       return parent->can_auth_pin(err_ret);
     dout(20) << __func__ << ": auth!" << dendl;
     err = 0;
   }
+  // 仅失败时填写可选错误输出。
   if (err && err_ret)
     *err_ret = err;
   return !err;
 }
 
+// 增加权威固定，每次都向父链传播嵌套计数。
 void CInode::auth_pin(void *by) 
 {
+  // 零到一时才额外取得缓存引用。
   if (auth_pins == 0)
     get(PIN_AUTHPIN);
   auth_pins++;
@@ -3172,10 +3643,12 @@ void CInode::auth_pin(void *by)
 
   dout(10) << "auth_pin by " << by << " on " << *this << " now " << auth_pins << dendl;
   
+  // 上层冻结判断依赖实际固定次数，不能只在首次固定时递增。
   if (parent)
     parent->adjust_nested_auth_pins(1, this);
 }
 
+// 归还权威固定，并在父链计数同步后复查延迟冻结。
 void CInode::auth_unpin(void *by) 
 {
   auth_pins--;
@@ -3188,6 +3661,7 @@ void CInode::auth_unpin(void *by)
   }
 #endif
 
+  // 最后一次释放才解除共享缓存引用。
   if (auth_pins == 0)
     put(PIN_AUTHPIN);
   
@@ -3196,14 +3670,17 @@ void CInode::auth_unpin(void *by)
   ceph_assert(auth_pins >= 0);
 
   if (parent)
+    // 每次归还都抵消父项的一次嵌套固定。
     parent->adjust_nested_auth_pins(-1, by);
 
+  // 计数降至保留量可能让等待冻结的操作继续。
   if (is_freezing_inode())
     maybe_finish_freeze_inode();
 }
 
 // authority
 
+// 优先使用显式归属，否则从主父项继承权威信息。
 mds_authority_t CInode::authority() const
 {
   if (inode_auth.first >= 0) 
@@ -3214,6 +3691,7 @@ mds_authority_t CInode::authority() const
 
   // new items that are not yet linked in (in the committed plane) belong
   // to their first parent.
+  // 尚无正式父项时取最早的投影父项，仍无来源则返回未定义。
   if (!projected_parent.empty())
     return projected_parent.front()->dir->authority();
 
@@ -3223,6 +3701,7 @@ mds_authority_t CInode::authority() const
 
 // SNAP
 
+// 比较现存版本的最早起点与另行保存的历史下界。
 snapid_t CInode::get_oldest_snap()
 {
   snapid_t t = first;
@@ -3231,20 +3710,25 @@ snapid_t CInode::get_oldest_snap()
   return std::min(t, oldest_snap);
 }
 
+// 以快照上界为键保存旧 inode，并推进头版本的可见起点。
 const CInode::mempool_old_inode& CInode::cow_old_inode(snapid_t follows, bool cow_head)
 {
   ceph_assert(follows >= first);
 
+  // 根据是否复制当前头部选择最新或前一份投影，属性随同选择。
   const auto& pi = cow_head ? get_projected_inode() : get_previous_projected_inode();
   const auto& px = cow_head ? get_projected_xattrs() : get_previous_projected_xattrs();
 
   auto _old_inodes = allocate_old_inode_map();
+  // 复制原映射再插入，避免改动仍被其他读者引用的版本。
   if (old_inodes)
     *_old_inodes = *old_inodes;
 
+  // 旧记录覆盖从原起点到指定快照的闭区间。
   mempool_old_inode &old = (*_old_inodes)[follows];
   old.first = first;
   old.inode = *pi;
+  // 对应版本若有扩展属性，复制其内容以隔离后续变更。
   if (px) {
     dout(10) << " " << px->size() << " xattrs cowed, " << *px << dendl;
     old.xattrs = *px;
@@ -3253,12 +3737,15 @@ const CInode::mempool_old_inode& CInode::cow_old_inode(snapid_t follows, bool co
   if (first < oldest_snap)
     oldest_snap = first;
 
+  // 按快照上界裁剪历史版本中的客户端范围。
   old.inode.trim_client_ranges(follows);
 
+  // 启用快照递归统计时保留尚未向上结算的区间。
   if (g_conf()->mds_snap_rstat &&
       !(old.inode.rstat == old.inode.accounted_rstat))
     dirty_old_rstats.insert(follows);
   
+  // 新旧区间相邻，头版本从上界的下一个序号开始。
   first = follows+1;
 
   dout(10) << __func__ << " " << (cow_head ? "head" : "previous_head" )
@@ -3269,6 +3756,7 @@ const CInode::mempool_old_inode& CInode::cow_old_inode(snapid_t follows, bool co
   return old;
 }
 
+// 修改前选择快照序号，避免为不相交的区间重复复制。
 void CInode::pre_cow_old_inode()
 {
   snapid_t follows;
@@ -3276,8 +3764,10 @@ void CInode::pre_cow_old_inode()
   SnapRealm *realm = find_snaprealm();
   //bool use_global_snaprealm_seq = mdcache->use_global_snaprealm_seq;
 
+  // 全局模式统一以最新全局序号划界。
   if (mdcache->get_use_global_snaprealm_seq()) {
     follows = mdcache->get_global_snaprealm()->get_newest_seq();
+  // 局部模式下子卷或尚无有效快照的域使用自身进度。
   } else if (realm->get_subvolume_ino() || realm->get_newest_seq() <= 1 ) {
     /* Config is disabled :
      1. If it's a subvolume realm, obviously use realm's seq number.
@@ -3298,21 +3788,25 @@ void CInode::pre_cow_old_inode()
      * 2. In a non subvolume use case, if there is atleast one snap in the realm,
      *    use global snaprealm's seq number.
      */
+    // 其他已有快照的域仍需考虑跨目录硬链接和改名。
     follows = mdcache->get_global_snaprealm()->get_newest_seq();
   }
 
   dout(20) << __func__ << " using_global_snaprealm_seq:" << (using_global_snaprealm_seq ? "yes ":"no ")
            << " follows " << follows << " on " << *this << " snaprealm=" << *realm << dendl;
+  // 只有当前版本覆盖该边界才需要保存旧值。
   if (first <= follows)
     cow_old_inode(follows, true);
 }
 
+// 先检查当前闭区间，再到按上界排序的历史映射中查找。
 bool CInode::has_snap_data(snapid_t snapid)
 {
   bool found = snapid >= first && snapid <= last;
   if (!found && is_any_old_inodes()) {
     auto p = old_inodes->lower_bound(snapid);
     if (p != old_inodes->end()) {
+      // 候选区间起点过晚时尝试前项，最终仍须核实两端。
       if (p->second.first > snapid) {
 	if  (p != old_inodes->begin())
 	  --p;
@@ -3325,6 +3819,7 @@ bool CInode::has_snap_data(snapid_t snapid)
   return found;
 }
 
+// 删除与存活快照集合没有交集的旧版本。
 void CInode::purge_stale_snap_data(const set<snapid_t>& snaps)
 {
   dout(10) << __func__ << " " << snaps << dendl;
@@ -3335,6 +3830,7 @@ void CInode::purge_stale_snap_data(const set<snapid_t>& snaps)
   std::vector<snapid_t> to_remove;
   for (auto p : *get_old_inodes()) {
     const snapid_t &id = p.first;
+    // 找到不早于区间起点的首个快照，超过上界即无交集。
     const auto &s = snaps.lower_bound(p.second.first);
     if (s == snaps.end() || *s > id) {
       dout(10) << " purging old_inode [" << p.second.first << "," << id << "]" << dendl;
@@ -3342,10 +3838,12 @@ void CInode::purge_stale_snap_data(const set<snapid_t>& snaps)
     }
   }
 
+  // 全部失效直接释放映射，部分失效才复制后逐项删除。
   if (to_remove.size() == get_old_inodes()->size()) {
     reset_old_inodes(old_inode_map_ptr());
   } else if (!to_remove.empty()) {
     auto _old_inodes = allocate_old_inode_map(*get_old_inodes());
+    // 按区间上界从新映射中删除，遍历期间保留原映射不变。
     for (auto id : to_remove)
       _old_inodes->erase(id);
     reset_old_inodes(std::move(_old_inodes));
@@ -3355,10 +3853,12 @@ void CInode::purge_stale_snap_data(const set<snapid_t>& snaps)
 /*
  * pick/create an old_inode
  */
+// 返回覆盖目标快照的历史区间上界，零表示未命中。
 snapid_t CInode::pick_old_inode(snapid_t snap) const
 {
   if (is_any_old_inodes()) {
     auto it = old_inodes->lower_bound(snap);  // p is first key >= to snap
+    // 上界满足条件还须检查起点，防止把区间空洞当成命中。
     if (it != old_inodes->end() && it->second.first <= snap) {
       dout(10) << __func__ << " snap " << snap << " -> [" << it->second.first << "," << it->first << "]" << dendl;
       return it->first;
@@ -3368,6 +3868,7 @@ snapid_t CInode::pick_old_inode(snapid_t snap) const
   return 0;
 }
 
+// 首次建立本地域前先找出原先继承的父域。
 void CInode::open_snaprealm(bool nosplit)
 {
   if (!snaprealm) {
@@ -3379,12 +3880,14 @@ void CInode::open_snaprealm(bool nosplit)
 	       << dendl;
       dout(30) << " siblings are " << parent->open_children << dendl;
       snaprealm->parent = parent;
+      // 允许拆分时调整域内成员，随后登记为已打开子域。
       if (!nosplit)
 	parent->split_at(snaprealm);
       parent->open_children.insert(snaprealm);
     }
   }
 }
+// 从父域的打开子域集合摘除本域并释放，当前实现未执行合并。
 void CInode::close_snaprealm(bool nojoin)
 {
   if (snaprealm) {
@@ -3399,6 +3902,7 @@ void CInode::close_snaprealm(bool nojoin)
   }
 }
 
+// 从自身沿最早父项查找最近的已打开快照域。
 SnapRealm *CInode::find_snaprealm() const
 {
   const CInode *cur = this;
@@ -3411,6 +3915,7 @@ SnapRealm *CInode::find_snaprealm() const
   return cur->snaprealm;
 }
 
+// 仅独立域写出域节点，继承父域时不追加内容。
 void CInode::encode_snap_blob(bufferlist &snapbl)
 {
   if (snaprealm) {
@@ -3419,20 +3924,24 @@ void CInode::encode_snap_blob(bufferlist &snapbl)
     dout(20) << __func__ << " " << *snaprealm << dendl;
   }
 }
+// 根据域数据恢复父子关系，重放时还可能撤销旧域。
 void CInode::decode_snap_blob(const bufferlist& snapbl)
 {
   using ceph::decode;
   if (snapbl.length()) {
+    // 先保证本地域存在，再比较解码前后的父域标志。
     open_snaprealm();
     auto old_flags = snaprealm->srnode.flags;
     auto p = snapbl.cbegin();
     decode(snaprealm->srnode, p);
+    // 非基础 inode 的全局父域标志改变时重新挂接。
     if (!is_base()) {
       if ((snaprealm->srnode.flags ^ old_flags) & sr_t::PARENT_GLOBAL) {
 	snaprealm->adjust_parent();
       }
     }
     dout(20) << __func__ << " " << *snaprealm << dendl;
+  // 根和内部目录保留自身域，其他已有域只允许在重放时据空值合并。
   } else if (snaprealm &&
 	     !is_root() && !is_mdsdir()) { // see https://tracker.ceph.com/issues/42675
     ceph_assert(mdcache->mds->is_any_replay());
@@ -3440,6 +3949,7 @@ void CInode::decode_snap_blob(const bufferlist& snapbl)
   }
 }
 
+// 将域数据与最老快照号一起包装为锁同步负载。
 void CInode::encode_snap(bufferlist& bl)
 {
   ENCODE_START(1, 1, bl);
@@ -3450,6 +3960,7 @@ void CInode::encode_snap(bufferlist& bl)
   ENCODE_FINISH(bl);
 }
 
+// 先恢复历史下界再解释域数据，保持与编码顺序一致。
 void CInode::decode_snap(bufferlist::const_iterator& p)
 {
   DECODE_START(1, p);
@@ -3462,8 +3973,10 @@ void CInode::decode_snap(bufferlist::const_iterator& p)
 
 // =============================================
 
+// 筛选可作为唯一优先持有者的客户端，负一表示没有合适人选。
 client_t CInode::calc_ideal_loner()
 {
+  // 只读缓存或其他 MDS 有能力需求时不选独占候选。
   if (mdcache->is_readonly())
     return -1;
   if (!get_mds_caps_wanted().empty())
@@ -3472,10 +3985,12 @@ client_t CInode::calc_ideal_loner()
   int n = 0;
   client_t loner = -1;
   for (const auto &p : client_caps) {
+    // 排除失效能力，目录还须没有子树根或导出片，文件则看读写需求。
     if (!p.second.is_stale() &&
 	(is_dir() ?
 	 !has_subtree_or_exporting_dirfrag() :
 	 (p.second.wanted() & (CEPH_CAP_ANY_WR|CEPH_CAP_FILE_RD)))) {
+      // 第二个合格客户端出现就失去唯一性。
       if (n)
 	return -1;
       n++;
@@ -3485,26 +4000,31 @@ client_t CInode::calc_ideal_loner()
   return loner;
 }
 
+// 分开记录期望人选和当前人选，返回实际身份是否变化。
 bool CInode::choose_ideal_loner()
 {
   want_loner_cap = calc_ideal_loner();
   int changed = false;
   if (loner_cap >= 0 && loner_cap != want_loner_cap) {
+    // 旧持有者仍有超额能力时暂缓切换，保留期望值供稍后重试。
     if (!try_drop_loner())
       return false;
     changed = true;
   }
 
   if (want_loner_cap >= 0) {
+    // 旧身份已释放才可安装新候选。
     if (loner_cap < 0) {
       set_loner_cap(want_loner_cap);
       changed = true;
     } else
       ceph_assert(loner_cap == want_loner_cap);
   }
+  // 返回值反映是否发生切换，保持原人选也会返回假。
   return changed;
 }
 
+// 尝试启用已选候选，不能直接覆盖另一位持有者。
 bool CInode::try_set_loner()
 {
   ceph_assert(want_loner_cap >= 0);
@@ -3514,6 +4034,7 @@ bool CInode::try_set_loner()
   return true;
 }
 
+// 将同一客户端身份同步到四把能授予客户端能力的锁。
 void CInode::set_loner_cap(client_t l)
 {
   loner_cap = l;
@@ -3523,22 +4044,26 @@ void CInode::set_loner_cap(client_t l)
   xattrlock.set_excl_client(loner_cap);
 }
 
+// 只有旧持有者已经适用普通能力上限时才撤销特殊身份。
 bool CInode::try_drop_loner()
 {
   if (loner_cap < 0)
     return true;
 
   Capability *cap = get_client_cap(loner_cap);
+  // 能力记录已删除时无需等待回收。
   if (!cap) {
     set_loner_cap(-1);
     return true;
   }
   auto fs_name = mdcache->mds->get_mds_map()->get_fs_name();
   std::string path;
+  // 用投影路径核对该会话在隔离范围内的授权。
   make_path_string(path, true);
   auto session = mdcache->mds->sessionmap.get_session(entity_name_t::CLIENT(cap->get_client().v));
   bool has_qtine_auth_caps = session->auth_caps.quarantine_access_in_caps(fs_name, path);
 
+  // 比较实际已发能力，撤回尚未确认的位也可能阻止降级。
   int other_allowed = get_caps_allowed_by_type(has_qtine_auth_caps, CAP_ANY);
   if (!cap ||
       (cap->issued() & ~other_allowed) == 0) {
@@ -3550,21 +4075,27 @@ bool CInode::try_drop_loner()
 
 
 // choose new lock state during recovery, based on issued caps
+// 按该锁对应的已发能力位恢复兼容的锁状态。
 void CInode::choose_lock_state(SimpleLock *lock, int allissued)
 {
+  // 将全局位图平移到当前锁的局部位段。
   int shift = lock->get_cap_shift();
   int issued = (allissued >> shift) & lock->get_cap_mask();
   if (is_auth()) {
+    // 已被排他持有或处于混合态的锁保留原状态。
     if (lock->is_xlocked()) {
       // do nothing here
     } else if (lock->get_state() != LOCK_MIX) {
+      // 独占或写缓冲能力要求权威端维持独占状态。
       if (issued & (CEPH_CAP_GEXCL | CEPH_CAP_GBUFFER))
 	lock->set_state(LOCK_EXCL);
       else if (issued & CEPH_CAP_GWR) {
+        // 写能力与缓存或共享能力并存时也不能降到混合态。
         if (issued & (CEPH_CAP_GCACHE | CEPH_CAP_GSHARED))
           lock->set_state(LOCK_EXCL);
         else
           lock->set_state(LOCK_MIX);
+      // 无上述能力但仍脏时，有副本需保留混合态，否则本地锁住。
       } else if (lock->is_dirty()) {
 	if (is_replicated())
 	  lock->set_state(LOCK_MIX);
@@ -3575,14 +4106,17 @@ void CInode::choose_lock_state(SimpleLock *lock, int allissued)
     }
   } else {
     // our states have already been chosen during rejoin.
+    // 副本不自行重选状态，只核实排他持有时的约束。
     if (lock->is_xlocked())
       ceph_assert(lock->get_state() == LOCK_LOCK);
   }
 }
  
+// 将恢复出的脏能力也纳入重新选择，避免遗漏客户端尚未提交的写入。
 void CInode::choose_lock_states(int dirty_caps)
 {
   int issued = get_caps_issued() | dirty_caps;
+  // 权威端先确定唯一持有者，再逐锁恢复兼容状态。
   if (is_auth() && (issued & (CEPH_CAP_ANY_EXCL|CEPH_CAP_ANY_WR)))
     choose_ideal_loner();
   choose_lock_state(&filelock, issued);
@@ -3593,6 +4127,7 @@ void CInode::choose_lock_states(int dirty_caps)
   choose_lock_state(&linklock, issued);
 }
 
+// 统计仍有效的客户端能力记录数。
 int CInode::count_nonstale_caps()
 {
   int n = 0;
@@ -3603,6 +4138,7 @@ int CInode::count_nonstale_caps()
   return n;
 }
 
+// 只问是否有竞争者，找到第二个有效客户端就结束。
 bool CInode::multiple_nonstale_caps()
 {
   int n = 0;
@@ -3616,10 +4152,12 @@ bool CInode::multiple_nonstale_caps()
   return false;
 }
 
+// 整体交换远端能力需求表，所有 rank 合占一份打开文件跟踪计数。
 void CInode::set_mds_caps_wanted(mempool::mds_co::compact_map<int32_t,int32_t>& m)
 {
   bool old_empty = mds_caps_wanted.empty();
   mds_caps_wanted.swap(m);
+  // 只有空表与非空表互换才改变跟踪计数。
   if (old_empty != (bool)mds_caps_wanted.empty()) {
     if (old_empty)
       adjust_num_caps_notable(1);
@@ -3628,68 +4166,85 @@ void CInode::set_mds_caps_wanted(mempool::mds_co::compact_map<int32_t,int32_t>& 
   }
 }
 
+// 按 rank 更新需求，零掩码撤销该端登记。
 void CInode::set_mds_caps_wanted(mds_rank_t mds, int32_t wanted)
 {
   bool old_empty = mds_caps_wanted.empty();
   if (wanted) {
     mds_caps_wanted[mds] = wanted;
+    // 第一个远端需求触发跟踪，后续只改位图。
     if (old_empty)
       adjust_num_caps_notable(1);
   } else if (!old_empty) {
     mds_caps_wanted.erase(mds);
+    // 删除最后一项后才撤销整张表的计数。
     if (mds_caps_wanted.empty())
       adjust_num_caps_notable(-1);
   }
 }
 
+// 在头版本为客户端建立唯一能力记录并接入快照域。
 Capability *CInode::add_client_cap(client_t client, Session *session,
 				   SnapRealm *conrealm, bool new_inode)
 {
   ceph_assert(last == CEPH_NOSNAP);
+  // 首个客户端固定 inode，并把它加入所属域的能力链表。
   if (client_caps.empty()) {
     get(PIN_CAPS);
+    // 优先使用调用方已定位的域，缺省沿父链查找。
     if (conrealm)
       containing_realm = conrealm;
     else
       containing_realm = find_snaprealm();
+    // 域链表只登记一次 inode，客户端级索引稍后逐项登记。
     containing_realm->inodes_with_caps.push_back(&item_caps);
     dout(10) << __func__ << " first cap, joining realm " << *containing_realm << dendl;
 
+    // 缓存与父分片统计的是有能力的 inode 数，后续客户端不重复增加。
     mdcache->num_inodes_with_caps++;
     if (parent)
       parent->dir->adjust_num_inodes_with_caps(1);
   }
 
+  // 新建 inode 使用初始编号，其他情况取缓存递增编号。
   uint64_t cap_id = new_inode ? 1 : ++mdcache->last_cap_id;
   auto ret = client_caps.emplace(std::piecewise_construct, std::forward_as_tuple(client),
                                  std::forward_as_tuple(this, session, cap_id));
+  // 同一客户端不能重复插入，重连已有记录应走合并路径。
   ceph_assert(ret.second == true);
   Capability *cap = &ret.first->second;
 
+  // 将跟随边界设在当前区间之前，并登记域内客户端索引。
   cap->client_follows = first-1;
   containing_realm->add_cap(client, cap);
 
   return cap;
 }
 
+// 解除客户端能力及其文件锁，必要时唤醒冲突等待者。
 void CInode::remove_client_cap(client_t client)
 {
   auto it = client_caps.find(client);
   ceph_assert(it != client_caps.end());
   Capability *cap = &it->second;
   
+  // 删除映射元素前先从会话、撤回队列和快照域移除裸引用。
   cap->item_session_caps.remove_myself();
   cap->item_revoking_caps.remove_myself();
   cap->item_client_revoking_caps.remove_myself();
+  // 域索引仍需要能力地址，必须在销毁映射元素前解除。
   containing_realm->remove_cap(client, cap);
   
+  // 被移除者若是当前唯一持有者，清空其身份。
   if (client == loner_cap)
     loner_cap = -1;
 
+  // 释放记录前结清它对打开文件表的跟踪贡献。
   if (cap->is_wanted_notable())
     adjust_num_caps_notable(-1);
 
   client_caps.erase(it);
+  // 最后一个客户端离开才归还共享引用和两级计数。
   if (client_caps.empty()) {
     dout(10) << __func__ << " last cap, leaving realm " << *containing_realm << dendl;
     put(PIN_CAPS);
@@ -3701,8 +4256,10 @@ void CInode::remove_client_cap(client_t client)
   }
 
   //clean up advisory locks
+  // 两种文件锁都要清理，不能因第一种已删除就跳过另一种。
   bool fcntl_removed = fcntl_locks ? fcntl_locks->remove_all_from(client) : false;
   bool flock_removed = flock_locks ? flock_locks->remove_all_from(client) : false; 
+  // 实际移除过文件锁才重新调度等待者检查冲突。
   if (fcntl_removed || flock_removed) {
     MDSContext::vec waiters;
     take_waiting(CInode::WAIT_FLOCK, waiters);
@@ -3710,10 +4267,12 @@ void CInode::remove_client_cap(client_t client)
   }
 }
 
+// 迁移所有客户端的域索引，再切换 inode 自身的链表和域指针。
 void CInode::move_to_realm(SnapRealm *realm)
 {
   dout(20) << __func__ << " joining realm " << *realm
 	   << ", leaving realm " << *containing_realm << dendl;
+  // 每份能力先从原域摘下再加入目标域，客户端编号保持不变。
   for (auto& p : client_caps) {
     containing_realm->remove_cap(p.first, &p.second);
     realm->add_cap(p.first, &p.second);
@@ -3723,23 +4282,28 @@ void CInode::move_to_realm(SnapRealm *realm)
   containing_realm = realm;
 }
 
+// 根据重连报告合并已有能力或重建客户端记录。
 Capability *CInode::reconnect_cap(client_t client, const cap_reconnect_t& icr, Session *session)
 {
   Capability *cap = get_client_cap(client);
   if (cap) {
     // FIXME?
+    // 已有记录保留本地状态并合入客户端报告的需求和已发位。
     cap->merge(icr.capinfo.wanted, icr.capinfo.issued);
   } else {
+    // 新记录恢复原能力编号和授权，重新开始序列跟踪。
     cap = add_client_cap(client, session);
     cap->set_cap_id(icr.capinfo.cap_id);
     cap->set_wanted(icr.capinfo.wanted);
     cap->issue_norevoke(icr.capinfo.issued);
     cap->reset_seq();
   }
+  // 两条路径都以当前时刻刷新发放时间。
   cap->set_last_issue_stamp(ceph_clock_now());
   return cap;
 }
 
+// 导出完成后逐项解除客户端关联，并清空候选身份与远端需求。
 void CInode::clear_client_caps_after_export()
 {
   while (!client_caps.empty())
@@ -3748,10 +4312,12 @@ void CInode::clear_client_caps_after_export()
   want_loner_cap = -1;
   if (!get_mds_caps_wanted().empty()) {
     mempool::mds_co::compact_map<int32_t,int32_t> empty;
+    // 经统一设置入口清表，确保打开文件计数也随之调整。
     set_mds_caps_wanted(empty);
   }
 }
 
+// 按客户端号生成迁移副本，原记录留到导出收尾再清理。
 void CInode::export_client_caps(map<client_t,Capability::Export>& cl)
 {
   for (const auto &p : client_caps) {
@@ -3759,6 +4325,7 @@ void CInode::export_client_caps(map<client_t,Capability::Export>& cl)
   }
 }
 
+// 隔离范围内缺少专门授权时只保留固定能力。
 int CInode::get_caps_quarantine_mask(bool has_qtine_auth_caps) const
 {
   if (is_under_quarantine()) {
@@ -3773,6 +4340,7 @@ int CInode::get_caps_quarantine_mask(bool has_qtine_auth_caps) const
   }
 }
 
+// 静默期间限制新授权，掩码仍保留读、缓存、缓冲和固定能力。
 int CInode::get_caps_quiesce_mask() const
 {
   if (is_quiesced()) {
@@ -3784,9 +4352,11 @@ int CInode::get_caps_quiesce_mask() const
 }
 
   // caps allowed
+// 计算回复时倾向主动授予的能力，仍须受锁状态限制。
 int CInode::get_caps_liked() const
 {
   if (is_dir()) {
+    // 目录只偏好固定、共享和独占位，不主动要求文件数据读写。
     return get_caps_quiesce_mask() & (CEPH_CAP_PIN | CEPH_CAP_ANY_EXCL | CEPH_CAP_ANY_SHARED); // but not, say, FILE_RD|WR|WRBUFFER
   } else {
     return get_caps_quiesce_mask() & (CEPH_CAP_ANY & ~CEPH_CAP_FILE_LAZYIO);
@@ -3797,6 +4367,7 @@ int CInode::get_caps_liked() const
  * are fixed when the inode is constructed, and get_cap_shift() would look
  * each up with an out-of-line call, for every inode a readdir issues caps
  * on. */
+// 合并各锁可能允许的能力上限，并按 inode 类型裁剪。
 int CInode::get_caps_allowed_ever() const
 {
   int allowed;
@@ -3812,6 +4383,7 @@ int CInode::get_caps_allowed_ever() const
      (linklock.gcaps_allowed_ever() << CEPH_CAP_SLINK));
 }
 
+// 按持有者角色取各锁当前允许位，再叠加隔离和静默限制。
 int CInode::get_caps_allowed_by_type(bool has_qtine_auth_caps, int type) const
 {
   return get_caps_quarantine_mask(has_qtine_auth_caps) & get_caps_quiesce_mask() & (
@@ -3823,6 +4395,7 @@ int CInode::get_caps_allowed_by_type(bool has_qtine_auth_caps, int type) const
   );
 }
 
+// 汇总各锁需谨慎发放的位，仍服从当前访问限制。
 int CInode::get_caps_careful(bool has_qtine_auth_caps) const
 {
   return get_caps_quarantine_mask(has_qtine_auth_caps) & get_caps_quiesce_mask() & (
@@ -3833,6 +4406,7 @@ int CInode::get_caps_careful(bool has_qtine_auth_caps) const
   );
 }
 
+// 按客户端逐锁提取排他持有者对应位，并核对路径隔离授权。
 int CInode::get_xlocker_mask(client_t client) const
 {
   Session *session = mdcache->mds->sessionmap.get_session(entity_name_t::CLIENT(client.v));
@@ -3849,6 +4423,7 @@ int CInode::get_xlocker_mask(client_t client) const
   );
 }
 
+// 结合会话身份、锁角色及客户端格式支持计算本次授权上限。
 int CInode::get_caps_allowed_for_client(Session *session, Capability *cap,
 					const mempool_inode *file_i) const
 {
@@ -3856,34 +4431,42 @@ int CInode::get_caps_allowed_for_client(Session *session, Capability *cap,
   int allowed;
   std::string path;
 
+  // 隔离授权同时依赖文件系统名和投影路径。
   make_path_string(path, true);
   auto fs_name = mdcache->mds->get_mds_map()->get_fs_name();
   bool has_qtine_auth_caps = session->auth_caps.quarantine_access_in_caps(fs_name, path);
 
+  // 唯一持有者还可取得其实际排他持有字段所允许的额外能力。
   if (client == get_loner()) {
     // as the loner, we get the loner_caps AND any xlocker_caps for things we have xlocked
     allowed =
       get_caps_allowed_by_type(has_qtine_auth_caps, CAP_LONER) |
       (get_caps_allowed_by_type(has_qtine_auth_caps, CAP_XLOCKER) & get_xlocker_mask(client));
   } else {
+    // 普通客户端只使用通用角色的允许集合。
     allowed = get_caps_allowed_by_type(has_qtine_auth_caps, CAP_ANY);
   }
 
   if (is_dir()) {
+    // 目录操作位先全部移除，只有文件独占能力配合已有锁缓存才恢复。
     allowed &= ~CEPH_CAP_ANY_DIR_OPS;
+    // 具备独占位也只能补回锁缓存明确允许的目录操作。
     if (cap && (allowed & CEPH_CAP_FILE_EXCL))
       allowed |= cap->get_lock_cache_allowed();
   } else {
+    // 无内联内容且无池命名空间时无需额外检查客户端格式支持。
     if (file_i->inline_data.version == CEPH_INLINE_NONE &&
 	file_i->layout.pool_ns.empty()) {
       // noop
     } else if (cap) {
+      // 已有能力记录保存了客户端不支持的特性，命中时去掉文件读写位。
       if ((file_i->inline_data.version != CEPH_INLINE_NONE &&
 	   cap->is_noinline()) ||
 	  (!file_i->layout.pool_ns.empty() &&
 	   cap->is_nopoolns()))
 	allowed &= ~(CEPH_CAP_FILE_RD | CEPH_CAP_FILE_WR);
     } else {
+      // 尚未建立记录时直接查询连接协商的特性。
       auto& conn = session->get_connection();
       if ((file_i->inline_data.version != CEPH_INLINE_NONE &&
 	   !conn->has_feature(CEPH_FEATURE_MDS_INLINE_DATA)) ||
@@ -3896,30 +4479,36 @@ int CInode::get_caps_allowed_for_client(Session *session, Capability *cap,
 }
 
 // caps issued, wanted
+// 汇总已发能力，可按锁位段输出唯一持有者、其余客户端和排他持有者三组。
 int CInode::get_caps_issued(int *ploner, int *pother, int *pxlocker,
 			    int shift, int mask)
 {
   int c = 0;
   int loner = 0, other = 0, xlocker = 0;
+  // 副本不保留权威端专用的唯一持有者身份。
   if (!is_auth()) {
     loner_cap = -1;
   }
 
   for (const auto &p : client_caps) {
+    // 使用已发集合以覆盖撤回在途期间客户端仍可能持有的位。
     int i = p.second.issued();
     c |= i;
     if (p.first == loner_cap)
       loner |= i;
     else
       other |= i;
+    // 排他持有者按字段另算，可能与前两组重叠。
     xlocker |= get_xlocker_mask(p.first) & i;
   }
+  // 可选输出和总返回值都按同一偏移量与掩码截取。
   if (ploner) *ploner = (loner >> shift) & mask;
   if (pother) *pother = (other >> shift) & mask;
   if (pxlocker) *pxlocker = (xlocker >> shift) & mask;
   return (c >> shift) & mask;
 }
 
+// 检查是否有客户端声明需求，此处不合并其他 MDS 的需求。
 bool CInode::is_any_caps_wanted() const
 {
   for (const auto &p : client_caps) {
@@ -3929,11 +4518,13 @@ bool CInode::is_any_caps_wanted() const
   return false;
 }
 
+// 汇总有效客户端需求，权威端还要代表远端副本计入需求。
 int CInode::get_caps_wanted(int *ploner, int *pother, int shift, int mask) const
 {
   int w = 0;
   int loner = 0, other = 0;
   for (const auto &p : client_caps) {
+    // 失效客户端的旧需求不能推动新授权。
     if (!p.second.is_stale()) {
       int t = p.second.wanted();
       w |= t;
@@ -3944,6 +4535,7 @@ int CInode::get_caps_wanted(int *ploner, int *pother, int shift, int mask) const
     }
     //cout << " get_caps_wanted client " << it->first << " " << cap_string(it->second.wanted()) << endl;
   }
+  // 其他 rank 的需求归入普通持有者组。
   if (is_auth())
     for (const auto &p : mds_caps_wanted) {
       w |= p.second;
@@ -3954,6 +4546,7 @@ int CInode::get_caps_wanted(int *ploner, int *pother, int shift, int mask) const
   // we adjust wanted caps to prevent unnecessary lock transitions
   // don't worry, when the quiesce lock is dropped
   // the whole thing will get evaluated again, with a fixed mask
+  // 静默时同时裁剪分组和总需求，避免被禁止的位继续驱动锁转换。
   loner &= get_caps_quiesce_mask();
   other &= get_caps_quiesce_mask();
   w &= get_caps_quiesce_mask();
@@ -3963,11 +4556,14 @@ int CInode::get_caps_wanted(int *ploner, int *pother, int shift, int mask) const
   return (w >> shift) & mask;
 }
 
+// 检查目标锁是否仍需等待客户端归还不兼容的能力。
 bool CInode::issued_caps_need_gather(SimpleLock *lock)
 {
   int loner_issued, other_issued, xlocker_issued;
+  // 只取该锁对应位段，其他字段的能力不影响本次收拢。
   get_caps_issued(&loner_issued, &other_issued, &xlocker_issued,
 		  lock->get_cap_shift(), lock->get_cap_mask());
+  // 任一组超出相应角色的允许位，Locker 就不能直接结束收拢。
   if ((loner_issued & ~lock->gcaps_allowed(CAP_LONER)) ||
       (other_issued & ~lock->gcaps_allowed(CAP_ANY)) ||
       (xlocker_issued & ~lock->gcaps_allowed(CAP_XLOCKER)))
@@ -3975,30 +4571,38 @@ bool CInode::issued_caps_need_gather(SimpleLock *lock)
   return false;
 }
 
+// 按需跟踪的能力数跨零时维护打开文件表。
 void CInode::adjust_num_caps_notable(int d)
 {
+  // 客户端可写状态已独立维持表项，此时只调整计数。
   if (!is_clientwriteable()) {
     if (!num_caps_notable && d > 0)
       mdcache->open_file_table.add_inode(this);
+    // 本次减少恰好清空剩余计数时才移除表项。
     else if (num_caps_notable > 0 && num_caps_notable == -d)
       mdcache->open_file_table.remove_inode(this);
   }
 
+  // 增减量可使计数归零，但不能透支已有跟踪项。
   num_caps_notable +=d;
   ceph_assert(num_caps_notable >= 0);
 }
 
+// 为客户端可写的头版本维持打开文件表记录。
 void CInode::mark_clientwriteable()
 {
+  // 快照版本不参加可写跟踪。
   if (last != CEPH_NOSNAP)
     return;
   if (!state_test(STATE_CLIENTWRITEABLE)) {
+    // 已有能力在跟踪时复用同一个表项。
     if (num_caps_notable == 0)
       mdcache->open_file_table.add_inode(this);
     state_set(STATE_CLIENTWRITEABLE);
   }
 }
 
+// 解除可写状态，仍有需跟踪的能力时保留表项。
 void CInode::clear_clientwriteable()
 {
   if (state_test(STATE_CLIENTWRITEABLE)) {
@@ -4010,6 +4614,7 @@ void CInode::clear_clientwriteable()
 
 // =============================================
 
+// 为查询或读目录回复选择客户端可见字段，并在字节预算内附带能力。
 int CInode::encode_inodestat(bufferlist& bl, Session *session,
 			     SnapRealm *dir_realm,
 			     snapid_t snapid,
@@ -4017,11 +4622,13 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
 			     int getattr_caps)
 {
   client_t client = session->get_client();
+  // 头版本用专用哨兵表示，零不是有效的查询快照号。
   ceph_assert(snapid);
   
   bool valid = true;
 
   // pick a version!
+  // 分别保留已应用值和最新投影，后面按字段锁选择。
   const mempool_inode *oi = get_inode().get();
   const mempool_inode *pi = get_projected_inode().get();
 
@@ -4030,21 +4637,26 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
   if (snapid != CEPH_NOSNAP) {
 
     // for now at least, old_inodes is only defined/valid on the auth
+    // 副本提供的快照视图标为无效，限制后续授权。
     if (!is_auth())
       valid = false;
 
     if (is_any_old_inodes()) {
+      // 以快照号找首个可能覆盖它的历史区间。
       auto it = old_inodes->lower_bound(snapid);
       if (it != old_inodes->end()) {
+	// 候选起点晚于查询时再检查前一个历史区间。
 	if (it->second.first > snapid) {
 	  if  (it != old_inodes->begin())
 	    --it;
 	}
+	// 必须同时落在区间两端之内才采用历史记录。
 	if (it->second.first <= snapid && snapid <= it->first) {
 	  dout(15) << __func__ << " snapid " << snapid
 		   << " to old_inode [" << it->second.first << "," << it->first << "]"
 		   << " " << it->second.inode.rstat
 		   << dendl;
+	  // 命中历史版本时两个视图都指向旧值，属性也取同一区间。
 	  pi = oi = &it->second.inode;
 	  pxattrs = &it->second.xattrs;
 	} else {
@@ -4063,12 +4675,14 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
   utime_t snap_btime;
   std::map<std::string, std::string> snap_metadata;
   SnapRealm *realm = find_snaprealm();
+  // 单独按精确快照号查创建时间和附加元数据。
   if (snapid != CEPH_NOSNAP && realm) {
     // add snapshot timestamp vxattr
     map<snapid_t,const SnapInfo*> infomap;
     realm->get_snap_info(infomap,
                          snapid,  // min
                          snapid); // max
+    // 查不到时保留默认值，命中时至多应有一项。
     if (!infomap.empty()) {
       ceph_assert(infomap.size() == 1);
       const SnapInfo *si = infomap.begin()->second;
@@ -4078,6 +4692,7 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
   }
 
 
+  // 会话失效、跨域、冻结或能力迁移期间都抑制常规头版本授权。
   bool no_caps = !valid ||
 		 session->is_stale() ||
 		 (dir_realm && realm != dir_realm) ||
@@ -4094,18 +4709,22 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
 
 
   // "fake" a version that is odd (stable) version, +1 if projected.
+  // 将已应用版本左移一位，最低位标识是否还有投影。
   version_t version = (oi->version * 2) + is_projected();
 
   Capability *cap = get_client_cap(client);
+  // 客户端持有对应排他锁或为唯一持有者时才选该组投影字段。
   bool pfile = filelock.is_xlocked_by_client(client) || get_loner() == client;
   //(cap && (cap->issued() & CEPH_CAP_FILE_EXCL));
   bool pauth = authlock.is_xlocked_by_client(client) || get_loner() == client;
   bool plink = linklock.is_xlocked_by_client(client) || get_loner() == client;
   bool pxattr = xattrlock.is_xlocked_by_client(client) || get_loner() == client;
 
+  // 版本锁上最后的写客户端也能看到公共变更字段的投影。
   bool plocal = versionlock.get_last_wrlock_client() == client;
   bool ppolicy = policylock.is_xlocked_by_client(client) || get_loner()==client;
 
+  // 公共时间等字段按这五项合并判断，策略锁另管布局和配额。
   const mempool_inode *any_i = (pfile|pauth|plink|pxattr|plocal) ? pi : oi;
 
   dout(20) << " pfile " << pfile << " pauth " << pauth
@@ -4120,10 +4739,12 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
   const mempool_inode *file_i = pfile ? pi:oi;
   // A reference, not a copy: file_layout_t carries the pool namespace as a
   // std::string, and this runs for every inode a readdir encodes.
+  // 目录布局服从策略锁，文件布局服从文件锁。
   const file_layout_t& layout = is_dir() ? (ppolicy ? pi : oi)->layout
                                          : file_i->layout;
 
   // max_size is min of projected, actual
+  // 写入上限取两个视图中较小的字节边界，不能提前放大授权范围。
   uint64_t max_size =
     std::min(oi->get_client_range(client),
 	     pi->get_client_range(client));
@@ -4131,23 +4752,28 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
   // inline data
   version_t inline_version = 0;
   bufferlist inline_data;
+  // 无内联数据的哨兵与本次省略内容的零版本含义不同。
   if (file_i->inline_data.version == CEPH_INLINE_NONE) {
     inline_version = CEPH_INLINE_NONE;
+  // 首次授权、客户端版本落后或显式请求读取时准备内联内容。
   } else if ((!cap && !no_caps) ||
 	     (cap && cap->client_inline_version < file_i->inline_data.version) ||
 	     (getattr_caps & CEPH_CAP_FILE_RD)) { // client requests inline data
     inline_version = file_i->inline_data.version;
+    // 零长度仍可携带版本，只有非空数据才需要提取内容。
     if (file_i->inline_data.length() > 0)
       file_i->inline_data.get_data(inline_data);
   }
 
   // nest (do same as file... :/)
+  // 已有能力记录保存本次选取的递归用量，供后续变化比较。
   if (cap) {
     cap->last_rbytes = file_i->rstat.rbytes;
     cap->last_rsize = file_i->rstat.rsize();
   }
 
   // auth
+  // 权属、链接数和扩展属性分别选择版本，不能沿用文件锁的选择。
   const mempool_inode *auth_i = pauth ? pi:oi;
 
   // link
@@ -4159,13 +4785,16 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
   using ceph::encode;
   // xattr
   version_t xattr_version;
+  // 首次授权、属性有更新或查询明确需要属性时才准备属性版本。
   if ((!cap && !no_caps) ||
       (cap && cap->client_xattr_version < xattr_i->xattr_version) ||
       (getattr_caps & CEPH_CAP_XATTR_SHARED)) { // client requests xattrs
+    // 优先保留快照命中的属性表，否则按属性锁选择当前值或投影。
     if (!pxattrs)
       pxattrs = pxattr ? get_projected_xattrs().get() : get_xattrs().get();
     xattr_version = xattr_i->xattr_version;
   } else {
+    // 零版本指示本次省略属性负载。
     xattr_version = 0;
   }
 
@@ -4174,6 +4803,7 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
     decltype(InodeStat::optmetadata) optmetadata;
     using kind_t = decltype(optmetadata)::optkind_t;
 
+    // 将投影中的字符映射规则复制到回复的可选元数据。
     auto* csp = get_charmap();
     if (csp) {
       dout(25) << *csp << dendl;
@@ -4183,16 +4813,19 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
       dout(25) << "cs now " << cs << dendl;
     }
 
+    // 本 inode 已标记隔离时附加对应的可选项。
     if (has_quarantined()) {
       auto& opt = optmetadata.get_or_create_opt(kind_t::QUARANTINE);
       auto& qs = opt.template get_meta< quarantine_md_t >();
       dout(25) << "qtine now " << qs << dendl;
     }
 
+    // 先编码可选字段，以便将其实际长度计入估算。
     encode(optmetadata, optmdbl);
   }
 
   // do we have room?
+  // 非零预算按字节预估当前条目开销，零表示跳过此检查。
   if (max_bytes) {
     unsigned bytes =
       8 + 8 + 4 + 8 + 8 + sizeof(ceph_mds_reply_cap) +
@@ -4208,6 +4841,7 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
       + optmdbl.length()
       ;
 
+    // 带属性时还要计算外层长度、条数及各键值的长度前缀。
     if (xattr_version) {
       bytes += sizeof(__u32) + sizeof(__u32); // xattr buffer len + number entries
       if (pxattrs) {
@@ -4217,12 +4851,14 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
     } else {
       bytes += sizeof(__u32); // xattr buffer len
     }
+    // 内联数据和池命名空间等变长部分也会占用目录回复空间。
     bytes +=
       sizeof(version_t) + sizeof(__u32) + inline_data.length() + // inline data
       1 + 1 + 8 + 8 + 4 + // quota
       4 + layout.pool_ns.size() + // pool ns
       sizeof(struct ceph_timespec) + 8; // btime + change_attr
 
+    // 在新建或发放能力前报告空间不足，读目录方可撤掉本条名字和租约字节。
     if (bytes > max_bytes)
       return -ENOSPC;
   }
@@ -4230,6 +4866,7 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
 
   // encode caps
   struct ceph_mds_reply_cap ecap;
+  // 快照回复单独计算能力，不推进头版本能力的发放序列。
   if (snapid != CEPH_NOSNAP) {
     /*
      * snapped inodes (files or dirs) only get read-only caps.  always
@@ -4250,33 +4887,43 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
     make_path_string(path, true);
     bool has_qtine_auth_caps = session->auth_caps.quarantine_access_in_caps(fs_name, path);
 
+    // 无效快照只给基础状态位，有效快照按当前角色和隔离授权裁剪。
     ecap.caps = valid ? get_caps_allowed_by_type(has_qtine_auth_caps, CAP_ANY) : CEPH_STAT_CAP_INODE;
+    // 头版本或已有能力的对象还须满足具体客户端的限制。
     if (last == CEPH_NOSNAP || is_any_caps())
       ecap.caps = ecap.caps & get_caps_allowed_for_client(session, nullptr, file_i);
+    // 快照回复将普通能力序列、迁移序列和域编号置零。
     ecap.seq = 0;
     ecap.mseq = 0;
     ecap.realm = 0;
   } else {
+    // 头版本允许授权且尚无记录时才接入客户端和快照域。
     if (!no_caps && !cap) {
       // add a new cap
       cap = add_client_cap(client, session, realm);
+      // 权威端新增客户端后重新评估唯一持有者。
       if (is_auth())
 	choose_ideal_loner();
     }
 
     int issue = 0;
     if (!no_caps && cap) {
+      // 合并主动授予位和客户端需求，再与本次允许位取交集。
       int likes = get_caps_liked();
       int allowed = get_caps_allowed_for_client(session, cap, file_i);
       issue = (cap->wanted() | likes) & allowed;
+      // 此回复只追加授权，最终携带合并后的待生效集合。
       cap->issue_norevoke(issue, true);
+      // 回复采用合并后的能力集合，可能包含此前已发的位。
       issue = cap->pending();
       dout(10) << "encode_inodestat issuing " << ccap_string(issue)
 	       << " seq " << cap->get_last_seq() << dendl;
+    // 非读目录回复遇到新建但已失效的空能力时，仅发固定能力。
     } else if (cap && cap->is_new() && !dir_realm) {
       // alway issue new caps to client, otherwise the caps get lost
       ceph_assert(cap->is_stale());
       ceph_assert(!cap->pending());
+      // 只固定 inode，不借此恢复失效会话的其他能力。
       issue = CEPH_CAP_PIN;
       cap->issue_norevoke(issue, true);
       dout(10) << "encode_inodestat issuing " << ccap_string(issue)
@@ -4284,6 +4931,7 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
 	       << "(stale&new caps)" << dendl;
     }
 
+    // 实际发放时记录序列与时间，并带回能力编号、迁移序列和所属域。
     if (issue) {
       cap->set_last_issue();
       cap->set_last_issue_stamp(ceph_clock_now());
@@ -4294,6 +4942,7 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
       ecap.mseq = cap->get_mseq();
       ecap.realm = realm->inode->ino();
     } else {
+      // 未发放时清空能力标识和序列，避免客户端将其当作新授权。
       ecap.cap_id = 0;
       ecap.caps = 0;
       ecap.seq = 0;
@@ -4302,17 +4951,20 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
       ecap.wanted = 0;
     }
   }
+  // 单独标明回复来自 inode 权威端还是副本。
   ecap.flags = is_auth() ? CEPH_CAP_FLAG_AUTH : 0;
   dout(10) << "encode_inodestat caps " << ccap_string(ecap.caps)
 	   << " seq " << ecap.seq << " mseq " << ecap.mseq
 	   << " xattrv " << xattr_version << dendl;
 
   if (inline_data.length() && cap) {
+    // 有能力记录时还须核对文件共享位，满足才记下客户端内联版本。
     if ((cap->pending() | getattr_caps) & CEPH_CAP_FILE_SHARED) {
       dout(10) << "including inline version " << inline_version << dendl;
       cap->client_inline_version = inline_version;
     } else {
       dout(10) << "dropping inline version " << inline_version << dendl;
+      // 缺少共享位时同时撤掉内联版本和内容。
       inline_version = 0;
       inline_data.clear();
     }
@@ -4320,11 +4972,13 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
 
   // include those xattrs?
   if (xattr_version && cap) {
+    // 属性共享位可来自当前能力或本次查询掩码。
     if ((cap->pending() | getattr_caps) & CEPH_CAP_XATTR_SHARED) {
       dout(10) << "including xattrs version " << xattr_version << dendl;
       cap->client_xattr_version = xattr_version;
     } else {
       dout(10) << "dropping xattrs version " << xattr_version << dendl;
+      // 无权附带属性时置零，让下方编码器省略整个属性表。
       xattr_version = 0;
     }
   }
@@ -4344,19 +4998,24 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
   // But encoding xattrs into the 'xbl' requires a memory allocation.
   // The 'bl' should have enough pre-allocated memory in most cases.
   // Encoding xattrs directly into it can avoid the extra allocation.
+  // 直接在回复缓冲中写属性，避免再分配中间缓冲。
   auto encode_xattrs = [xattr_version, pxattrs, &bl]() {
     using ceph::encode;
     if (xattr_version) {
       ceph_le32 xbl_len;
+      // 先预留小端长度字段，正文完成后按实际字节数回填。
       auto filler = bl.append_hole(sizeof(xbl_len));
       const auto starting_bl_len = bl.length();
       if (pxattrs)
 	encode(*pxattrs, bl);
       else
+	// 有版本但表为空时仍需编码零个条目。
 	encode((__u32)0, bl);
+      // 回填长度不包括长度字段本身。
       xbl_len = bl.length() - starting_bl_len;
       filler.copy_in(sizeof(xbl_len), (char *)&xbl_len);
     } else {
+      // 没有属性版本时只写零长度，省略条目数。
       encode((__u32)0, bl);
     }
   };
@@ -4364,10 +5023,12 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
   /*
    * note: encoding matches MClientReply::InodeStat
    */
+  // 支持版本化回复的会话按 InodeStat 约定连续写入字段。
   if (session->info.has_feature(CEPHFS_FEATURE_REPLY_ENCODING)) {
     ENCODE_START(9, 1, bl);
     ceph_file_layout legacy_layout;
     layout.to_legacy(&legacy_layout);
+    // 固定部分依次写对象标识、能力、兼容布局和各锁选出的统计。
     encode_contiguous(bl,
       std::tuple{
         oi->ino,
@@ -4398,16 +5059,20 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
         file_i->rstat.rsubdirs,
         file_i->rstat.rctime,
       });
+    // 分片树、链接目标和属性表按协议顺序紧跟固定部分。
     dirfragtree.encode(bl);
     encode_contiguous(bl, symlink, raw_bytes(file_i->dir_layout));
     encode_xattrs();
     // encode(inline_data) is its length and then its buffers, shared rather
     // than copied.
+    // 内联内容先写版本和字节数，再附加实际数据。
     encode_contiguous(bl, inline_version, (uint32_t)inline_data.length());
     if (inline_data.length())
       bl.append(inline_data);
+    // 配额与目录布局使用同一个策略锁视图。
     const mempool_inode *policy_i = ppolicy ? pi : oi;
     encode(policy_i->quota, bl);
+    // 布局命名空间、快照信息与加密字段按新版顺序追加。
     encode_contiguous(bl,
       layout.pool_ns,
       any_i->btime,
@@ -4419,12 +5084,14 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
       !file_i->fscrypt_auth.empty(),
       file_i->fscrypt_auth,
       file_i->fscrypt_file);
+    // 可选元数据已经编码，直接追加后再写子卷标识。
     encode_nohead(optmdbl, bl);
     encode(get_subvolume_id(), bl);
     // encode inodestat
     ENCODE_FINISH(bl);
   }
   else {
+    // 旧式回复依赖连接协商结果决定各扩展字段是否占位。
     ceph_assert(session->get_connection());
 
     encode(oi->ino, bl);
@@ -4459,15 +5126,18 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
     dirfragtree.encode(bl);
     encode(symlink, bl);
     auto& conn = session->get_connection();
+    // 对端支持目录散列布局时才在属性前插入该字段。
     if (conn->has_feature(CEPH_FEATURE_DIRLAYOUTHASH)) {
       encode(file_i->dir_layout, bl);
     }
     encode_xattrs();
+    // 内联数据、配额、池命名空间和创建时间各自按特性开关编码。
     if (conn->has_feature(CEPH_FEATURE_MDS_INLINE_DATA)) {
       encode(inline_version, bl);
       encode(inline_data, bl);
     }
     if (conn->has_feature(CEPH_FEATURE_MDS_QUOTA)) {
+      // 即使旧协议支持配额，也必须按策略锁选择可见值。
       const mempool_inode *policy_i = ppolicy ? pi : oi;
       encode(policy_i->quota, bl);
     }
@@ -4480,15 +5150,18 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
     }
   }
 
+  // 非负返回值表示视图有效性，零也可能已经写入回复。
   return valid;
 }
 
+// 填充独立能力消息，按客户端对各字段的控制权选择数据版本。
 void CInode::encode_cap_message(const ref_t<MClientCaps> &m, Capability *cap)
 {
   ceph_assert(cap);
 
   client_t client = cap->get_client();
 
+  // 文件字段还认可已发的文件独占能力，其余字段分别检查排他锁。
   bool pfile = filelock.is_xlocked_by_client(client) || (cap->issued() & CEPH_CAP_FILE_EXCL);
   bool pauth = authlock.is_xlocked_by_client(client);
   bool plink = linklock.is_xlocked_by_client(client);
@@ -4502,6 +5175,7 @@ void CInode::encode_cap_message(const ref_t<MClientCaps> &m, Capability *cap)
 	   << " pauth " << pauth << " plink " << plink << " pxattr " << pxattr
 	   << " mtime " << i->mtime << " ctime " << i->ctime << " change_attr " << i->change_attr << dendl;
 
+  // 布局、大小、截断、时间和目录统计统一取文件视图。
   i = pfile ? pi:oi;
   m->set_layout(i->layout);
   m->size = i->size;
@@ -4518,19 +5192,23 @@ void CInode::encode_cap_message(const ref_t<MClientCaps> &m, Capability *cap)
   m->nfiles = i->dirstat.nfiles;
   m->nsubdirs = i->dirstat.nsubdirs;
 
+  // 仅客户端内联版本落后时附带更新并推进记录。
   if (cap->client_inline_version < i->inline_data.version) {
     m->inline_version = cap->client_inline_version = i->inline_data.version;
     if (i->inline_data.length() > 0)
       i->inline_data.get_data(m->inline_data);
   } else {
+    // 零版本告诉接收端本次没有新的内联内容。
     m->inline_version = 0;
   }
 
   // max_size is min of projected, actual.
+  // 与查询回复相同，限制在当前和投影写入范围的交集内。
   uint64_t oldms = oi->get_client_range(client);
   uint64_t newms = pi->get_client_range(client);
   m->max_size = std::min(oldms, newms);
 
+  // 属主和权限由权属锁选择，链接计数由链接锁单独选择。
   i = pauth ? pi:oi;
   m->head.mode = i->mode;
   m->head.uid = i->uid;
@@ -4540,14 +5218,17 @@ void CInode::encode_cap_message(const ref_t<MClientCaps> &m, Capability *cap)
   m->head.nlink = i->nlink;
 
   using ceph::encode;
+  // 属性版本与属性映射必须来自同一视图。
   i = pxattr ? pi:oi;
   const auto& ix = pxattr ? get_projected_xattrs() : get_xattrs();
+  // 仅待生效能力允许共享属性且版本更新时才发送完整映射。
   if ((cap->pending() & CEPH_CAP_XATTR_SHARED) &&
       i->xattr_version > cap->client_xattr_version) {
     dout(10) << "    including xattrs v " << i->xattr_version << dendl;
     if (ix)
       encode(*ix, m->xattrbl);
     else
+      // 零条目也要发送新版本，使客户端可以清除旧属性。
       encode((__u32)0, m->xattrbl);
     m->head.xattr_version = i->xattr_version;
     cap->client_xattr_version = i->xattr_version;
@@ -4556,6 +5237,7 @@ void CInode::encode_cap_message(const ref_t<MClientCaps> &m, Capability *cap)
 
 
 
+// 编码 MDS 间传递的基础视图，包含历史版本和快照域。
 void CInode::_encode_base(bufferlist& bl, uint64_t features)
 {
   ENCODE_START(1, 1, bl);
@@ -4564,11 +5246,13 @@ void CInode::_encode_base(bufferlist& bl, uint64_t features)
   encode(symlink, bl);
   encode(dirfragtree, bl);
   encode_xattrs(bl);
+  // 历史区间和域状态一并传输，接收端可据此解释旧快照。
   encode_old_inodes(bl, features);
   encode(damage_flags, bl);
   encode_snap(bl);
   ENCODE_FINISH(bl);
 }
+// 按基础视图顺序恢复当前 inode、目录路由及快照历史。
 void CInode::_decode_base(bufferlist::const_iterator& p)
 {
   DECODE_START(1, p);
@@ -4591,6 +5275,7 @@ void CInode::_decode_base(bufferlist::const_iterator& p)
   DECODE_FINISH(p);
 }
 
+// 迁移权威归属时按固定顺序传递完整字段锁和唯一持有者身份。
 void CInode::_encode_locks_full(bufferlist& bl)
 {
   using ceph::encode;
@@ -4605,6 +5290,7 @@ void CInode::_encode_locks_full(bufferlist& bl)
   encode(policylock, bl);
   encode(loner_cap, bl);
 }
+// 导入端逐锁恢复状态，再补齐依赖客户端身份的锁内记录。
 void CInode::_decode_locks_full(bufferlist::const_iterator& p)
 {
   using ceph::decode;
@@ -4618,10 +5304,12 @@ void CInode::_decode_locks_full(bufferlist::const_iterator& p)
   decode(flocklock, p);
   decode(policylock, p);
   decode(loner_cap, p);
+  // 将导入的身份同步到各锁，暂用作下一次评估前的候选。
   set_loner_cap(loner_cap);
   want_loner_cap = loner_cap;  // for now, we'll eval() shortly.
 }
 
+// 向副本传递各锁的副本视图及恢复提示。
 void CInode::_encode_locks_state_for_replica(bufferlist& bl, bool need_recover)
 {
   ENCODE_START(1, 1, bl);
@@ -4638,11 +5326,13 @@ void CInode::_encode_locks_state_for_replica(bufferlist& bl, bool need_recover)
   ENCODE_FINISH(bl);
 }
 
+// 重加入时按目标副本编号单独生成三把分散锁的状态。
 void CInode::_encode_locks_state_for_rejoin(bufferlist& bl, int rep)
 {
   // TODO versioning?
   authlock.encode_state_for_replica(bl);
   linklock.encode_state_for_replica(bl);
+  // 分片树、文件和递归统计锁须考虑该副本在收拢中的位置。
   dirfragtreelock.encode_state_for_rejoin(bl, rep);
   filelock.encode_state_for_rejoin(bl, rep);
   nestlock.encode_state_for_rejoin(bl, rep);
@@ -4652,6 +5342,7 @@ void CInode::_encode_locks_state_for_rejoin(bufferlist& bl, int rep)
   policylock.encode_state_for_replica(bl);
 }
 
+// 解码副本锁状态时将是否新建传给各锁。
 void CInode::_decode_locks_state_for_replica(bufferlist::const_iterator& p, bool is_new)
 {
   DECODE_START(1, p);
@@ -4668,6 +5359,7 @@ void CInode::_decode_locks_state_for_replica(bufferlist::const_iterator& p, bool
   bool need_recover;
   decode(need_recover, p);
 
+  // 恢复提示只对新建副本生效，已有锁不重复设置。
   if (need_recover && is_new) {
     // Auth mds replicated this inode while it's recovering. Auth mds may take xlock on the lock
     // and change the object when replaying unsafe requests.
@@ -4683,6 +5375,7 @@ void CInode::_decode_locks_state_for_replica(bufferlist::const_iterator& p, bool
   }
   DECODE_FINISH(p);
 }
+// 重加入时收集可唤醒请求，并记录仍需重新评估的分散锁。
 void CInode::_decode_locks_rejoin(bufferlist::const_iterator& p, MDSContext::vec& waiters,
 				  list<SimpleLock*>& eval_locks, bool survivor)
 {
@@ -4696,6 +5389,7 @@ void CInode::_decode_locks_rejoin(bufferlist::const_iterator& p, MDSContext::vec
   flocklock.decode_state_rejoin(p, waiters, survivor);
   policylock.decode_state_rejoin(p, waiters, survivor);
 
+  // 只把不稳定且无人持写锁的分散锁加入待评估列表。
   if (!dirfragtreelock.is_stable() && !dirfragtreelock.is_wrlocked())
     eval_locks.push_back(&dirfragtreelock);
   if (!filelock.is_stable() && !filelock.is_wrlocked())
@@ -4707,6 +5401,7 @@ void CInode::_decode_locks_rejoin(bufferlist::const_iterator& p, MDSContext::vec
 
 // IMPORT/EXPORT
 
+// 导出基础字段、缓存状态、边界统计及锁，供新权威端接管。
 void CInode::encode_export(bufferlist& bl)
 {
   ENCODE_START(5, 4, bl);
@@ -4723,6 +5418,7 @@ void CInode::encode_export(bufferlist& bl)
   if (get_inode()->is_dir())
     for (const auto &p : dirfrags) {
       CDir *dir = p.second;
+      // 只为导出边界片补送直属与递归统计及其入账基线。
       if (dir->state_test(CDir::STATE_EXPORTBOUND)) {
 	encode(p.first, bounding);
 	encode(dir->get_fnode()->fragstat, bounding);
@@ -4734,15 +5430,18 @@ void CInode::encode_export(bufferlist& bl)
     }
   encode(bounding, bl);
 
+  // 元数据锁状态与客户端文件锁记录分别编码。
   _encode_locks_full(bl);
 
   _encode_file_locks(bl);
 
   ENCODE_FINISH(bl);
 
+  // 导出信息已生成，保留临时引用直到迁移收尾。
   get(PIN_TEMPEXPORTING);
 }
 
+// 导出端只保留允许留存的状态，清除热度和唯一身份后释放引用。
 void CInode::finish_export()
 {
   state &= MASK_STATE_EXPORT_KEPT;
@@ -4757,6 +5456,7 @@ void CInode::finish_export()
   put(PIN_TEMPEXPORTING);
 }
 
+// 导入端重建本地权威状态及日志段写回责任。
 void CInode::decode_import(bufferlist::const_iterator& p,
 			   LogSegmentRef const& ls)
 {
@@ -4767,17 +5467,21 @@ void CInode::decode_import(bufferlist::const_iterator& p,
   {
     unsigned s;
     decode(s, p);
+    // 仅接纳可迁移的状态位，临时固定还要恢复缓存集合成员关系。
     s &= MASK_STATE_EXPORTED;
 
     set_ephemeral_pin((s & STATE_DISTEPHEMERALPIN),
 		      (s & STATE_RANDEPHEMERALPIN));
+    // 显式取得权威身份，其余状态只保留掩码允许迁入的部分。
     state_set(STATE_AUTH | s);
   }
 
+  // 脏位已随消息设置，须显式补拿引用再挂入本地日志段。
   if (is_dirty()) {
     get(PIN_DIRTY);
     _mark_dirty(ls);
   }
+  // 父链待写也要独立恢复引用和段归属。
   if (is_dirty_parent()) {
     get(PIN_DIRTYPARENT);
     mark_dirty_parent(ls);
@@ -4786,6 +5490,7 @@ void CInode::decode_import(bufferlist::const_iterator& p,
   decode(pop, p);
 
   decode(get_replicas(), p);
+  // 有远端副本时维持复制引用，本端已不再使用副本序号。
   if (is_replicated())
     get(PIN_REPLICATED);
   replica_nonce = 0;
@@ -4794,6 +5499,7 @@ void CInode::decode_import(bufferlist::const_iterator& p,
   bufferlist bounding;
   decode(bounding, p);
   auto q = bounding.cbegin();
+  // 逐个读取已打开的导出边界片，分别决定两组统计能否采用。
   while (!q.end()) {
     frag_t fg;
     decode(fg, q);
@@ -4811,6 +5517,7 @@ void CInode::decode_import(bufferlist::const_iterator& p,
     // it is frozen (and in a SYNC or LOCK state).  FIXME.
 
     auto _fnode = CDir::allocate_fnode(*dir->get_fnode());
+    // 本地负责该片或文件锁为混合态时保留本地直属统计，仍消费两项输入。
     if (dir->is_auth() ||
         filelock.get_state() == LOCK_MIX) {
       dout(10) << " skipped fragstat info for " << *dir << dendl;
@@ -4822,6 +5529,7 @@ void CInode::decode_import(bufferlist::const_iterator& p,
       decode(_fnode->accounted_fragstat, q);
       dout(10) << " took fragstat info for " << *dir << dendl;
     }
+    // 递归统计独立按递归锁判断，不能沿用文件锁结论。
     if (dir->is_auth() ||
         nestlock.get_state() == LOCK_MIX) {
       dout(10) << " skipped rstat info for " << *dir << dendl;
@@ -4833,9 +5541,11 @@ void CInode::decode_import(bufferlist::const_iterator& p,
       decode(_fnode->accounted_rstat, q);
       dout(10) << " took rstat info for " << *dir << dendl;
     }
+    // 两组统计均处理完后一次替换边界片的元数据。
     dir->reset_fnode(std::move(_fnode));
   }
 
+  // 边界比较依赖原有锁状态，完成后才装入导出端的完整锁记录。
   _decode_locks_full(p);
 
   _decode_file_locks(p);
@@ -5636,6 +6346,7 @@ void CInode::uninline_finished() {
   common_finished();
 }
 
+// 目录的反向路径随元数据池定位，其他类型使用当前布局中的池号。
 int64_t CInode::get_backtrace_pool() const
 {
   if (is_dir()) {
@@ -5643,26 +6354,32 @@ int64_t CInode::get_backtrace_pool() const
   } else {
     // Files are required to have an explicit layout that specifies
     // a pool
+    // 非目录必须有有效池号才能构造对象定位器。
     ceph_assert(get_inode()->layout.pool_id != -1);
     return get_inode()->layout.pool_id;
   }
 }
 
+// 从最近快照域取得子卷号，没有域时以零表示。
 inodeno_t CInode::get_subvolume_id() const {
   auto snapr = find_snaprealm();
   return snapr ? snapr->get_subvolume_ino() : inodeno_t(0);
 }
 
+// 检查本地权威片是否需要调整子树边界或迁移目标。
 void CInode::queue_export_pin(mds_rank_t export_pin)
 {
+  // 每个 inode 只入队一次，实际导出留给后续调度。
   if (state_test(CInode::STATE_QUEUEDEXPORTPIN))
     return;
 
   mds_rank_t target;
+  // 显式 rank 直接使用，随机固定按 inode 号确定目标桶。
   if (export_pin >= 0)
     target = export_pin;
   else if (export_pin == MDS_RANK_EPHEMERAL_RAND)
     target = mdcache->hash_into_rank_bucket(ino());
+  // 范围约束保留专用标记，分布式目标稍后按片计算。
   else if (export_pin == MDS_RANK_MASK)
     target = MDS_RANK_MASK;
   else
@@ -5672,19 +6389,23 @@ void CInode::queue_export_pin(mds_rank_t export_pin)
   bool queue = false;
   for (auto& p : dirfrags) {
     CDir *dir = p.second;
+    // 副本无权安排分片迁移。
     if (!dir->is_auth())
       continue;
 
     if (export_pin == MDS_RANK_EPHEMERAL_DIST) {
+      // 分片前缀位数不足时先排队处理分裂需求。
       if (dir->get_frag().bits() < min_frag_bits) {
 	// needs split
 	queue = true;
 	break;
       }
+      // 分布式固定同时使用目录号和分片号选择 rank。
       target = mdcache->hash_into_rank_bucket(ino(), dir->get_frag());
     }
 
     if (target != MDS_RANK_NONE) {
+      // 已是子树根仍须核对辅助边界标志和当前权威端。
       if (dir->is_subtree_root()) {
 	// set auxsubtree bit or export it
 	if (!dir->state_test(CDir::STATE_AUXSUBTREE) ||
@@ -5692,25 +6413,31 @@ void CInode::queue_export_pin(mds_rank_t export_pin)
 	  queue = true;
       } else {
 	// create aux subtree or export it
+	// 有固定目标但尚无子树边界时也需要入队。
 	queue = true;
       }
     } else {
       // clear aux subtrees ?
+      // 取消固定时只需清理已有的辅助子树。
       queue = dir->state_test(CDir::STATE_AUXSUBTREE);
     }
 
+    // 任意一片需要调整就足以将整个 inode 入队。
     if (queue)
       break;
   }
   if (queue) {
+    // 在状态位和缓存队列中同时登记待处理目录。
     state_set(CInode::STATE_QUEUEDEXPORTPIN);
     mdcache->export_pin_queue.insert(this);
   }
 }
 
+// 按本目录的显式策略或均衡范围决定是否检查导出。
 void CInode::maybe_export_pin(bool update)
 {
   auto&& balancer = mdcache->mds->balancer;
+  // 关闭固定策略或对象不是普通目录时无需调度。
   if (!balancer->get_bal_export_pin())
     return;
   if (!is_dir() || !is_normal())
@@ -5718,20 +6445,25 @@ void CInode::maybe_export_pin(bool update)
 
   dout(15) << __func__ << " update=" << update << " " << *this << dendl;
 
+  // 这里只看本层策略，继承判断由其他调用场景选择。
   mds_rank_t export_pin = get_export_pin(false);
   if (export_pin == MDS_RANK_NONE) {
+    // 没有直接目标时，本地范围属性也能触发调度。
     if (has_bal_rank_mask()) {
       // no pin of its own: the mask makes it an aux subtree
       export_pin = MDS_RANK_MASK;
+    // 更新可能刚删除原策略，仍要继续撤销旧边界。
     } else if (!update) {
       return;
     }
   }
 
+  // 先同步临时固定标志，再按分片现状决定是否排队。
   check_pin_policy(export_pin);
   queue_export_pin(export_pin);
 }
 
+// 按参数增加分布式或随机固定标志，统一维护缓存集合。
 void CInode::set_ephemeral_pin(bool dist, bool rand)
 {
   unsigned state = 0;
@@ -5739,12 +6471,14 @@ void CInode::set_ephemeral_pin(bool dist, bool rand)
     state |= STATE_DISTEPHEMERALPIN;
   if (rand)
     state |= STATE_RANDEPHEMERALPIN;
+  // 两种标志都未请求时不改已有策略。
   if (!state)
     return;
 
   if (state_test(state) != state) {
     dout(10) << "set ephemeral (" << (dist ? "dist" : "")
 	     << (rand ? " rand" : "") << ") pin on " << *this << dendl;
+    // 首次取得任一临时标志才插入全局跟踪集合。
     if (!is_ephemerally_pinned()) {
       auto p = mdcache->export_ephemeral_pins.insert(this);
       ceph_assert(p.second);
@@ -5753,6 +6487,7 @@ void CInode::set_ephemeral_pin(bool dist, bool rand)
   }
 }
 
+// 只撤销指定类型，另一种固定仍可保持集合成员身份。
 void CInode::clear_ephemeral_pin(bool dist, bool rand)
 {
   unsigned state = 0;
@@ -5765,6 +6500,7 @@ void CInode::clear_ephemeral_pin(bool dist, bool rand)
     dout(10) << "clear ephemeral (" << (dist ? "dist" : "")
 	     << (rand ? " rand" : "") << ") pin on " << *this << dendl;
     state_clear(state);
+    // 两类标志都已清空时才从缓存跟踪集合移除。
     if (!is_ephemerally_pinned()) {
       auto count = mdcache->export_ephemeral_pins.erase(this);
       ceph_assert(count == 1);
@@ -5772,12 +6508,15 @@ void CInode::clear_ephemeral_pin(bool dist, bool rand)
   }
 }
 
+// 按概率为仍有链接的普通目录选取随机固定策略。
 void CInode::maybe_ephemeral_rand(double threshold)
 {
+  // 配置关闭时清除遗留随机标志。
   if (!mdcache->get_export_ephemeral_random_config()) {
     dout(15) << __func__ << " config false: cannot ephemeral random pin " << *this << dendl;
     clear_ephemeral_pin(false, true);
     return;
+  // 非普通目录或链接数为零时不再参与随机选择。
   } else if (!is_dir() || !is_normal()) {
     dout(15) << __func__ << " !dir or !normal: cannot ephemeral random pin " << *this << dendl;
     clear_ephemeral_pin(false, true);
@@ -5786,6 +6525,7 @@ void CInode::maybe_ephemeral_rand(double threshold)
     dout(15) << __func__ << " unlinked directory: cannot ephemeral random pin " << *this << dendl;
     clear_ephemeral_pin(false, true);
     return;
+  // 已被选中的目录只需重新核对迁移队列，无需再次抽样。
   } else if (state_test(CInode::STATE_RANDEPHEMERALPIN)) {
     dout(10) << __func__ << " already ephemeral random pinned: requeueing " << *this << dendl;
     queue_export_pin(MDS_RANK_EPHEMERAL_RAND);
@@ -5793,17 +6533,21 @@ void CInode::maybe_ephemeral_rand(double threshold)
   }
 
   /* not precomputed? */
+  // 负阈值表示尚未预计算，沿父链读取有效概率。
   if (threshold < 0.0) {
     threshold = get_ephemeral_rand();
   }
+  // 零概率直接跳过，避免随机数恰为零时误选。
   if (threshold <= 0.0) {
     return;
   }
+  // 在零到一之间抽样，阈值和样本使用相同的概率尺度。
   double n = ceph::util::generate_random_number(0.0, 1.0);
 
   dout(15) << __func__ << " rand " << n << " <?= " << threshold
            << " " << *this << dendl;
 
+  // 命中概率阈值后先登记临时状态，再检查导出目标。
   if (n <= threshold) {
     dout(10) << __func__ << " randomly export pinning " << *this << dendl;
     set_ephemeral_pin(false, true);
@@ -5811,25 +6555,30 @@ void CInode::maybe_ephemeral_rand(double threshold)
   }
 }
 
+// 把随机概率写入可写目录投影，供后续策略选择使用。
 void CInode::setxattr_ephemeral_rand(double probability)
 {
   ceph_assert(is_dir());
   _get_projected_inode()->export_ephemeral_random_pin = probability;
 }
 
+// 在目录投影中设置按分片分布的策略位。
 void CInode::setxattr_ephemeral_dist(bool val)
 {
   ceph_assert(is_dir());
   _get_projected_inode()->set_ephemeral_distributed_pin(val);
 }
 
+// 读取均衡范围，比较即将应用的变更时取队首属性。
 std::string CInode::get_bal_rank_mask_from_xattrs(bool projected_node)
 {
+  // 队尾可能属于更晚的变更，此处只比较本次待出队的属性。
   const auto& pxattrs = (projected_node && !projected_nodes.empty())
                         ? projected_nodes.front().xattrs : get_xattrs();
   if (pxattrs) {
     auto it = pxattrs->find("ceph.dir.bal.mask");
     if (it != pxattrs->end()) {
+        // 按缓冲区实际字节数取值，未找到属性时返回空串。
         std::string val(it->second.c_str(), it->second.length());
         return val;
     }
@@ -5837,6 +6586,7 @@ std::string CInode::get_bal_rank_mask_from_xattrs(bool projected_node)
   return "";
 }
 
+// 检查已应用属性中键是否存在，空值也算存在。
 bool CInode::has_bal_rank_mask() const
 {
   static const mempool::mds_co::string name("ceph.dir.bal.mask");
@@ -5844,8 +6594,10 @@ bool CInode::has_bal_rank_mask() const
   return px && !px->empty() && px->count(name) > 0;
 }
 
+// 沿主父链定位最近的范围策略或停止继承的边界。
 CInode *CInode::get_rank_mask_inode(bool inherit)
 {
+  // 固定功能关闭时直接返回起点。
   if (!mdcache->get_bal_export_pin())
     return this;
 
@@ -5853,6 +6605,7 @@ CInode *CInode::get_rank_mask_inode(bool inherit)
   const CDir *dir = nullptr;
 
   while (true) {
+    // 系统对象、未挂接对象和零链接对象都终止上溯。
     if (in->is_system()) {
       break;
     }
@@ -5867,6 +6620,7 @@ CInode *CInode::get_rank_mask_inode(bool inherit)
       break;
     }
 
+    // 本层已有范围或调用者不允许继承时保留当前节点。
     if (in->has_bal_rank_mask()) {
       break;
     }
@@ -5878,16 +6632,20 @@ CInode *CInode::get_rank_mask_inode(bool inherit)
     in = dir->inode;
   }
 
+  // 返回停止位置，调用方仍需检查该处是否真的有属性。
   return in;
 }
 
+// 设置目录投影的显式目标并触发策略复查。
 void CInode::set_export_pin(mds_rank_t rank)
 {
   ceph_assert(is_dir());
   _get_projected_inode()->export_pin = rank;
+  // 此处触发检查，投影正式应用时还会按实际变化复查。
   maybe_export_pin(true);
 }
 
+// 从最新投影借用字符映射规则，未配置时返回空指针。
 charmap_md_t<mempool::mds_co::pool_allocator> const* CInode::get_charmap() const
 {
   dout(25) << __func__ << ": " << *this << dendl;
@@ -5898,10 +6656,12 @@ charmap_md_t<mempool::mds_co::pool_allocator> const* CInode::get_charmap() const
   return nullptr;
 }
 
+// 从本目录向上解析固定策略，可限制为只检查自身。
 mds_rank_t CInode::get_export_pin(bool inherit) const
 {
   auto&& balancer = mdcache->mds->balancer;
   auto export_pin = balancer->get_bal_export_pin();
+  // 全局开关关闭时没有有效导出目标。
   if (!export_pin)
     return MDS_RANK_NONE;
 
@@ -5914,6 +6674,7 @@ mds_rank_t CInode::get_export_pin(bool inherit) const
   const CInode *in = this;
   const CDir *dir = nullptr;
   while (true) {
+    // 遇到系统目录、无主父项或零链接时停止继承。
     if (in->is_system())
       break;
     const CDentry *pdn = in->get_parent_dn();
@@ -5924,20 +6685,25 @@ mds_rank_t CInode::get_export_pin(bool inherit) const
       break;
     }
 
+    // 同一层的显式 rank 优先于临时固定策略。
     if (in->get_inode()->export_pin >= 0) {
       return in->get_inode()->export_pin;
     } else if (in->get_inode()->get_ephemeral_distributed_pin() &&
 	       mdcache->get_export_ephemeral_distributed_config()) {
+      // 继承分布式策略时按路径经过的分片选桶，本目录则保留按片计算标记。
       if (in != this)
 	return mdcache->hash_into_rank_bucket(in->ino(), dir->get_frag());
       return MDS_RANK_EPHEMERAL_DIST;
+    // 已有随机候选且遇到概率来源时才确认候选。
     } else if (r_target != MDS_RANK_NONE && in->get_inode()->export_ephemeral_random_pin > 0.0) {
       return r_target;
     } else if (r_target == MDS_RANK_NONE && in->is_ephemeral_rand() &&
 	       mdcache->get_export_ephemeral_random_config()) {
       /* If a parent overrides a grandparent ephemeral pin policy with an export pin, we use that export pin instead. */
+      // 不允许继承时直接报告本地随机标志。
       if (!inherit)
 	return MDS_RANK_EPHEMERAL_RAND;
+      // 允许继承时暂存候选，祖先显式目标仍可能覆盖它。
       if (in == this)
 	r_target = MDS_RANK_EPHEMERAL_RAND;
       else
@@ -5947,21 +6713,26 @@ mds_rank_t CInode::get_export_pin(bool inherit) const
     /* The nearest policy up the tree wins: a ceph.dir.bal.mask hides the
      * export pins of the directories above it. A pin on the directory
      * that carries the mask was returned above and wins over the mask. */
+    // 尚无随机候选时，本层均衡范围阻断更高层的固定策略。
     if (r_target == MDS_RANK_NONE && in->has_bal_rank_mask()) {
       break;
     }
 
     if (!inherit)
       break;
+    // 保留路径上的分片，供上一层分布式策略计算目标。
     dir = pdn->get_dir();
     in = dir->inode;
   }
+  // 到达边界仍未确认候选时返回无固定目标。
   return MDS_RANK_NONE;
 }
 
+// 使临时固定标志与当前有效策略一致。
 void CInode::check_pin_policy(mds_rank_t export_pin)
 {
   if (export_pin == MDS_RANK_EPHEMERAL_DIST) {
+    // 先设置新类型再清旧类型，切换时保留集合成员身份。
     set_ephemeral_pin(true, false);
     clear_ephemeral_pin(false, true);
   } else if (export_pin == MDS_RANK_EPHEMERAL_RAND) {
@@ -5969,12 +6740,14 @@ void CInode::check_pin_policy(mds_rank_t export_pin)
     clear_ephemeral_pin(true, false);
   } else if (is_ephemerally_pinned()) {
     // export_pin >= 0 || export_pin == MDS_RANK_NONE
+    // 退出临时策略后，继承目标可能要求先撤销原有辅助边界。
     clear_ephemeral_pin(true, true);
     if (export_pin != get_inode()->export_pin) // inherited export_pin
       queue_export_pin(MDS_RANK_NONE);
   }
 }
 
+// 查找最近的正随机概率并按缓存配置的上限裁剪。
 double CInode::get_ephemeral_rand() const
 {
   /* N.B. inodes not yet linked into a dir (i.e. anonymous inodes) will not
@@ -5983,6 +6756,7 @@ double CInode::get_ephemeral_rand() const
   const CInode *in = this;
   double max = mdcache->export_ephemeral_random_max;
   while (true) {
+    // 系统对象、匿名对象或已解除链接的目录不再向上查找。
     if (in->is_system())
       break;
     const CDentry *pdn = in->get_parent_dn();
@@ -5992,12 +6766,14 @@ double CInode::get_ephemeral_rand() const
     if (in->get_inode()->nlink == 0)
       break;
 
+    // 本层概率优先于本层用于阻断继承的其他策略。
     if (in->get_inode()->export_ephemeral_random_pin > 0.0)
       return std::min(in->get_inode()->export_ephemeral_random_pin, max);
 
     /* An export_pin overrides only if no closer parent (incl. this one) has a
      * random pin set.
      */
+    // 尚未找到概率就遇到显式或分布式固定时，禁用更高层的随机策略。
     if (in->get_inode()->export_pin >= 0 ||
 	in->get_inode()->get_ephemeral_distributed_pin())
       return 0.0;
@@ -6007,6 +6783,7 @@ double CInode::get_ephemeral_rand() const
   return 0.0;
 }
 
+// 将仍属于上级子树的已打开分片追加到调用方列表。
 void CInode::get_nested_dirfrags(std::vector<CDir*>& v) const
 {
   for (const auto &p : dirfrags) {
@@ -6016,6 +6793,7 @@ void CInode::get_nested_dirfrags(std::vector<CDir*>& v) const
   }
 }
 
+// 只收集自身构成子树边界的已打开分片。
 void CInode::get_subtree_dirfrags(std::vector<CDir*>& v) const
 {
   for (const auto &p : dirfrags) {
@@ -6025,11 +6803,13 @@ void CInode::get_subtree_dirfrags(std::vector<CDir*>& v) const
   }
 }
 
+// 静默要求专用内部请求持有排他锁，单看锁被占用还不够。
 bool CInode::is_quiesced() const { 
   if (!quiescelock.is_xlocked()) {
     return false;
   }
   // check that it's the quiesce op that's holding the lock
+  // 反查持锁变更的请求类型，排除其他排他操作。
   auto mut = quiescelock.get_xlock_by();
   ceph_assert(mut); /* that would be weird */
   auto* mdr = dynamic_cast<MDRequestImpl*>(mut.get());
@@ -6037,23 +6817,28 @@ bool CInode::is_quiesced() const {
   return mdr->internal_op == CEPH_MDS_OP_QUIESCE_INODE;
 }
 
+// 读取本 inode 已生效的隔离标志，不上溯子卷。
 bool CInode::has_quarantined() const { 
   return get_inode()->has_quarantined();
 }
 
 // return true if the immediate parent snaprealm inode is quarantined
+// 沿快照域链核对子卷根，同时考虑隔离变更的在途状态。
 bool CInode::is_under_quarantine() const {
   auto snaprealm = find_snaprealm();
   while (snaprealm) {
     inodeno_t subvol_ino = snaprealm->get_subvolume_ino();
     auto *subvol_in = mdcache->get_inode(subvol_ino);
     if (subvol_in) {
+      // 解除操作优先于尚未清除的旧隔离标志。
       if (subvol_in->is_quarantine_being_removed()) {
         return false;
       }
+      // 正在进入隔离的子卷也要提前限制授权。
       if (subvol_in->is_being_quarantined() || subvol_in->has_quarantined()) {
         return true;
       }
+    // 已知子卷号但根未缓存时此处返回否，访问检查另行获取根。
     } else if (subvol_ino) {
       // Subvolume root not in cache — return false rather than
       // fail-closed. Returning true would incorrectly block access to
@@ -6064,15 +6849,19 @@ bool CInode::is_under_quarantine() const {
       // cap revocation walk reaching all inodes under the subtree.
       return false;
     }
+    // 当前域未给出结论时才继续检查父域。
     snaprealm = snaprealm->parent;
   }
   return false;
 }
 
+// 判断请求是否还需等待静默锁允许写入。
 bool CInode::will_block_for_quiesce(const MDRequestRef& mdr) {
+  // 请求已持有这把写锁时不因重复检查而阻塞。
   if (mdr && mdr->is_wrlocked(&quiescelock)) {
     return false;
   }
+  // 尚未持锁时以当前写锁准入条件预测是否阻塞。
   return !quiescelock.can_wrlock();
 }
 
