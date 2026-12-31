@@ -32,7 +32,7 @@ public:
     std::string path;
     // 缓存整个文件的字节，后续读直接从这里截取。
     ceph::buffer::list bl;
-    // 写入或创建后置位，flush 入队后仍保留该标记。
+    // 写入或创建后置位，flush 不清除此位，不能据此判断后端提交进度。
     bool dirty = false;
     // open_file 每交出一个共享句柄加一，release 减到零才回收。
     int ref = 0;
@@ -40,7 +40,7 @@ public:
   // 以完整路径区分缓存，同一对象的不同路径可对应不同缓冲。
   std::map<std::string,OpenFile*> open_files;
 
-  // 调用方持锁，首次打开才调用加载函数，负值使本次打开失败。
+  // 调用方持锁，路径未命中时同步调用加载函数，失败不留表项，下次打开可重新加载。
   int open_file(std::string p, struct fuse_file_info *fi,
 		std::function<int(ceph::buffer::list *bl)> f);
 

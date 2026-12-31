@@ -161,6 +161,7 @@ public:
     // block until any previous transactions are visible.  specifically,
     // collection_list and collection_empty need to reflect prior operations.
     // 等待先前修改对集合枚举和判空可见，提交完成另由 flush_commit 判断。
+    // BlueStore 等到队列为空或队尾至少达到 KV_SUBMITTED，等待一秒超时后继续检查。
     virtual void flush() = 0;
 
     /**
@@ -174,8 +175,9 @@ public:
      *    queued on this collection prior to the call have been applied
      *    and committed.
      */
-  // 返回真时调用方仍负责回调，返回假时由后端在先前事务提交后完成它。
-  // BlueStore 在排序队列锁内检查队尾，已到 KV_DONE 就返回真，否则把回调挂到队尾事务。
+    // 返回真时调用方仍负责回调，返回假时由后端在先前事务提交后完成它。
+    // BlueStore 持锁检查当前队尾，队空或队尾已达 KV_DONE 就返回真，否则将回调追加到队尾事务。
+    // MemStore 同步应用事务，这里总返回真，即使先前排入 finisher 的通知还未执行。
     virtual bool flush_commit(Context *c) = 0;
 
     // 返回借用的标识引用，使用期间须保持集合存活。
@@ -266,8 +268,10 @@ public:
   }
 
   // 批内事务共用集合的排序上下文，跟踪请求与线程池句柄均可省略。
-  // BlueStore 等待限流额度时可暂停线程池超时计时，启动状态机后单独分发可读通知。
-  // 提交回调随事务上下文保留到键值提交完成，此时延迟写仍可能等待写入最终设备位置。
+  // BlueStore 先移走三组回调，整批共用一个事务上下文，等待限流额度时可暂停线程池超时计时。
+  // 状态机启动后直接完成同步应用回调，普通应用回调另行排队，此时直接写仍可能在途。
+  // BlueStore 完成 KV 提交后才分发提交回调，此时延迟写可能还未到达最终位置。
+  // MemStore 持集合排序锁逐笔应用，再就地完成同步应用回调，其余两组交给 finisher。
   virtual int queue_transactions(
     CollectionHandle& ch, std::vector<Transaction>& tls,
     TrackedOpRef op = TrackedOpRef(),
@@ -498,7 +502,8 @@ public:
    * After that, oncommits of Transaction will queue into commit_queue.
    * And osd ShardThread will call oncommits.
    */
-  // 将本集合的提交通知交给指定队列，实际执行回调由队列消费者负责。
+  // BlueStore 为已存在或待创建的集合记录非空队列，传空指针不会撤销先前设置。
+  // 普通应用回调和提交回调都可进入该队列，MemStore 忽略此设置。
   virtual void set_collection_commit_queue(const coll_t &cid, ContextQueue *commit_queue) = 0;
 
   /**
@@ -555,7 +560,8 @@ public:
    * @param op_flags is CEPH_OSD_OP_FLAG_*
    * @returns number of bytes read on success, or negative error code on failure.
    */
-   // 按字节偏移和长度读取，越过末尾返回零，BlueStore 用双零请求整对象。
+   // 按字节偏移和长度读取，越过末尾返回零，BlueStore 和 MemStore 都用双零请求整对象。
+   // BlueStore 在拼装结果时遇到校验错误才按配置重读，设备异步读返回的 -EIO 直接上报。
    virtual int read(
      CollectionHandle &c,
      const ghobject_t& oid,
@@ -897,6 +903,7 @@ public:
    *          - 0 otherwise.
    */
   // 访问函数只借用本次键值视图，跨调用保存时需要复制。
+  // BlueStore 在集合读锁内取得迭代器后解锁再访问，MemStore 在对象的映射读锁内调用访问函数。
   // 遵循接口的重入限制，访问期间可构造事务，避免再次操作同一集合。
   virtual int omap_iterate(
     CollectionHandle &c,

@@ -347,7 +347,7 @@ static int os_getattr(const char *path, struct stat *stbuf
   // 按解析出的集合取得句柄，根目录和类型文件不依赖它。
   auto ch = fs->store->open_collection(cid);
 
-  // 只有列出的对象节点会预先校验放置组归属。
+  // 只有列出的节点预检放置组归属，单个属性值和对象哈希文件跳过这一步。
   switch (t) {
   case FN_OBJECT_OMAP:
   case FN_OBJECT_ATTR:
@@ -619,9 +619,9 @@ static int os_readdir(const char *path,
       // 范围目录还要构造不包含在结果中的右端点。
       if (t == FN_HASH_VAL) {
 	last = next;
-	// 将低位填满再加一，表达式在赋给宽整数之前就已做加法。
+	// 用前缀末值加一作右界，若位数为 32，右移量已达到常见平台的操作数位宽。
 	uint64_t rev_end = (hash_value | (0xffffffff >> hash_bits)) + 1;
-	// 这里意图用最大哨兵表示越过哈希空间的终点，需留意加法宽度。
+	// 在 32 位 unsigned int 平台，全一加一会先回绕到零，无法命中下面的最大哨兵分支。
 	if (rev_end >= 0x100000000)
 	  last = ghobject_t::get_max();
 	else
@@ -676,7 +676,7 @@ static int os_readdir(const char *path,
 	// 退出内层后也停止向后端取新批次。
 	if (r)
 	  break;
-	// 遇到全局结束哨兵或指定右界时结束分页。
+	// 此处只判相等，MemStore 若返回越过右界的普通对象，下一批可能为空且游标不再前进。
 	if (next == ghobject_t::get_max() || next == last)
 	  break;
       }
@@ -858,7 +858,7 @@ static int os_open(const char *path, struct fuse_file_info *fi)
       int r = fs->open_file(
 	path, fi,
 	[&](bufferlist *pbl) {
-	  // BlueStore 将偏移和长度均为零解释为读取整个对象。
+	  // BlueStore 和 MemStore 都将双零解释为读整对象，后续 os_read 只截取这份缓存。
 	  return fs->store->read(ch, oid, 0, 0, *pbl);
 	});
       // 读取失败时共享句柄未建立，向上返回原错误。
@@ -1278,7 +1278,8 @@ int os_flush(const char *path, struct fuse_file_info *fi)
     return 0;
   }
 
-  // 移交事务后忽略返回码，也未清除脏标记，重复刷新可能再次排队。
+  // 这里只移交事务，未注册提交回调，也不检查排队结果或据此重试。
+  // 句柄仍保留脏缓冲，再次 flush 会用当时的内容重新构造事务。
   fs->store->queue_transaction(ch, std::move(t));
 
   return 0;
@@ -1358,7 +1359,7 @@ static int os_unlink(const char *path)
     return -EPERM;
   }
 
-  // 将删除操作交给集合队列，此处不传播排队返回值。
+  // 删除时忽略排队结果，也不撤销路径表中的旧缓冲，同路径再次打开仍可能命中它。
   fs->store->queue_transaction(ch, std::move(t));
 
   return 0;
@@ -1549,7 +1550,7 @@ int FuseStore::start()
   }
 
 // 新版先建会话再挂载，旧版先取得通道，建会话失败时会撤销旧版挂载。
-// 两条路径在建会话或挂载失败时都返回输入输出错误。
+// 建会话或挂载失败均返回 -EIO，新版挂载失败时此处未销毁已建会话。
 #if FUSE_VERSION >= FUSE_MAKE_VERSION(3, 0)
   info->mountpoint = opts.mountpoint;
   info->f = fuse_new(&info->args, &fs_oper, sizeof(fs_oper), (void*)this);

@@ -92,10 +92,10 @@ int ObjectStore::write_meta(const std::string& key,
   // 在副本末尾补换行，保留调用方传入的原始值。
   string v = value;
   v += "\n";
-  // 按实际字节数写入，创建权限只允许属主读写。
+  // 需要更新时先以 0600 创建临时文件，同步文件后改名替换目标，再同步目录。
   int r = safe_write_file(path.c_str(), key.c_str(),
 			  v.c_str(), v.length(), 0600);
-  // 文件操作失败时保留底层负错误码。
+  // 透传底层负错误码，若最后同步目录失败，目标文件已被替换。
   if (r < 0)
     return r;
   return 0;
@@ -105,7 +105,7 @@ int ObjectStore::write_meta(const std::string& key,
 int ObjectStore::read_meta(const std::string& key,
 			   std::string *value)
 {
-  // 单次最多接收四千零九十六字节，不循环拼接更长的值。
+  // 最多读取前 4096 字节，超长值只对这段前缀做尾部裁剪。
   char buf[4096];
   int r = safe_read_file(path.c_str(), key.c_str(),
 			 buf, sizeof(buf));
