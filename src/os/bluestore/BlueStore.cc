@@ -184,56 +184,74 @@ cpucounter_group BlueStore::cputrace_bluestore("bluestore");
  * keys in existing deployments. Instead we do additional sorting
  * where it is needed.
  */
+// 把一个变长字段追加到对象键，后续字段可从结束符之后继续解析。
 template<typename S>
 static void append_escaped(const string &in, S *out)
 {
+  // 最坏情况下每个输入字节占三个字符，末尾还要留一个分隔符。
   char hexbyte[in.length() * 3 + 1];
+  // 用指针记录本字段已占用的编码长度，最后一次性追加到已有键。
   char* ptr = &hexbyte[0];
+  // 按字符串长度遍历，嵌入的零字节也必须参与编码。
   for (string::const_iterator i = in.begin(); i != in.end(); ++i) {
+    // 低端字节连同分隔符和井号一起转义，比较沿用本机 char 的符号规则。
     if (*i <= '#') { // bug: unexpected result for *i > 0x7f
       *ptr++ = '#';
+      // 先写高四位再写低四位，解码端固定读取两位。
       *ptr++ = "0123456789abcdef"[(*i >> 4) & 0x0f];
       *ptr++ = "0123456789abcdef"[*i & 0x0f];
+    // 高端分支用另一种前缀，使编码串排在普通字符之后。
     } else if (*i >= '~') { // bug: unexpected result for *i > 0x7f
       *ptr++ = '~';
       *ptr++ = "0123456789abcdef"[(*i >> 4) & 0x0f];
       *ptr++ = "0123456789abcdef"[*i & 0x0f];
     } else {
+      // 中间区间不含转义前缀和结束符，可以原样复制。
       *ptr++  = *i;
     }
   }
+  // 空字段也写入结束符，避免与下一个字段合并。
   *ptr++ = '!';
   out->append(hexbyte, ptr - &hexbyte[0]);
 }
 
+// 将单个十六进制字符还原为数值，非法值要能穿过移位和按位或检查。
 inline unsigned h2i(char c)
 {
   if ((c >= '0') && (c <= '9')) {
     return c - 0x30;
+  // 写端输出小写，读端同时接受大写。
   } else if ((c >= 'a') && (c <= 'f')) {
     return c - 'a' + 10;
   } else if ((c >= 'A') && (c <= 'F')) {
     return c - 'A' + 10;
   } else {
+    // 第九位标记错误，避免把非法字符截成有效字节。
     return 256; // make it always larger than 255
   }
 }
 
+// 追加解码结果，成功返回消耗的编码字节数，分隔符留给调用方跳过。
 static int decode_escaped(const char *p, string *out)
 {
   char buff[256];
   char* ptr = &buff[0];
   char* max = &buff[252];
+  // 保留输入起点，转义后输出长度不能用来推进键指针。
   const char *orig_p = p;
+  // 遇到字符串末尾也会停下，返回非负值本身不能证明存在结束符。
   while (*p && *p != '!') {
+    // 两种前缀只影响排序，后面的两位都还原成同一个字节。
     if (*p == '#' || *p == '~') {
       unsigned hex = 0;
       p++;
       hex = h2i(*p++) << 4;
+      // 高位非法时立即退出，避免继续取下一字符。
       if (hex > 255) {
         return -EINVAL;
       }
       hex |= h2i(*p++);
+      // 合并低位后仍用宽整数检查，验证通过才缩窄到一个字节。
       if (hex > 255) {
         return -EINVAL;
       }
@@ -241,29 +259,34 @@ static int decode_escaped(const char *p, string *out)
     } else {
       *ptr++ = *p++;
     }
+    // 长字段分批追加，后续出错不会撤回已写入的部分。
     if (ptr > max) {
        out->append(buff, ptr-buff);
        ptr = &buff[0];
     }
   }
+  // 补上未达到分批阈值的尾段。
   if (ptr != buff) {
      out->append(buff, ptr-buff);
   }
   return p - orig_p;
 }
 
+// 将有符号分片号平移到单字节键空间，保留负值与普通分片的先后关系。
 template<typename T>
 static void _key_encode_shard(shard_id_t shard, T *key)
 {
   key->push_back((char)((uint8_t)shard.id + (uint8_t)0x80));
 }
 
+// 撤销分片偏移并返回紧随其后的池编号位置。
 static const char *_key_decode_shard(const char *key, shard_id_t *pshard)
 {
   pshard->id = (uint8_t)*key - (uint8_t)0x80;
   return key + 1;
 }
 
+// 为集合枚举计算临时对象和普通对象各自的键范围。
 static void get_coll_range(const coll_t& cid, int bits,
   ghobject_t *temp_start, ghobject_t *temp_end,
   ghobject_t *start, ghobject_t *end, bool legacy)
@@ -272,32 +295,40 @@ static void get_coll_range(const coll_t& cid, int bits,
   constexpr uint32_t MAX_HASH = std::numeric_limits<uint32_t>::max();
   // use different nspaces due to we use different schemes when encoding
   // keys for listing objects
+  // 旧版枚举沿用较小的命名空间上界，影响最大哈希处的截断位置。
   const std::string_view MAX_NSPACE = legacy ? "\x7f" : "\xff";
   if (cid.is_pg(&pgid)) {
+    // 两段共用分片号，靠池编号区分临时对象和普通对象。
     start->shard_id = pgid.shard;
     *temp_start = *start;
 
     start->hobj.pool = pgid.pool();
+    // 临时池从负二向下映射，避开元数据池的负一。
     temp_start->hobj.pool = -2ll - pgid.pool();
 
     *end = *start;
     *temp_end = *temp_start;
 
+    // 把划分归置组的低位翻到高位，使同一前缀在键空间中连续。
     uint32_t reverse_hash = hobject_t::_reverse_bits(pgid.ps());
     start->hobj.set_bitwise_key_u32(reverse_hash);
     temp_start->hobj.set_bitwise_key_u32(reverse_hash);
 
+    // 用六十四位计算下一前缀，零位前缀的跨度也能表示。
     uint64_t end_hash = reverse_hash  + (1ull << (32 - bits));
+    // 最后一段不能把上界截断回零，改用最大哈希并单独设置普通段的命名空间。
     if (end_hash > MAX_HASH) {
       // make sure end hobj is even greater than the maximum possible hobj
       end->hobj.set_bitwise_key_u32(MAX_HASH);
       temp_end->hobj.set_bitwise_key_u32(MAX_HASH);
       end->hobj.nspace = MAX_NSPACE;
     } else {
+      // 未溢出时两段都以相邻前缀作为边界。
       end->hobj.set_bitwise_key_u32(end_hash);
       temp_end->hobj.set_bitwise_key_u32(end_hash);
     }
   } else {
+    // 元数据集合没有分片，覆盖负一号池的哈希空间。
     start->shard_id = shard_id_t::NO_SHARD;
     start->hobj.pool = -1ull;
 
@@ -306,24 +337,29 @@ static void get_coll_range(const coll_t& cid, int bits,
     end->hobj.set_bitwise_key_u32(MAX_HASH);
     end->hobj.nspace = MAX_NSPACE;
     // no separate temp section
+    // 令临时段首尾重合，枚举时无需扫描第二个池。
     *temp_start = *end;
     *temp_end = *end;
   }
 
+  // 把四个边界的代次统一放到零，避免沿用传入对象的代次。
   start->generation = 0;
   end->generation = 0;
   temp_start->generation = 0;
   temp_end->generation = 0;
 }
 
+// 对象键先按分片、池和反转哈希排列，集合扫描可以共用这段前缀。
 template<typename S>
 static void _key_encode_prefix(const ghobject_t& oid, S *key)
 {
   _key_encode_shard(oid.shard_id, key);
+  // 池号加上符号位偏移，使负池号在无符号编码下仍排在普通池之前。
   _key_encode_u64(oid.hobj.pool + 0x8000000000000000ull, key);
   _key_encode_u32(oid.hobj.get_bitwise_key_u32(), key);
 }
 
+// 读完定长前缀后把指针交给命名空间解码器。
 static const char *_key_decode_prefix(const char *p, ghobject_t *oid)
 {
   p = _key_decode_shard(p, &oid->shard_id);
@@ -335,6 +371,7 @@ static const char *_key_decode_prefix(const char *p, ghobject_t *oid)
   unsigned hash;
   p = _key_decode_u32(p, &hash);
 
+  // 盘上存放的是反转后的哈希，按位序键写回对象标识。
   oid->hobj.set_bitwise_key_u32(hash);
 
   return p;
@@ -343,22 +380,27 @@ static const char *_key_decode_prefix(const char *p, ghobject_t *oid)
 
 #define ENCODED_KEY_PREFIX_LEN (1 + 8 + 4)
 
+// 逐段还原对象标识，用不同负值指出失败的字段。
 static int _get_key_object(const char *p, ghobject_t *oid)
 {
   int r;
 
   p = _key_decode_prefix(p, oid);
 
+  // 第一段变长字符串始终是命名空间。
   r = decode_escaped(p, &oid->hobj.nspace);
   if (r < 0)
     return -2;
+  // 返回长度不含感叹号，额外跨过一个字节才到下一字段。
   p += r + 1;
 
   string k;
+  // 先保留有效定位键，后面的比较符决定是否另有对象名。
   r = decode_escaped(p, &k);
   if (r < 0)
     return -3;
   p += r + 1;
+  // 等号表示对象名与有效定位键相同，只存了一份字符串。
   if (*p == '=') {
     // no key
     ++p;
@@ -366,6 +408,7 @@ static int _get_key_object(const char *p, ghobject_t *oid)
   } else if (*p == '<' || *p == '>') {
     // key + name
     ++p;
+    // 定位键与名字不同时还要读出独立的对象名。
     r = decode_escaped(p, &oid->hobj.oid.name);
     if (r < 0)
       return -5;
@@ -373,16 +416,20 @@ static int _get_key_object(const char *p, ghobject_t *oid)
     oid->hobj.set_key(k);
   } else {
     // malformed
+    // 未识别出比较符就无法确定快照字段的位置。
     return -6;
   }
 
+  // 快照和代次使用固定宽度，区分同名对象的不同版本。
   p = _key_decode_u64(p, &oid->hobj.snap.val);
   p = _key_decode_u64(p, &oid->generation);
 
+  // 校验对象主记录的类型标记。
   if (*p != ONODE_KEY_SUFFIX) {
     return -7;
   }
   p++;
+  // 主记录之后仍有内容时拒绝把扩展键当成对象键。
   if (*p) {
     // if we get something other than a null terminator here,
     // something goes wrong.
@@ -392,6 +439,7 @@ static int _get_key_object(const char *p, ghobject_t *oid)
   return 0;
 }
 
+// 先检查定长前缀，只有前缀的范围边界不能当成完整对象。
 template<typename S>
 int get_key_object(const S& key, ghobject_t *oid)
 {
@@ -405,6 +453,7 @@ int get_key_object(const S& key, ghobject_t *oid)
 
 template int get_key_object(const string& key, ghobject_t *oid);
 
+// 按枚举依赖的顺序拼接对象主键，字符串按最坏转义长度预留空间。
 template<typename S>
 static void _get_object_key(const ghobject_t& oid, S *key)
 {
@@ -418,12 +467,14 @@ static void _get_object_key(const ghobject_t& oid, S *key)
 
   _key_encode_prefix(oid, key);
 
+  // 命名空间先于定位键参与同一哈希内的排序。
   append_escaped(oid.hobj.nspace, key);
 
   if (oid.hobj.get_key().length()) {
     // is a key... could be < = or >.
     append_escaped(oid.hobj.get_key(), key);
     // (ASCII chars < = and > sort in that order, yay)
+    // 比较符记录定位键与对象名的相对顺序，相等时省去重复名字。
     int r = oid.hobj.get_key().compare(oid.hobj.oid.name);
     if (r) {
       key->append(r > 0 ? ">" : "<");
@@ -434,6 +485,7 @@ static void _get_object_key(const ghobject_t& oid, S *key)
     }
   } else {
     // no key
+    // 没有显式定位键时直接以对象名充当有效键。
     append_escaped(oid.hobj.oid.name, key);
     key->append("=");
   }
@@ -441,9 +493,11 @@ static void _get_object_key(const ghobject_t& oid, S *key)
   _key_encode_u64(oid.hobj.snap, key);
   _key_encode_u64(oid.generation, key);
 
+  // 主键后缀也会被保留在对应的映射分片键中。
   key->push_back(ONODE_KEY_SUFFIX);
 }
 
+// 清空可复用的输出串，再编码当前对象以免串入上一个键。
 template<typename S>
 void get_object_key(CephContext *cct, const ghobject_t& oid, S *key)
 {
@@ -467,6 +521,7 @@ void get_object_key(CephContext *cct, const ghobject_t& oid, S *key)
 // extent shard keys are the onode key, plus a u32, plus 'x'.  the trailing
 // char lets us quickly test whether it is a shard key without decoding any
 // of the prefix bytes.
+// 在完整主键后追加分片的逻辑起始字节偏移和类型标记。
 template<typename S>
 static void get_extent_shard_key(const S& onode_key, uint32_t offset,
 				 string *key)
@@ -478,6 +533,7 @@ static void get_extent_shard_key(const S& onode_key, uint32_t offset,
   key->push_back(EXTENT_SHARD_KEY_SUFFIX);
 }
 
+// 同一对象连续访问多个分片时只替换末尾标记前的四字节偏移。
 static void rewrite_extent_shard_key(uint32_t offset, string *key)
 {
   ceph_assert(key->size() > sizeof(uint32_t) + 1);
@@ -485,6 +541,7 @@ static void rewrite_extent_shard_key(uint32_t offset, string *key)
   _key_encode_u32(offset, key->size() - sizeof(uint32_t) - 1, key);
 }
 
+// 用调用方保存的键缓冲逐片执行操作，换对象前须清空缓冲。
 template<typename S>
 void generate_extent_shard_key_and_apply(
   const S& onode_key,
@@ -492,6 +549,7 @@ void generate_extent_shard_key_and_apply(
   string *key,
   std::function<void(const string& final_key)> apply)
 {
+  // 首片需要完整对象前缀，后续分片沿用已构造的前缀。
   if (key->empty()) { // make full key
     ceph_assert(!onode_key.empty());
     get_extent_shard_key(onode_key, offset, key);
@@ -501,17 +559,20 @@ void generate_extent_shard_key_and_apply(
   apply(*key);
 }
 
+// 用事务序号标识延迟写记录，提交和清理必须使用同一个键。
 static void get_deferred_key(uint64_t seq, string *out)
 {
   _key_encode_u64(seq, out);
 }
 
+// 把池编号编码成统计增量的合并键。
 static void get_pool_stat_key(int64_t pool_id, string *key)
 {
   key->clear();
   _key_encode_u64(pool_id, key);
 }
 
+// 读取统计键的池编号，长度不足时不能读取完整的八字节值。
 static int get_key_pool_stat(const string& key, uint64_t* pool_id)
 {
   const char *p = key.c_str();
@@ -570,6 +631,7 @@ namespace {
  * This is the iterator wrapper that fixes the keys order.
  */
 
+// 为集合枚举提供对象级游标，隐藏同一对象附带的映射分片记录。
 class CollectionListIterator {
 public:
   CollectionListIterator(const KeyValueDB::Iterator &it)
@@ -578,12 +640,15 @@ public:
   virtual ~CollectionListIterator() {
   }
 
+  // 只有当前游标指向有效对象时才允许取标识或继续前进。
   virtual bool valid() const = 0;
   virtual const ghobject_t &oid() const = 0;
+  // 两种定位分别保留或跳过恰好相等的对象。
   virtual void lower_bound(const ghobject_t &oid) = 0;
   virtual void upper_bound(const ghobject_t &oid) = 0;
   virtual void next() = 0;
 
+  // 比较规则由实现决定，兼容路径按原始键比较。
   virtual int cmp(const ghobject_t &oid) const = 0;
 
   bool is_ge(const ghobject_t &oid) const {
@@ -595,9 +660,11 @@ public:
   }
 
 protected:
+  // 底层游标按数据库字节序前进，可能领先于当前输出对象。
   KeyValueDB::Iterator m_it;
 };
 
+// 旧版枚举直接沿编码键前进，保留历史字节排序行为。
 class SimpleCollectionListIterator : public CollectionListIterator {
 public:
   SimpleCollectionListIterator(CephContext *cct, const KeyValueDB::Iterator &it)
@@ -614,6 +681,7 @@ public:
     return m_oid;
   }
 
+  // 以完整对象键定位首个不小于目标的记录，再跳过分片键。
   void lower_bound(const ghobject_t &oid) override {
     string key;
     get_object_key(m_cct, oid, &key);
@@ -622,6 +690,7 @@ public:
     get_oid();
   }
 
+  // 从严格大于目标键的位置继续，避免重复返回边界对象。
   void upper_bound(const ghobject_t &oid) override {
     string key;
     get_object_key(m_cct, oid, &key);
@@ -630,6 +699,7 @@ public:
     get_oid();
   }
 
+  // 底层移动一次后还需跳过该对象后面的映射分片。
   void next() override {
     ceph_assert(valid());
 
@@ -637,6 +707,7 @@ public:
     get_oid();
   }
 
+  // 把比较目标编码成同样的磁盘格式，避免混用两套顺序。
   int cmp(const ghobject_t &oid) const override {
     ceph_assert(valid());
 
@@ -648,10 +719,13 @@ public:
 
 private:
   CephContext *m_cct;
+  // 保存当前位置解码出的对象标识，底层移动后重新填充。
   ghobject_t m_oid;
 
+  // 重置已有标识再解码，防止变长字段追加到上一个对象。
   void get_oid() {
     m_oid = ghobject_t();
+    // 分片键与主键共用前缀，不能单独作为对象返回。
     while (m_it->valid() && is_extent_shard_key(m_it->key())) {
       m_it->next();
     }
@@ -664,12 +738,14 @@ private:
   }
 };
 
+// 对同一分片、池和哈希的主记录按对象比较规则重新排序。
 class SortedCollectionListIterator : public CollectionListIterator {
 public:
   SortedCollectionListIterator(const KeyValueDB::Iterator &it)
     : CollectionListIterator(it), m_chunk_iter(m_chunk.end()) {
   }
 
+  // 当前组仍有对象时，即使底层已读到末尾也可继续返回。
   bool valid() const override {
     return m_chunk_iter != m_chunk.end();
   }
@@ -680,6 +756,7 @@ public:
     return m_chunk_iter->first;
   }
 
+  // 从定长前缀开始加载整组，避免按变长键定位时漏掉排序靠后的对象。
   void lower_bound(const ghobject_t &oid) override {
     std::string key;
     _key_encode_prefix(oid, &key);
@@ -690,18 +767,21 @@ public:
       return;
     }
 
+    // 首组前缀已不同说明目标组不存在，直接保留下一组首项。
     if (this->oid().shard_id != oid.shard_id ||
         this->oid().hobj.pool != oid.hobj.pool ||
         this->oid().hobj.get_bitwise_key_u32() != oid.hobj.get_bitwise_key_u32()) {
       return;
     }
 
+    // 前缀相同才在组内按完整对象标识定位，组内耗尽再换组。
     m_chunk_iter = m_chunk.lower_bound(oid);
     if (m_chunk_iter == m_chunk.end()) {
       get_next_chunk();
     }
   }
 
+  // 在包含边界的定位结果上跳过相等项，得到严格上界。
   void upper_bound(const ghobject_t &oid) override {
     lower_bound(oid);
 
@@ -710,6 +790,7 @@ public:
     }
   }
 
+  // 先消费有序组，只有当前组结束后才继续扫描数据库。
   void next() override {
     ceph_assert(valid());
 
@@ -719,6 +800,7 @@ public:
     }
   }
 
+  // 比较解码后的对象标识，消除转义字节对同哈希排序的影响。
   int cmp(const ghobject_t &oid) const override {
     ceph_assert(valid());
 
@@ -732,10 +814,14 @@ public:
   }
 
 private:
+  // 组内以对象标识为排序键，保留对应的原始数据库键。
   std::map<ghobject_t, std::string> m_chunk;
+  // 当前输出位置与已经预读到下一组的数据库游标分开维护。
   std::map<ghobject_t, std::string>::iterator m_chunk_iter;
 
+  // 收集一个定长前缀下的全部主记录，停在下一组的第一条记录上。
   bool get_next_chunk() {
+    // 跳过不代表独立对象的映射分片，耗尽时不再创建新组。
     while (m_it->valid() && is_extent_shard_key(m_it->key())) {
       m_it->next();
     }
@@ -750,6 +836,7 @@ private:
 
     m_chunk.clear();
     while (true) {
+      // 插入有序容器，由对象比较规则决定本组输出顺序。
       m_chunk.insert({oid, m_it->key()});
 
       do {
@@ -763,6 +850,7 @@ private:
       ghobject_t next;
       r = get_key_object(m_it->key(), &next);
       ceph_assert(r == 0);
+      // 任一前缀字段变化就停止预读，当前底层记录留给下一组。
       if (next.shard_id != oid.shard_id ||
           next.hobj.pool != oid.hobj.pool ||
           next.hobj.get_bitwise_key_u32() != oid.hobj.get_bitwise_key_u32()) {
@@ -779,6 +867,7 @@ private:
 } // anonymous namespace
 
 // LruBufferCacheShard
+// 单队列缓存按最近访问顺序保留干净数据。
 struct LruBufferCacheShard : public BlueStore::BufferCacheShard {
   typedef boost::intrusive::list<
     BlueStore::Buffer,
@@ -786,10 +875,12 @@ struct LruBufferCacheShard : public BlueStore::BufferCacheShard {
       BlueStore::Buffer,
       boost::intrusive::list_member_hook<>,
       &BlueStore::Buffer::lru_item> > list_t;
+  // 链首较新，容量不足时优先淘汰链尾。
   list_t lru;
 
   explicit LruBufferCacheShard(BlueStore* store) : BlueStore::BufferCacheShard(store) {}
 
+  // 拆分缓冲沿用相邻位置，普通插入按优先级选择首尾。
   void _add(BlueStore::Buffer *b, int level, BlueStore::Buffer *near) override {
     if (near && !near->is_writing()) {
       auto q = lru.iterator_to(*near);
@@ -799,11 +890,13 @@ struct LruBufferCacheShard : public BlueStore::BufferCacheShard {
     } else {
       lru.push_back(*b);
     }
+    // 同时更新分片总字节数和当前年龄桶的用量。
     buffer_bytes += b->length;
     b->cache_age_bin = age_bins.front();
     *(b->cache_age_bin) += b->length;
     num = lru.size();
   }
+  // 解除链表关联前先从分片和原年龄桶扣除整段字节数。
   void _rm(BlueStore::Buffer *b) override {
     ceph_assert(buffer_bytes >= b->length);
     buffer_bytes -= b->length;
@@ -813,16 +906,19 @@ struct LruBufferCacheShard : public BlueStore::BufferCacheShard {
     lru.erase(q);
     num = lru.size();
   }
+  // 跨分片迁移时先撤销源记账，再按低优先级加入目标。
   void _move(BlueStore::BufferCacheShard *src, BlueStore::Buffer *b) override {
     src->_rm(b);
     _add(b, 0, nullptr);
   }
+  // 缓冲原地缩短时按有符号字节差修正用量，无需移动链表节点。
   void _adjust_size(BlueStore::Buffer *b, int64_t delta) override {
     ceph_assert((int64_t)buffer_bytes + delta >= 0);
     buffer_bytes += delta;
     ceph_assert(*(b->cache_age_bin) + delta >= 0);
     *(b->cache_age_bin) += delta;
   }
+  // 命中后移到链首，并把数据从原年龄桶转入最新桶。
   void _touch(BlueStore::Buffer *b) override {
     auto p = lru.iterator_to(*b);
     lru.erase(p);
@@ -834,6 +930,7 @@ struct LruBufferCacheShard : public BlueStore::BufferCacheShard {
     _audit("_touch_buffer end");
   }
 
+  // 从最久未访问的一端释放干净缓冲，直到满足字节预算或队列耗尽。
   void _trim_to(uint64_t max) override
   {
     while (buffer_bytes > max) {
@@ -846,6 +943,7 @@ struct LruBufferCacheShard : public BlueStore::BufferCacheShard {
       BlueStore::Buffer *b = &*i;
       ceph_assert(b->is_clean());
       dout(20) << __func__ << " rm " << *b << dendl;
+      // 通过所属对象移除节点，同时清除对象偏移索引。
       b->space->_rm_buffer(this, b);
     }
     num = lru.size();
@@ -885,6 +983,7 @@ struct LruBufferCacheShard : public BlueStore::BufferCacheShard {
 
 // TwoQBufferCacheShard
 
+// 双队列策略将首次访问和重复访问分开，用空条目保留近期淘汰历史。
 struct TwoQBufferCacheShard : public BlueStore::BufferCacheShard {
   typedef boost::intrusive::list<
     BlueStore::Buffer,
@@ -892,10 +991,14 @@ struct TwoQBufferCacheShard : public BlueStore::BufferCacheShard {
       BlueStore::Buffer,
       boost::intrusive::list_member_hook<>,
       &BlueStore::Buffer::lru_item> > list_t;
+  // 热队列保留再次命中的数据，按最近访问顺序淘汰。
   list_t hot;      ///< "Am" hot buffers
+  // 新进入缓存的数据先在此等待复用。
   list_t warm_in;  ///< "A1in" newly warm buffers
+  // 只记录被淘汰的区间，不再持有对应的数据字节。
   list_t warm_out; ///< "A1out" empty buffers we've evicted
 
+  // 缓冲携带队列类别，拆分和重新插入时据此恢复访问历史。
   enum {
     BUFFER_NEW = 0,
     BUFFER_WARM_IN,   ///< in warm_in
@@ -904,20 +1007,24 @@ struct TwoQBufferCacheShard : public BlueStore::BufferCacheShard {
     BUFFER_TYPE_MAX
   };
 
+  // 按类别累计驻留字节，空历史条目另按个数控制。
   uint64_t list_bytes[BUFFER_TYPE_MAX] = {0}; ///< bytes per type
 
 public:
   explicit TwoQBufferCacheShard(BlueStore* store) : BufferCacheShard(store) {}
 
+  // 按相邻节点或上次淘汰留下的类别决定缓冲入队位置。
   void _add(BlueStore::Buffer *b, int level, BlueStore::Buffer *near) override
   {
     dout(20) << __func__ << " level " << level << " near " << near
              << " on " << *b
              << " which has cache_private " << b->cache_private << dendl;
     ceph_assert(b->is_clean() || b->is_empty());
+    // 拆分出的片段继承原缓冲类别，避免凭空提高访问热度。
     if (near) {
       b->cache_private = near->cache_private;
     }
+    // 只有不在写入的邻居才拥有可用于插入的队列位置。
     if (near && !near->is_writing()) {
       switch (b->cache_private) {
       case BUFFER_WARM_IN:
@@ -936,6 +1043,7 @@ public:
     } else {
       // we got a hint from discard
       switch (b->cache_private) {
+      // 首次出现的区间进入新数据队列，优先级决定放在首端还是尾端。
       case BUFFER_NEW:
         b->cache_private = BUFFER_WARM_IN;
         if (level > 0) {
@@ -951,6 +1059,7 @@ public:
         dout(20) << __func__ << " move to front of warm " << *b << dendl;
         warm_in.push_front(*b);
         break;
+      // 被淘汰的区间重新获得数据时晋升热队列。
       case BUFFER_WARM_OUT:
         b->cache_private = BUFFER_HOT;
         // move to hot.  fall-thru
@@ -963,6 +1072,7 @@ public:
       }
     }
     b->cache_age_bin = age_bins.front();
+    // 仅有实际数据的条目占用字节预算，历史占位不计入驻留数。
     if (!b->is_empty()) {
       buffer_bytes += b->length;
       list_bytes[b->cache_private] += b->length;
@@ -971,6 +1081,7 @@ public:
     num = hot.size() + warm_in.size();
   }
 
+  // 根据缓冲记录的类别从对应队列摘除并撤销驻留记账。
   void _rm(BlueStore::Buffer *b) override
   {
     dout(20) << __func__ << " " << *b << dendl;
@@ -982,6 +1093,7 @@ public:
       ceph_assert(*(b->cache_age_bin) >= b->length);
       *(b->cache_age_bin) -= b->length;
     }
+    // 空历史条目虽然不占数据预算，仍需解除链表关联。
     switch (b->cache_private) {
     case BUFFER_WARM_IN:
       warm_in.erase(warm_in.iterator_to(*b));
@@ -998,9 +1110,11 @@ public:
     num = hot.size() + warm_in.size();
   }
 
+  // 跨缓存分片移动时保留队列类别，避免把迁移当成新访问。
   void _move(BlueStore::BufferCacheShard *srcc, BlueStore::Buffer *b) override
   {
     TwoQBufferCacheShard *src = static_cast<TwoQBufferCacheShard*>(srcc);
+    // 先撤销源队列和年龄桶记账，再按原类别挂到目标队尾。
     src->_rm(b);
 
     // preserve which list we're on (even if we can't preserve the order!)
@@ -1022,6 +1136,7 @@ public:
     }
     // It is technically possible to preserve original depth of age bin, but
     // it is not worth it. This puts the buffer in our newest age bin.
+    // 新分片使用自己的年龄桶，历史占位仍不计入字节数。
     b->cache_age_bin = age_bins.front();
     if (!b->is_empty()) {
       buffer_bytes += b->length;
@@ -1031,6 +1146,7 @@ public:
     num = hot.size() + warm_in.size();
   }
 
+  // 缩短驻留缓冲时同步修正总量、所属队列和年龄桶。
   void _adjust_size(BlueStore::Buffer *b, int64_t delta) override
   {
     dout(20) << __func__ << " delta " << delta << " on " << *b << dendl;
@@ -1044,11 +1160,13 @@ public:
     }
   }
 
+  // 热数据命中后移到队首，新数据命中只更新年龄记账。
   void _touch(BlueStore::Buffer *b) override {
     switch (b->cache_private) {
     case BUFFER_WARM_IN:
       // do nothing (somewhat counter-intuitively!)
       break;
+    // 空历史条目没有可读内容，重新装入时通过插入路径晋升。
     case BUFFER_WARM_OUT:
       // move from warm_out to hot LRU
       ceph_abort_msg("this happens via discard hint");
@@ -1066,9 +1184,11 @@ public:
     _audit("_touch_buffer end");
   }
 
+  // 按字节预算裁剪驻留数据，再按条目数限制淘汰历史。
   void _trim_to(uint64_t max) override
   {
     if (buffer_bytes > max) {
+      // 先按配置比例划分新数据和热数据的字节额度。
       uint64_t kin = max * cct->_conf->bluestore_2q_cache_kin_ratio;
       uint64_t khot = max - kin;
 
@@ -1076,6 +1196,7 @@ public:
       // which is typical(the warm_in and hot lists may change later)
       uint64_t kout = 0;
       uint64_t buffer_num = hot.size() + warm_in.size();
+      // 用平均缓冲大小把字节上限折算成历史条目数量。
       if (buffer_num) {
         uint64_t avg_size = buffer_bytes / buffer_num;
         ceph_assert(avg_size);
@@ -1083,6 +1204,7 @@ public:
         kout = calculated_num * cct->_conf->bluestore_2q_cache_kout_ratio;
       }
 
+      // 一侧未用完的额度可让给另一侧，避免提前淘汰仍有空间的数据。
       if (list_bytes[BUFFER_HOT] < khot) {
         // hot is small, give slack to warm_in
         kin += khot - list_bytes[BUFFER_HOT];
@@ -1095,6 +1217,7 @@ public:
       int64_t to_evict_bytes = list_bytes[BUFFER_WARM_IN] - kin;
       uint64_t evicted = 0;
 
+      // 从新数据队尾开始扣减超出预算的字节。
       while (to_evict_bytes > 0) {
         auto p = warm_in.rbegin();
         if (p == warm_in.rend()) {
@@ -1113,6 +1236,7 @@ public:
         *(b->cache_age_bin) -= b->length;
 	to_evict_bytes -= b->length;
         evicted += b->length;
+        // 清空负载但保留偏移索引，将历史条目放到最近淘汰的一端。
         b->state = BlueStore::Buffer::STATE_EMPTY;
         b->data.clear();
         warm_in.erase(warm_in.iterator_to(*b));
@@ -1130,6 +1254,7 @@ public:
       to_evict_bytes = list_bytes[BUFFER_HOT] - khot;
       evicted = 0;
 
+      // 热队列超限时从尾部直接删除，避免再次生成历史条目。
       while (to_evict_bytes > 0) {
         auto p = hot.rbegin();
         if (p == hot.rend()) {
@@ -1153,6 +1278,7 @@ public:
       }
 
       // adjust warm out list too, if necessary
+      // 最后清理超出个数限制的空条目，释放其索引节点。
       int64_t n = warm_out.size() - kout;
       while (n-- > 0) {
         BlueStore::Buffer *b = &*warm_out.rbegin();
@@ -1226,6 +1352,7 @@ public:
 
 // BuferCacheShard
 
+// 按配置构造每个数据缓存分片，未知淘汰策略会中止初始化。
 BlueStore::BufferCacheShard *BlueStore::BufferCacheShard::create(
     BlueStore* store,
     string type,
@@ -1243,6 +1370,7 @@ BlueStore::BufferCacheShard *BlueStore::BufferCacheShard::create(
 }
 
 // Buffer
+// 全局计数跟踪仍存活的缓冲节点，关闭缓存时应归零。
 std::atomic<uint64_t> BlueStore::Buffer::total = 0;
 
 // BufferSpace
@@ -1250,6 +1378,7 @@ std::atomic<uint64_t> BlueStore::Buffer::total = 0;
 #undef dout_prefix
 #define dout_prefix *_dout << "bluestore.BufferSpace(" << this << " in " << cache << ") "
 
+// 把对象字节区间挂入缓存，写入中的区间先由所属事务跟踪。
 void BlueStore::BufferSpace::_add_buffer(BufferCacheShard* cache,
                                          Buffer* b,
                                          uint16_t cache_private, int level,
@@ -1265,8 +1394,10 @@ void BlueStore::BufferSpace::_add_buffer(BufferCacheShard* cache,
     ceph_assert(b->txc);
     // we might get already cached data for which resetting mempool is inppropriate
     // hence calling try_assign_to_mempool
+    // 收尾线程可能已取走写入清单，登记结果决定谁负责结束写入状态。
     if (b->txc->add_writing(&onode, b->offset, b->length)) {
       b->data.try_assign_to_mempool(mempool::mempool_bluestore_writing);
+    // 无法再登记且不要求留存时直接销毁，避免留下无人清理的区间。
     } else if (b->flags & Buffer::FLAG_NOCACHE) {
       //txc is being finished and hence it hasn't added us to writing list.
       // And we don't need to cache this buffer.
@@ -1280,6 +1411,7 @@ void BlueStore::BufferSpace::_add_buffer(BufferCacheShard* cache,
     } else {
       //txc is being finished and hence it hasn't added us to writing list.
       // So we can cache it
+      // 收尾已开始但数据仍需缓存时直接转为干净状态并解除事务引用。
       b->state = Buffer::STATE_CLEAN;
       b->txc = nullptr;
       b->maybe_rebuild();
@@ -1288,6 +1420,7 @@ void BlueStore::BufferSpace::_add_buffer(BufferCacheShard* cache,
   if (add_to_map) {
     ldout(cache->cct, 20) << __func__ << " added " << b << dendl;
     b->cache_private = cache_private;
+    // 对象偏移索引包含在写数据，淘汰队列只接收已结束写入的缓冲。
     buffer_map.insert(*b);
     if (!b->is_writing()) {
       b->data.reassign_to_mempool(mempool::mempool_bluestore_cache_data);
@@ -1297,11 +1430,13 @@ void BlueStore::BufferSpace::_add_buffer(BufferCacheShard* cache,
   cache->_audit("_add_buffer end");
 }
 
+// 移除对象区间时同时撤销其在缓存淘汰策略中的登记。
 void BlueStore::BufferSpace::__rm_buffer(BufferCacheShard* cache,
                                          Buffer* b)
 {
   ceph_assert(b);
   cache->_audit("_rm_buffer start");
+  // 写入中的区间没有进入淘汰队列，不能重复扣除缓存用量。
   if (!b->is_writing()) {
     cache->_rm(b);
   }
@@ -1310,6 +1445,7 @@ void BlueStore::BufferSpace::__rm_buffer(BufferCacheShard* cache,
   cache->_audit("_rm_buffer end");
 }
 
+// 从侵入式索引摘除节点后释放缓冲本身。
 void BlueStore::BufferSpace::__erase_from_map(Buffer* b)
 {
   ceph_assert(b);
@@ -1317,6 +1453,7 @@ void BlueStore::BufferSpace::__erase_from_map(Buffer* b)
   delete b;
 }
 
+// 反复移除首段，确保清空对象时同步更新缓存记账。
 void BlueStore::BufferSpace::_clear(BufferCacheShard* cache)
 {
   // note: we already hold cache->lock
@@ -1326,6 +1463,7 @@ void BlueStore::BufferSpace::_clear(BufferCacheShard* cache)
   }
 }
 
+// 覆盖或截断时只删除相交字节，把原缓存策略标记返回给替换者。
 int BlueStore::BufferSpace::_discard(BufferCacheShard* cache,
                                      uint32_t offset, uint32_t length)
 {
@@ -1334,6 +1472,7 @@ int BlueStore::BufferSpace::_discard(BufferCacheShard* cache,
                         << std::dec << dendl;
   int cache_private = 0;
   cache->_audit("discard start");
+  // 从可能跨过起点的区间开始，不能只看起点右侧的缓冲。
   auto i = _data_lower_bound(offset);
   uint32_t end = offset + length;
   while (i != buffer_map.end()) {
@@ -1342,17 +1481,21 @@ int BlueStore::BufferSpace::_discard(BufferCacheShard* cache,
     // Subsequent iterations are either buffers inside range or after the range.
     // If we already found a buffer that doesn't overlaps with the range, we can break, as it must be next to the range.
     bool overlaps = offset < b->end() && end > b->offset;
+    // 区间按偏移有序，离开相交范围后后续缓冲无需再看。
     if (!overlaps) {
       break;
     }
+    // 多段被替换时保留其中最大的策略标记。
     if (b->cache_private > cache_private) {
       cache_private = b->cache_private;
     }
     if (b->offset < offset) {
       int64_t front = offset - b->offset;
+      // 删除范围落在缓冲内部时拆出尾段，原节点保留前段。
       if (b->end() > end) {
 	// drop middle (split)
 	uint32_t tail = b->end() - end;
+	// 有实际数据就切片，没有数据的占位条目只复制长度和状态。
 	if (b->data.length()) {
 	  bufferlist bl;
 	  bl.substr_of(b->data, b->length - tail, tail);
@@ -1364,6 +1507,7 @@ int BlueStore::BufferSpace::_discard(BufferCacheShard* cache,
 	              new Buffer(this, b->state, b->txc, end, tail, b->flags),
 	              0, 0, b);
 	}
+	// 只有进入淘汰队列的条目才需要按缩短量修正容量。
 	if (!b->is_writing()) {
 	  cache->_adjust_size(b, front - (int64_t)b->length);
 	}
@@ -1373,6 +1517,7 @@ int BlueStore::BufferSpace::_discard(BufferCacheShard* cache,
 	break;
       } else {
 	// drop tail
+	// 删除范围跨过当前尾部时仅保留前缀，再检查下一段。
 	if (!b->is_writing()) {
 	  cache->_adjust_size(b, front - (int64_t)b->length);
 	}
@@ -1382,6 +1527,7 @@ int BlueStore::BufferSpace::_discard(BufferCacheShard* cache,
 	continue;
       }
     }
+    // 整段被覆盖时先推进迭代器，删除会销毁当前节点。
     if (b->end() <= end) {
       // drop entire buffer
       auto i0 = i++;
@@ -1389,6 +1535,7 @@ int BlueStore::BufferSpace::_discard(BufferCacheShard* cache,
       continue;
     }
     // drop front
+    // 只剩右侧后缀时按新起点重新插入，避免原地改变排序键。
     uint32_t keep = b->end() - end;
     if (b->data.length()) {
       bufferlist bl;
@@ -1399,6 +1546,7 @@ int BlueStore::BufferSpace::_discard(BufferCacheShard* cache,
       _add_buffer(cache,
                   new Buffer(this, b->state, b->txc, end, keep, b->flags), 0, 0, b);
     }
+    // 后缀已接管保留部分，移除旧节点后本次删除结束。
     __rm_buffer(cache, &*i);
     cache->_audit("discard end 2");
     break;
@@ -1406,6 +1554,7 @@ int BlueStore::BufferSpace::_discard(BufferCacheShard* cache,
   return cache_private;
 }
 
+// 按对象逻辑偏移返回缓存命中的数据与区间，空缺留给设备读取路径。
 void BlueStore::BufferSpace::read(
   BufferCacheShard* cache, 
   uint32_t offset,
@@ -1420,6 +1569,7 @@ void BlueStore::BufferSpace::read(
   uint32_t end = offset + length;
 
   {
+    // 分片锁同时保护区间遍历和命中后的淘汰顺序更新。
     std::lock_guard l(cache->lock);
     for (auto i = _data_lower_bound(offset);
          i != buffer_map.end() && offset < end && i->offset < end; ++i) {
@@ -1427,11 +1577,13 @@ void BlueStore::BufferSpace::read(
       ceph_assert(b->end() > offset);
 
       bool val = false;
+      // 绕过干净缓存仍须读取在写数据，否则延迟覆盖期间会读到设备旧值。
       if (flags & BYPASS_CLEAN_CACHE)
         val = b->is_writing();
       else
         val = b->is_writing() || b->is_clean();
       if (val) {
+        // 起点落在缓冲内部时跳过前缀，只截取请求范围内的字节。
         if (b->offset < offset) {
 	  uint32_t skip = offset - b->offset;
 	  uint32_t l = min(length, b->length - skip);
@@ -1439,13 +1591,16 @@ void BlueStore::BufferSpace::read(
 	  res_intervals.insert(offset, l);
 	  offset += l;
 	  length -= l;
+	  // 在写数据不参与淘汰，只有干净数据需要刷新访问位置。
 	  if (!b->is_writing()) {
 	    cache->_touch(b);
           }
 	  continue;
         }
+        // 跳过未命中的间隙，不把它登记为已读数据。
         if (b->offset > offset) {
 	  uint32_t gap = b->offset - offset;
+	  // 剩余请求全部落在间隙内就停止扫描。
 	  if (length <= gap) {
 	    break;
 	  }
@@ -1455,11 +1610,13 @@ void BlueStore::BufferSpace::read(
         if (!b->is_writing()) {
 	  cache->_touch(b);
         }
+        // 最后一个缓冲超出请求时只返回其前缀。
         if (b->length > length) {
 	  res[offset].substr_of(b->data, 0, length);
 	  res_intervals.insert(offset, length);
           break;
         } else {
+	  // 整段命中时共享原数据并同步登记逻辑覆盖区间。
 	  res[offset].append(b->data);
 	  res_intervals.insert(offset, b->length);
           if (b->length == length)
@@ -1478,6 +1635,7 @@ void BlueStore::BufferSpace::read(
   cache->logger->inc(l_bluestore_buffer_miss_bytes, miss_bytes);
 }
 
+// 收尾时按事务身份核对原写区间，避免误清后继覆盖写。
 void BlueStore::BufferSpace::_finish_write(BufferCacheShard* cache,
                                            TransContext* txc,
                                            uint32_t offset, uint32_t len)
@@ -1487,18 +1645,23 @@ void BlueStore::BufferSpace::_finish_write(BufferCacheShard* cache,
                         << dendl;
 
   uint32_t end = offset + len;
+  // 与写入替换和缓存读共用分片锁，检查归属后才能改变状态。
   std::lock_guard l(cache->lock);
   auto i = _data_lower_bound(offset);
   while (i != buffer_map.end() && offset < end && i->offset < end) {
     Buffer* b = &*i;
+    // 当前节点可能被删除，先保存下一位置。
     i++;
     ceph_assert(b->end() > offset);
+    // 相同偏移可能已经归属新事务，只结束仍属于本事务的写入。
     if (b->txc == txc && b->is_writing()) {
       ldout(cache->cct, 20) << __func__ << " finish " << *b
                             << dendl;
+      // 不留缓存的写入到此才移除，之前仍可服务并发读。
       if (b->flags & Buffer::FLAG_NOCACHE) {
         __erase_from_map(b);
       } else {
+        // 需要留存的缓冲解除事务引用，转入普通缓存并参与淘汰。
         b->state = Buffer::STATE_CLEAN;
         b->txc = nullptr;
         b->maybe_rebuild();
@@ -1507,6 +1670,7 @@ void BlueStore::BufferSpace::_finish_write(BufferCacheShard* cache,
       }
     }
   }
+  // 新转入的干净数据可能超出预算，按分片策略回收。
   cache->_trim();
   cache->_audit("finish_write end");
  ldout(cache->cct, 20) << __func__ << " done." << dendl;
@@ -1515,6 +1679,7 @@ void BlueStore::BufferSpace::_finish_write(BufferCacheShard* cache,
 /*
   copy Buffers that are in writing queue
 */
+// 克隆时把尚未写稳的缓存交集复制到目标节点，继续跟随原写事务。
 void BlueStore::BufferSpace::_dup_writing(TransContext* txc, Collection* collection, OnodeRef onode, uint32_t offset, uint32_t length)
 {
   uint64_t end = offset + length;
@@ -1524,6 +1689,7 @@ void BlueStore::BufferSpace::_dup_writing(TransContext* txc, Collection* collect
   for (auto i = _data_lower_bound(offset);
        i != buffer_map.end() && offset < end && i->offset < end; ++i) {
     Buffer *b = &*i;
+    // 已完成写入的区间能从底层读取，无需复制这份缓存。
     if (!b->is_writing()) {
       continue;
     }
@@ -1531,6 +1697,7 @@ void BlueStore::BufferSpace::_dup_writing(TransContext* txc, Collection* collect
     bufferlist buffer_to_copy;
     uint32_t offset_to_copy = 0;
     if (b->offset >= offset) {
+      // 右边界落在缓冲内部时裁去超出克隆范围的尾部。
       if (b->end() > end) {
         // take head
         uint64_t tail = b->end() - end;
@@ -1543,6 +1710,7 @@ void BlueStore::BufferSpace::_dup_writing(TransContext* txc, Collection* collect
         offset_to_copy = b->offset;
       }
     } else {
+      // 起点位于缓冲内部时还需扣除左侧未选中的字节。
       if (b->end() > end) {
         uint64_t front = offset - b->offset;
         uint64_t tail = b->end() - end;
@@ -1558,11 +1726,13 @@ void BlueStore::BufferSpace::_dup_writing(TransContext* txc, Collection* collect
         offset_to_copy = b->offset + front;
       }
     }
+    // 目标缓冲沿用源写入的事务指针，原事务完成时一并收尾。
     Buffer* to_b = new Buffer(&onode->bc, b->state, b->txc, offset_to_copy,
                               std::move(buffer_to_copy), b->flags);
     ldout(cache->cct, 20) << __func__ << " offset=" << std::hex << offset
                           << " length=" << std::hex << length << " buffer=" << *to_b << dendl;
     ceph_assert(to_b->is_writing());
+    // 先清除目标旧区间再登记副本，保持偏移索引互不重叠。
     to._discard(collection->cache, to_b->offset, to_b->length);
     to._add_buffer(collection->cache, to_b, to_b->cache_private, 0, nullptr);
   } // for
@@ -1582,22 +1752,26 @@ std::ostream& operator<<(std::ostream& out, const BlueStore::BufferSpace& bc)
 
 // MempoolThread
 
+// 各元数据分片使用相同的年龄桶数量，从首个分片读取即可。
 uint32_t BlueStore::MempoolThread::MetaCache::get_bin_count() const
 {
   return store->onode_cache_shards[0]->get_bin_count();
 }
+// 将新桶数同步到所有元数据分片，保持汇总时的下标一致。
 void BlueStore::MempoolThread::MetaCache::set_bin_count(uint32_t count)
 {
   for (auto i : store->onode_cache_shards) {
     i->set_bin_count(count);
   }
 }
+// 推进各分片的年龄窗口，区分近期访问与较早访问。
 void BlueStore::MempoolThread::MetaCache::shift_bins()
 {
   for (auto i : store->onode_cache_shards) {
     i->shift_bins();
   }
 }
+// 先跨分片合计指定桶内的节点数，再按平均节点大小估算字节数。
 uint64_t BlueStore::MempoolThread::MetaCache::_sum_bins(uint32_t start, uint32_t end) const
 {
   uint64_t onodes = 0;
@@ -1612,8 +1786,10 @@ uint64_t BlueStore::MempoolThread::MetaCache::_sum_bins(uint32_t start, uint32_t
 #undef dout_context
 #define dout_context store->cct
 
+// 后台线程调整缓存预算，也负责在写入稀少时推动延迟批次提交。
 void *BlueStore::MempoolThread::entry()
 {
+  // 循环与停止请求共用线程锁，定时等待期间会释放它。
   std::unique_lock l{lock};
 
   uint32_t prev_config_change = store->config_changed.load();
@@ -1626,19 +1802,23 @@ void *BlueStore::MempoolThread::entry()
   // When setting the maximum amount of memory to use for cache, first 
   // assume some base amount of memory for the OSD and then fudge in
   // some overhead for fragmentation that scales with cache usage.
+  // 从内存目标扣除预计碎片和基础用量，可用额度最低保持在缓存下限。
   uint64_t ltarget = (1.0 - fragmentation) * target;
   if (ltarget > base + min) {
     max = ltarget - base;
   }
 
+  // 分别取得普通数据库缓存与对象键专用缓存，后者可能不存在。
   binned_kv_cache = store->db->get_priority_cache();
   binned_kv_onode_cache = store->db->get_priority_cache(PREFIX_OBJ);
+  // 只有数据库提供优先级缓存且启用自动调节时才创建统一管理器。
   if (store->cache_autotune && binned_kv_cache != nullptr) {
     pcm = std::make_shared<PriorityCache::Manager>(
         store->cct, min, max, target, true, "bluestore-pricache");
     pcm->insert("kv", binned_kv_cache, true);
     pcm->insert("meta", meta_cache, true);
     pcm->insert("data", data_cache, true);
+    // 对象键缓存可独立管理时才单列其预算。
     if (binned_kv_onode_cache != nullptr) {
       pcm->insert("kv_onode", binned_kv_onode_cache, true);
     }
@@ -1647,6 +1827,7 @@ void *BlueStore::MempoolThread::entry()
   utime_t next_balance = ceph_clock_now();
   utime_t next_resize = ceph_clock_now();
   utime_t next_bin_rotation = ceph_clock_now();
+  // 单独跟踪下一次延迟写检查时间，避免与缓存调节周期绑定。
   utime_t next_deferred_force_submit = ceph_clock_now();
   utime_t alloc_stats_dump_clock = ceph_clock_now();
 
@@ -1654,6 +1835,7 @@ void *BlueStore::MempoolThread::entry()
   while (!stop) {
     // Update pcm cache settings if related configuration was changed
     uint32_t cur_config_change = store->config_changed.load();
+    // 发现内存配置版本变化后刷新管理器上下限。
     if (cur_config_change != prev_config_change) {
       _update_cache_settings();
       prev_config_change = cur_config_change;
@@ -1674,6 +1856,7 @@ void *BlueStore::MempoolThread::entry()
       alloc_stats_dump_clock = ceph_clock_now();
     }
     // cache age binning
+    // 轮转前导入各类缓存的年龄分桶配置。
     if (age_bin_interval > 0 && next_bin_rotation < ceph_clock_now()) {
       if (binned_kv_cache != nullptr) {
         binned_kv_cache->import_bins(store->kv_bins);
@@ -1691,6 +1874,7 @@ void *BlueStore::MempoolThread::entry()
       next_bin_rotation += age_bin_interval;
     }
     // cache balancing
+    // 到达再平衡时间时刷新各缓存权重，重新分配预算。
     if (autotune_interval > 0 && next_balance < ceph_clock_now()) {
       if (binned_kv_cache != nullptr) {
         binned_kv_cache->set_cache_ratio(store->cache_kv_ratio);
@@ -1712,6 +1896,7 @@ void *BlueStore::MempoolThread::entry()
       next_balance += autotune_interval;
     }
     // memory resizing (ie autotuning)
+    // 调整总内存的周期与各缓存之间的再平衡周期相互独立。
     if (resize_interval > 0 && next_resize < ceph_clock_now()) {
       if (ceph_using_tcmalloc() && pcm != nullptr) {
         pcm->tune_memory();
@@ -1720,17 +1905,21 @@ void *BlueStore::MempoolThread::entry()
       next_resize += resize_interval;
     }
     // deferred force submit
+    // 只有最大延迟间隔为正时才启用定时检查。
     if (max_defer_interval > 0 &&
 	next_deferred_force_submit < ceph_clock_now()) {
+      // 依据上次尝试提交的时间判断，低流量时无需一直等到批次填满。
       if (store->get_deferred_last_submitted() + max_defer_interval <
 	  ceph_clock_now()) {
 	store->deferred_try_submit();
       }
+      // 下次检查间隔取配置时长的三分之一，实际检查还取决于线程唤醒时间。
       next_deferred_force_submit = ceph_clock_now();
       next_deferred_force_submit += max_defer_interval/3;
     }
 
     // Now Resize the shards 
+    // 将当前预算落实到每个缓存分片。
     _resize_shards(interval_stats_trim);
     interval_stats_trim = false;
 
@@ -1754,6 +1943,7 @@ void *BlueStore::MempoolThread::entry()
 
     auto wait = ceph::make_timespan(
       store->cct->_conf->bluestore_cache_trim_interval);
+    // 等待下一轮裁剪或停止通知，重新持锁后复查退出标志。
     cond.wait_for(l, wait);
   }
   // do final dump
@@ -1763,6 +1953,7 @@ void *BlueStore::MempoolThread::entry()
   return NULL;
 }
 
+// 将各类缓存的字节预算换算成节点数上限和数据分片字节上限。
 void BlueStore::MempoolThread::_resize_shards(bool interval_stats)
 {
   size_t onode_shards = store->onode_cache_shards.size();
@@ -1772,6 +1963,7 @@ void BlueStore::MempoolThread::_resize_shards(bool interval_stats)
   int64_t meta_used = meta_cache->_get_used_bytes();
   int64_t data_used = data_cache->_get_used_bytes();
 
+  // 先按固定比例计算预算，供未启用自动调节的路径使用。
   uint64_t cache_size = store->cache_size;
   int64_t kv_alloc =
      static_cast<int64_t>(store->cache_kv_ratio * cache_size);
@@ -1782,6 +1974,7 @@ void BlueStore::MempoolThread::_resize_shards(bool interval_stats)
   int64_t data_alloc =
      static_cast<int64_t>(store->cache_data_ratio * cache_size);
 
+  // 自动调节生效时使用管理器已经确定的各类额度。
   if (pcm != nullptr && binned_kv_cache != nullptr) {
     cache_size = pcm->get_tuned_mem();
     kv_alloc = binned_kv_cache->get_committed_size();
@@ -1814,6 +2007,7 @@ void BlueStore::MempoolThread::_resize_shards(bool interval_stats)
                    << " data_used: " << data_used << dendl;
   }
 
+  // 元数据分片按节点数限额，需把平均分配的字节数除以单节点成本。
   uint64_t max_shard_onodes = static_cast<uint64_t>(
       (meta_alloc / (double) onode_shards) / meta_cache->get_bytes_per_onode());
 
@@ -1821,8 +2015,10 @@ void BlueStore::MempoolThread::_resize_shards(bool interval_stats)
   // unevenly.  If weighted, each shard keeps 1/8 of the even split and the
   // rest goes by the bytes each shard holds; the limits still sum to at most
   // data_alloc, and an evenly loaded OSD keeps the even split.
+  // 数据额度最低取零，避免负值转换成很大的无符号上限。
   uint64_t buffer_alloc = std::max<int64_t>(data_alloc, 0);
   std::vector<uint64_t> limits;
+  // 启用加权分配时按分片当前占用计算上限，否则均分预算。
   if (store->cache_data_shard_weighted) {
     std::vector<uint64_t> held;
     held.reserve(buffer_shards);
@@ -1839,6 +2035,7 @@ void BlueStore::MempoolThread::_resize_shards(bool interval_stats)
            << " buffer_alloc: " << buffer_alloc << dendl;
   dout(20) << __func__ << " buffer shard limits: " << limits << dendl;
 
+  // 分别下发元数据节点数量和数据字节数，二者单位不同。
   for (auto i : store->onode_cache_shards) {
     i->set_max(max_shard_onodes);
   }
@@ -1847,9 +2044,11 @@ void BlueStore::MempoolThread::_resize_shards(bool interval_stats)
   }
 }
 
+// 配置变化后重新估算自动调节可用的缓存容量区间。
 void BlueStore::MempoolThread::_update_cache_settings()
 {
   // Nothing to do if pcm is not used.
+  // 没有统一管理器时固定比例路径不需要这组动态限制。
   if (pcm == nullptr) {
     return;
   }
@@ -1860,6 +2059,7 @@ void BlueStore::MempoolThread::_update_cache_settings()
   uint64_t max = min;
   double fragmentation = store->osd_memory_expected_fragmentation;
 
+  // 只把扣除预期碎片与基础占用后的剩余容量用于提高上限。
   uint64_t ltarget = (1.0 - fragmentation) * target;
   if (ltarget > base + min) {
     max = ltarget - base;
@@ -1883,6 +2083,7 @@ void BlueStore::MempoolThread::_update_cache_settings()
 #undef dout_context
 #define dout_context cct
 
+// 设备把原上下文交还给虚函数，由普通事务或延迟批次选择各自的完成路径。
 static void aio_cb(void *priv, void *priv2)
 {
   BlueStore *store = static_cast<BlueStore*>(priv);
@@ -1890,6 +2091,7 @@ static void aio_cb(void *priv, void *priv2)
   c->aio_finish(store);
 }
 
+// 异步丢弃完成后才把对应物理区间交回存储实例。
 static void discard_cb(void *priv, void *priv2)
 {
   BlueStore *store = static_cast<BlueStore*>(priv);
@@ -1897,6 +2099,7 @@ static void discard_cb(void *priv, void *priv2)
   store->handle_discard(*tmp);
 }
 
+// 设备不再操作这些区间后，分配器才能把它们交给新写入。
 void BlueStore::handle_discard(interval_set<uint64_t>& to_release)
 {
   dout(10) << __func__ << dendl;
@@ -2009,6 +2212,7 @@ std::vector<std::string> BlueStore::get_tracked_keys() const noexcept
   };
 }
 
+// 根据发生变化的配置项刷新写入策略和后台缓存管理参数。
 void BlueStore::handle_conf_change(const ConfigProxy& conf,
 				   const std::set<std::string> &changed)
 {
@@ -2030,6 +2234,7 @@ void BlueStore::handle_conf_change(const ConfigProxy& conf,
     _check_legacy_min_alloc_size_alert();
   }
 
+  // 新写入重新选择校验算法，读取已有块仍按块内记录验证。
   if (changed.count("bluestore_csum_type")) {
     _set_csum();
   }
@@ -2041,10 +2246,12 @@ void BlueStore::handle_conf_change(const ConfigProxy& conf,
       changed.count("bluestore_compression_max_blob_size") ||
       changed.count("bluestore_compression_max_blob_size_hdd") ||
       changed.count("bluestore_compression_max_blob_size_ssd")) {
+    // 介质类型影响压缩目标大小，设备未打开时留待初始化。
     if (bdev) {
       _set_compression();
     }
   }
+  // 更新实例使用的对象分段大小，写路径还会查询对象自身的分段字段。
   if (changed.count("bluestore_onode_segment_size")) {
     segment_size = (cct->_conf.get_val<Option::size_t>("bluestore_onode_segment_size"));
   }
@@ -2056,6 +2263,7 @@ void BlueStore::handle_conf_change(const ConfigProxy& conf,
       _set_blob_size();
     }
   }
+  // 延迟写字节阈值和批次触发数量由同一次配置刷新更新。
   if (changed.count("bluestore_prefer_deferred_size") ||
       changed.count("bluestore_prefer_deferred_size_hdd") ||
       changed.count("bluestore_prefer_deferred_size_ssd") ||
@@ -2068,6 +2276,7 @@ void BlueStore::handle_conf_change(const ConfigProxy& conf,
       _set_alloc_sizes();
     }
   }
+  // 每次设备操作折算的成本与限流总额度分别配置。
   if (changed.count("bluestore_throttle_cost_per_io") ||
       changed.count("bluestore_throttle_cost_per_io_hdd") ||
       changed.count("bluestore_throttle_cost_per_io_ssd")) {
@@ -2078,12 +2287,14 @@ void BlueStore::handle_conf_change(const ConfigProxy& conf,
   if (changed.count("bluestore_throttle_bytes") ||
       changed.count("bluestore_throttle_deferred_bytes") ||
       changed.count("bluestore_throttle_trace_rate")) {
+    // 将普通写和延迟写的额度变化交给限流器。
     throttle.reset_throttle(conf);
   }
   if (changed.count("bluestore_cache_data_shard_weighted")) {
     cache_data_shard_weighted =
       conf.get_val<bool>("bluestore_cache_data_shard_weighted");
   }
+  // 后台线程按更新后的最大间隔检查低流量延迟写。
   if (changed.count("bluestore_max_defer_interval")) {
     if (bdev) {
       _set_max_defer_interval();
@@ -2093,9 +2304,11 @@ void BlueStore::handle_conf_change(const ConfigProxy& conf,
       changed.count("osd_memory_base") ||
       changed.count("osd_memory_cache_min") ||
       changed.count("osd_memory_expected_fragmentation")) {
+    // 发布新的内存配置版本，供后台线程下一轮读取。
     _update_osd_memory_options();
   }
   if (changed.count("bluestore_allocator_lookup_policy")) {
+    // 后续分配请求按新策略决定是否沿用上次查找位置。
     _update_allocator_lookup_policy();
   }
   if (changed.count("bluestore_volume_selection_reserved_factor") ||
@@ -2110,6 +2323,7 @@ void BlueStore::handle_conf_change(const ConfigProxy& conf,
   }
 }
 
+// 解析压缩模式、目标块大小和默认算法，建立按算法编号访问的实现表。
 void BlueStore::_set_compression()
 {
   auto m = Compressor::get_comp_mode_type(cct->_conf->bluestore_compression_mode);
@@ -2121,12 +2335,14 @@ void BlueStore::_set_compression()
          << cct->_conf->bluestore_compression_mode
          << "' for bluestore_compression_mode, reverting to 'none'"
          << dendl;
+    // 未识别的模式禁用压缩，避免沿用先前的有效模式。
     comp_mode = Compressor::COMP_NONE;
     string s("unknown mode: ");
     s += cct->_conf->bluestore_compression_mode;
     _set_compression_alert(true, s.c_str());
   }
 
+  // 显式最小块长优先，零值表示改用介质对应的默认值。
   if (cct->_conf->bluestore_compression_min_blob_size) {
     comp_min_blob_size = cct->_conf->bluestore_compression_min_blob_size;
   } else {
@@ -2138,6 +2354,7 @@ void BlueStore::_set_compression()
     }
   }
 
+  // 最大块长独立取值，顺序访问提示会用到这一档。
   if (cct->_conf->bluestore_compression_max_blob_size) {
     comp_max_blob_size = cct->_conf->bluestore_compression_max_blob_size;
   } else {
@@ -2148,6 +2365,7 @@ void BlueStore::_set_compression()
       comp_max_blob_size = cct->_conf->bluestore_compression_max_blob_size_ssd;
     }
   }
+  // 首次初始化时按算法编号建立表，以便读取使用不同算法的历史块。
   if (compressors.size() == 0) {
     compressors.resize(Compressor::COMP_ALG_LAST);
     compressors[Compressor::COMP_ALG_NONE] = nullptr;
@@ -2160,6 +2378,7 @@ void BlueStore::_set_compression()
   auto alg_name = cct->_conf->bluestore_compression_algorithm;
   CompressorRef c =
    !alg_name.empty() ? Compressor::create(cct, alg_name) : CompressorRef();
+  // 默认压缩器创建成功后保存实际算法编号。
   if (c) {
     ceph_assert(c->get_type() < int(compressors.size()));
     def_compressor_alg = c->get_type();
@@ -2172,6 +2391,7 @@ void BlueStore::_set_compression()
     } else {
       _clear_compression_alert();
     }
+    // 未指定算法或加载失败时回退到无压缩实现。
     def_compressor_alg = Compressor::COMP_ALG_NONE;
     alg_name = "(none)";
   }
@@ -2183,9 +2403,11 @@ void BlueStore::_set_compression()
 	   << dendl;
 }
 
+// 先恢复无校验默认值，仅在配置能解析出有效算法时覆盖。
 void BlueStore::_set_csum()
 {
   csum_type = Checksummer::CSUM_NONE;
+  // 算法名解析结果必须大于无校验枚举值才会被采用。
   int t = Checksummer::get_csum_string_type(cct->_conf->bluestore_csum_type);
   if (t > Checksummer::CSUM_NONE)
     csum_type = t;
@@ -2195,6 +2417,7 @@ void BlueStore::_set_csum()
 	   << dendl;
 }
 
+// 设置单次设备操作折算的限流字节成本，零配置按介质选择。
 void BlueStore::_set_throttle_params()
 {
   if (cct->_conf->bluestore_throttle_cost_per_io) {
@@ -2211,6 +2434,7 @@ void BlueStore::_set_throttle_params()
   dout(10) << __func__ << " throttle_cost_per_io " << throttle_cost_per_io
 	   << dendl;
 }
+// 确定写入拆分和邻域复用搜索使用的最大块长。
 void BlueStore::_set_blob_size()
 {
   if (cct->_conf->bluestore_max_blob_size) {
@@ -2227,6 +2451,7 @@ void BlueStore::_set_blob_size()
            << std::dec << dendl;
 }
 
+// 先更新目标、基础占用、碎片预估和下限，再递增配置版本。
 void BlueStore::_update_osd_memory_options()
 {
   osd_memory_target = cct->_conf.get_val<Option::size_t>("osd_memory_target");
@@ -2243,6 +2468,7 @@ void BlueStore::_update_osd_memory_options()
 }
 
 
+// 控制分配请求使用上次查找位置还是从零开始查找。
 void BlueStore::_update_allocator_lookup_policy()
 {
   auto policy = cct->_conf.get_val<string>("bluestore_allocator_lookup_policy");
@@ -2260,6 +2486,7 @@ void BlueStore::_update_allocator_lookup_policy()
           << dendl;
 }
 
+// 载入缓存总量与分配比例，保留扣除元数据和数据库预算后的数据份额。
 int BlueStore::_set_cache_sizes()
 {
   ceph_assert(bdev);
@@ -2270,6 +2497,7 @@ int BlueStore::_set_cache_sizes()
       cct->_conf.get_val<double>("bluestore_cache_age_bin_interval");
   cache_data_shard_weighted =
       cct->_conf.get_val<bool>("bluestore_cache_data_shard_weighted");
+  // 分别解析各类缓存的年龄区间，后台线程会据此轮转访问历史。
   auto _set_bin = [&](std::string conf_name, std::vector<uint64_t>* intervals)
   {
     std::string intervals_str = cct->_conf.get_val<std::string>(conf_name);
@@ -2292,6 +2520,7 @@ int BlueStore::_set_cache_sizes()
   osd_memory_cache_resize_interval = 
       cct->_conf.get_val<double>("osd_memory_cache_resize_interval");
 
+  // 总预算未显式指定时根据介质类型选择默认字节数。
   if (cct->_conf->bluestore_cache_size) {
     cache_size = cct->_conf->bluestore_cache_size;
   } else {
@@ -2304,6 +2533,7 @@ int BlueStore::_set_cache_sizes()
   }
 
   cache_meta_ratio = cct->_conf.get_val<double>("bluestore_cache_meta_ratio");
+  // 各类比例必须在零到一之间，越界会导致设备初始化失败。
   if (cache_meta_ratio < 0 || cache_meta_ratio > 1.0) {
     derr << __func__ << " bluestore_cache_meta_ratio (" << cache_meta_ratio
          << ") must be in range [0,1.0]" << dendl;
@@ -2324,6 +2554,7 @@ int BlueStore::_set_cache_sizes()
     return -EINVAL;
   }
 
+  // 即使单项合法，总和超过全部预算也要拒绝。
   if (cache_meta_ratio + cache_kv_ratio + cache_kv_onode_ratio > 1.0) {
     derr << __func__ << " bluestore_cache_meta_ratio (" << cache_meta_ratio
          << ") + bluestore_cache_kv_ratio (" << cache_kv_ratio
@@ -2333,6 +2564,7 @@ int BlueStore::_set_cache_sizes()
     return -EINVAL;
   }
 
+  // 剩余额度供对象数据使用，浮点舍入产生的负尾差按零处理。
   cache_data_ratio = (double)1.0 - 
                      (double)cache_meta_ratio - 
                      (double)cache_kv_ratio - 
@@ -3388,10 +3620,12 @@ int BlueStore::write_bdev_label(
 }
 
 
+// 设定物理分配上限、延迟写字节阈值和待发事务数量阈值。
 void BlueStore::_set_alloc_sizes(void)
 {
   max_alloc_size = cct->_conf->bluestore_max_alloc_size;
 
+  // 显式值为零时按介质选择阈值，不能直接据此断定关闭了延迟写。
   if (cct->_conf->bluestore_prefer_deferred_size) {
     prefer_deferred_size = cct->_conf->bluestore_prefer_deferred_size;
   } else {
@@ -3402,6 +3636,7 @@ void BlueStore::_set_alloc_sizes(void)
     }
   }
 
+  // 批次阈值按积压事务数量比较，与单次写入的字节阈值分开配置。
   if (cct->_conf->bluestore_deferred_batch_ops) {
     deferred_batch_ops = cct->_conf->bluestore_deferred_batch_ops;
   } else {
@@ -3421,10 +3656,12 @@ void BlueStore::_set_alloc_sizes(void)
 	   << dendl;
 }
 
+// 打开对象数据设备，并把写入完成与空间丢弃完成接到不同回调。
 int BlueStore::_open_bdev(bool create)
 {
   ceph_assert(bdev == NULL);
   string p = path + "/block";
+  // 两类回调都以当前存储实例为私有参数，另一参数由具体请求提供。
   bdev = BlockDevice::create(cct, p, aio_cb, static_cast<void*>(this), discard_cb, static_cast<void*>(this), "bluestore");
   int r = 0;
   int plugin_preload_r = 0;
@@ -3486,12 +3723,14 @@ int BlueStore::_open_bdev(bool create)
   }
 
   // initialize global block parameters
+  // 设备块大小决定补齐和校验的基础粒度，后续位运算要求它是二的幂。
   block_size = bdev->get_block_size();
   block_mask = ~(block_size - 1);
   block_size_order = std::countr_zero(block_size);
   ceph_assert(block_size == 1u << block_size_order);
   _set_max_defer_interval();
   // and set cache_size based on device type
+  // 缓存预算校验失败时先关闭已打开的设备，再释放设备实例。
   r = _set_cache_sizes();
   if (r < 0) {
     goto fail_close;
@@ -3504,11 +3743,13 @@ int BlueStore::_open_bdev(bool create)
  fail_close:
   bdev->close();
  fail:
+  // 打开失败与后续初始化失败共用销毁路径，清空指针后返回原错误。
   delete bdev;
   bdev = NULL;
   return r;
 }
 
+// 校验设备在扣除盘上保留区域后仍有可用空间。
 void BlueStore::_validate_bdev()
 {
   ceph_assert(bdev);
@@ -3516,6 +3757,7 @@ void BlueStore::_validate_bdev()
   ceph_assert(dev_size > _get_ondisk_reserved());
 }
 
+// 关闭底层设备后清除实例指针，避免后续配置刷新继续使用它。
 void BlueStore::_close_bdev()
 {
   ceph_assert(bdev);
@@ -4177,6 +4419,7 @@ int BlueStore::_is_bluefs(bool create, bool* ret)
 * opens both DB and dependant super_meta, FreelistManager and allocator
 * in the proper order
 */
+// 按依赖顺序打开设备、数据库和分配器，为可写挂载准备日志重放窗口。
 int BlueStore::_open_db_and_around(
   bool read_only,
   bool to_repair,
@@ -4187,6 +4430,7 @@ int BlueStore::_open_db_and_around(
           << ", to_repair=" << to_repair
           << ", deferred=" << (replay_deferred?"apply,remove":"no action")
           << dendl;
+  // 此入口只在可写模式重放并清理日志，首次打开数据库仍采用只读模式。
   ceph_assert(read_only == false || replay_deferred == false);
   std::vector<std::string> keys_to_remove;
   alloc_recovery_policy = policy;
@@ -4200,6 +4444,7 @@ int BlueStore::_open_db_and_around(
       return r;
     }
 
+    // 存储类型不匹配时不能按本格式解释后续元数据。
     if (type != "bluestore") {
       derr << __func__ << " expected bluestore, but type is " << type << dendl;
       return -EIO;
@@ -4217,10 +4462,12 @@ int BlueStore::_open_db_and_around(
   if (r < 0)
     goto out_fsid;
 
+  // 先取得实例标识文件锁，避免另一进程同时接管同一存储目录。
   r = _lock_fsid();
   if (r < 0)
     goto out_fsid;
 
+  // 打开已有数据设备，随后才能建立数据库与分配器。
   r = _open_bdev(false);
   if (r < 0)
     goto out_fsid;
@@ -4230,10 +4477,12 @@ int BlueStore::_open_db_and_around(
 
   // open in read-only first to read FM list and init allocator
   // as they might be needed for some BlueFS procedures
+  // 第一次只读打开数据库，避免重放期间数据库自行分配新空间。
   r = _open_db(false, false, true);
   if (r < 0)
     goto out_bdev;
 
+  // 先读取存储格式和编号上界，再按现有布局恢复空闲空间信息。
   r = _open_super_meta();
   if (r < 0) {
     goto out_db;
@@ -4243,15 +4492,18 @@ int BlueStore::_open_db_and_around(
   if (r < 0)
     goto out_db;
 
+  // 初始化分配器失败时从空闲空间管理器开始反向清理。
   r = _init_alloc();
   if (r < 0)
     goto out_fm;
 
+  // 多标签设备还要保留副本位置，防止分配给对象数据。
   if (bdev_label_multi) {
     _main_bdev_label_try_reserve();
   }
   // This is the place where we can apply deferred writes
   // without risk of some interaction with RocksDB allocating.
+  // 在重新打开数据库前重放延迟写，此处没有接收重放返回的错误码。
   if (replay_deferred) {
     _deferred_replay(&keys_to_remove);
   }
@@ -4262,6 +4514,7 @@ int BlueStore::_open_db_and_around(
   // load allocated extents from bluefs into allocator.
   // And now it's time to do that
   //
+  // 恢复后关闭只读实例，按调用方要求重新打开数据库。
   _close_db();
   r = _open_db(false, to_repair, read_only);
   if (r < 0) {
@@ -4272,11 +4525,13 @@ int BlueStore::_open_db_and_around(
     _post_init_alloc();
   }
 
+  // 重开成功后按收集的键清理日志，收集发生在每条记录解码之前。
   if (replay_deferred && !keys_to_remove.empty()) {
     KeyValueDB::Transaction deferred_keys_remove_txn = db->get_transaction();
     for (auto& s : keys_to_remove) {
       deferred_keys_remove_txn->rm_single_key(PREFIX_DEFERRED, s);
     }
+    // 同步提交待删键，此处也没有检查同步提交的返回值。
     db->submit_transaction_sync(deferred_keys_remove_txn);
   }
 
@@ -4287,6 +4542,7 @@ int BlueStore::_open_db_and_around(
     // Changes to the allocation map (alloc/release) are not updated inline and will only be stored on umount()
     // This means that we should not use the existing file on failure case (unplanned shutdown) and must resort
     //  to recovery from RocksDB::ONodes
+    // 可写期间不会逐笔更新分配文件，必须使旧快照失效以免异常重启误用。
     r = invalidate_allocation_file_on_bluefs();
     if (r != 0) {
       derr << __func__ << "::NCB::invalidate_allocation_file_on_bluefs() failed!" << dendl;
@@ -4304,6 +4560,7 @@ int BlueStore::_open_db_and_around(
 
   return 0;
 
+// 按已完成的初始化阶段逆序释放资源，保留触发退出的错误码。
 out_alloc:
   _close_alloc();
 out_fm:
@@ -4681,8 +4938,10 @@ void BlueStore::_dump_alloc_on_failure()
   }
 }
 
+// 从集合记录恢复内存集合、缓存归属和事务排序器。
 int BlueStore::_open_collections()
 {
+  // 集合表已有内容时直接沿用，不重复创建排序队列。
   if (!coll_map.empty()) {
     // could be opened from another path
     dout(20) << __func__ << "::NCB::collections are already opened, nothing to do" << dendl;
@@ -4691,6 +4950,7 @@ int BlueStore::_open_collections()
 
   dout(10) << __func__ << dendl;
   collections_had_errors = false;
+  // 只扫描集合前缀，具体对象留到访问时再加载。
   KeyValueDB::Iterator it = db->get_iterator(PREFIX_COLL);
   size_t load_cnt = 0;
   for (it->upper_bound(string());
@@ -4698,6 +4958,7 @@ int BlueStore::_open_collections()
        it->next()) {
     coll_t cid;
     if (cid.parse(it->key())) {
+      // 按集合标识选取缓存分片，与新建集合时保持一致。
       auto c = ceph::make_ref<Collection>(
 	  this,
 	  onode_cache_shards[cid.hash_to_shard(onode_cache_shards.size())],
@@ -4706,6 +4967,7 @@ int BlueStore::_open_collections()
       bufferlist bl = it->value();
       auto p = bl.cbegin();
       try {
+        // 解码集合前缀位数等元数据，内容损坏时返回读取错误。
         decode(c->cnode, p);
       } catch (ceph::buffer::error& e) {
         derr << __func__ << " failed to decode cnode, key:"
@@ -4714,11 +4976,13 @@ int BlueStore::_open_collections()
       }   
       dout(20) << __func__ << " opened " << cid << " " << c
 	       << " " << c->cnode << dendl;
+      // 在发布到活跃表前接好排序器，后续事务可直接使用集合句柄。
       _osr_attach(c.get());
       coll_map[cid] = c;
       load_cnt++;
     } else {
       derr << __func__ << " unrecognized collection " << it->key() << dendl;
+      // 集合名解析失败仅记录异常并继续扫描，与集合值解码失败不同。
       collections_had_errors = true;
     }
   }
@@ -4746,6 +5010,7 @@ void BlueStore::_fsck_collections(int64_t* errors)
   }
 }
 
+// 从存储元数据恢复映射表布局，没有显式记录时沿用旧布局。
 void BlueStore::_set_per_pool_omap()
 {
   per_pool_omap = OMAP_BULK;
@@ -5759,6 +6024,7 @@ int BlueStore::mount_readonly()
   });
 
   // replay pending deferred, but do not prepare keys for removal
+  // 这里保留日志键并向上返回重放错误，失败时不发布已挂载状态。
   r = _deferred_replay(nullptr);
   if (r < 0) {
     return r;
@@ -5859,6 +6125,7 @@ int BlueStore::_umount_readonly()
   return 0;
 }
 
+// 可写挂载先恢复存储布局和延迟数据，再启动事务处理线程。
 int BlueStore::_mount()
 {
   dout(5) << __func__ << " path " << path << dendl;
@@ -5869,6 +6136,7 @@ int BlueStore::_mount()
       return r;
     }
   }
+  // 挂载时选定写入实现，后续对象写入按此开关分流。
   use_write_v2 = cct->_conf.get_val<bool>("bluestore_write_v2");
   if (cct->_conf.get_val<bool>("bluestore_write_v2_random")) {
     srand(time(NULL) * 11 + 3);
@@ -5893,6 +6161,7 @@ int BlueStore::_mount()
     }
   }
 
+  // 上层允许的对象大小不能超出本存储实现能表示的范围。
   if (cct->_conf->osd_max_object_size > OBJECT_MAX_SIZE) {
     derr << __func__ << " osd_max_object_size "
 	 << cct->_conf->osd_max_object_size << " > bluestore max "
@@ -5900,22 +6169,26 @@ int BlueStore::_mount()
     return -EINVAL;
   }
 
+  // 最后一个参数开启延迟写重放，在集合对外可用前恢复已提交的数据。
   int r = _open_db_and_around(false, false, alloc_recovery_policy_t::strict, true);
   if (r < 0) {
     return r;
   }
+  // 后续任一步失败都由作用域守卫关闭已打开的资源。
   auto close_db = make_scope_guard([&] {
     if (!mounted) {
       _close_db_and_around();
     }
   });
 
+  // 先升级存储元数据，再按当前格式加载集合。
   r = _upgrade_super();
   if (r < 0) {
     return r;
   }
 
   // The recovery process for allocation-map needs to open collection early
+  // 为已有集合恢复内存节点和排序器。
   r = _open_collections();
   if (r < 0) {
     return r;
@@ -5931,6 +6204,7 @@ int BlueStore::_mount()
     return r;
   }
 
+  // 数据库与集合就绪后启动同步、收尾和回调线程。
   _kv_start();
   auto stop_kv = make_scope_guard([&] {
     if (!mounted) {
@@ -5960,15 +6234,18 @@ int BlueStore::_mount()
 
   claim_range_stress_thread.init();
 
+  // 最后发布挂载成功，取消前面各层守卫的失败清理。
   mounted = true;
   return 0;
 }
 
+// 卸载先排空在途事务，再关闭负责提交的线程和底层资源。
 int BlueStore::umount()
 {
   dout(5) << __func__ << dendl;
   ceph_assert(_kv_only || mounted);
   claim_range_stress_thread.shutdown();
+  // 此时同步与收尾线程仍需运行，才能完成最后的延迟写和回收。
   _osr_drain_all();
 
   if (bluefs) {
@@ -5982,8 +6259,10 @@ int BlueStore::umount()
   if (!_kv_only) {
     mempool_thread.shutdown();
     dout(20) << __func__ << " stopping kv thread" << dendl;
+    // 排空后停止数据库工作线程，等待已移交的回调执行完。
     _kv_stop();
     // skip cache cleanup step on fast shutdown
+    // 快速关闭模式跳过常规缓存清空，数据库关闭仍会执行。
     if (likely(!m_fast_shutdown)) {
       _shutdown_cache();
     }
@@ -8924,6 +9203,7 @@ void BlueStore::_check_legacy_min_alloc_size_alert()
 // ---------------
 // cache
 
+// 在集合表读锁下取得活跃集合引用，未发布或已删除时返回空引用。
 BlueStore::CollectionRef BlueStore::_get_collection(const coll_t& cid)
 {
   std::shared_lock l(coll_lock);
@@ -8933,6 +9213,7 @@ BlueStore::CollectionRef BlueStore::_get_collection(const coll_t& cid)
   return cp->second;
 }
 
+// 按对象归属在活跃归置组集合中查找匹配项。
 BlueStore::CollectionRef BlueStore::_get_collection_by_oid(const ghobject_t& oid)
 {
   std::shared_lock l(coll_lock);
@@ -8949,6 +9230,7 @@ BlueStore::CollectionRef BlueStore::_get_collection_by_oid(const ghobject_t& oid
   return CollectionRef();
 }
 
+// 事务收尾时暂存被移除集合的引用，稍后统一检查残留对象。
 void BlueStore::_queue_reap_collection(CollectionRef& c)
 {
   dout(10) << __func__ << " " << c << " " << c->cid << dendl;
@@ -8957,6 +9239,7 @@ void BlueStore::_queue_reap_collection(CollectionRef& c)
   removed_collections.push_back(c);
 }
 
+// 在收尾线程中回收没有待提交对象的集合。
 void BlueStore::_reap_collections()
 {
 
@@ -8964,6 +9247,7 @@ void BlueStore::_reap_collections()
   {
     // _queue_reap_collection and this in the same thread.
     // So no need a lock.
+    // 先取走本轮待检查列表，仍忙的集合留待下一轮。
     if (!removed_collections.empty())
       removed_colls.swap(removed_collections);
     else
@@ -8976,6 +9260,7 @@ void BlueStore::_reap_collections()
     dout(10) << __func__ << " " << c << " " << c->cid << dendl;
     if (c->onode_space.map_any([&](Onode* o) {
 	  ceph_assert(!o->exists);
+	  // 已删除的节点也可能有未提交变更，遇到一个就保留整个集合。
 	  if (o->flushing_count.load()) {
 	    dout(10) << __func__ << " " << c << " " << c->cid << " " << o->oid
 		     << " flush_txns " << o->flushing_count << dendl;
@@ -8986,6 +9271,7 @@ void BlueStore::_reap_collections()
       ++p;
       continue;
     }
+    // 所有节点均无待提交变化后清空缓存并释放本轮引用。
     c->onode_space.clear();
     p = removed_colls.erase(p);
     dout(10) << __func__ << " " << c << " " << c->cid << " done" << dendl;
@@ -8993,6 +9279,7 @@ void BlueStore::_reap_collections()
   if (removed_colls.empty()) {
     dout(10) << __func__ << " all reaped" << dendl;
   } else {
+    // 把无法回收的集合放回列表，下次收尾时再次检查。
     removed_collections.splice(removed_collections.begin(), removed_colls);
   }
 }
@@ -9023,17 +9310,21 @@ void BlueStore::refresh_perf_counters()
 // ---------------
 // read operations
 
+// 打开已有集合仅查活跃表，不会隐式创建新集合。
 ObjectStore::CollectionHandle BlueStore::open_collection(const coll_t& cid)
 {
   return _get_collection(cid);
 }
 
+// 为建集合事务预留句柄，正式发布要等创建操作执行。
 ObjectStore::CollectionHandle BlueStore::create_new_collection(
   const coll_t& cid)
 {
+  // 在表写锁内绑定缓存、暂存句柄和接续同名排序器。
   std::unique_lock l{coll_lock};
   auto c = ceph::make_ref<Collection>(
     this,
+    // 按集合哈希分别选择元数据和对象数据缓存分片。
     onode_cache_shards[cid.hash_to_shard(onode_cache_shards.size())],
     buffer_cache_shards[cid.hash_to_shard(buffer_cache_shards.size())],
     cid);
@@ -9042,10 +9333,12 @@ ObjectStore::CollectionHandle BlueStore::create_new_collection(
   return c;
 }
 
+// 为活跃或尚待创建的集合设置应用与提交回调的接收队列。
 void BlueStore::set_collection_commit_queue(
     const coll_t& cid,
     ContextQueue *commit_queue)
 {
+  // 空指针不会清除已有队列，未配置时排队路径使用默认完成线程。
   if (commit_queue) {
     std::shared_lock l(coll_lock);
     if (coll_map.count(cid)) {
@@ -9187,6 +9480,7 @@ int BlueStore::set_collection_opts(
   return 0;
 }
 
+// 在集合读锁保护下查找对象，并按逻辑范围读取当前内容。
 int BlueStore::read(
   CollectionHandle &c_,
   const ghobject_t& oid,
@@ -9201,12 +9495,14 @@ int BlueStore::read(
   dout(15) << __func__ << " " << cid << " " << oid
 	   << " 0x" << std::hex << offset << "~" << length << std::dec
 	   << dendl;
+  // 集合已删除时直接返回不存在，无需查找节点。
   if (!c->exists)
     return -ENOENT;
 
   bl.clear();
   int r;
   {
+    // 与对象写操作互斥，保持从节点查找到数据拼装期间的映射一致。
     std::shared_lock l(c->lock);
     auto start1 = mono_clock::now();
     OnodeRef o = c->get_onode(oid, false);
@@ -9215,11 +9511,13 @@ int BlueStore::read(
       mono_clock::now() - start1,
       cct->_conf->bluestore_log_op_age,
       "", l_bluestore_slow_read_onode_meta_count);
+    // 缓存可能保存已删除对象的占位节点，取得引用后仍须检查存在标志。
     if (!o || !o->exists) {
       r = -ENOENT;
       goto out;
     }
 
+    // 起点和长度同时为零约定为读取整个对象。
     if (offset == length && offset == 0)
       length = o->onode.size;
 
@@ -9258,6 +9556,7 @@ int BlueStore::read(
   return r;
 }
 
+// 按逻辑映射拆分读请求，缓存命中直接交付，缺口按底层块归组。
 void BlueStore::_read_cache(
   OnodeRef& o,
   uint64_t offset,
@@ -9271,6 +9570,7 @@ void BlueStore::_read_cache(
   uint64_t pos = offset;
   auto lp = o->extent_map.seek_lextent(offset);
   while (left > 0 && lp != o->extent_map.extent_map.end()) {
+    // 跳过未映射的空洞，最终拼装时按逻辑位置补零。
     if (pos < lp->logical_offset) {
       unsigned hole = lp->logical_offset - pos;
       if (hole >= left) {
@@ -9282,12 +9582,14 @@ void BlueStore::_read_cache(
       left -= hole;
     }
     BlobRef& bptr = lp->blob;
+    // 把当前对象位置换算成块内偏移，单次查询不跨越本条映射。
     unsigned l_off = pos - lp->logical_offset;
     unsigned b_off = l_off + lp->blob_offset;
     unsigned b_len = std::min(left, lp->length - l_off);
 
     ready_regions_t cache_res;
     interval_set<uint32_t> cache_interval;
+    // 缓存按对象偏移索引，可以读到尚未写回设备的新数据。
     o->bc.read(
       o->c->cache, pos, b_len, cache_res, cache_interval,
       read_cache_policy);
@@ -9300,6 +9602,7 @@ void BlueStore::_read_cache(
     uint64_t chunk_size = bptr->get_blob().get_chunk_size(block_size);
     while (b_len > 0) {
       unsigned l;
+      // 已命中当前位置就直接转移数据，不再为这些字节生成读请求。
       if (pc != cache_res.end() &&
           pc->first == pos) {
         l = pc->second.length();
@@ -9309,6 +9612,7 @@ void BlueStore::_read_cache(
         ++pc;
       } else {
         l = b_len;
+        // 缺口止于下一处命中，避免设备旧值覆盖缓存内容。
         if (pc != cache_res.end()) {
           ceph_assert(pc->first > pos);
           l = pc->first - pos;
@@ -9319,6 +9623,7 @@ void BlueStore::_read_cache(
         {
           uint64_t r_off = b_off;
           uint64_t r_len = l;
+          // 向前后扩大到校验块边界，同时保留原请求在读缓冲内的位置。
           uint64_t front = r_off % chunk_size;
           if (front) {
             r_off -= front;
@@ -9332,6 +9637,7 @@ void BlueStore::_read_cache(
           regions2read_t& r2r = blobs2read[bptr];
           if (r2r.size()) {
             read_req_t& pre = r2r.back();
+            // 相邻或重叠的对齐读合并，分别保留各逻辑片段的截取参数。
             if (r_off <= (pre.r_off + pre.r_len)) {
               front += (r_off - pre.r_off);
               pre.r_len += (r_off + r_len - pre.r_off - pre.r_len);
@@ -9339,6 +9645,7 @@ void BlueStore::_read_cache(
               merged = true;
             }
           }
+          // 无法合并时为该块新建一段设备读取计划。
           if (!merged) {
             read_req_t req(r_off, r_len);
             req.regs.emplace_back(region_t(pos, b_off, l, front));
@@ -9346,6 +9653,7 @@ void BlueStore::_read_cache(
           }
         }
       }
+      // 同时推进对象位置和块内位置，耗尽当前映射后再切换。
       pos += l;
       b_off += l;
       left -= l;
@@ -9355,6 +9663,7 @@ void BlueStore::_read_cache(
   }
 }
 
+// 将缓存缺口转换成设备读取，压缩块和普通块使用不同结果缓冲。
 int BlueStore::_prepare_read_ioc(
   blobs2read_t& blobs2read,
   vector<bufferlist>* compressed_blob_bls,
@@ -9365,14 +9674,17 @@ int BlueStore::_prepare_read_ioc(
     regions2read_t& r2r = p.second;
     dout(20) << __func__ << "  blob " << *bptr << " need "
              << r2r << dendl;
+    // 压缩数据须读取整个盘上块，解压后才能按逻辑偏移切片。
     if (bptr->get_blob().is_compressed()) {
       // read the whole thing
       if (compressed_blob_bls->empty()) {
         // ensure we avoid any reallocation on subsequent blobs
+        // 预留结果容器容量，避免后续扩容移动已交给设备的缓冲对象。
         compressed_blob_bls->reserve(blobs2read.size());
       }
       compressed_blob_bls->push_back(bufferlist());
       bufferlist& bl = compressed_blob_bls->back();
+      // 展开物理映射，每个区间的读取结果汇入同一压缩缓冲。
       auto r = bptr->get_blob().map(
         0, bptr->get_blob().get_ondisk_size(),
         [&](uint64_t offset, uint64_t length) {
@@ -9383,6 +9695,7 @@ int BlueStore::_prepare_read_ioc(
         });
       if (r < 0) {
         derr << __func__ << " bdev-read failed: " << cpp_strerror(r) << dendl;
+        // 设备读取错误向上传递，其他非预期返回值触发断言。
         if (r == -EIO) {
           // propagate EIO to caller
           return r;
@@ -9391,6 +9704,7 @@ int BlueStore::_prepare_read_ioc(
       }
     } else {
       // read the pieces
+      // 普通块只需读取合并后的对齐区间，每段保留独立结果。
       for (auto& req : r2r) {
         dout(20) << __func__ << "    region 0x" << std::hex
                  << req.regs.front().logical_offset
@@ -9424,6 +9738,7 @@ int BlueStore::_prepare_read_ioc(
   return 0;
 }
 
+// 校验设备数据并还原逻辑片段，最后与缓存命中和空洞按序拼接。
 int BlueStore::_generate_read_result_bl(
   OnodeRef& o,
   uint64_t offset,
@@ -9443,25 +9758,30 @@ int BlueStore::_generate_read_result_bl(
     regions2read_t& r2r = b2r_it->second;
     dout(20) << __func__ << "  blob " << *bptr << " need "
              << r2r << dendl;
+    // 压缩结果按准备请求时相同的块遍历次序取出。
     if (bptr->get_blob().is_compressed()) {
       ceph_assert(p != compressed_blob_bls.end());
       bufferlist& compressed_bl = *p++;
       uint32_t offset = r2r.front().regs.front().logical_offset;
       uint32_t blob_offset = r2r.front().regs.front().blob_xoffset;
       uint32_t length = r2r.front().regs.front().length;
+      // 先校验盘上压缩字节，失败时显式标记供调用方决定是否重读。
       if (_verify_csum(o, &bptr->get_blob(), 0, compressed_bl, offset) < 0) {
         *csum_error = true;
         return -EIO;
       }
       bufferlist raw_bl;
+      // 校验通过后解压，解压错误直接返回且不设置校验错误标志。
       auto r = _decompress(compressed_bl, &raw_bl);
       if (r < 0)
         return r;
+      // 允许回填时取首个请求片段写入对象缓存。
       if (buffered) {
         bufferlist region_buffer;
         region_buffer.substr_of(raw_bl, blob_offset, length);
         o->bc.did_read(o->c->cache, offset, std::move(region_buffer));
       }
+      // 同一压缩块只解压一次，各请求再按块内逻辑偏移取数。
       for (auto& req : r2r) {
         for (auto& r : req.regs) {
           ready_regions[r.logical_offset].substr_of(
@@ -9471,12 +9791,14 @@ int BlueStore::_generate_read_result_bl(
     } else {
       for (auto& req : r2r) {
         uint64_t offset = r2r.front().regs.front().logical_offset;
+        // 普通块按实际设备读取起点校验，包含为对齐额外读取的字节。
         if (_verify_csum(o, &bptr->get_blob(), req.r_off, req.bl, offset) < 0) {
           *csum_error = true;
           return -EIO;
         }
 
         // prune and keep result
+        // 按各自的前缀长度裁去对齐部分，只交付实际需要的区间。
         for (const auto& r : req.regs) {
           if (buffered) {
             bufferlist region_buffer;
@@ -9495,6 +9817,7 @@ int BlueStore::_generate_read_result_bl(
   auto pr = ready_regions.begin();
   auto pr_end = ready_regions.end();
   uint64_t pos = 0;
+  // 按逻辑位置合并来自缓存和设备的片段，直到覆盖整个请求。
   while (pos < length) {
     if (pr != pr_end && pr->first == pos + offset) {
       dout(30) << __func__ << " assemble 0x" << std::hex << pos
@@ -9505,6 +9828,7 @@ int BlueStore::_generate_read_result_bl(
       ++pr;
     } else {
       uint64_t l = length - pos;
+      // 下一个片段尚未开始时补零到其起点，没有后续片段就补到请求末尾。
       if (pr != pr_end) {
         ceph_assert(pr->first > pos + offset);
         l = pr->first - (pos + offset);
@@ -9516,6 +9840,7 @@ int BlueStore::_generate_read_result_bl(
       pos += l;
     }
   }
+  // 最终长度和消费位置必须一致，不能留下未拼入的片段。
   ceph_assert(bl.length() == length);
   ceph_assert(pos == length);
   ceph_assert(pr == pr_end);
@@ -9566,6 +9891,7 @@ void BlueStore::_measure_static_frag(
   logger->tinc_with_max(l_bluestore_static_frag_lat, finish - start);
 }
 
+// 从当前对象视图读取指定范围，校验失败时按配置限制重新读取次数。
 int BlueStore::_do_read(
   Collection *c,
   OnodeRef& o,
@@ -9584,6 +9910,7 @@ int BlueStore::_do_read(
            << o->onode.size << ")" << dendl;
   bl.clear();
 
+  // 起点已到对象末尾时返回零字节，读改写调用方可自行补齐。
   if (offset >= o->onode.size) {
     return r;
   }
@@ -9591,6 +9918,7 @@ int BlueStore::_do_read(
   // generally, don't buffer anything, unless the client explicitly requests
   // it.
   bool buffered = false;
+  // 访问建议决定是否回填新读数据，已有写缓冲的可见性另行判断。
   if (op_flags & CEPH_OSD_OP_FLAG_FADVISE_WILLNEED) {
     dout(20) << __func__ << " will do buffered read" << dendl;
     buffered = true;
@@ -9601,11 +9929,13 @@ int BlueStore::_do_read(
     buffered = true;
   }
 
+  // 将请求裁到对象末尾，避免返回末尾之外的空洞。
   if (offset + length > o->onode.size) {
     length = o->onode.size - offset;
   }
 
   auto start = mono_clock::now();
+  // 根据逻辑范围载入需要的映射分片。
   o->extent_map.fault_range(db, offset, length);
   log_latency(__func__,
     l_bluestore_read_onode_meta_lat,
@@ -9616,6 +9946,7 @@ int BlueStore::_do_read(
 
   // for deep-scrub, we only read dirty cache and bypass clean cache in
   // order to read underlying block device in case there are silent disk errors.
+  // 巡检绕过干净缓存，仍需保留尚未完成的写入结果。
   if (op_flags & CEPH_OSD_OP_FLAG_SCRUB) {
     dout(20) << __func__ << " will bypass cache and do direct read" << dendl;
     read_cache_policy = BufferSpace::BYPASS_CLEAN_CACHE;
@@ -9624,6 +9955,7 @@ int BlueStore::_do_read(
   // build blob-wise list to of stuff read (that isn't cached)
   ready_regions_t ready_regions;
   blobs2read_t blobs2read;
+  // 区分已就绪的缓存片段与仍需读取的物理范围。
   _read_cache(o, offset, length, read_cache_policy, ready_regions, blobs2read);
 
   bool is_miss = !blobs2read.empty();
@@ -9636,12 +9968,14 @@ int BlueStore::_do_read(
                              // The error isn't that much...
   vector<bufferlist> compressed_blob_bls;
   IOContext ioc(cct, NULL, !cct->_conf->bluestore_fail_eio);
+  // 先准备所有缺口的设备请求，准备失败时直接返回错误。
   r = _prepare_read_ioc(blobs2read, &compressed_blob_bls, &ioc);
   // we always issue aio for reading, so errors other than EIO are not allowed
   if (r < 0)
     return r;
 
   int64_t num_ios = blobs2read.size();
+  // 全部命中或只有空洞时无需提交设备请求。
   if (ioc.has_pending_aios()) {
     num_ios = ioc.get_num_ios();
     
@@ -9649,6 +9983,7 @@ int BlueStore::_do_read(
       miss_start_time = ceph::mono_clock::now();
     }
 
+    // 批量提交后等待完成，缓冲就绪才能校验和拼接。
     bdev->aio_submit(&ioc);
     dout(20) << __func__ << " waiting for aio" << dendl;
     ioc.aio_wait();
@@ -9656,6 +9991,7 @@ int BlueStore::_do_read(
       logger->tinc(l_bluestore_buffer_miss_lat, ceph::mono_clock::now() - miss_start_time);
     }
 
+    // 设备返回的读取错误直接上报，不走下面的校验重试。
     r = ioc.get_return_value();
     if (r < 0) {
       ceph_assert(r == -EIO); // no other errors allowed
@@ -9696,21 +10032,25 @@ int BlueStore::_do_read(
   }
 
   bool csum_error = false;
+  // 拼装时同时传入回填策略和独立的校验错误标志。
   r = _generate_read_result_bl(o, offset, length, ready_regions,
                               compressed_blob_bls, blobs2read,
                               buffered && !ioc.skip_cache(),
                               &csum_error, bl);
+  // 这里依据校验标志决定重试，其他拼装错误没有进入该分支。
   if (csum_error) {
     // Handles spurious read errors caused by a kernel bug.
     // We sometimes get all-zero pages as a result of the read under
     // high memory pressure. Retrying the failing read succeeds in most 
     // cases.
     // See also: http://tracker.ceph.com/issues/22464
+    // 耗尽重试次数后上报读错误，否则重新走完整读取路径。
     if (retry_count >= cct->_conf->bluestore_retry_disk_reads) {
       return -EIO;
     }
     return _do_read(c, o, offset, length, bl, op_flags, retry_count + 1);
   }
+  // 未标记校验失败时以结果长度覆盖拼装返回值。
   r = bl.length();
   if (retry_count) {
     logger->inc(l_bluestore_reads_with_retries);
@@ -9723,6 +10063,7 @@ int BlueStore::_do_read(
   return r;
 }
 
+// 读改写需要固定长度，读取未覆盖到的末尾按零填充。
 void inline BlueStore::_do_read_and_pad(
   Collection* c,
   OnodeRef& o,
@@ -9739,6 +10080,7 @@ void inline BlueStore::_do_read_and_pad(
   }
 }
 
+// 按块内偏移验证盘上数据，保留出错位置供定位。
 int BlueStore::_verify_csum(OnodeRef& o,
 			    const bluestore_blob_t* blob, uint64_t blob_xoffset,
 			    const bufferlist& bl,
@@ -9785,23 +10127,27 @@ int BlueStore::_verify_csum(OnodeRef& o,
     l_bluestore_csum_lat,
     mono_clock::now() - start,
     cct->_conf->bluestore_log_op_age);
+  // 启用忽略校验错误时向拼装路径返回成功，因此不会触发校验重试。
   if (cct->_conf->bluestore_ignore_data_csum) {
     return 0;
   }
   return r;
 }
 
+// 按盘上压缩头选择解压器，不能套用当前写入的默认算法。
 int BlueStore::_decompress(bufferlist& source, bufferlist* result)
 {
   int r = 0;
   auto start = mono_clock::now();
   auto i = source.cbegin();
   bluestore_compression_header_t chdr;
+  // 先消费压缩头，迭代器随后指向压缩负载。
   decode(chdr, i);
   int alg = int(chdr.type);
   CompressorRef cp =
     alg < int(compressors.size()) ? compressors[alg] : CompressorRef();
   if (!cp.get()) {
+    // 需要解压却找不到对应实现时报告读取失败。
     if (alg != Compressor::COMP_ALG_NONE) {
       // if compressor isn't available - error, because cannot return
       // decompressed data?
@@ -9814,10 +10160,12 @@ int BlueStore::_decompress(bufferlist& source, bufferlist* result)
       dout(0) << __func__
               << " [warn] Compressed Blob has got no alg in the header "
               << dendl;
+      // 无压缩算法标记表示剩余内容可原样取出。
       i.copy_all(*result);
     }
   } else {
     ceph_assert((int)cp->get_type() == alg);
+    // 使用头中记录的有效长度解压，避免把设备对齐填充当作负载。
     r = cp->decompress(i, chdr.length, *result, chdr.compressor_message);
     if (r < 0) {
       derr << __func__ << " decompression failed with exit code " << r << dendl;
@@ -10312,11 +10660,13 @@ int BlueStore::collection_bits(CollectionHandle& ch)
   return c->cnode.bits;
 }
 
+// 按对象比较顺序分页列举集合，返回下一页起点。
 int BlueStore::collection_list(
   CollectionHandle &c_, const ghobject_t& start, const ghobject_t& end, int max,
   vector<ghobject_t> *ls, ghobject_t *pnext)
 {
   Collection *c = static_cast<Collection *>(c_.get());
+  // 在取得集合读锁前等先前变更提交，数据库枚举才能见到对应主键。
   c->flush();
   dout(15) << __func__ << " " << c->cid
            << " start " << start << " end " << end << " max " << max << dendl;
@@ -10333,6 +10683,7 @@ int BlueStore::collection_list(
   return r;
 }
 
+// 兼容入口保留历史键顺序及边界选取方式。
 int BlueStore::collection_list_legacy(
   CollectionHandle &c_, const ghobject_t& start, const ghobject_t& end, int max,
   vector<ghobject_t> *ls, ghobject_t *pnext)
@@ -10354,6 +10705,7 @@ int BlueStore::collection_list_legacy(
   return r;
 }
 
+// 对集合可见范围与调用方区间求交，排除分片记录并控制分页。
 int BlueStore::_collection_list(
   Collection *c, const ghobject_t& start, const ghobject_t& end, int max,
   bool legacy, vector<ghobject_t> *ls, ghobject_t *pnext)
@@ -10367,6 +10719,7 @@ int BlueStore::_collection_list(
   ghobject_t coll_range_start, coll_range_end;
   std::vector<std::tuple<ghobject_t, ghobject_t>> ranges;
 
+  // 调用方不需要续读位置时使用局部变量接收。
   if (!pnext)
     pnext = &static_next;
 
@@ -10387,10 +10740,12 @@ int BlueStore::_collection_list(
       });
   });
 
+  // 最大对象标识表示枚举已结束，无需再构造数据库游标。
   if (start.is_max() || start.hobj.is_max()) {
     *pnext = ghobject_t::get_max();
     return 0;
   }
+  // 结合集合当前前缀位数计算临时池和普通池的独立边界。
   get_coll_range(c->cid, c->cnode.bits, &coll_range_temp_start,
                  &coll_range_temp_end, &coll_range_start, &coll_range_end, legacy);
   dout(20) << __func__
@@ -10401,6 +10756,7 @@ int BlueStore::_collection_list(
     << " start " << start << dendl;
 
   // if specified start is not specifically in the pg normal range, we should start with temp iter
+ // 从集合开头或临时对象开始时才需要先扫描非空临时段。
  if ((start == ghobject_t() ||
       start.hobj == hobject_t() ||
       start == c->cid.get_min_hobj() ||
@@ -10409,6 +10765,7 @@ int BlueStore::_collection_list(
     ranges.push_back(std::tuple(std::move(coll_range_temp_start), std::move(coll_range_temp_end)));
   }
   // if end param is in temp section, then we do not need to proceed to the normal section
+  // 若请求上界仍在临时池中，就不用再访问普通对象。
   if (!end.hobj.is_temp()) {
     ranges.push_back(std::tuple(std::move(coll_range_start), std::move(coll_range_end)));
   }
@@ -10416,6 +10773,7 @@ int BlueStore::_collection_list(
   for (const auto & [cur_range_start, cur_range_end] : ranges) {
     dout(30) << __func__ << " cur_range " << cur_range_start << " to " << cur_range_end << dendl;
 
+    // 按两端较严格的边界裁剪，交集为空则换下一段。
     const ghobject_t low = start > cur_range_start ? start : cur_range_start;
     const ghobject_t high = end < cur_range_end ? end : cur_range_end;
     if (low >= high) {
@@ -10423,11 +10781,13 @@ int BlueStore::_collection_list(
     }
 
     std::string kv_low_key, kv_high_key;
+    // 数据库只按定长前缀粗筛，完整对象边界在迭代时判断。
     _key_encode_prefix(low, &kv_low_key);
     _key_encode_prefix(high, &kv_high_key);
     kv_high_key.push_back('\xff');
     dout(30) << __func__ << " kv_low_key: " << kv_low_key << " kv_high_key: " << kv_high_key << dendl;
     const KeyValueDB::IteratorBounds bounds = KeyValueDB::IteratorBounds{std::move(kv_low_key), std::move(kv_high_key)};
+    // 兼容路径沿原键序遍历，新路径修正同哈希内的对象顺序。
     if (legacy) {
       it = std::make_unique<SimpleCollectionListIterator>(
               cct, db->get_iterator(PREFIX_OBJ, 0, std::move(bounds)));
@@ -10437,6 +10797,7 @@ int BlueStore::_collection_list(
     }
     it->lower_bound(low);
     while (it->valid()) {
+      // 跳过下界之前的记录，到上界之后停止本段。
       if (it->oid() < low) {
         it->next();
         continue;
@@ -10444,6 +10805,7 @@ int BlueStore::_collection_list(
       if (it->oid() > high) {
         break;
       }
+      // 满页或恰遇排除的上界时返回当前未消费的对象作为续读位置。
       if (ls->size() >= (unsigned)max || it->oid() == high) {
         *pnext = it->oid();
         return 0;
@@ -10453,10 +10815,12 @@ int BlueStore::_collection_list(
       it->next();
     }
   }
+  // 所有区间均已走完时返回最大标识。
   *pnext = ghobject_t::get_max();
   return 0;
 }
 
+// 一次读取对象映射表的头部和全部用户键值。
 int BlueStore::omap_get(
   CollectionHandle &c_,    ///< [in] Collection containing oid
   const ghobject_t &oid,   ///< [in] Object containing omap
@@ -10471,6 +10835,7 @@ int BlueStore::omap_get(
   return r;
 }
 
+// 持集合读锁取得有效节点，防止遍历时对象被删除或换名。
 int BlueStore::_omap_get(
   Collection *c,    ///< [in] Collection containing oid
   const ghobject_t &oid,   ///< [in] Object containing omap
@@ -10495,6 +10860,7 @@ int BlueStore::_omap_get(
   return r;
 }
 
+// 以对象头键和尾键为界扫描数据库，将内部键转换回用户键。
 int BlueStore::_onode_omap_get(
   const OnodeRef &o,           ///< [in] Object containing omap
   bufferlist *header,          ///< [out] omap header
@@ -10506,8 +10872,10 @@ int BlueStore::_onode_omap_get(
     r = -ENOENT;
     goto out;
   }
+  // 对象存在但没有映射表时直接成功，无需访问数据库。
   if (!o->onode.has_omap())
     goto out;
+  // 等待先前对象变更提交，附属键不会从对象数据缓存中读取。
   o->flush();
   {
     const string& prefix = o->get_omap_prefix();
@@ -10517,6 +10885,7 @@ int BlueStore::_onode_omap_get(
     KeyValueDB::Iterator it = db->get_iterator(prefix, 0, KeyValueDB::IteratorBounds{head, tail});
     it->lower_bound(head);
     while (it->valid()) {
+      // 头键单独返回，遇到尾标记时停止，普通条目去掉内部前缀。
       if (it->key() == head) {
         dout(30) << __func__ << "  got header" << dendl;
         *header = it->value();
@@ -10537,6 +10906,7 @@ out:
   return r;
 }
 
+// 仅读取映射表头部，缺少对象与对象尚无映射表分别处理。
 int BlueStore::omap_get_header(
   CollectionHandle &c_,                ///< [in] Collection containing oid
   const ghobject_t &oid,   ///< [in] Object containing omap
@@ -10558,6 +10928,7 @@ int BlueStore::omap_get_header(
   }
   if (!o->onode.has_omap())
     goto out;
+  // 主记录指示已有映射表时，先等待附属键提交再查头键。
   o->flush();
   {
     string head;
@@ -10575,6 +10946,7 @@ int BlueStore::omap_get_header(
   return r;
 }
 
+// 按给定用户键集合读取值，结果仅包含成功查到的条目。
 int BlueStore::omap_get_values(
   CollectionHandle &c_,        ///< [in] Collection containing oid
   const ghobject_t &oid,       ///< [in] Object containing omap
@@ -10598,11 +10970,13 @@ int BlueStore::omap_get_values(
   if (!o->onode.has_omap()) {
     goto out;
   }
+  // 等待对象变更提交一次，随后复用同一对象的数据库键前缀。
   o->flush();
   {
     const string& prefix = o->get_omap_prefix();
     o->get_omap_key(string(), &final_key);
     size_t base_key_len = final_key.size();
+    // 每轮恢复公共前缀长度，再拼入当前用户键。
     for (set<string>::const_iterator p = keys.begin(); p != keys.end(); ++p) {
       final_key.resize(base_key_len); // keep prefix
       final_key += *p;
@@ -10626,6 +11000,7 @@ int BlueStore::omap_get_values(
   return r;
 }
 
+// 逐项检查用户键是否存在，只返回命中的键名。
 int BlueStore::omap_check_keys(
   CollectionHandle &c_,    ///< [in] Collection containing oid
   const ghobject_t &oid,   ///< [in] Object containing omap
@@ -10649,6 +11024,7 @@ int BlueStore::omap_check_keys(
   if (!o->onode.has_omap()) {
     goto out;
   }
+  // 等待已有映射表的修改提交，避免按旧视图判断键是否存在。
   o->flush();
   {
     const string& prefix = o->get_omap_prefix();
@@ -10675,6 +11051,7 @@ int BlueStore::omap_check_keys(
   return r;
 }
 
+// 按指定起点遍历对象用户键，由回调决定继续还是停止。
 int BlueStore::omap_iterate(
   CollectionHandle &c_,   ///< [in] collection
   const ghobject_t &oid, ///< [in] object
@@ -10693,6 +11070,7 @@ int BlueStore::omap_iterate(
   std::string seek_key;
   std::string_view::size_type userkey_offset_in_dbkey;
   {
+    // 在集合读锁内取得对象、等待提交并建立有界游标。
     std::shared_lock l(c->lock);
 
     OnodeRef o = c->get_onode(oid, false);
@@ -10707,6 +11085,7 @@ int BlueStore::omap_iterate(
     }
 
     // acquire data depedencies for seek & iterate
+    // 保存定位键、尾界和用户键起点，离开锁后无需再访问对象节点。
     o->get_omap_key(start_from.seek_position, &seek_key);
     o->get_omap_tail(&tail);
     userkey_offset_in_dbkey = o->calc_userkey_offset_in_omap_key();
@@ -10715,6 +11094,7 @@ int BlueStore::omap_iterate(
     {
       auto bounds = KeyValueDB::IteratorBounds();
       std::string lower_bound, upper_bound;
+      // 从空用户键而非头键开始，排除映射表头部。
       o->get_omap_key(string(), &lower_bound);
       o->get_omap_tail(&upper_bound);
       bounds.lower_bound = std::move(lower_bound);
@@ -10726,6 +11106,7 @@ int BlueStore::omap_iterate(
   // seek the iterator
   {
     auto start = ceph::mono_clock::now();
+    // 下界定位包含相等项，上界定位从严格较大的键继续。
     if (start_from.seek_type == omap_iter_seek_t::LOWER_BOUND) {
       it->lower_bound(seek_key);
       c->store->log_latency(
@@ -10748,12 +11129,15 @@ int BlueStore::omap_iterate(
   ceph::timespan next_lat_acc{0};
   while (it->valid()) {
     const auto& db_key = it->raw_key_as_sv().second;
+    // 到达尾键时结束，禁止把相邻对象的键交给回调。
     if (db_key >= tail) {
       break;
     }
     std::string_view user_key = db_key.substr(userkey_offset_in_dbkey);
+    // 回调使用当前游标的键值视图，决定是否推进游标。
     omap_iter_ret_t ret = f(user_key, it->value_as_sv());
     if (ret == omap_iter_ret_t::STOP) {
+      // 返回标记表示回调主动停止，此处没有预读下一条来确认是否还有键。
       more = true;
       break;
     } else if (ret == omap_iter_ret_t::NEXT) {
@@ -10799,12 +11183,14 @@ void BlueStore::_prepare_ondisk_format_super(KeyValueDB::Transaction& t)
   }
 }
 
+// 恢复编号预留上界、磁盘格式和分配粒度，随后初始化写入策略。
 int BlueStore::_open_super_meta()
 {
   // nid
   {
     nid_max = 0;
     bufferlist bl;
+    // 从超级块读取对象编号上界，解码失败时不能安全分配新编号。
     db->get(PREFIX_SUPER, "nid_max", &bl);
     auto p = bl.cbegin();
     try {
@@ -10816,6 +11202,7 @@ int BlueStore::_open_super_meta()
       return -EIO;
     }
     dout(1) << __func__ << " old nid_max " << nid_max << dendl;
+    // 重启后从已持久化的上界继续递增，跳过上次未用完的预留编号。
     nid_last = nid_max.load();
   }
 
@@ -10823,6 +11210,7 @@ int BlueStore::_open_super_meta()
   {
     blobid_max = 0;
     bufferlist bl;
+    // 共享块使用独立的持久编号空间，恢复时也需读取它的预留上界。
     db->get(PREFIX_SUPER, "blobid_max", &bl);
     auto p = bl.cbegin();
     try {
@@ -10834,6 +11222,7 @@ int BlueStore::_open_super_meta()
       return -EIO;
     }
     dout(1) << __func__ << " old blobid_max " << blobid_max << dendl;
+    // 让下一次共享块分配越过旧的预留范围。
     blobid_last = blobid_max.load();
   }
 
@@ -10841,6 +11230,7 @@ int BlueStore::_open_super_meta()
   {
     bufferlist bl;
     db->get(PREFIX_SUPER, "freelist_type", &bl);
+    // 必须有可识别的空闲表类型，缺失时不再支持旧的区间管理方式。
     if (bl.length()) {
       freelist_type = std::string(bl.c_str(), bl.length());
     } else {
@@ -10853,6 +11243,7 @@ int BlueStore::_open_super_meta()
   {
     bufferlist bl;
     int r = db->get(PREFIX_SUPER, "ondisk_format", &bl);
+    // 读不到格式键时按第一版布局处理，已有键解码失败则返回错误。
     if (r < 0) {
       // base case: kraken bluestore is v1 and readable by v1
       dout(20) << __func__ << " missing ondisk_format; assuming kraken"
@@ -10869,6 +11260,7 @@ int BlueStore::_open_super_meta()
       }
       bl.clear();
       {
+	// 当前格式与最低兼容格式分别记录，后者决定本实现能否打开。
 	r = db->get(PREFIX_SUPER, "min_compat_ondisk_format", &bl);
 	ceph_assert(!r);
 	auto p = bl.cbegin();
@@ -10885,6 +11277,7 @@ int BlueStore::_open_super_meta()
 	     << dendl;
   }
 
+  // 最低兼容版本高于本实现支持的最新版本时拒绝挂载。
   if (latest_ondisk_format < compat_ondisk_format) {
     derr << __func__ << " compat_ondisk_format is "
 	 << compat_ondisk_format << " but we only understand version "
@@ -10895,12 +11288,14 @@ int BlueStore::_open_super_meta()
   {
     if(cct->_conf->bluestore_debug_enforce_min_alloc_size == 0) {
       bufferlist bl;
+      // 正常挂载从盘上读取最小分配字节数，已有映射依赖这个粒度。
       db->get(PREFIX_SUPER, "min_alloc_size", &bl);
       auto p = bl.cbegin();
       try {
         uint64_t val;
         decode(val, p);
         min_alloc_size = val;
+        // 计算对齐阶数与低位掩码，并验证分配粒度是二的幂。
         min_alloc_size_order = std::countr_zero(val);
         min_alloc_size_mask  = min_alloc_size - 1;
 
@@ -10922,12 +11317,14 @@ int BlueStore::_open_super_meta()
   _check_no_db_sharding_alert();
   _check_legacy_min_alloc_size_alert();
 
+  // 先恢复映射表和统计布局，再选择设备相关的写入参数。
   _set_per_pool_omap();
 
   _open_statfs();
   _set_alloc_sizes();
   _set_throttle_params();
 
+  // 初始化校验、压缩、块长和分配搜索策略，供事务准备阶段使用。
   _set_csum();
   _set_compression();
   _set_blob_size();
@@ -10996,19 +11393,23 @@ int BlueStore::_upgrade_super()
   return 0;
 }
 
+// 首次创建对象时分配内部编号，后续修改沿用原编号。
 void BlueStore::_assign_nid(TransContext *txc, OnodeRef& o)
 {
   if (o->onode.nid) {
     ceph_assert(o->exists);
     return;
   }
+  // 递增的是实例内的编号计数器，持久预留范围由同步线程另行维护。
   uint64_t nid = ++nid_last;
   dout(20) << __func__ << " " << nid << dendl;
   o->onode.nid = nid;
+  // 记录本事务用到的新编号，提交前要检查持久化的预留上界。
   txc->last_nid = nid;
   o->exists = true;
 }
 
+// 为共享数据块分配编号，并让提交线程能判断是否需要扩展预留范围。
 uint64_t BlueStore::_assign_blobid(TransContext *txc)
 {
   uint64_t bid = ++blobid_last;
@@ -11025,12 +11426,14 @@ void BlueStore::get_db_statistics(Formatter *f)
   db->get_statistics(f);
 }
 
+// 为整批操作创建一个上下文，持有提交回调和共同的数据库事务。
 BlueStore::TransContext *BlueStore::_txc_create(
   Collection *c, OpSequencer *osr, //FIXME: osr is redundant, could be taken from c
   list<Context*> *on_commits,
   TrackedOpRef osd_op)
 {
   TransContext *txc = new TransContext(cct, c, osr, on_commits);
+  // 整批对象操作共用此数据库事务，后续还会追加空间变化和延迟日志。
   txc->t = db->get_transaction();
 
 #ifdef WITH_BLKIN
@@ -11043,17 +11446,21 @@ BlueStore::TransContext *BlueStore::_txc_create(
   }
 #endif
 
+  // 在解释具体操作前先占据集合队列中的位置，完成顺序以此为准。
   osr->queue_new(txc);
   dout(20) << __func__ << " osr " << osr << " = " << txc
            << dendl;
   return txc;
 }
 
+// 按请求字节数和预计操作次数折算限流开销。
 void BlueStore::_txc_calc_cost(TransContext *txc)
 {
   // one "io" for the kv commit
+  // 除数据请求外再计一次数据库操作，无直接写入时仍有成本。
   auto ios = 1 + txc->ioc.get_num_ios();
   auto cost = throttle_cost_per_io.load();
+  // 将每次操作的固定成本折成字节后再加请求字节数。
   txc->cost = ios * cost + txc->bytes;
   txc->ios = ios;
   dout(10) << __func__ << " " << txc << " cost " << txc->cost << " ("
@@ -11061,8 +11468,10 @@ void BlueStore::_txc_calc_cost(TransContext *txc)
 	   << " bytes)" << dendl;
 }
 
+// 将本事务空间增量并入内存统计，按存储模式决定是否同时写入数据库。
 void BlueStore::_txc_update_store_statfs(TransContext *txc)
 {
+  // 没有变化就跳过合并和统计锁。
   if (txc->statfs_delta.is_empty())
     return;
 
@@ -11073,6 +11482,7 @@ void BlueStore::_txc_update_store_statfs(TransContext *txc)
   logger->inc(l_bluestore_compressed_original, txc->statfs_delta.compressed_original());
 
   if (per_pool_stat_collection) {
+    // 无法从其他信息恢复统计时才把池增量随对象一起持久化。
     if (!is_statfs_recoverable()) {
       bufferlist bl;
       txc->statfs_delta.encode(bl);
@@ -11081,6 +11491,7 @@ void BlueStore::_txc_update_store_statfs(TransContext *txc)
       txc->t->merge(PREFIX_STAT, key, bl);
     }
 
+    // 在同一临界区更新池和全局视图，避免并发查询读到半次更新。
     std::lock_guard l(vstatfs_lock);
     auto& stats = osd_pools[txc->osd_pool_id];
     stats += txc->statfs_delta;
@@ -11088,6 +11499,7 @@ void BlueStore::_txc_update_store_statfs(TransContext *txc)
     vstatfs += txc->statfs_delta; //non-persistent in this mode
 
   } else {
+    // 未启用分池统计时只需合并到全局键。
     if (!is_statfs_recoverable()) {
       bufferlist bl;
       txc->statfs_delta.encode(bl);
@@ -11097,9 +11509,11 @@ void BlueStore::_txc_update_store_statfs(TransContext *txc)
     std::lock_guard l(vstatfs_lock);
     vstatfs += txc->statfs_delta;
   } 
+  // 清空已计入的增量，防止后续重复累加。
   txc->statfs_delta.reset();
 }
 
+// 由排队线程、设备回调和提交收尾线程在各自的交接点推进同一事务。
 void BlueStore::_txc_state_proc(TransContext *txc)
 {
   BLUE_SCOPE(txc_state_proc);
@@ -11109,6 +11523,7 @@ void BlueStore::_txc_state_proc(TransContext *txc)
     switch (txc->get_state()) {
     case TransContext::STATE_PREPARE:
       throttle.log_state_latency(*txc, logger, l_bluestore_state_prepare_lat);
+      // 有待发的直接写时先发布等待状态，设备回调才能从正确位置继续。
       if (txc->ioc.has_pending_aios()) {
 	txc->set_state(TransContext::STATE_AIO_WAIT);
 #ifdef WITH_BLKIN
@@ -11116,12 +11531,15 @@ void BlueStore::_txc_state_proc(TransContext *txc)
           txc->trace.keyval("pending aios", txc->ioc.num_pending.load());
         }
 #endif
+	// 记住本事务需要设备刷盘，即使稍后释放了请求描述符也能判断。
 	txc->had_ios = true;
+	// 设备完成回调会重新进入状态机，提交线程在此交出推进权。
 	_txc_aio_submit(txc);
 	return;
       }
       // ** fall-thru **
 
+    // 没有待发请求时从准备阶段直接落到这里，同样要等待队列前驱。
     case TransContext::STATE_AIO_WAIT:
       {
 	mono_clock::duration lat = throttle.log_state_latency(
@@ -11134,22 +11552,28 @@ void BlueStore::_txc_state_proc(TransContext *txc)
 	}
       }
 
+      // 进入有序提交检查后由该路径负责继续推进，当前调用到此返回。
       _txc_finish_io(txc);  // may trigger blocked txc's too
       return;
 
     case TransContext::STATE_IO_DONE:
+      // 只有持有集合队列锁的完成路径才能按入队次序进入这一阶段。
       ceph_assert(ceph_mutex_is_locked(txc->osr->qlock));  // see _txc_finish_io
       if (txc->had_ios) {
+	// 把尚未刷稳的事务计入本队列，阻止后继抢先提交元数据。
 	++txc->osr->txc_with_unstable_io;
       }
       throttle.log_state_latency(*txc, logger, l_bluestore_state_io_done_lat);
       txc->set_state(TransContext::STATE_KV_QUEUED);
+      // 允许当前线程提交时仍须逐项排除依赖同步线程的情况。
       if (cct->_conf->bluestore_sync_submit_transaction) {
+	// 新编号触及预留上界时必须让同步线程先安排上界更新。
 	if (txc->last_nid >= nid_max ||
 	    txc->last_blobid >= blobid_max) {
 	  dout(20) << __func__
 		   << " last_{nid,blobid} exceeds max, submit via kv thread"
 		   << dendl;
+	// 同一队列已有待串行提交的前驱，后继不能绕过它。
 	} else if (txc->osr->kv_committing_serially) {
 	  dout(20) << __func__ << " prior txc submitted via kv thread, us too"
 		   << dendl;
@@ -11157,6 +11581,7 @@ void BlueStore::_txc_state_proc(TransContext *txc)
 	  // sequencer that is committing serially it is possible to keep
 	  // submitting new transactions fast enough that we get stuck doing
 	  // so.  the alternative is to block here... fixme?
+	// 直接写完成回调尚不能证明数据已稳定，先交给同步线程刷盘。
 	} else if (txc->osr->txc_with_unstable_io) {
 	  dout(20) << __func__ << " prior txc(s) with unstable ios "
 		   << txc->osr->txc_with_unstable_io.load() << dendl;
@@ -11166,40 +11591,52 @@ void BlueStore::_txc_state_proc(TransContext *txc)
 	  dout(20) << __func__ << " DEBUG randomly forcing submit via kv thread"
 		   << dendl;
 	} else {
+	  // 通过检查后可在持锁状态下提交数据库事务，仍需加入同步批次。
 	  _txc_apply_kv(txc, true);
 	}
       }
       {
+	// 在同步线程取走队列前一起登记事务、待提交子集和限流成本。
 	std::lock_guard l(kv_lock);
+	// 即使当前线程已提交数据库变更，也要排入本轮同步和回调队列。
 	kv_queue.push_back(txc);
+	// 空闲线程只需唤醒一次，忙碌时会在下一轮重新检查队列。
 	if (!kv_sync_in_progress) {
 	  kv_sync_in_progress = true;
 	  kv_cond.notify_one();
 	}
+	// 已提交的事务只等同步，其余事务还要阻止同队列后继提前提交。
 	if (txc->get_state() != TransContext::STATE_KV_SUBMITTED) {
+	  // 只有尚未提交的子集能承载同步线程补写的编号上界。
 	  kv_queue_unsubmitted.push_back(txc);
 	  ++txc->osr->kv_committing_serially;
 	}
+	// 按带直接写的事务计数，供同步线程判断是否需要刷设备。
 	if (txc->had_ios)
 	  kv_ios++;
 	kv_throttle_costs += txc->cost;
 	++kv_throttle_txcs;
       }
       return;
+    // 收尾线程在批量同步返回后重新进入此分支，才可分发提交通知。
     case TransContext::STATE_KV_SUBMITTED:
       _txc_committed_kv(txc);
       // ** fall-thru **
 
     case TransContext::STATE_KV_DONE:
       throttle.log_state_latency(*txc, logger, l_bluestore_state_kv_done_lat);
+      // 提交时持久化的日志允许数据稍后写回，此时仍须保留事务和缓存。
       if (txc->deferred_txn) {
 	txc->set_state(TransContext::STATE_DEFERRED_QUEUED);
+	// 此处才把已记录的延迟数据交给批次，提交回调此前已入队。
 	_deferred_queue(txc);
 	return;
       }
+      // 没有延迟数据时直接转入资源收尾。
       txc->set_state(TransContext::STATE_FINISHING);
       break;
 
+    // 延迟写稳定且日志删除已同步后才从此处继续。
     case TransContext::STATE_DEFERRED_CLEANUP:
       throttle.log_state_latency(*txc, logger, l_bluestore_state_deferred_cleanup_lat);
       txc->set_state(TransContext::STATE_FINISHING);
@@ -11207,18 +11644,21 @@ void BlueStore::_txc_state_proc(TransContext *txc)
 
     case TransContext::STATE_FINISHING:
       throttle.log_state_latency(*txc, logger, l_bluestore_state_finishing_lat);
+      // 收尾可能销毁当前上下文，返回后不能再沿状态机访问它。
       _txc_finish(txc);
       return;
 
     default:
       derr << __func__ << " unexpected txc " << txc
 	   << " state " << txc->get_state_name() << dendl;
+      // 其他等待状态需要各自的完成事件，意外重入视为内部错误。
       ceph_abort_msg("unexpected txc state");
       return;
     }
   }
 }
 
+// 把乱序完成的设备请求转换为同一集合内连续有序的数据库提交。
 void BlueStore::_txc_finish_io(TransContext *txc)
 {
   dout(20) << __func__ << " " << txc << dendl;
@@ -11229,32 +11669,42 @@ void BlueStore::_txc_finish_io(TransContext *txc)
    */
 
   OpSequencer *osr = txc->osr.get();
+  // 持锁标记完成并检查前驱，避免两个回调同时推进同一段队列。
   std::lock_guard l(osr->qlock);
+  // 先标记本项完成，前驱稍后返回时才能识别可一起推进的后继。
   txc->set_state(TransContext::STATE_IO_DONE);
+  // 释放已完成的请求描述符，事务本身仍留在排序队列中。
   txc->ioc.release_running_aios();
   OpSequencer::q_list_t::iterator p = osr->q.iterator_to(*txc);
+  // 从本项向前寻找连续完成段的起点。
   while (p != osr->q.begin()) {
     --p;
+    // 前驱仍在准备或等待设备时停下，等它完成后带动本项。
     if (p->get_state() < TransContext::STATE_IO_DONE) {
       dout(20) << __func__ << " " << txc << " blocked by " << &*p << " "
 	       << p->get_state_name() << dendl;
       return;
     }
+    // 已经进入数据库阶段的前驱无需重复推进，从它的下一项开始。
     if (p->get_state() > TransContext::STATE_IO_DONE) {
       ++p;
       break;
     }
   }
+  // 一直处理到队尾或第一个尚未完成的缺口，包括先返回的后继。
   do {
+    // 例如第二笔先完成时会停在缺口，第一笔返回后才能依次推进两笔。
     _txc_state_proc(&*p++);
   } while (p != osr->q.end() &&
 	   p->get_state() == TransContext::STATE_IO_DONE);
 
+  // 唤醒等待提交的线程，由等待方重新检查目标状态。
   if (osr->kv_submitted_waiters) {
     osr->qcond.notify_all();
   }
 }
 
+// 把最终对象映射和共享引用写入同一批次，并登记对象级提交等待。
 void BlueStore::_txc_write_nodes(TransContext *txc, KeyValueDB::Transaction t)
 {
   BLUE_SCOPE(txc_write_nodes);
@@ -11265,6 +11715,7 @@ void BlueStore::_txc_write_nodes(TransContext *txc, KeyValueDB::Transaction t)
 
   // finalize onodes
   for (auto o : txc->onodes) {
+    // 各操作已修改内存映射，此时按对象汇总编码最终版本。
     _record_onode(o, t);
     int16_t spanning_change =
       o->extent_map.spanning_blob_map.size() - o->prev_spanning_cnt;
@@ -11272,17 +11723,20 @@ void BlueStore::_txc_write_nodes(TransContext *txc, KeyValueDB::Transaction t)
       o->prev_spanning_cnt = o->extent_map.spanning_blob_map.size();
       logger->inc(l_bluestore_spanning_blobs, spanning_change);
     }
+    // 每个待写对象增加一次计数，在数据库接收事务后配对递减。
     o->flushing_count++;
   }
 
   // objects we modified but didn't affect the onode
   auto p = txc->modified_objects.begin();
   while (p != txc->modified_objects.end()) {
+    // 仅改了附属键的对象也需要等待提交，即使主记录无需重写。
     if (txc->onodes.count(*p) == 0) {
       (*p)->flushing_count++;
       ++p;
     } else {
       // remove dups with onodes list to avoid problems in _txc_finish
+      // 已登记主记录的对象从附属变更列表移除，避免提交时重复扣减。
       p = txc->modified_objects.erase(p);
     }
   }
@@ -11292,6 +11746,7 @@ void BlueStore::_txc_write_nodes(TransContext *txc, KeyValueDB::Transaction t)
     string key;
     auto sbid = sb->get_sbid();
     get_shared_blob_key(sbid, &key);
+    // 共享引用耗尽就移除记录，否则写回更新后的引用分布。
     if (sb->persistent->empty()) {
       dout(20) << __func__ << " shared_blob 0x"
                << std::hex << sbid << std::dec
@@ -11319,6 +11774,7 @@ void BlueStore::BSPerfTracker::update_from_perfcounters(
       l_bluestore_commit_lat));
 }
 
+// 将物理空间净变化和统计增量纳入对象所在的数据库事务。
 void BlueStore::_txc_finalize_kv(TransContext *txc, KeyValueDB::Transaction t)
 {
   BLUE_SCOPE(txc_finalize_kv);
@@ -11327,6 +11783,7 @@ void BlueStore::_txc_finalize_kv(TransContext *txc, KeyValueDB::Transaction t)
 	   << " released 0x" << txc->released
 	   << std::dec << dendl;
 
+  // 不维护持久空闲表时跳过位图更新，仍需更新空间统计。
   if (!fm->is_null_manager())
   {
     // We have to handle the case where we allocate *and* deallocate the
@@ -11338,8 +11795,10 @@ void BlueStore::_txc_finalize_kv(TransContext *txc, KeyValueDB::Transaction t)
     interval_set<uint64_t> *preleased = &txc->released;
     if (!txc->allocated.empty() && !txc->released.empty()) {
       interval_set<uint64_t> overlap;
+      // 同一事务既分配又释放的区间对持久空闲表没有净影响。
       overlap.intersection_of(txc->allocated, txc->released);
       if (!overlap.empty()) {
+	// 只在副本上抵消交集，原释放集合还要在事务按序出队时归还分配器。
 	tmp_allocated = txc->allocated;
 	tmp_allocated.subtract(overlap);
 	tmp_released = txc->released;
@@ -11357,6 +11816,7 @@ void BlueStore::_txc_finalize_kv(TransContext *txc, KeyValueDB::Transaction t)
     for (interval_set<uint64_t>::iterator p = pallocated->begin();
 	 p != pallocated->end();
 	 ++p) {
+      // 按物理起点和字节长度记录占用，与新映射共同提交。
       fm->allocate(p.get_start(), p.get_len(), t);
     }
     for (interval_set<uint64_t>::iterator p = preleased->begin();
@@ -11364,6 +11824,7 @@ void BlueStore::_txc_finalize_kv(TransContext *txc, KeyValueDB::Transaction t)
 	 ++p) {
       dout(20) << __func__ << " release 0x" << std::hex << p.get_start()
 	       << "~" << p.get_len() << std::dec << dendl;
+      // 写入空闲表变化，此时尚不能让其他事务复用这些块。
       fm->release(p.get_start(), p.get_len(), t);
     }
   }
@@ -11371,6 +11832,7 @@ void BlueStore::_txc_finalize_kv(TransContext *txc, KeyValueDB::Transaction t)
   _txc_update_store_statfs(txc);
 }
 
+// 将排队中的变更交给数据库，解除依赖已提交视图的等待。
 void BlueStore::_txc_apply_kv(TransContext *txc, bool osr_lock_held)
 {
   ceph_assert(txc->get_state() == TransContext::STATE_KV_QUEUED);
@@ -11385,15 +11847,20 @@ void BlueStore::_txc_apply_kv(TransContext *txc, bool osr_lock_held)
     }
 #endif
 
+    // 常规路径要求异步提交成功，失败会触发断言，没有本地重试。
     int r = cct->_conf->bluestore_debug_omit_kv_commit ? 0 : db->submit_transaction(txc->t);
     ceph_assert(r == 0);
+    // 排序器等待者可据此判断数据库已接收变更，持久化通知还要等同步。
     txc->set_state(TransContext::STATE_KV_SUBMITTED);
+    // 等待者关注提交状态，批量同步和提交回调仍在后面。
     if (txc->osr->kv_submitted_waiters) {
+      // 直接提交路径已持有队列锁，不能再次获取同一把锁。
       if (osr_lock_held) {
         // We already have the lock
         txc->osr->qcond.notify_all();
       } else {
         // We need to take a lock.
+        // 同步线程从队列外提交，补取锁与等待者检查条件的过程配对。
         std::lock_guard l(txc->osr->qlock);
         txc->osr->qcond.notify_all();
       }
@@ -11412,11 +11879,14 @@ void BlueStore::_txc_apply_kv(TransContext *txc, bool osr_lock_held)
 #endif
   }
 
+  // 遍历去重后的两组对象，配平写节点时登记的在途计数。
   for (auto ls : { &txc->onodes, &txc->modified_objects }) {
     for (auto& o : *ls) {
       dout(20) << __func__ << " onode " << o << " had " << o->flushing_count
 	       << dendl;
+      // 最后一笔提交才唤醒对象等待者，通知时与进入等待共用一把锁。
       if (--o->flushing_count == 0 && o->waiting_count.load()) {
+        // 等待方在同一把锁内循环复查计数，防止在检查和休眠之间漏掉通知。
         std::lock_guard l(o->flush_lock);
 	o->flush_cond.notify_all();
       }
@@ -11424,14 +11894,19 @@ void BlueStore::_txc_apply_kv(TransContext *txc, bool osr_lock_held)
   }
 }
 
+// 数据库同步完成后发布提交状态，把回调移交给异步执行队列。
 void BlueStore::_txc_committed_kv(TransContext *txc)
 {
   dout(20) << __func__ << " txc " << txc << dendl;
   throttle.complete_kv(*txc);
   {
+    // 与追加提交等待者共用队列锁，避免状态已变而回调遗漏。
     std::lock_guard l(txc->osr->qlock);
+    // 同一把锁下检查提交状态的后来者会直接看到已完成，无需再追加回调。
     txc->set_state(TransContext::STATE_KV_DONE);
+    // 优先使用集合指定的回调队列，未配置时由存储实例的完成线程接管。
     if (txc->ch->commit_queue) {
+      // 这里只交出回调列表，实际执行时间由接收队列决定。
       txc->ch->commit_queue->queue(txc->oncommits);
     } else {
       finisher.queue(txc->oncommits);
@@ -11463,23 +11938,28 @@ void BlueStore::_txc_committed_kv(TransContext *txc)
   );
 }
 
+// 收束缓存写入并按集合队列顺序回收事务持有的资源。
 void BlueStore::_txc_finish(TransContext *txc)
 {
   dout(20) << __func__ << " " << txc << " onodes " << txc->onodes << dendl;
   ceph_assert(txc->get_state() == TransContext::STATE_FINISHING);
 
+  // 普通写在提交后、延迟写在日志清理后，才结束相应缓存区间的写入状态。
   txc->finish_writing();
 
+  // 将已删除集合交给后续回收检查，避免在此处强行释放在途引用。
   while (!txc->removed_collections.empty()) {
     _queue_reap_collection(txc->removed_collections.front());
     txc->removed_collections.pop_front();
   }
 
+  // 保留排序器引用，最后一个事务销毁后还要检查僵尸队列。
   OpSequencerRef osr = txc->osr;
   bool empty = false;
   bool submit_deferred = false;
   OpSequencer::q_list_t releasing_txc;
   {
+    // 与乱序完成回调互斥，只摘下队首连续完成的事务。
     std::lock_guard l(osr->qlock);
     txc->set_state(TransContext::STATE_DONE);
     bool notify = false;
@@ -11487,12 +11967,15 @@ void BlueStore::_txc_finish(TransContext *txc)
       TransContext *txc = &osr->q.front();
       dout(20) << __func__ << "  txc " << txc << " " << txc->get_state_name()
 	       << dendl;
+      // 碰到未完成前驱就停止，后面的空闲块仍不能提前重用。
       if (txc->get_state() != TransContext::STATE_DONE) {
+	// 排空前驱时当前事务可能仍在准备，成为队首即可唤醒等待者。
 	if (txc->get_state() == TransContext::STATE_PREPARE &&
 	  deferred_aggressive) {
 	  // for _osr_drain_preceding()
           notify = true;
 	}
+	// 延迟写堵住过长队列时记下提交需求，离开队列锁再执行。
 	if (txc->get_state() == TransContext::STATE_DEFERRED_QUEUED &&
 	    osr->q.size() > g_conf()->bluestore_max_deferred_txc) {
 	  submit_deferred = true;
@@ -11500,6 +11983,7 @@ void BlueStore::_txc_finish(TransContext *txc)
         break;
       }
 
+      // 摘下连续完成的队首项，保留临时链表供解锁后销毁。
       osr->q.pop_front();
       releasing_txc.push_back(*txc);
     }
@@ -11511,29 +11995,35 @@ void BlueStore::_txc_finish(TransContext *txc)
 
     // only drain()/drain_preceding() need wakeup,
     // other cases use kv_submitted_waiters
+    // 队列已空或前驱已排尽时唤醒相应等待者。
     if (notify || empty) {
       osr->qcond.notify_all();
     }
   }
 
+  // 在队列锁外逐个归还空间和额度，减少对新事务入队的阻塞。
   while (!releasing_txc.empty()) {
     // release to allocator only after all preceding txc's have also
     // finished any deferred writes that potentially land in these
     // blocks
     auto txc = &releasing_txc.front();
+    // 按出队次序处理空间归还，避免后续事务释放的块被更早的延迟写覆盖。
     _txc_release_alloc(txc);
     releasing_txc.pop_front();
     throttle.log_state_latency(*txc, logger, l_bluestore_state_done_lat);
     throttle.complete(*txc);
+    // 上下文至此失效，后面只能使用先前保留的排序器引用。
     delete txc;
   }
 
+  // 尝试提交积压的延迟批次，让被挡住的后继有机会释放资源。
   if (submit_deferred) {
     // we're pinning memory; flush!  we could be more fine-grained here but
     // i'm not sure it's worth the bother.
     deferred_try_submit();
   }
 
+  // 空队列若仍属已删除集合，在僵尸表锁下撤销登记。
   if (empty && osr->zombie) {
     std::lock_guard l(zombie_osr_lock);
     if (zombie_osr_set.erase(osr->cid)) {
@@ -11545,18 +12035,22 @@ void BlueStore::_txc_finish(TransContext *txc)
   }
 }
 
+// 根据设备是否接管丢弃请求决定由谁归还物理空间。
 void BlueStore::_txc_release_alloc(TransContext *txc)
 {
   bool discard_queued = false;
   // it's expected we're called with lazy_release_lock already taken!
+  // 禁止复用、无释放区间或分配器不存在时只清理事务记账。
   if (unlikely(cct->_conf->bluestore_debug_no_reuse_blocks ||
                txc->released.size() == 0 ||
                !alloc)) {
       goto out;
   }
+  // 丢弃成功排队时由设备回调归还，提前复用可能丢掉新数据。
   discard_queued = bdev->try_discard(txc->released);
   // if async discard succeeded, will do alloc->release when discard callback
   // else we should release here
+  // 设备没有接管时由当前线程直接归还。
   if (!discard_queued) {
       dout(10) << __func__ << "(sync) " << txc << " " << std::hex
                << txc->released << std::dec << dendl;
@@ -11564,27 +12058,33 @@ void BlueStore::_txc_release_alloc(TransContext *txc)
   }
 
 out:
+  // 无论释放任务由谁接管，本事务都不再保留分配和释放区间。
   txc->allocated.clear();
   txc->released.clear();
 }
 
+// 为集合接续同名集合尚未完成的事务顺序。
 void BlueStore::_osr_attach(Collection *c)
 {
   // note: caller has coll_lock
   auto q = coll_map.find(c->cid);
+  // 活跃集合已有排序器时直接共享其队列。
   if (q != coll_map.end()) {
     c->osr = q->second->osr;
     ldout(cct, 10) << __func__ << " " << c->cid
 		   << " reusing osr " << c->osr << " from existing coll "
 		   << q->second << dendl;
   } else {
+    // 与删除和最终回收互斥，避免同一集合同时拥有两条独立队列。
     std::lock_guard l(zombie_osr_lock);
     auto p = zombie_osr_set.find(c->cid);
+    // 没有遗留事务才分配新的排序器编号。
     if (p == zombie_osr_set.end()) {
       c->osr = ceph::make_ref<OpSequencer>(this, next_sequencer_id++, c->cid);
       ldout(cct, 10) << __func__ << " " << c->cid
 		     << " fresh osr " << c->osr << dendl;
     } else {
+      // 接回旧队列并撤销僵尸标志，使新写排在旧写之后。
       c->osr = p->second;
       zombie_osr_set.erase(p);
       ldout(cct, 10) << __func__ << " " << c->cid
@@ -11594,6 +12094,7 @@ void BlueStore::_osr_attach(Collection *c)
   }
 }
 
+// 集合摘除后按集合标识暂存排序器，供排空或同名重建查找。
 void BlueStore::_osr_register_zombie(OpSequencer *osr)
 {
   std::lock_guard l(zombie_osr_lock);
@@ -11601,17 +12102,21 @@ void BlueStore::_osr_register_zombie(OpSequencer *osr)
   osr->zombie = true;
   auto i = zombie_osr_set.emplace(osr->cid, osr);
   // this is either a new insertion or the same osr is already there
+  // 同一标识重复登记只能指向原排序器。
   ceph_assert(i.second || i.first->second == osr);
 }
 
+// 等待当前事务之前的请求退出，当前请求本身还需要继续准备。
 void BlueStore::_osr_drain_preceding(TransContext *txc)
 {
   OpSequencer *osr = txc->osr.get();
   dout(10) << __func__ << " " << txc << " osr " << osr << dendl;
+  // 等待期间主动推进零散延迟写，避免因未达到批量阈值而停滞。
   ++deferred_aggressive; // FIXME: maybe osr-local aggressive flag?
   {
     // submit anything pending
     osr->deferred_lock.lock();
+    // 只在没有运行批次时接管待发批次，提交函数负责解锁。
     if (osr->deferred_pending && !osr->deferred_running) {
       _deferred_submit_unlock(osr);
     } else {
@@ -11620,23 +12125,27 @@ void BlueStore::_osr_drain_preceding(TransContext *txc)
   }
   {
     // wake up any previously finished deferred events
+    // 若同步线程已休眠，唤醒它处理延迟写完成队列。
     std::lock_guard l(kv_lock);
     if (!kv_sync_in_progress) {
       kv_sync_in_progress = true;
       kv_cond.notify_one();
     }
   }
+  // 不持有提交锁等待前驱，否则完成线程无法使队列前进。
   osr->drain_preceding(txc);
   --deferred_aggressive;
   dout(10) << __func__ << " " << osr << " done" << dendl;
 }
 
+// 排空指定集合的整个排序队列，包括尚未清理的延迟写。
 void BlueStore::_osr_drain(OpSequencer *osr)
 {
   dout(10) << __func__ << " " << osr << dendl;
   ++deferred_aggressive; // FIXME: maybe osr-local aggressive flag?
   {
     // submit anything pending
+    // 锁住批次切换，防止与设备回调同时启动下一批。
     osr->deferred_lock.lock();
     if (osr->deferred_pending && !osr->deferred_running) {
       _deferred_submit_unlock(osr);
@@ -11646,17 +12155,20 @@ void BlueStore::_osr_drain(OpSequencer *osr)
   }
   {
     // wake up any previously finished deferred events
+    // 在检查同步线程状态和发出唤醒之间禁止其进入休眠。
     std::lock_guard l(kv_lock);
     if (!kv_sync_in_progress) {
       kv_sync_in_progress = true;
       kv_cond.notify_one();
     }
   }
+  // 等到队列清空后再撤销本次主动提交请求。
   osr->drain();
   --deferred_aggressive;
   dout(10) << __func__ << " " << osr << " done" << dendl;
 }
 
+// 汇总活跃和已删除集合，等待所有已收集的排序器排空。
 void BlueStore::_osr_drain_all()
 {
   dout(10) << __func__ << dendl;
@@ -11664,12 +12176,14 @@ void BlueStore::_osr_drain_all()
   set<OpSequencerRef> s;
   vector<OpSequencerRef> zombies;
   {
+    // 在集合读锁下保留引用，等待期间无需阻止集合表更新。
     std::shared_lock l(coll_lock);
     for (auto& i : coll_map) {
       s.insert(i.second->osr);
     }
   }
   {
+    // 僵尸表另有锁，单独保存快照用于排空后复查。
     std::lock_guard l(zombie_osr_lock);
     for (auto& i : zombie_osr_set) {
       s.insert(i.second);
@@ -11681,6 +12195,7 @@ void BlueStore::_osr_drain_all()
   ++deferred_aggressive;
   {
     // submit anything pending
+    // 先投递剩余写入，再唤醒负责同步与回收的两条线程。
     deferred_try_submit();
   }
   {
@@ -11692,6 +12207,7 @@ void BlueStore::_osr_drain_all()
     std::lock_guard l(kv_finalize_lock);
     kv_finalize_cond.notify_one();
   }
+  // 同一排序器即使出现在两张表中也只等待一次。
   for (auto osr : s) {
     dout(20) << __func__ << " drain " << osr << dendl;
     osr->drain();
@@ -11701,6 +12217,7 @@ void BlueStore::_osr_drain_all()
   {
     std::lock_guard l(zombie_osr_lock);
     for (auto& osr : zombies) {
+      // 重新检查登记，等待期间队列可能已被收尾线程摘除或被重建集合接管。
       if (zombie_osr_set.erase(osr->cid)) {
 	dout(10) << __func__ << " reaping empty zombie osr " << osr << dendl;
 	ceph_assert(osr->q.empty());
@@ -11719,20 +12236,24 @@ void BlueStore::_osr_drain_all()
 }
 
 
+// 启动回调执行器以及分别负责持久化和事务收尾的线程。
 void BlueStore::_kv_start()
 {
   dout(10) << __func__ << dendl;
 
   finisher.start();
+  // 同步线程负责批量刷盘和数据库提交，收尾线程负责分发通知及资源回收。
   kv_sync_thread.create("bstore_kv_sync");
   kv_finalize_thread.create("bstore_kv_final");
 }
 
+// 分别通知两个工作循环退出，最后等已分发的回调执行完。
 void BlueStore::_kv_stop()
 {
   dout(10) << __func__ << dendl;
   {
     std::unique_lock l{kv_lock};
+    // 等待启动标志发布，防止停止通知早于线程初始化。
     while (!kv_sync_started) {
       kv_cond.wait(l);
     }
@@ -11741,12 +12262,14 @@ void BlueStore::_kv_stop()
   }
   {
     std::unique_lock l{kv_finalize_lock};
+    // 收尾线程使用独立的启动条件和停止标志。
     while (!kv_finalize_started) {
       kv_finalize_cond.wait(l);
     }
     kv_finalize_stop = true;
     kv_finalize_cond.notify_all();
   }
+  // 两个生产回调的线程都退出后才能关闭完成队列。
   kv_sync_thread.join();
   kv_finalize_thread.join();
   ceph_assert(removed_collections.empty());
@@ -11759,15 +12282,18 @@ void BlueStore::_kv_stop()
     kv_finalize_stop = false;
   }
   dout(10) << __func__ << " stopping finishers" << dendl;
+  // 已入队的通知仍须执行，不能直接丢弃。
   finisher.wait_for_empty();
   finisher.stop();
   dout(10) << __func__ << " stopped" << dendl;
 }
 
+// 批量刷稳直接写、同步数据库，并安排已稳定延迟写的日志清理。
 void BlueStore::_kv_sync_thread()
 {
   dout(10) << __func__ << " start" << dendl;
   deque<DeferredBatch*> deferred_stable_queue; ///< deferred ios done + stable
+  // 同步线程持锁取走生产者积累的队列，耗时设备操作在锁外完成。
   std::unique_lock l{kv_lock};
   ceph_assert(!kv_sync_started);
   ceph_assert(!db_was_opened_read_only);
@@ -11793,6 +12319,7 @@ void BlueStore::_kv_sync_thread()
       kv_submitted = 0;
     }
     ceph_assert(kv_committing.empty());
+    // 普通模式允许延迟写清理等到下一批事务，主动排空时单独推进。
     if (kv_queue.empty() &&
 	((deferred_done_queue.empty() && deferred_stable_queue.empty()) ||
 	 !deferred_aggressive)) {
@@ -11800,6 +12327,7 @@ void BlueStore::_kv_sync_thread()
 	break;
       dout(20) << __func__ << " sleep" << dendl;
       auto t = mono_clock::now();
+      // 持锁撤销忙碌标记再等待，入队方据此决定是否需要唤醒。
       kv_sync_in_progress = false;
       kv_cond.wait(l);
       twait += mono_clock::now() - t;
@@ -11815,16 +12343,20 @@ void BlueStore::_kv_sync_thread()
 	       << " deferred done " << deferred_done_queue.size()
 	       << " stable " << deferred_stable_queue.size()
 	       << dendl;
+      // 取走完整批次和其中尚未提交的子集，保留原有先后次序。
       kv_committing.swap(kv_queue);
       kv_submitting.swap(kv_queue_unsubmitted);
+      // 分开保存仅收到完成回调与已确认稳定的两类批次。
       deferred_done.swap(deferred_done_queue);
       deferred_stable.swap(deferred_stable_queue);
       aios = kv_ios;
       costs = kv_throttle_costs;
       txcs = kv_throttle_txcs;
+      // 清零本轮计数后释放锁，让后续入队计入下一批。
       kv_ios = 0;
       kv_throttle_costs = 0;
       kv_throttle_txcs = 0;
+      // 新入队事务从此进入下一批，不会混入正在刷盘的队列。
       l.unlock();
 
       dout(30) << __func__ << " committing " << kv_committing << dendl;
@@ -11839,15 +12371,20 @@ void BlueStore::_kv_sync_thread()
       // can rely on the bluefs commit to flush the device and make
       // deferred aios stable.  that means that if we do have done deferred
       // txcs AND we are not on a single device, we need to force a flush.
+      // 数据与数据库共用唯一设备时，部分延迟写可借本轮数据库同步刷稳。
       if (bluefs && bluefs_layout.single_shared_device()) {
+	// 有直接写时必须先刷设备，再让新映射进入数据库。
 	if (aios) {
 	  force_flush = true;
+	// 本轮无业务提交也无日志清理可带动刷盘时，显式刷稳延迟数据。
 	} else if (kv_committing.empty() && deferred_stable.empty()) {
 	  force_flush = true;  // there's nothing else to commit!
+	// 主动排空时不再等待下一轮同步。
 	} else if (deferred_aggressive) {
 	  force_flush = true;
 	}
       } else {
+	// 设备分离时数据库同步无法替数据设备刷盘。
       	if (aios || !deferred_done.empty()) {
 	  force_flush = true;
       	} else {
@@ -11860,9 +12397,11 @@ void BlueStore::_kv_sync_thread()
 		 << " force_flush=" << (int)force_flush
 		 << ", flushing, deferred done->stable" << dendl;
 	// flush/barrier on block device
+	// 等待此前的数据写稳定后，才允许清除其恢复记录。
 	bdev->flush();
 
         // if we flush then deferred done are now deferred stable
+        // 将本轮刷稳的批次并入可清理列表，保留上轮已稳定的部分。
         if (deferred_stable.empty()) {
           deferred_stable.swap(deferred_done);
         } else {
@@ -11874,6 +12413,7 @@ void BlueStore::_kv_sync_thread()
       auto after_flush = mono_clock::now();
 
       // we will use one final transaction to force a sync
+      // 即使业务变更已异步提交，仍需一次同步事务界定本轮持久化范围。
       KeyValueDB::Transaction synct = db->get_transaction();
 
       // increase {nid,blobid}_max?  note that this covers both the
@@ -11881,6 +12421,7 @@ void BlueStore::_kv_sync_thread()
       // it.  in either case, we increase the max in the earlier txn
       // we submit.
       uint64_t new_nid_max = 0, new_blobid_max = 0;
+      // 预留编号余量不足一半时提前扩展，优先随首笔待提交事务写入上界。
       if (nid_last + cct->_conf->bluestore_nid_prealloc/2 > nid_max) {
 	KeyValueDB::Transaction t =
 	  kv_submitting.empty() ? synct : kv_submitting.front()->t;
@@ -11890,6 +12431,7 @@ void BlueStore::_kv_sync_thread()
 	t->set(PREFIX_SUPER, "nid_max", bl);
 	dout(10) << __func__ << " new_nid_max " << new_nid_max << dendl;
       }
+      // 共享块编号独立预留，不能用对象编号上界代替。
       if (blobid_last + cct->_conf->bluestore_blobid_prealloc/2 > blobid_max) {
 	KeyValueDB::Transaction t =
 	  kv_submitting.empty() ? synct : kv_submitting.front()->t;
@@ -11900,15 +12442,19 @@ void BlueStore::_kv_sync_thread()
 	dout(10) << __func__ << " new_blobid_max " << new_blobid_max << dendl;
       }
 
+      // 按入队顺序补交等待中的事务，已提交的只参与本轮同步。
       for (auto txc : kv_committing) {
 	throttle.log_state_latency(*txc, logger, l_bluestore_state_kv_queued_lat);
 	if (txc->get_state() == TransContext::STATE_KV_QUEUED) {
 	  ++kv_submitted;
+	  // 这里调用时没有持有排序器锁，通知等待者前由提交函数补取。
 	  _txc_apply_kv(txc, false);
+	  // 提交完成后解除该事务对同队列快速提交的限制。
 	  --txc->osr->kv_committing_serially;
 	} else {
 	  ceph_assert(txc->get_state() == TransContext::STATE_KV_SUBMITTED);
 	}
+	// 设备已经刷稳，逐笔撤销直接写的阻塞计数。
 	if (txc->had_ios) {
 	  --txc->osr->txc_with_unstable_io;
 	}
@@ -11920,15 +12466,19 @@ void BlueStore::_kv_sync_thread()
       // iteration there will already be ops awake.  otherwise, we
       // end up going to sleep, and then wake up when the very first
       // transaction is ready for commit.
+      // 此处归还限流额度，提交回调还须等待下面的同步操作。
       throttle.release_kv_throttle(costs, txcs);
 
       // cleanup sync deferred keys
+      // 只删除已稳定批次的日志，避免崩溃后既无数据也无重放依据。
       for (auto b : deferred_stable) {
 	for (auto& txc : b->txcs) {
 	  bluestore_deferred_transaction_t& wt = *txc.deferred_txn;
 	  ceph_assert(wt.released.empty()); // only kraken did this
 	  string key;
+	  // 按原事务序号逐条删除，即使物理写入已合并为一个批次。
 	  get_deferred_key(wt.seq, &key);
+	  // 删除动作随本轮同步事务生效，不能仅凭设备回调就移除日志。
 	  synct->rm_single_key(PREFIX_DEFERRED, key);
 	}
       }
@@ -11937,6 +12487,7 @@ void BlueStore::_kv_sync_thread()
       auto sync_start = mono_clock::now();
 #endif
       // submit synct synchronously (block and wait for it to commit)
+      // 常规路径以同步提交成功作为整批交接条件，返回错误触发断言。
       int r = cct->_conf->bluestore_debug_omit_kv_commit ?
 	0 : db->submit_transaction_sync(synct);
       ceph_assert(r == 0);
@@ -11971,16 +12522,19 @@ void BlueStore::_kv_sync_thread()
 #endif
 
       {
+	// 在收尾锁下同时交接新提交事务和已清日志的批次。
 	std::unique_lock m{kv_finalize_lock};
 	if (kv_committing_to_finalize.empty()) {
 	  kv_committing_to_finalize.swap(kv_committing);
 	} else {
+	  // 前一批尚未被取走时追加到尾部，保持回调分发次序。
 	  kv_committing_to_finalize.insert(
 	      kv_committing_to_finalize.end(),
 	      kv_committing.begin(),
 	      kv_committing.end());
 	  kv_committing.clear();
 	}
+	// 日志清理完成的事务有独立队列，无需再次发送提交通知。
 	if (deferred_stable_to_finalize.empty()) {
 	  deferred_stable_to_finalize.swap(deferred_stable);
 	} else {
@@ -11990,12 +12544,14 @@ void BlueStore::_kv_sync_thread()
 	      deferred_stable.end());
 	  deferred_stable.clear();
 	}
+	// 收尾线程已在运行时会自行复查，无需重复唤醒。
 	if (!kv_finalize_in_progress) {
 	  kv_finalize_in_progress = true;
 	  kv_finalize_cond.notify_one();
 	}
       }
 
+      // 上界更新同步成功后才向直接提交路径公布可用范围。
       if (new_nid_max) {
 	nid_max = new_nid_max;
 	dout(10) << __func__ << " nid_max now " << nid_max << dendl;
@@ -12029,9 +12585,11 @@ void BlueStore::_kv_sync_thread()
 	  cct->_conf->bluestore_log_op_age);
       }
 
+      // 重新取得队列锁，接收刷盘期间入队的新事务。
       l.lock();
       // previously deferred "done" are now "stable" by virtue of this
       // commit cycle.
+      // 借数据库同步才刷稳的数据留到下一轮删除日志。
       deferred_stable_queue.swap(deferred_done);
     }
   }
@@ -12039,6 +12597,7 @@ void BlueStore::_kv_sync_thread()
   kv_sync_started = false;
 }
 
+// 接收同步完成的两类工作，分别推进提交通知与延迟写回收。
 void BlueStore::_kv_finalize_thread()
 {
   deque<TransContext*> kv_committed;
@@ -12051,6 +12610,7 @@ void BlueStore::_kv_finalize_thread()
   while (true) {
     ceph_assert(kv_committed.empty());
     ceph_assert(deferred_stable.empty());
+    // 两条交接队列都为空时才允许休眠或响应退出。
     if (kv_committing_to_finalize.empty() &&
 	deferred_stable_to_finalize.empty()) {
       if (kv_finalize_stop)
@@ -12060,8 +12620,10 @@ void BlueStore::_kv_finalize_thread()
       kv_finalize_cond.wait(l);
       dout(20) << __func__ << " wake" << dendl;
     } else {
+      // 在锁内交换队列，锁外推进状态机以便同步线程继续交接。
       kv_committed.swap(kv_committing_to_finalize);
       deferred_stable.swap(deferred_stable_to_finalize);
+      // 接管两类队列后释放交接锁，避免执行回调分发时阻塞下一批同步。
       l.unlock();
       dout(20) << __func__ << " kv_committed " << kv_committed << dendl;
       dout(20) << __func__ << " deferred_stable " << deferred_stable << dendl;
@@ -12071,14 +12633,17 @@ void BlueStore::_kv_finalize_thread()
       while (!kv_committed.empty()) {
 	TransContext *txc = kv_committed.front();
 	ceph_assert(txc->get_state() == TransContext::STATE_KV_SUBMITTED);
+	// 从已提交状态进入提交回调分发，可能继续排队延迟写。
 	_txc_state_proc(txc);
 	kv_committed.pop_front();
       }
 
+      // 逐批处理日志已清理的事务，这些事务已经发过提交通知。
       for (auto b : deferred_stable) {
 	auto p = b->txcs.begin();
 	while (p != b->txcs.end()) {
 	  TransContext *txc = &*p;
+	  // 先从侵入式链表脱钩，状态机收尾时可能立即释放该事务。
 	  p = b->txcs.erase(p); // unlink here because
 	  _txc_state_proc(txc); // this may destroy txc
 	}
@@ -12086,6 +12651,7 @@ void BlueStore::_kv_finalize_thread()
       }
       deferred_stable.clear();
 
+      // 常规模式按积压数量或限流压力发起写回，主动模式另有触发点。
       if (!deferred_aggressive) {
 	if (deferred_queue_size >= deferred_batch_ops.load() ||
 	    throttle.should_submit_deferred()) {
@@ -12094,6 +12660,7 @@ void BlueStore::_kv_finalize_thread()
       }
 
       // this is as good a place as any ...
+      // 事务引用释放后再检查已移除集合能否回收。
       _reap_collections();
       log_latency("kv_final",
 	l_bluestore_kv_final_lat,
@@ -12108,23 +12675,28 @@ void BlueStore::_kv_finalize_thread()
 }
 
 
+// 按需创建事务级延迟日志，多个写操作共用同一序号。
 bluestore_deferred_op_t *BlueStore::_get_deferred_op(
   TransContext *txc, uint64_t len)
 {
+  // 第一次需要延迟写才分配日志容器，纯直接写不会产生恢复键。
   if (!txc->deferred_txn) {
     txc->deferred_txn = new bluestore_deferred_transaction_t;
   }
+  // 追加独立操作槽，由调用方填入物理区间和对应数据。
   txc->deferred_txn->ops.push_back(bluestore_deferred_op_t());
   logger->inc(l_bluestore_issued_deferred_writes);
   logger->inc(l_bluestore_issued_deferred_write_bytes, len);
   return &txc->deferred_txn->ops.back();
 }
 
+// 把已提交日志中的写操作合并到所属排序器的待发批次。
 void BlueStore::_deferred_queue(TransContext *txc)
 {
   dout(20) << __func__ << " txc " << txc << " osr " << txc->osr << dendl;
 
   DeferredBatch *tmp;
+  // 与提交和完成路径互斥，保证构造期间待发批次不会被取走。
   txc->osr->deferred_lock.lock();
   {
     if (!txc->osr->deferred_pending) {
@@ -12134,28 +12706,34 @@ void BlueStore::_deferred_queue(TransContext *txc)
     }
   }
 
+  // 即使重叠写被合并，也要保留每笔事务以便分别清日志和回收。
   tmp->txcs.push_back(*txc);
   bluestore_deferred_transaction_t& wt = *txc->deferred_txn;
   for (auto opi = wt.ops.begin(); opi != wt.ops.end(); ++opi) {
     const auto& op = *opi;
+    // 此处仅接受延迟写，按物理区间次序消耗同一条数据流。
     ceph_assert(op.op == bluestore_deferred_op_t::OP_WRITE);
     bufferlist::const_iterator p = op.data.begin();
     for (auto e : op.extents) {
+      // 用序号和物理偏移登记片段，后写可替代重叠的旧数据。
       tmp->prepare_write(cct, wt.seq, e.offset, e.length, p);
     }
   }
 
   {
+    // 全局积压量按事务计数，合并后实际设备请求数可能更少。
     ++deferred_queue_size;
     txc->osr->deferred_pending = tmp;
     // condition "tmp->txcs.size() == 1" mean deferred_pending was originally empty.
     // So we should add osr into deferred_queue.
+    // 没有运行批次且首次积累待发事务时才把排序器挂入全局列表。
     if (!txc->osr->deferred_running && (tmp->txcs.size() == 1)) {
       deferred_lock.lock();
       deferred_queue->push_back(*txc->osr);
       deferred_lock.unlock();
     }
 
+    // 主动模式下立即启动空闲排序器，提交函数接手释放局部锁。
     if (deferred_aggressive &&
 	!txc->osr->deferred_running) {
       _deferred_submit_unlock(txc->osr.get());
@@ -12165,6 +12743,7 @@ void BlueStore::_deferred_queue(TransContext *txc)
   }
  }
 
+// 对全局列表取引用快照，再逐个检查排序器能否发出下一批。
 void BlueStore::deferred_try_submit()
 {
   dout(20) << __func__ << " " << deferred_queue->size() << " osrs, "
@@ -12172,6 +12751,7 @@ void BlueStore::deferred_try_submit()
   vector<OpSequencerRef> osrs;
 
   {
+    // 只在复制引用时持有全局锁，避免与先取局部锁的入队路径形成锁环。
     std::lock_guard l(deferred_lock);
     osrs.reserve(deferred_queue->size());
     for (auto& osr : *deferred_queue) {
@@ -12180,8 +12760,10 @@ void BlueStore::deferred_try_submit()
   }
 
   for (auto& osr : osrs) {
+    // 快照之后批次可能已被其他线程取走，必须持局部锁重查。
     osr->deferred_lock.lock();
     if (osr->deferred_pending) {
+      // 同一排序器一次只运行一批，防止重叠写在设备上乱序覆盖。
       if (!osr->deferred_running) {
 	_deferred_submit_unlock(osr.get());
       } else {
@@ -12196,11 +12778,13 @@ void BlueStore::deferred_try_submit()
   }
 
   {
+    // 用全局锁保护最近一次尝试提交的时间。
     std::lock_guard l(deferred_lock);
     deferred_last_submitted = ceph_clock_now();
   }
 }
 
+// 将待发批次切换为运行批次，解锁后按连续物理地址合并写入。
 void BlueStore::_deferred_submit_unlock(OpSequencer *osr)
 {
   dout(10) << __func__ << " osr " << osr
@@ -12210,9 +12794,11 @@ void BlueStore::_deferred_submit_unlock(OpSequencer *osr)
   ceph_assert(!osr->deferred_running);
 
   auto b = osr->deferred_pending;
+  // 已接管的事务不再计入待发积压。
   deferred_queue_size -= b->txcs.size();
   ceph_assert(deferred_queue_size >= 0);
 
+  // 先发布运行批次再解锁，允许新写进入另一个待发批次。
   osr->deferred_running = osr->deferred_pending;
   osr->deferred_pending = nullptr;
 
@@ -12225,6 +12811,7 @@ void BlueStore::_deferred_submit_unlock(OpSequencer *osr)
   bufferlist bl;
   auto i = b->iomap.begin();
   while (true) {
+    // 地址断开或抵达末尾时，把此前连续的字节合成一次写。
     if (i == b->iomap.end() || i->first != pos) {
       if (bl.length()) {
 	dout(20) << __func__ << " write 0x" << std::hex
@@ -12233,10 +12820,12 @@ void BlueStore::_deferred_submit_unlock(OpSequencer *osr)
 	if (!g_conf()->bluestore_debug_omit_block_device_write) {
 	  logger->inc(l_bluestore_submitted_deferred_writes);
 	  logger->inc(l_bluestore_submitted_deferred_write_bytes, bl.length());
+	  // 使用批次自己的设备上下文，完成时统一交给延迟写回调。
 	  int r = bdev->aio_write(start, bl, &b->ioc, false);
 	  ceph_assert(r == 0);
 	}
       }
+      // 末段发出后退出，不能再解引用尾迭代器。
       if (i == b->iomap.end()) {
 	break;
       }
@@ -12247,25 +12836,32 @@ void BlueStore::_deferred_submit_unlock(OpSequencer *osr)
     dout(20) << __func__ << "   seq " << i->second.seq << " 0x"
 	     << std::hex << pos << "~" << i->second.bl.length() << std::dec
 	     << dendl;
+    // 新连续段以首个片段的物理地址为起点。
     if (!bl.length()) {
       start = pos;
     }
+    // 推进下一段期望地址并接管当前片段的数据。
     pos += i->second.bl.length();
     bl.claim_append(i->second.bl);
     ++i;
   }
 
+  // 此处仅提交异步请求，恢复日志仍然保留。
   bdev->aio_submit(&b->ioc);
 }
 
+// 把再次尝试提交的工作转交完成线程，避免在设备回调中直接重入。
 struct C_DeferredTrySubmit : public Context {
+  // 保存发起提交的存储实例，完成线程执行时重新检查各队列。
   BlueStore *store;
   C_DeferredTrySubmit(BlueStore *s) : store(s) {}
+  // 不依赖上一批的返回参数，实际是否可提交由排序器锁内的状态决定。
   void finish(int r) {
     store->deferred_try_submit();
   }
 };
 
+// 延迟批次设备请求完成后腾出运行槽，等待同步线程确认数据稳定。
 void BlueStore::_deferred_aio_finish(OpSequencer *osr)
 {
   dout(10) << __func__ << " osr " << osr << dendl;
@@ -12273,12 +12869,14 @@ void BlueStore::_deferred_aio_finish(OpSequencer *osr)
   DeferredBatch *b = osr->deferred_running;
 
   {
+    // 与新写入队互斥，检查运行期间是否积累了下一批。
     osr->deferred_lock.lock();
     ceph_assert(osr->deferred_running == b);
     osr->deferred_running = nullptr;
     if (!osr->deferred_pending) {
       dout(20) << __func__ << " dequeueing" << dendl;
       {
+	// 没有待发事务才从全局列表移除，避免漏掉下一批。
 	deferred_lock.lock();
 	auto q = deferred_queue->iterator_to(*osr);
 	deferred_queue->erase(q);
@@ -12287,6 +12885,7 @@ void BlueStore::_deferred_aio_finish(OpSequencer *osr)
       osr->deferred_lock.unlock();
     } else {
       osr->deferred_lock.unlock();
+      // 主动排空且有后续写入时安排完成线程再次扫描。
       if (deferred_aggressive) {
 	dout(20) << __func__ << " queuing async deferred_try_submit" << dendl;
 	finisher.queue(new C_DeferredTrySubmit(this));
@@ -12302,19 +12901,24 @@ void BlueStore::_deferred_aio_finish(OpSequencer *osr)
       for (auto& i : b->txcs) {
 	TransContext *txc = &i;
 	throttle.log_state_latency(*txc, logger, l_bluestore_state_deferred_aio_wait_lat);
+	// 标记为待清理，仅收到设备完成信号还不能释放事务。
 	txc->set_state(TransContext::STATE_DEFERRED_CLEANUP);
 	costs += txc->cost;
       }
     }
+    // 设备请求已完成，可先归还延迟写额度。
     throttle.release_deferred_throttle(costs);
   }
 
   {
+    // 在同步队列锁内交接批次，防止同步线程漏取完成事件。
     std::lock_guard l(kv_lock);
+    // 交给同步线程的是已完成设备请求的批次，仍需区分是否已经刷稳。
     deferred_done_queue.emplace_back(b);
 
     // in the normal case, do not bother waking up the kv thread; it will
     // catch us on the next commit anyway.
+    // 主动排空时唤醒空闲同步线程，正常情况可等下一轮业务提交。
     if (deferred_aggressive && !kv_sync_in_progress) {
 	kv_sync_in_progress = true;
 	kv_cond.notify_one();
@@ -12322,6 +12926,7 @@ void BlueStore::_deferred_aio_finish(OpSequencer *osr)
   }
 }
 
+// 按日志键顺序重放尚未清理的物理写入，可选地收集待删键。
 int BlueStore::_deferred_replay(std::vector<std::string>* keys_to_remove)
 {
   dout(10) << __func__ << " start" << dendl;
@@ -12329,6 +12934,7 @@ int BlueStore::_deferred_replay(std::vector<std::string>* keys_to_remove)
   int r = 0;
   interval_set<uint64_t> bluefs_extents;
   if (bluefs) {
+    // 收集共享设备上现归文件系统使用的区间，避免旧日志覆盖新用途。
     bluefs->foreach_block_extents(
       bluefs_layout.shared_bdev,
       [&] (uint64_t start, uint32_t len) {
@@ -12338,10 +12944,12 @@ int BlueStore::_deferred_replay(std::vector<std::string>* keys_to_remove)
   }
   dtr_deferred_replay_start();
   IOContext ioctx(cct, nullptr);
+  // 从延迟日志前缀的第一条记录开始扫描。
   KeyValueDB::Iterator it = db->get_iterator(PREFIX_DEFERRED);
   for (it->lower_bound(string()); it->valid(); /*iterator update outside*/) {
     dout(20) << __func__ << " replay " << pretty_binary_string(it->key())
 	     << dendl;
+    // 调用方要求清理时先记录键，因此解码失败的键也会进入列表。
     if (keys_to_remove) {
       keys_to_remove->push_back(it->key());
     }
@@ -12351,6 +12959,7 @@ int BlueStore::_deferred_replay(std::vector<std::string>* keys_to_remove)
     try {
       decode(deferred_txn, p);
 
+      // 剔除已经转归文件系统的字节，只重写仍然有效的部分。
       bool has_some = _eliminate_outdated_deferred(&deferred_txn, bluefs_extents);
       if (has_some) {
         dtr_deferred_replay_track(deferred_txn);
@@ -12359,13 +12968,16 @@ int BlueStore::_deferred_replay(std::vector<std::string>* keys_to_remove)
             << std::dec << " writing to " << op.extents << dendl;
           for (auto& e : op.extents) {
             bufferlist t;
+            // 物理区间与数据串顺序对应，每次从头取走当前区间的字节数。
             op.data.splice(0, e.length, &t);
+            // 重放直接写入日志指定的物理位置，不再经过对象布局和分配流程。
             bdev->aio_write(e.offset, t, &ioctx, false);
           }
         }
       } else {
         dout(10) << __func__ << deferred_txn.seq << " fully eliminated" << dendl;
       }
+    // 保留错误码并继续扫描其余记录，循环末尾统一返回。
     } catch (ceph::buffer::error& e) {
       derr << __func__ << " failed to decode deferred txn "
 	   << pretty_binary_string(it->key()) << dendl;
@@ -12374,23 +12986,27 @@ int BlueStore::_deferred_replay(std::vector<std::string>* keys_to_remove)
     // update loop iteration here, so we can inject action
     ++count;
     it->next();
+    // 有待发请求就逐条提交并等待，避免后续重叠写先于旧写完成。
     if (ioctx.num_pending.load() >= 1 || !it->valid()) {
       // must submit after each deferred, see https://tracker.ceph.com/issues/70581
       dout(20) << __func__ << " submitting IO batch" << dendl;
       bdev->aio_submit(&ioctx);
       ioctx.aio_wait();
       dout(20) << __func__ << " wait done" << dendl;
+      // 等待完成之后才释放请求描述符供下一轮使用。
       ioctx.release_running_aios();
     }
   }
   // the callers remove the keys of these writes next, and the DB may be
   // on another device: make the data stable first
+  // 返回前刷稳已重放的数据，日志键的删除由调用方决定。
   bdev->flush();
   dtr_deferred_replay_end();
   dout(10) << __func__ << " completed " << count << " events" << dendl;
   return r;
 }
 
+// 从旧日志中扣除当前文件系统占用范围，保持数据与物理区间一一对应。
 bool BlueStore::_eliminate_outdated_deferred(bluestore_deferred_transaction_t* deferred_txn,
 					     interval_set<uint64_t>& bluefs_extents)
 {
@@ -12413,6 +13029,7 @@ bool BlueStore::_eliminate_outdated_deferred(bluestore_deferred_transaction_t* d
     // +------------+---------------+---------------+
     PExtentVector new_extents;
     ceph::buffer::list new_data;
+    // 记录原始数据串中的字节位置，被剔除的部分也要计入推进量。
     uint32_t data_offset = 0; // this tracks location of extent 'e' inside it->data
     dout(10) << __func__ << " input extents: " << it->extents << dendl;
     for (auto& e: it->extents) {
@@ -12420,21 +13037,25 @@ bool BlueStore::_eliminate_outdated_deferred(bluestore_deferred_transaction_t* d
       region.insert(e.offset, e.length);
 
       auto mi = bluefs_extents.lower_bound(e.offset);
+      // 检查前一个区间是否跨过写入起点，避免只查起点之后的占用。
       if (mi != bluefs_extents.begin()) {
 	--mi;
 	if (mi.get_end() <= e.offset) {
 	  ++mi;
 	}
       }
+      // 扫描到原区间末尾为止，逐个扣除相交的占用范围。
       while (mi != bluefs_extents.end() && mi.get_start() < e.offset + e.length) {
 	// The interval_set does not like (asserts) when we erase interval that does not exist.
 	// Hence we do we implement (region-mi) by ((region+mi)-mi).
+	// 先并入再删除完整占用段，使跨越原写入边界的部分也可安全扣除。
 	region.union_insert(mi.get_start(), mi.get_len());
 	region.erase(mi.get_start(), mi.get_len());
 	++mi;
       }
       // 'region' is now a subset of e, without parts used by bluefs
       // we trim coresponding parts from it->data (actally constructing new_data / new_extents)
+      // 按物理顺序重建剩余片段，用相对原起点的偏移切取对应数据。
       for (auto ki = region.begin(); ki != region.end(); ki++) {
 	ceph::buffer::list chunk;
 	// A chunk from it->data; data_offset is a an offset where 'e' was located;
@@ -12443,15 +13064,18 @@ bool BlueStore::_eliminate_outdated_deferred(bluestore_deferred_transaction_t* d
 	new_data.claim_append(chunk);
 	new_extents.emplace_back(bluestore_pextent_t(ki.get_start(), ki.get_len()));
       }
+      // 下一段起点按原长度推进，不能按保留长度推进。
       data_offset += e.length;
     }
     dout(10) << __func__ << " output extents: " << new_extents << dendl;
     if (it->data.length() != new_data.length()) {
       dout(10) << __func__ << " trimmed deferred extents: " << it->extents << "->" << new_extents << dendl;
     }
+    // 全部失效就删掉该操作并接续返回的迭代器。
     if (new_extents.size() == 0) {
       it = deferred_txn->ops.erase(it);
     } else {
+      // 至少一段有效才需要重放，同时替换区间列表和数据串。
       has_some = true;
       std::swap(it->extents, new_extents);
       std::swap(it->data, new_data);
@@ -12464,6 +13088,7 @@ bool BlueStore::_eliminate_outdated_deferred(bluestore_deferred_transaction_t* d
 // ---------------------------
 // transactions
 
+// 将同一批对象事务汇入一个排序位置，分别交接应用通知和提交通知。
 int BlueStore::queue_transactions(
   CollectionHandle& ch,
   vector<Transaction>& tls,
@@ -12472,37 +13097,48 @@ int BlueStore::queue_transactions(
 {
   FUNCTRACE(cct);
   list<Context *> on_applied, on_commit, on_applied_sync;
+  // 按输入顺序移走三类回调，提交回调随事务上下文继续流转。
   ObjectStore::Transaction::collect_contexts(
     tls, &on_applied, &on_commit, &on_applied_sync);
 
   auto start = mono_clock::now();
 
   Collection *c = static_cast<Collection*>(ch.get());
+  // 使用集合绑定的排序器，让同一集合的写入按队列次序提交。
   OpSequencer *osr = c->osr.get();
   dout(10) << __func__ << " ch " << c << " " << c->cid << dendl;
 
   // prepare
+  // 先登记队列位置再解释操作，后到的设备回调不能越过本批。
   TransContext *txc = _txc_create(static_cast<Collection*>(ch.get()), osr,
 				  &on_commit, op);
 
+  // 每个输入事务有自己的操作索引，共享本批数据库事务和设备上下文。
   for (vector<Transaction>::iterator p = tls.begin(); p != tls.end(); ++p) {
     txc->bytes += (*p).get_num_bytes();
+    // 解释过程中即可修改内存节点并准备设备请求，此时还没有发出提交回调。
     _txc_add_transaction(txc, &(*p));
   }
+  // 直接写请求已准备好，此时才能把请求次数折入限流成本。
   _txc_calc_cost(txc);
 
+  // 汇总对象和共享块的最终状态，建立等待数据库提交的对象计数。
   _txc_write_nodes(txc, txc->t);
 
   // journal deferred items
+  // 需要延迟覆盖时将重放数据与新映射放进同一数据库事务。
   if (txc->deferred_txn) {
+    // 整笔延迟事务只取一个序号，恢复扫描与正常清理共用它。
     txc->deferred_txn->seq = ++deferred_seq;
     bufferlist bl;
     encode(*txc->deferred_txn, bl);
     string key;
     get_deferred_key(txc->deferred_txn->seq, &key);
+    // 恢复时可以从同一条记录取回目标物理区间与对应写入内容。
     txc->t->set(PREFIX_DEFERRED, key, bl);
   }
 
+  // 把空闲空间和统计变化并入同一批次后再申请限流额度。
   _txc_finalize_kv(txc, txc->t);
 
 #ifdef WITH_BLKIN
@@ -12511,11 +13147,13 @@ int BlueStore::queue_transactions(
   }
 #endif
 
+  // 限流等待可能很长，暂时挂起工作线程超时检查。
   if (handle)
     handle->suspend_tp_timeout();
 
   auto tstart = mono_clock::now();
 
+  // 普通额度可能阻塞，只有延迟写额度尝试失败才进入主动提交分支。
   if (!throttle.try_start_transaction(
 	*db,
 	*txc,
@@ -12523,34 +13161,42 @@ int BlueStore::queue_transactions(
     // ensure we do not block here because of deferred writes
     dout(10) << __func__ << " failed get throttle_deferred_bytes, aggressive"
 	     << dendl;
+    // 临时启用主动提交，让不足一批的延迟写也有机会完成。
     ++deferred_aggressive;
     deferred_try_submit();
     {
       // wake up any previously finished deferred events
+      // 唤醒空闲同步线程，使已完成的写入能继续清日志和回收。
       std::lock_guard l(kv_lock);
       if (!kv_sync_in_progress) {
 	kv_sync_in_progress = true;
 	kv_cond.notify_one();
       }
     }
+    // 等到额度到手再撤销本次主动提交请求。
     throttle.finish_start_transaction(*db, *txc, tstart);
     --deferred_aggressive;
   }
   auto tend = mono_clock::now();
 
+  // 离开限流区后恢复工作线程超时计时。
   if (handle)
     handle->reset_tp_timeout();
 
   logger->inc(l_bluestore_txc);
 
   // execute (start)
+  // 首次推进可能停在设备等待或数据库队列，后续由对应完成路径继续。
   _txc_state_proc(txc);
 
   // we're immediately readable (unlike FileStore)
+  // 同步应用回调在当前线程执行，无需等待数据库同步。
   for (auto c : on_applied_sync) {
     c->complete(0);
   }
+  // 普通应用回调只移交执行队列，即使与提交回调共用队列也有不同触发条件。
   if (!on_applied.empty()) {
+    // 与提交回调使用同一选择规则，不能从所用队列推断通知阶段。
     if (c->commit_queue) {
       c->commit_queue->queue(on_applied);
     } else {
@@ -12572,9 +13218,11 @@ int BlueStore::queue_transactions(
     l_bluestore_throttle_lat,
     tend - tstart,
     cct->_conf->bluestore_log_op_age);
+  // 返回成功表示本批已交接，不能据此判断提交回调已经执行。
   return 0;
 }
 
+// 发出本事务准备的直接写，设备经事务上下文回到等待状态。
 void BlueStore::_txc_aio_submit(TransContext *txc)
 {
   dout(10) << __func__ << " txc " << txc << dendl;
@@ -12582,6 +13230,7 @@ void BlueStore::_txc_aio_submit(TransContext *txc)
 }
 
 
+// 按编码次序解释单个事务，集合和对象索引只在这次遍历中有效。
 void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
 {
   BLUE_SCOPE(txc_add_transaction);
@@ -12589,6 +13238,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
 
   _dump_transaction<30>(cct, t);
 
+  // 先把集合编号解析为引用，创建和移除操作会改写对应槽位。
   vector<CollectionRef> cvec(i.colls.size());
   unsigned j = 0;
   for (vector<coll_t>::iterator p = i.colls.begin(); p != i.colls.end();
@@ -12596,13 +13246,16 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
     cvec[j] = _get_collection(*p);
   }
   
+  // 同一对象的后续操作复用前面取得的内存节点。
   vector<OnodeRef> ovec(i.objects.size());
 
+  // 逐条消费操作头，变长负载由对应分支从数据流取出。
   for (int pos = 0; i.have_op(); ++pos) {
     Transaction::Op *op = i.decode_op();
     int r = 0;
 
     // no coll or obj
+    // 空操作不需要有效集合或对象索引。
     if (op->op == Transaction::OP_NOP)
       continue;
 
@@ -12613,16 +13266,19 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
     // initialize osd_pool_id and do a smoke test that all collections belong
     // to the same pool
     spg_t pgid;
+    // 归置组集合提供分池记账依据，同一批不能混入另一个普通池。
     if (!!c ? c->cid.is_pg(&pgid) : false) {
       ceph_assert(txc->osd_pool_id == META_POOL_ID ||
                   txc->osd_pool_id == pgid.pool());
       txc->osd_pool_id = pgid.pool();
     }
 
+    // 集合级操作成功后直接进入下一轮，避免按对象操作查找节点。
     switch (op->op) {
     case Transaction::OP_RMCOLL:
       {
         const coll_t &cid = i.get_cid(op->cid);
+	// 删除成功时同步更新集合引用槽，后续操作不能继续使用旧集合。
 	r = _remove_collection(txc, cid, &c);
 	if (!r)
 	  continue;
@@ -12633,6 +13289,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
       {
 	ceph_assert(!c);
 	const coll_t &cid = i.get_cid(op->cid);
+	// 创建时填回集合引用，允许本事务随后向新集合写入。
 	r = _create_collection(txc, cid, op->split_bits, &c);
 	if (!r)
 	  continue;
@@ -12647,6 +13304,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
       {
         uint32_t bits = op->split_bits;
         uint32_t rem = op->split_rem;
+	// 按新的前缀位数划分源和目标集合。
 	r = _split_collection(txc, c, cvec[op->dest_cid], bits, rem);
 	if (!r)
 	  continue;
@@ -12656,6 +13314,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
     case Transaction::OP_MERGE_COLLECTION:
       {
         uint32_t bits = op->split_bits;
+	// 合并完成后源集合退出，保留目标集合承接对象。
 	r = _merge_collection(txc, &c, cvec[op->dest_cid], bits);
 	if (!r)
 	  continue;
@@ -12666,6 +13325,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
       {
         uint32_t type = op->hint;
         bufferlist hint;
+        // 即使不认识提示类型也要消费负载，保证下一操作正确解码。
         i.decode_bl(hint);
         auto hiter = hint.cbegin();
         if (type == Transaction::COLL_HINT_EXPECTED_NUM_OBJECTS) {
@@ -12696,6 +13356,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
       ceph_abort_msg("not implemented");
       break;
     }
+    // 集合操作失败直接进入异常路径，不使用对象级缺失容忍规则。
     if (r < 0) {
       derr << __func__ << " error " << cpp_strerror(r)
            << " not handled on operation " << op->op
@@ -12711,6 +13372,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
     }
 
     // these operations implicity create the object
+    // 只有允许隐式创建的操作才可为缺失对象准备节点。
     bool create = false;
     if (op->op == Transaction::OP_TOUCH ||
         op->op == Transaction::OP_TOUCH_TEMP ||
@@ -12721,12 +13383,15 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
     }
 
     // object operations
+    // 在集合写锁内查找并修改节点，避免并发读取看到本条操作的中间映射。
     std::unique_lock l(c->lock);
     OnodeRef &o = ovec[op->oid];
     if (!o) {
       ghobject_t oid = i.get_oid(op->oid);
+      // 首次访问才查缓存或数据库，显式创建另行传入创建标志。
       o = c->get_onode(oid, create, op->op == Transaction::OP_CREATE);
     }
+    // 缺失且不允许创建时交给统一错误判定，不能解引用空节点。
     if (!create && (!o || !o->exists)) {
       dout(10) << __func__ << " op " << op->op << " got ENOENT on "
 	       << i.get_oid(op->oid) << dendl;
@@ -12738,16 +13403,20 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
     case Transaction::OP_CREATE:
     case Transaction::OP_TOUCH:
     case Transaction::OP_TOUCH_TEMP:
+      // 只建立对象身份并登记主记录，无需生成数据写入。
       r = _touch(txc, c, o);
       break;
 
     case Transaction::OP_WRITE:
       {
+        // 偏移和长度以对象逻辑字节为单位，缓存建议取自整个输入事务。
         uint64_t off = op->off;
         uint64_t len = op->len;
 	uint32_t fadvise_flags = i.get_fadvise_flags();
         bufferlist bl;
+        // 取出本条写负载后交给写路径选择布局和提交方式。
         i.decode_bl(bl);
+	// 此处准备数据和元数据，直接写的统一提交发生在整批编码完成之后。
 	r = _write(txc, c, o, off, len, bl, fadvise_flags);
       }
       break;
@@ -12756,6 +13425,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
       {
         uint64_t off = op->off;
         uint64_t len = op->len;
+	// 置零允许通过移除映射形成空洞。
 	r = _zero(txc, c, o, off, len);
       }
       break;
@@ -12769,12 +13439,14 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
     case Transaction::OP_TRUNCATE:
       {
         uint64_t off = op->off;
+	// 截断操作把偏移字段解释为目标大小。
 	r = _truncate(txc, c, o, off);
       }
       break;
 
     case Transaction::OP_REMOVE:
       {
+	// 删除时同时处理数据映射和对象附属记录。
 	r = _remove(txc, c, o);
       }
       break;
@@ -12784,6 +13456,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
         string name = i.decode_string();
         bufferlist bl;
         i.decode_bl(bl);
+	// 单属性负载依次包含名字和值，修改后随主记录编码。
 	r = _setattr(txc, c, o, name, bl);
       }
       break;
@@ -12792,6 +13465,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
       {
         map<string, bufferptr> aset;
         i.decode_attrset(aset);
+	// 批量属性一次解码后合并到现有属性表。
 	r = _setattrs(txc, c, o, aset);
       }
       break;
@@ -12799,18 +13473,21 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
     case Transaction::OP_RMATTR:
       {
 	string name = i.decode_string();
+	// 删除指定属性时保留其余属性。
 	r = _rmattr(txc, c, o, name);
       }
       break;
 
     case Transaction::OP_RMATTRS:
       {
+	// 清空节点上的整张属性表。
 	r = _rmattrs(txc, c, o);
       }
       break;
 
     case Transaction::OP_CLONE:
       {
+	// 完整克隆允许创建目标节点，源节点必须已经存在。
 	OnodeRef& no = ovec[op->dest_oid];
 	if (!no) {
           const ghobject_t& noid = i.get_oid(op->dest_oid);
@@ -12831,6 +13508,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
 	  const ghobject_t& noid = i.get_oid(op->dest_oid);
 	  no = c->get_onode(noid, true);
 	}
+        // 范围克隆分别使用源和目标的逻辑偏移。
         uint64_t srcoff = op->off;
         uint64_t len = op->len;
         uint64_t dstoff = op->dest_off;
@@ -12853,6 +13531,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
     case Transaction::OP_COLL_MOVE_RENAME:
     case Transaction::OP_TRY_RENAME:
       {
+	// 重命名只接受同集合目标，目标查找不隐式创建对象。
 	ceph_assert(op->cid == op->dest_cid);
 	const ghobject_t& noid = i.get_oid(op->dest_oid);
 	OnodeRef& no = ovec[op->dest_oid];
@@ -12865,12 +13544,14 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
 
     case Transaction::OP_OMAP_CLEAR:
       {
+	// 清除对象映射表及其头部记录。
 	r = _omap_clear(txc, c, o);
       }
       break;
     case Transaction::OP_OMAP_SETKEYS:
       {
 	bufferlist aset_bl;
+        // 保留键值集的编码形式，由写入函数逐项生成数据库键。
         i.decode_attrset_bl(&aset_bl);
 	r = _omap_setkeys(txc, c, o, aset_bl);
       }
@@ -12879,6 +13560,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
       {
 	bufferlist keys_bl;
         i.decode_keyset_bl(&keys_bl);
+	// 按给定键集合删除，保留未列出的条目。
 	r = _omap_rmkeys(txc, c, o, keys_bl);
       }
       break;
@@ -12887,6 +13569,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
         string first, last;
         first = i.decode_string();
         last = i.decode_string();
+	// 范围删除使用首键包含、尾键排除的边界。
 	r = _omap_rmkey_range(txc, c, o, first, last);
       }
       break;
@@ -12894,12 +13577,14 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
       {
         bufferlist bl;
         i.decode_bl(bl);
+	// 头部使用独立数据库键，与普通条目分开更新。
 	r = _omap_setheader(txc, c, o, bl);
       }
       break;
 
     case Transaction::OP_SETALLOCHINT:
       {
+	// 保存预期对象大小、写入粒度和访问提示，供后续写入选择布局。
 	r = _set_alloc_hint(txc, c, o,
 			    op->expected_object_size,
 			    op->expected_write_size,
@@ -12916,6 +13601,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
     if (r < 0) {
       bool ok = false;
 
+      // 删除缺失对象等操作可以继续，克隆和列出的属性操作则依赖已有对象。
       if (r == -ENOENT && !(op->op == Transaction::OP_CLONERANGE ||
 			    op->op == Transaction::OP_CLONE ||
 			    op->op == Transaction::OP_CLONERANGE2 ||
@@ -12929,9 +13615,11 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
 			    op->op == Transaction::OP_OMAP_SETHEADER))
 	// -ENOENT is usually okay
 	ok = true;
+      // 缺少指定属性允许继续执行后面的操作。
       if (r == -ENODATA)
 	ok = true;
 
+      // 只有明确容忍的错误能跳过，其他错误不会作为普通排队结果返回。
       if (!ok) {
 	const char *msg = "unexpected error code";
 
@@ -12940,6 +13628,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
 			     op->op == Transaction::OP_CLONERANGE2))
 	  msg = "ENOENT on clone suggests osd bug";
 
+	// 空间不足不会在此重新分配或转成成功，仍进入未处理错误路径。
 	if (r == -ENOSPC)
 	  // For now, if we hit _any_ ENOSPC, crash, before we do any damage
 	  // by partially applying transactions.
@@ -12955,6 +13644,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
              << dendl;
         derr << msg << dendl;
         _dump_transaction<0>(cct, t);
+	// 常规路径遇到未处理错误会中止，调试抛错路径先撤销排队再销毁上下文。
 	if (!g_conf().get_val<bool>("objectstore_debug_throw_on_failed_txc")) {
 	  ceph_abort_msg("unexpected error");
 	} else {
@@ -12972,6 +13662,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
 // -----------------
 // write operations
 
+// 确保对象有内部编号，即使没有数据也将主记录纳入事务。
 int BlueStore::_touch(TransContext *txc,
 		      CollectionRef& c,
 		      OnodeRef& o)
@@ -12986,6 +13677,7 @@ int BlueStore::_touch(TransContext *txc,
   return r;
 }
 
+// 将写入首尾补到指定块边界，同时把起始偏移回退到对齐位置。
 void BlueStore::_pad_zeros(
   bufferlist *bl, uint64_t *offset,
   uint64_t chunk_size)
@@ -13000,22 +13692,26 @@ void BlueStore::_pad_zeros(
   size_t front_pad = *offset % chunk_size;
   size_t back_pad = 0;
   size_t pad_count = 0;
+  // 首块缺前缀时分配整块，在零前缀之后复制有效数据。
   if (front_pad) {
     size_t front_copy = std::min<uint64_t>(chunk_size - front_pad, length);
     bufferptr z = ceph::buffer::create_small_page_aligned(chunk_size);
     z.zero(0, front_pad, false);
     pad_count += front_pad;
     bl->begin().copy(front_copy, z.c_str() + front_pad);
+    // 数据全部落在首块内时顺带补齐尾部，后面无需再补。
     if (front_copy + front_pad < chunk_size) {
       back_pad = chunk_size - (length + front_pad);
       z.zero(front_pad + length, back_pad, false);
       pad_count += back_pad;
     }
     bufferlist old, t;
+    // 只重建首块，其余数据沿用原缓冲切片。
     old.swap(*bl);
     t.substr_of(old, front_copy, length - front_copy);
     bl->append(z);
     bl->claim_append(t);
+    // 偏移和长度一起调整，保证原始字节仍位于同一逻辑位置。
     *offset -= front_pad;
     length += pad_count;
   }
@@ -13023,6 +13719,7 @@ void BlueStore::_pad_zeros(
   // back
   uint64_t end = *offset + length;
   unsigned back_copy = end % chunk_size;
+  // 末块未满时复制有效尾部并补零，不改动中间完整块。
   if (back_copy) {
     ceph_assert(back_pad == 0);
     back_pad = chunk_size - back_copy;
@@ -13045,9 +13742,11 @@ void BlueStore::_pad_zeros(
   *_dout << dendl;
   if (pad_count)
     logger->inc(l_bluestore_write_pad_bytes, pad_count);
+  // 校验补齐后的字节数与重新计算的长度一致。
   ceph_assert(bl->length() == length);
 }
 
+// 为不足一个分配单元的片段选择复用、单独分配或保留空洞。
 void BlueStore::_do_write_small(
     TransContext *txc,
     CollectionRef &c,
@@ -13064,11 +13763,13 @@ void BlueStore::_do_write_small(
   logger->inc(l_bluestore_write_small_bytes, length);
 
   bufferlist bl;
+  // 从共享迭代器消费本段，后续中段和尾段从新位置继续。
   blp.copy(length, bl);
 
   uint32_t alloc_len = min_alloc_size;
 
   auto max_bsize = std::max(wctx->target_blob_size, min_alloc_size);
+  // 左侧搜索范围在对象零偏移截断，避免无符号减法回绕。
   auto min_off = offset >= max_bsize ? offset - max_bsize : 0;
 
   // search suitable extent in both forward and reverse direction in
@@ -13076,23 +13777,30 @@ void BlueStore::_do_write_small(
   // then check if blob can be reused via can_reuse_blob func or apply
   // direct/deferred write (the latter for extents including or higher
   // than 'offset' only).
+  // 先载入相邻映射，复用候选可能从本次覆盖区之前开始。
   o->extent_map.fault_range(db, min_off, offset + max_bsize - min_off);
 
+  // 整对象覆盖跳过旧块复用搜索，其他写入先尝试就地安排。
   if (!wctx->full_write) {
     alloc_len = _do_write_small_with_maybe_blob_reuse(txc,
       c, o, offset, length, bl, wctx);
   }
+  // 非零返回值表示仍需为本段安排新空间。
   if (alloc_len) {
     // we still need new blob allocation
     uint64_t b_off = p2phase<uint64_t>(offset, alloc_len);
     uint64_t b_off0 = b_off;
+    // 先撤掉旧映射并保留释放信息，全零写跳过分配时也能形成空洞。
     o->extent_map.punch_hole(c, offset, length, &wctx->old_extents);
 
     // Zero detection -- small block
+    // 只有启用全零识别且内容全零时才省略新写入。
     if (!cct->_conf->bluestore_zero_block_detection || !bl.is_zero()) {
       // new blob.
       BlobRef b = c->new_blob();
+      // 对齐设备块时单独保留原始块内偏移，映射只覆盖用户字节。
       _pad_zeros(&bl, &b_off0, block_size);
+      // 登记待分配写，分配粒度较大时还需标记未使用区域。
       wctx->write(offset, b, alloc_len, b_off0, bl, b_off, length,
 	  min_alloc_size != block_size, // use 'unused' bitmap when alloc granularity
 					// doesn't match disk one only
@@ -13108,6 +13816,7 @@ void BlueStore::_do_write_small(
   }
 }
 
+// 在邻近映射中寻找可复用块，返回零表示本段已安排完毕。
 uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
       TransContext* txc,
       CollectionRef& c,
@@ -13117,6 +13826,7 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
       WriteContext* wctx)
 {
   uint32_t alloc_len = min_alloc_size;
+  // 以分配单元起点检查复用冲突，逻辑写入本身可以不对齐。
   auto offset0 = p2align<uint64_t>(offset, alloc_len);
 
   auto max_bsize = std::max(wctx->target_blob_size, min_alloc_size);
@@ -13128,6 +13838,7 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
   auto begin = o->extent_map.extent_map.begin();
   auto end = o->extent_map.extent_map.end();
   auto ep = o->extent_map.seek_lextent(offset);
+  // 前一映射虽在左侧结束，其底层块仍可能延伸至当前偏移。
   if (ep != begin) {
     --ep;
     if (ep->blob_end() <= offset) {
@@ -13140,6 +13851,7 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
     --prev_ep;
   }
 
+  // 按底层块去重统计搜索密度，避免同一块的多个映射重复计数。
   boost::container::flat_set<const bluestore_blob_t*> inspected_blobs;
   // We don't want to have more blobs than min alloc units fit
   // into 2 max blobs
@@ -13152,9 +13864,11 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
   auto start_ep = ep;
   auto end_ep = ep; // exclusively
   bool any_change;
+  // 从写入位置向两侧交替推进，两个方向都无法前进时退出。
   do {
     any_change = false;
 
+    // 只检查目标块大小限定的右侧窗口。
     if (ep != end && ep->logical_offset < offset + max_bsize) {
       BlobRef b = ep->blob;
       if (!above_blob_threshold) {
@@ -13166,6 +13880,7 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
 
       dout(20) << __func__ << " considering " << *b
 	       << " bstart 0x" << std::hex << bstart << std::dec << dendl;
+      // 排除起点太靠后、不可修改或逻辑与块内对齐位置不一致的候选。
       if (bstart >= end_offs) {
 	dout(20) << __func__ << " ignoring distant " << *b << dendl;
       } else if (!b->get_blob().is_mutable()) {
@@ -13174,19 +13889,23 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
 		  ep->blob_offset % min_alloc_size) {
 	dout(20) << __func__ << " ignoring offset-skewed " << *b << dendl;
       } else {
+	// 复用写必须满足现有块的设备和校验粒度。
 	uint64_t chunk_size = b->get_blob().get_chunk_size(block_size);
 	// can we pad our head/tail out with zeros?
 	uint64_t head_pad, tail_pad;
 	head_pad = p2phase(offset, chunk_size);
 	tail_pad = p2nphase(end_offs, chunk_size);
+	// 补齐范围可能跨映射分片，先载入再判断能否用零填充。
 	if (head_pad || tail_pad) {
 	  o->extent_map.fault_range(db, offset - head_pad,
 				    end_offs - offset + head_pad + tail_pad);
 	}
+	// 前缀存在有效映射时禁止补零，后面需要保留旧字节。
 	if (head_pad &&
 	    o->extent_map.has_any_lextents(offset - head_pad, head_pad)) {
 	  head_pad = 0;
 	}
+	// 尾部同样只能用空洞补齐，不能破坏相邻映射。
 	if (tail_pad && o->extent_map.has_any_lextents(end_offs, tail_pad)) {
 	  tail_pad = 0;
 	}
@@ -13195,10 +13914,12 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
 	uint64_t b_len = length + head_pad + tail_pad;
 
         // direct write into unused blocks of an existing mutable blob?
+        // 对齐范围已分配且从未使用时，可直接利用现有空间。
         if ((b_off % chunk_size == 0 && b_len % chunk_size == 0) &&
             b->get_blob().get_ondisk_capacity() >= b_off + b_len &&
             b->get_blob().is_unused(b_off, b_len) &&
             b->get_blob().is_allocated(b_off, b_len)) {
+          // 先缓存原请求，再给设备数据补齐前后空洞。
           _buffer_cache_write(txc, o, offset, bl,
                               wctx->buffered ? 0 : Buffer::FLAG_NOCACHE);
           _apply_padding(head_pad, tail_pad, bl);
@@ -13208,28 +13929,35 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
                    << tail_pad << std::dec << " of mutable " << *b << dendl;
 
           if (!g_conf()->bluestore_debug_omit_block_device_write) {
+            // 按补齐后的长度选择延迟记录或直接设备写。
             if (b_len < prefer_deferred_size) {
               dout(20) << __func__ << " deferring small 0x" << std::hex
                        << b_len << std::dec << " unused write via deferred" << dendl;
               bluestore_deferred_op_t *op = _get_deferred_op(txc, bl.length());
               op->op = bluestore_deferred_op_t::OP_WRITE;
+              // 将块内范围展开成按数据顺序排列的物理区间。
               b->get_blob().map(
                 b_off, b_len,
                 [&](uint64_t offset, uint64_t length) {
                   op->extents.emplace_back(bluestore_pextent_t(offset, length));
                   return 0;
                 });
+              // 日志保存已经补齐的数据，长度须与前面展开的物理区间对应。
               op->data = bl;
             } else {
+              // 直接路径按物理边界切分数据，将请求挂到事务设备上下文。
               b->get_blob().map_bl(
                 b_off, bl,
                 [&](uint64_t offset, bufferlist& t) {
+                  // 此时只把设备写挂到当前事务，后续按整个事务提交。
                   bdev->aio_write(offset, t, &txc->ioc, wctx->buffered);
               });
             }
           }
+          // 按实际写入的完整块更新校验值。
           b->dirty_blob().calc_csum(b_off, bl);
           dout(20) << __func__ << "  lex old " << *ep << dendl;
+          // 逻辑映射跳过补齐前缀，只把用户请求长度计入已存数据。
           Extent *le = o->extent_map.set_lextent(c, offset, b_off + head_pad, length,
 						 b,
 						 &wctx->old_extents);
@@ -13241,8 +13969,10 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
 	  return 0;
 	}
 	// read some data to fill out the chunk?
+	// 未能直接复用时计算读改写所需保留的两侧字节。
 	uint64_t head_read = p2phase(b_off, chunk_size);
 	uint64_t tail_read = p2nphase(b_off + b_len, chunk_size);
+	// 仅在容量足够且额外读取小于一个分配单元时扩大写入范围。
 	if ((head_read || tail_read) &&
 	    (b->get_blob().get_ondisk_capacity() >= b_off + b_len + tail_read) &&
 	    head_read + tail_read < min_alloc_size) {
@@ -13254,6 +13984,7 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
 	}
 
 	// chunk-aligned deferred overwrite?
+	// 只有对齐后的整段已有物理分配才可走覆盖路径。
 	if (b->get_blob().get_ondisk_capacity() >= b_off + b_len &&
 	    b_off % chunk_size == 0 &&
 	    b_len % chunk_size == 0 &&
@@ -13263,6 +13994,7 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
 
 	  dout(20) << __func__ << "  reading head 0x" << std::hex << head_read
 		   << " and tail 0x" << tail_read << std::dec << dendl;
+	  // 读回首部旧数据，短读部分按零补齐到校验边界。
 	  if (head_read) {
 	    bufferlist head_bl;
 	    int r = _do_read(c.get(), o, offset - head_pad - head_read, head_read,
@@ -13277,6 +14009,7 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
 	    bl.swap(head_bl);
 	    logger->inc(l_bluestore_write_penalty_read_ops);
 	  }
+	  // 尾部从用户数据和补零之后读取，再拼回完整块。
 	  if (tail_read) {
 	    bufferlist tail_bl;
 	    int r = _do_read(c.get(), o, offset + length + tail_pad, tail_read,
@@ -13292,12 +14025,14 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
 	  }
           logger->inc(l_bluestore_write_small_pre_read);
 
+          // 缓存读改写的完整结果，后续读无需等待设备覆盖完成。
           _buffer_cache_write(txc, o, offset - head_read - head_pad, bl,
                               wctx->buffered ? 0 : Buffer::FLAG_NOCACHE);
 
           b->dirty_blob().calc_csum(b_off, bl);
 
           if (!g_conf()->bluestore_debug_omit_block_device_write) {
+            // 已有数据的原位覆盖要先记延迟日志，避免新元数据提交前破坏旧内容。
             bluestore_deferred_op_t *op = _get_deferred_op(txc, bl.length());
             op->op = bluestore_deferred_op_t::OP_WRITE;
             int r = b->get_blob().map(
@@ -13307,12 +14042,14 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
                 return 0;
               });
             ceph_assert(r == 0);
+            // 把完整块交给日志保存，不能只保留本次修改的字节。
             op->data = std::move(bl);
             dout(20) << __func__ << "  deferred write 0x" << std::hex << b_off
                      << "~" << b_len << std::dec << " of mutable " << *b << " at "
                      << op->extents << dendl;
           }
 
+          // 仅替换用户区间的映射，两侧读回数据仍沿用原映射。
           Extent *le = o->extent_map.set_lextent(c, offset, offset - bstart, length,
 						 b, &wctx->old_extents);
           b->dirty_blob().mark_used(le->blob_offset, le->length);
@@ -13321,6 +14058,7 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
           return 0;
         }
         // try to reuse blob if we can
+        // 不能直接覆盖时再检查能否在原块内安排新的分配单元。
         if (b->can_reuse_blob(min_alloc_size,
 			      max_bsize,
 			      offset0 - bstart,
@@ -13333,6 +14071,7 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
 	  // AU. That's in turn might be caused by unaligned len in clone_range2.
 	  // Hence the second write will fail in an attempt to reuse blob at
 	  // do_alloc_write().
+	  // 排除同一写上下文中已占用相同分配单元的计划。
 	  if (!wctx->has_conflict(b,
 				  offset0,
 				  offset0 + alloc_len, 
@@ -13342,10 +14081,12 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
 	    // due to existent extents
 	    uint64_t b_off = offset - bstart;
 	    uint64_t b_off0 = b_off;
+	    // 移除旧逻辑范围，把可能释放的物理区间留待统一结算。
 	    o->extent_map.punch_hole(c, offset, length, &wctx->old_extents);
 
 	    // Zero detection -- small block
 	    if (!cct->_conf->bluestore_zero_block_detection || !bl.is_zero()) {
+	      // 按复用块既有校验粒度补齐，不能另选新粒度。
 	      _pad_zeros(&bl, &b_off0, chunk_size);
 
 	      dout(20) << __func__ << " reuse blob " << *b << std::hex
@@ -13353,6 +14094,7 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
 		       << " (0x" << b_off << "~" << length << ")"
 		       << std::dec << dendl;
 
+	      // 复用现有块结构，物理空间稍后统一分配。
 	      wctx->write(offset, b, alloc_len, b_off0, bl, b_off, length,
 		  false, false);
 	      logger->inc(l_bluestore_write_small_unused);
@@ -13374,6 +14116,7 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
     } // if (ep != end && ep->logical_offset < offset + max_bsize)
 
     // check extent for reuse in reverse order
+    // 向左查找起点较早但仍可承载本次分配的块。
     if (prev_ep != end && prev_ep->logical_offset >= min_off) {
       BlobRef b = prev_ep->blob;
       if (!above_blob_threshold) {
@@ -13396,6 +14139,7 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
 	// AU. That's in turn might be caused by unaligned len in clone_range2.
 	// Hence the second write will fail in an attempt to reuse blob at
 	// do_alloc_write().
+	// 左侧候选也要与前面已经排定的写入检查分配冲突。
 	if (!wctx->has_conflict(b,
 				offset0,
 				offset0 + alloc_len, 
@@ -13403,6 +14147,7 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
 
 	  uint64_t b_off = offset - bstart;
 	  uint64_t b_off0 = b_off;
+	  // 只撤销本次覆盖的映射，保留相邻数据。
 	  o->extent_map.punch_hole(c, offset, length, &wctx->old_extents);
 
 	  // Zero detection -- small block
@@ -13415,6 +14160,7 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
 	      << " (0x" << b_off << "~" << length << ")"
 	      << std::dec << dendl;
 
+	    // 记录相对于左侧块起点的偏移以及补齐前的逻辑长度。
 	    wctx->write(offset, b, alloc_len, b_off0, bl, b_off, length,
 		false, false);
 	    logger->inc(l_bluestore_write_small_unused);
@@ -13430,6 +14176,7 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
 	  return 0;
 	}
       } 
+      // 到达首项后用尾迭代器标记左侧已耗尽。
       if (prev_ep != begin) {
 	--prev_ep;
 	any_change = true;
@@ -13439,6 +14186,7 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
     } // if (prev_ep != end && prev_ep->logical_offset >= min_off) 
   } while (any_change);
 
+  // 窗口内独立块过多时把碎片区并入后续回收范围。
   if (above_blob_threshold) {
     dout(10) << __func__ << " request GC, blobs >= " << inspected_blobs.size()
             << " " << std::hex << min_off << "~" << max_off << std::dec
@@ -13452,14 +14200,17 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
       wctx->extents_to_gc.union_insert(ep->logical_offset, ep->length);
     }
     // insert newly written extent to GC
+    // 将新写区域也纳入整理，避免只回收周边旧映射。
     wctx->extents_to_gc.union_insert(offset, length);
       dout(20) << __func__ << " inserting (last) for GC "
               << std::hex << offset << "~" << length
 	      << std::dec << dendl;
   }
+  // 没有可用候选时让调用者按分配单元新建块。
   return alloc_len;
 }
 
+// 将大块写入中可原位更新的片段拼成完整校验块并登记延迟日志。
 void BlueStore::_do_write_big_apply_deferred(
     TransContext* txc,
     CollectionRef& c,
@@ -13471,6 +14222,7 @@ void BlueStore::_do_write_big_apply_deferred(
   bufferlist bl;
   dout(20) << __func__ << "  reading head 0x" << std::hex << dctx.head_read
     << " and tail 0x" << dctx.tail_read << std::dec << dendl;
+  // 保留首个校验块中写入起点之前的旧字节。
   if (dctx.head_read) {
     int r = _do_read(c.get(), o,
       dctx.off - dctx.head_read,
@@ -13485,8 +14237,10 @@ void BlueStore::_do_write_big_apply_deferred(
     }
     logger->inc(l_bluestore_write_penalty_read_ops);
   }
+  // 每个候选只消耗自己覆盖的输入，余量留给下一候选。
   blp.copy(dctx.used, bl);
 
+  // 末块未全覆盖时读回后缀，短读部分按零补足。
   if (dctx.tail_read) {
     bufferlist tail_bl;
     int r = _do_read(c.get(), o,
@@ -13502,11 +14256,13 @@ void BlueStore::_do_write_big_apply_deferred(
     logger->inc(l_bluestore_write_penalty_read_ops);
   }
   auto& b0 = dctx.blob_ref;
+  // 缓存和校验覆盖整个读改写范围。
   _buffer_cache_write(txc, o, dctx.off - dctx.head_read, bl,
     wctx->buffered ? 0 : Buffer::FLAG_NOCACHE);
 
   b0->dirty_blob().calc_csum(dctx.b_off, bl);
 
+  // 映射变更只覆盖本次消费的用户数据。
   Extent* le = o->extent_map.set_lextent(c, dctx.off,
     dctx.off - dctx.blob_start, dctx.used, b0, &wctx->old_extents);
 
@@ -13516,6 +14272,7 @@ void BlueStore::_do_write_big_apply_deferred(
   txc->statfs_delta.stored() += le->length;
 
   if (!g_conf()->bluestore_debug_omit_block_device_write) {
+    // 将预先确认的物理区间与拼好的数据一起移入延迟记录。
     bluestore_deferred_op_t* op = _get_deferred_op(txc, bl.length());
     op->op = bluestore_deferred_op_t::OP_WRITE;
     op->extents.swap(dctx.res_extents);
@@ -13523,6 +14280,7 @@ void BlueStore::_do_write_big_apply_deferred(
   }
 }
 
+// 按目标块大小拆分对齐中段，逐段尝试延迟覆盖或重新分配。
 void BlueStore::_do_write_big(
     TransContext *txc,
     CollectionRef &c,
@@ -13538,6 +14296,7 @@ void BlueStore::_do_write_big(
   logger->inc(l_bluestore_write_big);
   logger->inc(l_bluestore_write_big_bytes, length);
   auto max_bsize = std::max(wctx->target_blob_size, min_alloc_size);
+  // 本轮循环沿用同一阈值，避免两段候选按不同配置判断。
   uint64_t prefer_deferred_size_snapshot = prefer_deferred_size.load();
   while (length > 0) {
     bool new_blob = false;
@@ -13546,8 +14305,10 @@ void BlueStore::_do_write_big(
     uint32_t l = 0;
 
     //attempting to reuse existing blob
+    // 压缩写和整对象覆盖跳过旧块搜索。
     if (!wctx->compress && !wctx->full_write) {
       // enforce target blob alignment with max_bsize
+      // 首段止于目标块边界，且不得越过剩余请求末尾。
       l = max_bsize - p2phase(offset, max_bsize);
       l = std::min(uint64_t(l), length);
 
@@ -13557,6 +14318,7 @@ void BlueStore::_do_write_big(
 	       << offset << "~" << l
                << std::dec << dendl;
 
+      // 至多尝试两个延迟片段，超过两倍阈值就走重新分配路径。
       if (prefer_deferred_size_snapshot &&
           l <= prefer_deferred_size_snapshot * 2) {
         // Single write that spans two adjusted existing blobs can result
@@ -13573,6 +14335,7 @@ void BlueStore::_do_write_big(
         auto ep_next = end;
         BigDeferredWriteContext head_info, tail_info;
 
+        // 先计算首个候选能覆盖多少字节，再判断是否需要第二段。
         bool will_defer = ep != end ?
           head_info.can_defer(ep,
             prefer_deferred_size_snapshot,
@@ -13582,6 +14345,7 @@ void BlueStore::_do_write_big(
           false;
         auto offset_next = offset + head_info.used;
         auto remaining = l - head_info.used;
+        // 首段无法覆盖全部时，必须验证余量可由下一个候选完整承接。
         if (will_defer && remaining) {
           will_defer = false;
           if (remaining <= prefer_deferred_size_snapshot) {
@@ -13594,6 +14358,7 @@ void BlueStore::_do_write_big(
                 block_size,
                 offset_next,
                 remaining);
+            // 第二段仍有缺口就放弃本次组合。
             will_defer = will_defer && remaining == tail_info.used;
           }
         }
@@ -13611,6 +14376,7 @@ void BlueStore::_do_write_big(
               << dendl;
           }
 
+          // 先落实首段映射，有余量时还要落实尾段映射。
           will_defer = head_info.apply_defer();
           if (!will_defer) {
             dout(20) << __func__
@@ -13625,6 +14391,7 @@ void BlueStore::_do_write_big(
             }
           }
         }
+        // 所有候选均成功后才消费输入，失败仍可按完整长度重新安排。
         if (will_defer) {
           _do_write_big_apply_deferred(txc, c, o, head_info, blp, wctx);
           if (remaining) {
@@ -13634,6 +14401,7 @@ void BlueStore::_do_write_big(
 	  dout(20) << __func__ << " defer big: 0x" << std::hex
 		   << offset << "~" << l
 		   << std::dec << dendl;
+          // 两段合计推进本轮长度，跳过后面的新空间分配。
           offset += l;
           length -= l;
           logger->inc(l_bluestore_write_big_blobs, remaining ? 2 : 1);
@@ -13643,6 +14411,7 @@ void BlueStore::_do_write_big(
       }
       dout(20) << __func__ << " lookup for blocks to reuse..." << dendl;
 
+      // 延迟覆盖不可行时先移除旧映射，再寻找可复用的相邻块。
       o->extent_map.punch_hole(c, offset, l, &wctx->old_extents);
 
       // seek again as punch_hole could invalidate ep
@@ -13661,6 +14430,7 @@ void BlueStore::_do_write_big(
       bool any_change;
       do {
 	any_change = false;
+	// 优先检查右侧映射对应的底层块能否容纳当前偏移。
 	if (ep != end && ep->logical_offset < offset + max_bsize) {
           dout(20) << __func__ << " considering " << *ep
                    << " bstart 0x" << std::hex << ep->blob_start() << std::dec << dendl;
@@ -13671,6 +14441,7 @@ void BlueStore::_do_write_big(
 	                               &l)) {
 	    b = ep->blob;
             b_off = offset - ep->blob_start();
+            // 已找到候选就跳过本轮左侧查找。
             prev_ep = end; // to avoid check below
 	    dout(20) << __func__ << " reuse blob " << *b << std::hex
 		     << " (0x" << b_off << "~" << l << ")" << std::dec << dendl;
@@ -13680,6 +14451,7 @@ void BlueStore::_do_write_big(
 	  }
 	}
 
+	// 从左侧相邻映射往前搜索，超出窗口后停止。
 	if (prev_ep != end && prev_ep->logical_offset >= min_off) {
           dout(20) << __func__ << " considering rev " << *prev_ep
                    << " bstart 0x" << std::hex << prev_ep->blob_start() << std::dec << dendl;
@@ -13700,10 +14472,12 @@ void BlueStore::_do_write_big(
       } while (b == nullptr && any_change);
     } else {
       // trying to utilize as longer chunk as permitted in case of compression.
+      // 压缩或整对象写直接按最大块长分段，撤销被覆盖的映射。
       l = std::min(max_bsize, length);
       o->extent_map.punch_hole(c, offset, l, &wctx->old_extents);
     } // if (!wctx->compress)
 
+    // 找不到可复用布局时从新块的零偏移开始写。
     if (b == nullptr) {
       b = c->new_blob();
       b_off = 0;
@@ -13713,6 +14487,7 @@ void BlueStore::_do_write_big(
     blp.copy(l, t);
 
     // Zero detection -- big block
+    // 全零检测命中时保留空洞，否则把本段交给统一分配。
     if (!cct->_conf->bluestore_zero_block_detection || !t.is_zero()) {
       wctx->write(offset, b, l, b_off, t, b_off, l, false, new_blob);
 
@@ -13731,11 +14506,13 @@ void BlueStore::_do_write_big(
       logger->inc(l_bluestore_write_big_skipped_bytes, l);
     }
 
+    // 无论是否省去实际写入，都要消费本段逻辑长度。
     offset += l;
     length -= l;
   }
 }
 
+// 汇总待写数据的实际空间需求，再把分配结果分发给各个块。
 int BlueStore::_do_alloc_write(
   TransContext *txc,
   CollectionRef coll,
@@ -13745,6 +14522,7 @@ int BlueStore::_do_alloc_write(
   dout(20) << __func__ << " txc " << txc
 	   << " " << wctx->writes.size() << " blobs"
 	   << dendl;
+  // 全部由复用或空洞满足时无需向分配器请求空间。
   if (wctx->writes.empty()) {
     return 0;
   }
@@ -13753,6 +14531,7 @@ int BlueStore::_do_alloc_write(
   int64_t csum = wctx->csum_type;
 
   // compress (as needed) and calc needed space
+  // 分开累计要分配的字节与实际写入字节，小写可能只写分配区的一部分。
   uint64_t need = 0;
   uint64_t data_size = 0;
   // 'need' is amount of space that must be provided by allocator.
@@ -13768,6 +14547,7 @@ int BlueStore::_do_alloc_write(
 
   auto max_bsize = std::max(wctx->target_blob_size, min_alloc_size);
   for (auto& wi : wctx->writes) {
+    // 单个分配单元即使压缩也无法少占一个单元。
     if (wctx->compressor && wi.blob_length > min_alloc_size) {
       auto start = mono_clock::now();
 
@@ -13778,6 +14558,7 @@ int BlueStore::_do_alloc_write(
       // FIXME: memory alignment here is bad
       bufferlist t;
       std::optional<int32_t> compressor_message;
+      // 先试压缩，允许的目标长度按要求比例向上对齐到分配粒度。
       int r = wctx->compressor->compress(wi.bl, t, compressor_message);
       uint64_t want_len_raw = wi.blob_length * wctx->crr;
       uint64_t want_len = p2roundup(want_len_raw, min_alloc_size);
@@ -13786,19 +14567,23 @@ int BlueStore::_do_alloc_write(
       // do an approximate (fast) estimation for resulting blob size
       // that doesn't take header overhead  into account
       uint64_t result_len = p2roundup(compressed_len, min_alloc_size);
+      // 只有满足比例且能节省实际空间才尝试附加压缩头。
       if (r == 0 && result_len <= want_len && result_len < wi.blob_length) {
 	bluestore_compression_header_t chdr;
 	chdr.type = wctx->compressor->get_type();
 	chdr.length = t.length();
 	chdr.compressor_message = compressor_message;
+	// 把算法、长度和可选参数放在压缩负载之前，供读路径解码。
 	encode(chdr, wi.compressed_bl);
 	wi.compressed_bl.claim_append(t);
 
 	compressed_len = wi.compressed_bl.length();
 	result_len = p2roundup(compressed_len, min_alloc_size);
+	// 加头后重新按分配单元比较，跨过边界可能抵消全部收益。
 	if (result_len <= want_len && result_len < wi.blob_length) {
 	  // Cool. We compressed at least as much as we were hoping to.
 	  // pad out to min_alloc_size
+	  // 尾部补零到分配长度，另存不含填充的压缩长度。
 	  wi.compressed_bl.append_zero(result_len - compressed_len);
 	  wi.compressed_len = compressed_len;
 	  wi.compressed = true;
@@ -13807,6 +14592,7 @@ int BlueStore::_do_alloc_write(
 		   << " -> 0x" << compressed_len << " => 0x" << result_len
 		   << " with " << wctx->compressor->get_type()
 		   << std::dec << dendl;
+	  // 分别统计压缩有效字节、原始字节和实际占用字节。
 	  txc->statfs_delta.compressed() += compressed_len;
 	  txc->statfs_delta.compressed_original() += wi.blob_length;
 	  txc->statfs_delta.compressed_allocated() += result_len;
@@ -13816,6 +14602,7 @@ int BlueStore::_do_alloc_write(
 	} else {
 	  rejected = true;
 	}
+      // 压缩失败时按原始布局计入需求，仍可继续写入。
       } else if (r != 0) {
 	dout(5) << __func__ << std::hex << "  0x" << wi.blob_length
 		 << " bytes compressed using " << wctx->compressor->get_type_name()
@@ -13830,6 +14617,7 @@ int BlueStore::_do_alloc_write(
 	rejected = true;
       }
 
+      // 压缩成功但收益不足时同样采用原始数据。
       if (rejected) {
 	dout(20) << __func__ << std::hex << "  0x" << wi.blob_length
 		 << " compressed to 0x" << compressed_len << " -> 0x" << result_len
@@ -13855,6 +14643,7 @@ int BlueStore::_do_alloc_write(
   prealloc.reserve(2 * wctx->writes.size());
   int64_t prealloc_left = 0;
   auto start = mono_clock::now();
+  // 一次申请所有待写块所需的物理区间，返回值以字节计。
   prealloc_left = alloc->allocate(
     need, min_alloc_size, need,
     use_last_allocator_lookup_position ? -1 : 0,
@@ -13863,12 +14652,14 @@ int BlueStore::_do_alloc_write(
     l_bluestore_allocator_lat,
     mono_clock::now() - start,
     cct->_conf->bluestore_log_op_age);
+  // 分配器报错或只给出部分空间都不能完成本批写。
   if (prealloc_left < 0 || prealloc_left < (int64_t)need) {
     derr << __func__ << " failed to allocate 0x" << std::hex << need
          << " allocated 0x " << (prealloc_left < 0 ? 0 : prealloc_left)
          << " min_alloc_size 0x" << min_alloc_size
          << " available 0x " << alloc->get_free()
          << std::dec << dendl;
+    // 先归还已取得的区间，再向事务解释层报告空间不足。
     if (prealloc.size()) {
       alloc->release(prealloc);
     }
@@ -13881,12 +14672,14 @@ int BlueStore::_do_alloc_write(
   auto prealloc_pos = prealloc.begin();
   ceph_assert(prealloc_pos != prealloc.end());
 
+  // 按写计划依次切分预分配区间，跨块保留尚未消费的余量。
   for (auto& wi : wctx->writes) {
     bluestore_blob_t& dblob = wi.b->dirty_blob();
     uint64_t b_off = wi.b_off;
     bufferlist *l = &wi.bl;
     uint64_t final_length = wi.blob_length;
     uint64_t csum_length = wi.blob_length;
+    // 压缩块按补齐后的实际存储内容计算校验，另记原始逻辑长度。
     if (wi.compressed) {
       final_length = wi.compressed_bl.length();
       csum_length = final_length;
@@ -13908,24 +14701,28 @@ int BlueStore::_do_alloc_write(
       unsigned csum_order;
       // initialize newly created blob only
       ceph_assert(dblob.is_mutable());
+      // 新块只写部分数据时采用设备块粒度，便于后续独立更新。
       if (l->length() != wi.blob_length) {
         // hrm, maybe we could do better here, but let's not bother.
         dout(20) << __func__ << " forcing csum_order to block_size_order "
                 << block_size_order << dendl;
 	csum_order = block_size_order;
       } else {
+        // 完整写入的校验粒度不能超过数据长度允许的对齐阶数。
         csum_order = std::min<unsigned>(wctx->csum_order, std::countr_zero(l->length()));
       }
       // try to align blob with max_blob_size to improve
       // its reuse ratio, e.g. in case of reverse write
       uint32_t suggested_boff =
        (wi.logical_offset - (wi.b_off0 - wi.b_off)) % max_bsize;
+      // 建议偏移必须符合校验对齐且不会把写入推过目标块末端。
       if ((suggested_boff % (1 << csum_order)) == 0 &&
            suggested_boff + final_length <= max_bsize &&
            suggested_boff > b_off) {
         dout(20) << __func__ << " forcing blob_offset to 0x"
                  << std::hex << suggested_boff << std::dec << dendl;
         ceph_assert(suggested_boff >= b_off);
+        // 为块内起点向后移动留下的前缀扩展校验数组覆盖范围。
         csum_length += suggested_boff - b_off;
         b_off = suggested_boff;
       }
@@ -13943,8 +14740,10 @@ int BlueStore::_do_alloc_write(
     PExtentVector extents;
     int64_t left = final_length;
     auto prefer_deferred_size_snapshot = prefer_deferred_size.load();
+    // 逐个消费物理区间直到满足当前块的最终分配长度。
     while (left > 0) {
       ceph_assert(prealloc_left > 0);
+      // 当前区间可全部用掉时直接转交并推进迭代器。
       if (prealloc_pos->length <= left) {
 	prealloc_left -= prealloc_pos->length;
 	left -= prealloc_pos->length;
@@ -13952,6 +14751,7 @@ int BlueStore::_do_alloc_write(
 	extents.push_back(*prealloc_pos);
 	++prealloc_pos;
       } else {
+	// 只取所需前缀，剩余区间原地调整起点供下一个块使用。
 	extents.emplace_back(prealloc_pos->offset, left);
 	prealloc_pos->offset += left;
 	prealloc_pos->length -= left;
@@ -13961,16 +14761,20 @@ int BlueStore::_do_alloc_write(
 	break;
       }
     }
+    // 登记事务新增的物理区间，供空闲表结算。
     for (auto& p : extents) {
       txc->allocated.insert(p.offset, p.length);
     }
+    // 按分配单元对齐块内起点，建立到物理区间的映射。
     dblob.allocated(p2align(b_off, min_alloc_size), final_length, extents);
 
     dout(20) << __func__ << " blob " << *wi.b << dendl;
+    // 对最终交给设备或日志的字节计算校验。
     if (dblob.has_csum()) {
       dblob.calc_csum(b_off, *l);
     }
 
+    // 大分配小写入时标记未用前后缀，之后可供小写复用。
     if (wi.mark_unused) {
       ceph_assert(!dblob.is_compressed());
       auto b_end = b_off + wi.bl.length();
@@ -13983,21 +14787,25 @@ int BlueStore::_do_alloc_write(
       }
     }
 
+    // 用原始偏移与补齐偏移的差恢复逻辑起点，排除填充字节。
     Extent *le = o->extent_map.set_lextent(coll, wi.logical_offset,
                                            b_off + (wi.b_off0 - wi.b_off),
                                            wi.length0,
                                            wi.b,
                                            nullptr);
+    // 按用户可见的逻辑长度记账，压缩量和物理占用另行统计。
     wi.b->dirty_blob().mark_used(le->blob_offset, le->length);
     txc->statfs_delta.stored() += le->length;
     dout(20) << __func__ << "  lex " << *le << dendl;
     bufferlist without_pad;
+    // 缓存取未压缩的用户数据，读命中时无需解压或裁剪填充。
     without_pad.substr_of(wi.bl, wi.b_off0-wi.b_off, wi.length0);
     _buffer_cache_write(txc, o, wi.logical_offset, std::move(without_pad),
                         wctx->buffered ? 0 : Buffer::FLAG_NOCACHE);
 
     // queue io
     if (!g_conf()->bluestore_debug_omit_block_device_write) {
+      // 比较本次写计划的总数据量与阈值，不能只凭当前片段长度判断。
       if (data_size < prefer_deferred_size_snapshot) {
 	dout(20) << __func__ << " deferring 0x" << std::hex
 		 << l->length()  << " write via deferred, pds=0x"
@@ -14005,6 +14813,7 @@ int BlueStore::_do_alloc_write(
                  << std::dec<< dendl;
 	bluestore_deferred_op_t *op = _get_deferred_op(txc, l->length());
 	op->op = bluestore_deferred_op_t::OP_WRITE;
+	// 延迟路径按物理区间登记地址，日志保存实际设备格式的数据。
 	int r = wi.b->get_blob().map(
 	  b_off, l->length(),
 	  [&](uint64_t offset, uint64_t length) {
@@ -14012,22 +14821,27 @@ int BlueStore::_do_alloc_write(
 	    return 0;
 	  });
         ceph_assert(r == 0);
+        // 保存与物理映射匹配的最终负载，压缩写不能用缓存里的原始数据替代。
         op->data = *l;
       } else {
+	// 直接路径按映射切片并准备异步写，稍后由状态机统一提交。
 	wi.b->get_blob().map_bl(
 	  b_off, *l,
 	  [&](uint64_t offset, bufferlist& t) {
+	    // 每个物理片段都关联同一个事务，设备完成后按事务恢复状态机。
 	    bdev->aio_write(offset, t, &txc->ioc, false);
 	  });
 	logger->inc(l_bluestore_write_new);
       }
     }
   }
+  // 所有计划完成后预分配区间和剩余字节必须同时耗尽。
   ceph_assert(prealloc_pos == prealloc.end());
   ceph_assert(prealloc_left == 0);
   return 0;
 }
 
+// 结算被替换的旧映射，区分逻辑引用减少与物理空间真正释放。
 void BlueStore::_wctx_finish(
   TransContext *txc,
   CollectionRef& c,
@@ -14038,27 +14852,33 @@ void BlueStore::_wctx_finish(
   auto oep = wctx->old_extents.begin();
   while (oep != wctx->old_extents.end()) {
     auto &lo = *oep;
+    // 先从旧映射列表摘除，结算结束后再销毁条目。
     oep = wctx->old_extents.erase(oep);
     dout(20) << __func__ << " lex_old " << lo.e << dendl;
     BlobRef b = lo.e.blob;
     const bluestore_blob_t& blob = b->get_blob();
     if (blob.is_compressed()) {
+      // 压缩块完全失去引用才扣除整块负载，原始长度按移除的映射扣除。
       if (lo.blob_empty) {
         txc->statfs_delta.compressed() -= blob.get_compressed_payload_length();
       }
       txc->statfs_delta.compressed_original() -= lo.e.length;
     }
     auto& r = lo.r;
+    // 每移除一段都减少逻辑存储量，即使物理块仍被克隆引用。
     txc->statfs_delta.stored() -= lo.e.length;
     if (!r.empty()) {
       dout(20) << __func__ << "  blob " << *b << " release " << r << dendl;
       if (blob.is_shared()) {
 	PExtentVector final;
+        // 载入共享引用表，不能仅凭当前对象的引用消失就释放空间。
         c->load_shared_blob(b->get_shared_blob());
 	bool unshare = false;
+	// 仅在调用方请求且本地引用已空时收集可能解除共享的块。
 	bool* unshare_ptr =
 	  !maybe_unshared_blobs || b->is_referenced() ? nullptr : &unshare;
 	for (auto e : r) {
+	  // 逐段扣减共享引用，只把最终无人引用的区间放入释放列表。
 	  b->get_shared_blob()->put_ref(
 	    e.offset, e.length, &final,
 	    unshare_ptr);
@@ -14069,15 +14889,18 @@ void BlueStore::_wctx_finish(
 	}
 	dout(20) << __func__ << "  shared_blob release " << final
 		 << " from " << *b->get_shared_blob() << dendl;
+	// 共享引用变化与对象映射一起提交。
 	txc->write_shared_blob(b->get_shared_blob());
 	r.clear();
 	r.swap(final);
       }
     }
 
+    // 尝试裁掉块尾无效部分，再逐段结算物理空间。
     b->maybe_prune_tail();
     for (auto e : r) {
       dout(20) << __func__ << "  release " << e << dendl;
+      // 此处登记待释放区间，实际归还还要等排序队列允许回收。
       txc->released.insert(e.offset, e.length);
       txc->statfs_delta.allocated() -= e.length;
       if (blob.is_compressed()) {
@@ -14085,6 +14908,7 @@ void BlueStore::_wctx_finish(
       }
     }
 
+    // 跨分片块已空且没有引用时从对象级索引移除。
     if (b->is_spanning() && !b->is_referenced() && lo.blob_empty) {
       dout(20) << __func__ << "  spanning_blob_map removing empty " << *b
 	       << dendl;
@@ -14094,6 +14918,7 @@ void BlueStore::_wctx_finish(
   }
 }
 
+// 按最小分配单元把逻辑写拆为不足一单元的首尾和对齐中段。
 void BlueStore::_do_write_data(
   TransContext *txc,
   CollectionRef& c,
@@ -14106,8 +14931,10 @@ void BlueStore::_do_write_data(
   uint64_t end = offset + length;
   bufferlist::iterator p = bl.begin();
 
+  // 从零开始且覆盖原长度时无需为保留旧内容搜索复用块。
   wctx->full_write = offset == 0 && length >= o->onode.size;
 
+  // 首尾落在同一单元的非整块写只处理一次，避免两次消费同一数据。
   if (offset / min_alloc_size == (end - 1) / min_alloc_size &&
       (length != min_alloc_size)) {
     // we fall within the same block
@@ -14118,22 +14945,27 @@ void BlueStore::_do_write_data(
     uint64_t tail_offset, tail_length;
 
     head_offset = offset;
+    // 头部取到下一个分配边界，尾部从结束位置向下对齐。
     head_length = p2nphase(offset, min_alloc_size);
 
     tail_offset = p2align(end, min_alloc_size);
     tail_length = p2phase(end, min_alloc_size);
 
     middle_offset = head_offset + head_length;
+    // 扣除首尾后剩余字节均可按完整分配单元处理。
     middle_length = length - head_length - tail_length;
 
+    // 所有片段共用输入迭代器，必须按逻辑顺序消费。
     if (head_length) {
       _do_write_small(txc, c, o, head_offset, head_length, p, wctx);
     }
     uint32_t segment_size = o->onode.segment_size;
+    // 对象指定分段大小时再按段边界切开中段。
     if (segment_size) {
       // split data to chunks
       uint64_t write_offset = middle_offset;
       while (write_offset < middle_offset + middle_length) {
+	// 从当前位置加一再向上对齐，恰在边界时也能推进。
 	uint64_t segment_end = std::min(
 	  p2roundup<uint64_t>(write_offset + 1, segment_size),
 	  middle_offset + middle_length);
@@ -14144,21 +14976,25 @@ void BlueStore::_do_write_data(
       _do_write_big(txc, c, o, middle_offset, middle_length, p, wctx);
     }
 
+    // 最后处理未满一个分配单元的尾部。
     if (tail_length) {
       _do_write_small(txc, c, o, tail_offset, tail_length, p, wctx);
     }
   }
 }
 
+// 把访问建议、对象分配提示和集合策略合成为本次写入选项。
 void BlueStore::_choose_write_options(
    CollectionRef& c,
    OnodeRef& o,
    uint32_t fadvise_flags,
    WriteContext *wctx)
 {
+  // 明确要求近期重用时优先保留写缓存。
   if (fadvise_flags & CEPH_OSD_OP_FLAG_FADVISE_WILLNEED) {
     dout(20) << __func__ << " will do buffered write" << dendl;
     wctx->buffered = true;
+  // 默认缓存仅在没有显式拒绝缓存的提示时生效。
   } else if (cct->_conf->bluestore_default_buffered_write &&
 	     (fadvise_flags & (CEPH_OSD_OP_FLAG_FADVISE_DONTNEED |
 			       CEPH_OSD_OP_FLAG_FADVISE_NOCACHE)) == 0) {
@@ -14170,6 +15006,7 @@ void BlueStore::_choose_write_options(
   wctx->csum_order = block_size_order;
 
   // checksum
+  // 集合指定的校验算法优先于存储实例默认值。
   wctx->csum_type= c->csum_type.has_value() ?
     *(c->csum_type):
     csum_type.load();
@@ -14181,6 +15018,7 @@ void BlueStore::_choose_write_options(
     *(c->compression_mode) :
     comp_mode.load();
 
+  // 强制模式直接尝试压缩，积极模式排除不可压缩提示，被动模式要求明确允许。
   wctx->compress = (cm != Compressor::COMP_NONE) &&
     ((cm == Compressor::COMP_FORCE) ||
      (cm == Compressor::COMP_AGGRESSIVE &&
@@ -14188,6 +15026,7 @@ void BlueStore::_choose_write_options(
      (cm == Compressor::COMP_PASSIVE &&
       (alloc_hints & CEPH_OSD_ALLOC_HINT_FLAG_COMPRESSIBLE)));
 
+  // 顺序读且只追加或不可变、没有随机访问提示时可采用较大粒度。
   if ((alloc_hints & CEPH_OSD_ALLOC_HINT_FLAG_SEQUENTIAL_READ) &&
       (alloc_hints & CEPH_OSD_ALLOC_HINT_FLAG_RANDOM_READ) == 0 &&
       (alloc_hints & (CEPH_OSD_ALLOC_HINT_FLAG_IMMUTABLE |
@@ -14196,6 +15035,7 @@ void BlueStore::_choose_write_options(
 
     dout(20) << __func__ << " will prefer large blob and csum sizes" << dendl;
 
+    // 用预期写入大小的二进制对齐阶数选择校验粒度，至少覆盖一个分配单元。
     if (o->onode.expected_write_size) {
       wctx->csum_order = std::max(min_alloc_size_order,
 			          (uint8_t)std::countr_zero(o->onode.expected_write_size));
@@ -14203,6 +15043,7 @@ void BlueStore::_choose_write_options(
       wctx->csum_order = min_alloc_size_order;
     }
 
+    // 顺序场景取较大的压缩目标块，其他场景采用较小目标。
     if (wctx->compress) {
       wctx->target_blob_size = c->comp_max_blob_size.has_value() ?
         *(c->comp_max_blob_size):
@@ -14217,6 +15058,7 @@ void BlueStore::_choose_write_options(
   }
 
   uint64_t max_bsize = max_blob_size.load();
+  // 未指定或超出全局限制时先采用全局最大块长。
   if (wctx->target_blob_size == 0 || wctx->target_blob_size > max_bsize) {
     wctx->target_blob_size = max_bsize;
   }
@@ -14224,11 +15066,13 @@ void BlueStore::_choose_write_options(
   // set the min blob size floor at 2x the min_alloc_size, or else we
   // won't be able to allocate a smaller extent for the compressed
   // data.
+  // 压缩至少需要两个分配单元，才可能省下一个完整单元。
   if (wctx->compress &&
       wctx->target_blob_size < min_alloc_size * 2) {
     wctx->target_blob_size = min_alloc_size * 2;
   }
   if (wctx->compress) {
+    // 选定压缩器和可接受的压缩比例，具体收益在压缩后复查。
     wctx->compressor = c->compression_algorithm.has_value() ?
       compressors[*(c->compression_algorithm)]:
       compressors[def_compressor_alg];
@@ -14244,6 +15088,7 @@ void BlueStore::_choose_write_options(
            << std::dec << dendl;
 }
 
+// 重写碎片整理选中的逻辑区间，并把额外修改纳入原事务脏范围。
 int BlueStore::_do_gc(
   TransContext *txc,
   CollectionRef& c,
@@ -14255,6 +15100,7 @@ int BlueStore::_do_gc(
 
   bool dirty_range_updated = false;
   WriteContext wctx_gc;
+  // 继承原写入策略，另用一组待写计划和旧映射记录。
   wctx_gc.fork(wctx); // make a clone for garbage collection
 
   auto & extents_to_collect = wctx.extents_to_gc;
@@ -14267,9 +15113,11 @@ int BlueStore::_do_gc(
     dout(20) << __func__ << " processing " << std::hex
             << offset << "~" << length << std::dec
 	    << dendl;
+    // 从当前对象视图读回完整区间，包含本事务刚写入的缓存内容。
     int r = _do_read(c.get(), o, offset, length, bl, 0);
     ceph_assert(r == (int)length);
 
+    // 重新拆分有效数据以便集中分配，后续同时扩大左右脏边界。
     _do_write_data(txc, c, o, offset, length, bl, &wctx_gc);
     logger->inc(l_bluestore_gc_merged, length);
 
@@ -14283,11 +15131,13 @@ int BlueStore::_do_gc(
       dirty_range_updated = true;
     }
   }
+  // 整理超出原写范围时补载涉及的映射分片。
   if (dirty_range_updated) {
     o->extent_map.fault_range(db, *dirty_start, *dirty_end - *dirty_start);
   }
 
   dout(30) << __func__ << " alloc write" << dendl;
+  // 所有区间准备完后统一分配，失败直接向写路径返回错误。
   int r = _do_alloc_write(txc, c, o, &wctx_gc);
   if (r < 0) {
     derr << __func__ << " _do_alloc_write failed with " << cpp_strerror(r)
@@ -14295,10 +15145,12 @@ int BlueStore::_do_gc(
     return r;
   }
 
+  // 新布局安排成功后再结算整理替换掉的旧映射。
   _wctx_finish(txc, c, o, &wctx_gc);
   return 0;
 }
 
+// 传统写路径先选布局并安排数据，再结算旧映射和可选的碎片整理。
 int BlueStore::_do_write(
   TransContext *txc,
   CollectionRef& c,
@@ -14324,6 +15176,7 @@ int BlueStore::_do_write(
 	   << dendl;
   _dump_onode<30>(cct, *o);
 
+  // 空写无需修改映射，外层仍会登记对象主记录。
   if (length == 0) {
     return 0;
   }
@@ -14332,13 +15185,18 @@ int BlueStore::_do_write(
 
   GarbageCollector gc(c->store->cct);
   int64_t benefit = 0;
+  // 初始脏范围等于用户写范围，后续整理可能向两侧扩展。
   auto dirty_start = offset;
   auto dirty_end = end;
 
   WriteContext wctx;
+  // 根据集合策略和访问提示决定缓存、压缩与校验粒度。
   _choose_write_options(c, o, fadvise_flags, &wctx);
+  // 载入相交分片后才能拆分旧逻辑映射。
   o->extent_map.fault_range(db, offset, length);
+  // 把输入拆成可复用的覆盖写和待分配的新写。
   _do_write_data(txc, c, o, offset, length, bl, &wctx);
+  // 统一申请剩余空间，失败时跳过后续整理并向外返回。
   r = _do_alloc_write(txc, c, o, &wctx);
   if (r < 0) {
     derr << __func__ << " _do_alloc_write failed with " << cpp_strerror(r)
@@ -14346,6 +15204,7 @@ int BlueStore::_do_write(
     goto out;
   }
 
+  // 已选整理范围的首尾未包住本次写入时，再估算回收收益。
   if (wctx.extents_to_gc.empty() ||
       wctx.extents_to_gc.range_start() > offset ||
       wctx.extents_to_gc.range_end() < offset + length) {
@@ -14358,25 +15217,30 @@ int BlueStore::_do_write(
 
   // NB: _wctx_finish() will empty old_extents
   // so we must do gc estimation before that
+  // 估算已使用旧映射信息，现在可以结算引用和释放区间。
   _wctx_finish(txc, c, o, &wctx);
+  // 只有越过原末尾才扩展逻辑大小，内部覆盖不会截短对象。
   if (end > o->onode.size) {
     dout(20) << __func__ << " extending size to 0x" << std::hex << end
              << std::dec << dendl;
     o->onode.size = end;
   }
 
+  // 收益达到配置阈值时合并额外回收候选。
   if (benefit >= g_conf()->bluestore_gc_enable_total_threshold) {
     wctx.extents_to_gc.union_of(gc.get_extents_to_collect());
     dout(20) << __func__
              << " perform garbage collection for compressed extents, "
              << "expected benefit = " << benefit << " AUs" << dendl;
   }
+  // 已有碎片候选也能触发整理，不依赖本次收益估算通过。
   if (!wctx.extents_to_gc.empty()) {
     dout(20) << __func__ << " perform garbage collection" << dendl;
 
     r = _do_gc(txc, c, o,
       wctx,
       &dirty_start, &dirty_end);
+    // 整理重写失败时保留错误码交给上层事务解释器。
     if (r < 0) {
       derr << __func__ << " _do_gc failed with " << cpp_strerror(r)
             << dendl;
@@ -14385,6 +15249,7 @@ int BlueStore::_do_write(
     dout(20)<<__func__<<" gc range is " << std::hex << dirty_start
 	    << "~" << dirty_end - dirty_start << std::dec << dendl;
   }
+  // 合并可合并的逻辑映射，再按最终修改范围标记待编码分片。
   o->extent_map.compress_extent_map(dirty_start, dirty_end - dirty_start);
   o->extent_map.dirty_range(dirty_start, dirty_end - dirty_start);
 
@@ -14394,6 +15259,7 @@ int BlueStore::_do_write(
   return r;
 }
 
+// 第二版写路径按压缩器是否可用选择邻域重写或直接交给写入器。
 int BlueStore::_do_write_v2(
   TransContext *txc,
   CollectionRef& c,
@@ -14418,19 +15284,23 @@ int BlueStore::_do_write_v2(
            << std::dec
 	   << dendl;
   _dump_onode<30>(cct, *o);
+  // 空请求无需构造写入器或扫描相邻映射。
   if (length == 0) {
     return 0;
   }
 
+  // 输入含额外尾部时截到声明长度，后续按实际缓冲长度写入。
   if (bl.length() != length) {
     bl.splice(length, bl.length() - length);
   }
 
   WriteContext wctx;
   _choose_write_options(c, o, fadvise_flags, &wctx);
+  // 需要压缩估算时先界定允许一起改写的邻域。
   if (wctx.compressor) {
     uint32_t end = offset + length;
     uint32_t segment_size = o->onode.segment_size;
+    // 对象启用分段时各段独立估算，扫描不能跨越当前段边界。
     if (segment_size) {
       // split data into segments
       // first and last segments will do lookaround scan
@@ -14438,6 +15308,7 @@ int BlueStore::_do_write_v2(
       while (write_offset != end) {
         uint32_t this_segment_begin = p2align(write_offset, segment_size);
         uint32_t this_segment_end = this_segment_begin + segment_size;
+        // 取本段与剩余请求的交集，每轮只从输入头部移走这部分。
         uint32_t write_length = std::min(this_segment_end, end) - write_offset;
         bufferlist chunk;
         bl.splice(0, write_length, &chunk);
@@ -14446,6 +15317,7 @@ int BlueStore::_do_write_v2(
         write_offset += write_length;
       };
     } else {
+      // 无固定分段时向两侧各扩展 128 KiB，左端最低为零。
       const uint32_t scan_range = 0x20000; //128kB
       uint32_t scan_left = offset < scan_range ? 0: offset - scan_range;
       uint32_t scan_right = end + scan_range;
@@ -14454,11 +15326,14 @@ int BlueStore::_do_write_v2(
     }
   } else {
     // normal uncompressed path
+    // 非压缩路径向两侧扩到分配边界，给写入器提供完整映射范围。
     uint64_t start = p2align(offset, min_alloc_size);
     uint64_t end = p2roundup(offset + length, min_alloc_size);
     BlueStore::Writer wr(this, txc, &wctx, o, start, end);
+    // 载入映射的同时记录实际分片边界，供写入器约束修改。
     std::tie(wr.left_shard_bound, wr.right_shard_bound) =
       o->extent_map.fault_range_ex(db, start, end - start);
+    // 传入原始逻辑起点，随后依据实际受影响范围标脏并检查重分片。
     wr.do_write(offset, bl);
     o->extent_map.dirty_range(wr.left_affected_range, wr.right_affected_range - wr.left_affected_range);
     o->extent_map.maybe_reshard(wr.left_affected_range, wr.right_affected_range);
@@ -14466,6 +15341,7 @@ int BlueStore::_do_write_v2(
   return r;
 }
 
+// 估算相邻映射的重写范围，逐区比较压缩和原样存储的物理代价。
 int BlueStore::_do_write_v2_compressed(
   TransContext *txc,
   CollectionRef &c,
@@ -14475,11 +15351,14 @@ int BlueStore::_do_write_v2_compressed(
   ceph::buffer::list& input_bl,
   uint32_t scan_left, uint32_t scan_right)
 {
+  // 预载整个扫描窗口，估算器可能选中用户写范围以外的旧数据。
   o->extent_map.fault_range(db, scan_left, scan_right - scan_left);
+  // 集合复用估算器，每笔写入重新绑定当前写策略。
   if (!c->estimator) c->estimator.reset(create_estimator());
   Estimator* estimator = c->estimator.get();
   estimator->set_wctx(&wctx);
   Scanner scanner(this);
+  // 扫描新写两侧的布局，取回需要共同改写的有序区间。
   scanner.write_lookaround(o.get(), offset, length, scan_left, scan_right, estimator);
   std::vector<Estimator::region_t> regions;
   estimator->get_regions(regions);
@@ -14488,19 +15367,24 @@ int BlueStore::_do_write_v2_compressed(
     *_dout << i.offset << "~" << i.length << " ";
   }
   *_dout << std::dec << dendl;
+  // 用首尾候选初始化修改边界，实际写入可能继续扩大范围。
   uint32_t changes_start = regions.front().offset;
   uint32_t changes_end = regions.back().offset + regions.back().length;
   for (const auto& i : regions) {
     ceph::buffer::list data_bl;
+    // 包含写入起点的区间必须容纳全部新数据，其余部分由旧内容补齐。
     if (i.offset <= offset && offset < i.offset + i.length) {
       // the starting point is withing the region, so the end must too
       ceph_assert(offset + length <= i.offset + i.length);
       if (i.offset < offset) {
+        // 读取左侧保留字节，超出原对象的部分补零。
         _do_read_and_pad(c.get(), o, i.offset, offset - i.offset, data_bl);
       }
+      // 新输入只移交一次，后续区间从对象原有内容重建。
       data_bl.claim_append(input_bl);
       if (offset + length < i.offset + i.length) {
         ceph::buffer::list right_bl;
+        // 在新数据之后拼接右侧仍需保留的字节。
         _do_read_and_pad(c.get(), o, offset + length,
           i.offset + i.length - (offset + length), right_bl);
         data_bl.claim_append(right_bl);
@@ -14508,6 +15392,7 @@ int BlueStore::_do_write_v2_compressed(
     } else {
       // the starting point is not within region, so the end is not allowed either
       ceph_assert(offset + length < i.offset || offset + length >= i.offset + i.length);
+      // 没有新数据的邻接区间也可能因重新布局而整段重写。
       _do_read_and_pad(c.get(), o, i.offset, i.length, data_bl);
     }
     ceph_assert(data_bl.length() == i.length);
@@ -14515,17 +15400,21 @@ int BlueStore::_do_write_v2_compressed(
     int32_t disk_for_compressed;
     int32_t disk_for_raw;
     uint32_t au_size = min_alloc_size;
+    // 试分块压缩后按分配边界计算原样写的占用，比较实际空间成本。
     disk_for_compressed = estimator->split_and_compress(data_bl, bd);
     disk_for_raw = p2roundup(i.offset + i.length, au_size) - p2align(i.offset, au_size);
     BlueStore::Writer wr(this, txc, &wctx, o);
+    // 只有严格节省空间才使用压缩输出，占用相同则写原始数据。
     if (disk_for_compressed < disk_for_raw) {
       wr.do_write_with_blobs(i.offset, i.offset + i.length, i.offset + i.length, bd);
     } else {
       wr.do_write(i.offset, data_bl);
     }
+    // 汇总每次写入真正触及的范围，避免漏掉相邻映射的变化。
     changes_start = std::min(changes_start, wr.left_affected_range);
     changes_end = std::max(changes_end, wr.right_affected_range);
   }
+  // 结束本轮估算后合并映射并登记需要重新编码的分片。
   estimator->finish();
   o->extent_map.compress_extent_map(changes_start, changes_end - changes_start);
   o->extent_map.dirty_range(changes_start, changes_end - changes_start);
@@ -14533,6 +15422,7 @@ int BlueStore::_do_write_v2_compressed(
   return 0;
 }
 
+// 检查对象逻辑上界，分配身份并按挂载时选定的实现安排写入。
 int BlueStore::_write(TransContext *txc,
 		      CollectionRef& c,
 		      OnodeRef& o,
@@ -14545,15 +15435,19 @@ int BlueStore::_write(TransContext *txc,
 	   << dendl;
   auto start = mono_clock::now();
   int r = 0;
+  // 结束偏移等于上限也会被拒绝，此分支不会分配对象编号。
   if (offset + length >= OBJECT_MAX_SIZE) {
     r = -E2BIG;
   } else {
+    // 在数据路径检查空写之前建立对象身份，因此空写也可能创建对象。
     _assign_nid(txc, o);
+    // 两条路径共用事务上下文，具体分配和压缩策略各自实现。
     if (use_write_v2) {
       r = _do_write_v2(txc, c, o, offset, length, bl, fadvise_flags);
     } else {
       r = _do_write(txc, c, o, offset, length, bl, fadvise_flags);
     }
+    // 即使内部写函数返回错误也会登记节点，错误随后由事务解释器判定。
     txc->write_onode(o);
   }
   auto finish = mono_clock::now();
@@ -14564,6 +15458,7 @@ int BlueStore::_write(TransContext *txc,
   return r;
 }
 
+// 按写入相同的大小限制检查置零请求，允许隐式创建对象。
 int BlueStore::_zero(TransContext *txc,
 		     CollectionRef& c,
 		     OnodeRef& o,
@@ -14574,6 +15469,7 @@ int BlueStore::_zero(TransContext *txc,
 	   << dendl;
   auto start = mono_clock::now();
   int r = 0;
+  // 越界直接返回对象过大，避免提前修改对象身份。
   if (offset + length >= OBJECT_MAX_SIZE) {
     r = -E2BIG;
   } else {
@@ -14587,6 +15483,7 @@ int BlueStore::_zero(TransContext *txc,
   return r;
 }
 
+// 通过撤销逻辑映射表示零区间，同时使旧缓存失效。
 int BlueStore::_do_zero(TransContext *txc,
 			CollectionRef& c,
 			OnodeRef& o,
@@ -14600,17 +15497,22 @@ int BlueStore::_do_zero(TransContext *txc,
   _dump_onode<30>(cct, *o);
 
   WriteContext wctx;
+  // 载入原映射后打洞，收集被替换的区间供引用结算。
   o->extent_map.fault_range(db, offset, length);
   o->extent_map.punch_hole(c, offset, length, &wctx.old_extents);
+  // 丢掉重叠缓存并标脏映射，后续读从空洞补零。
   o->bc.discard(o->c->cache, offset, length);
   o->extent_map.dirty_range(offset, length);
+  // 结算旧区间的共享引用和空间变化。
   _wctx_finish(txc, c, o, &wctx);
 
+  // 非空置零可扩展对象，零长度请求不改变大小。
   if (length > 0 && offset + length > o->onode.size) {
     o->onode.size = offset + length;
     dout(20) << __func__ << " extending size to " << offset + length
 	     << dendl;
   }
+  // 即使无需写设备数据，也要提交新的对象元数据。
   txc->write_onode(o);
 
   dout(10) << __func__ << " " << c->cid << " " << o->oid
@@ -14619,6 +15521,7 @@ int BlueStore::_do_zero(TransContext *txc,
   return r;
 }
 
+// 将对象调整到目标字节数，缩短时同时撤掉尾部缓存和映射。
 void BlueStore::_do_truncate(
   TransContext *txc, CollectionRef& c, OnodeRef& o, uint64_t offset,
   set<SharedBlob*> *maybe_unshared_blobs)
@@ -14628,23 +15531,29 @@ void BlueStore::_do_truncate(
 
   _dump_onode<30>(cct, *o);
 
+  // 大小未变时不产生额外元数据写入。
   if (offset == o->onode.size)
     return;
 
   WriteContext wctx;
+  // 只有缩短需要处理旧尾部，扩展部分天然是空洞。
   if (offset < o->onode.size) {
     uint64_t length = o->onode.size - offset;
+    // 先使尾部缓存失效，再载入涉及的分片并收集打洞结果。
     o->bc.discard(o->c->cache, offset, length);
     o->extent_map.fault_range(db, offset, length);
     o->extent_map.punch_hole(c, offset, length, &wctx.old_extents);
     o->extent_map.dirty_range(offset, length);
 
+    // 删除快照时还可向调用方返回可能解除共享的块。
     _wctx_finish(txc, c, o, &wctx, maybe_unshared_blobs);
 
     // if we have shards past EOF, ask for a reshard
+    // 尾部分片起点已超出新对象范围时请求重新划分。
     if (!o->onode.extent_map_shards.empty() &&
 	o->onode.extent_map_shards.back().offset >= offset) {
       dout(10) << __func__ << "  request reshard past EOF" << dendl;
+      // 非空对象从最后一个保留字节开始整理，截到零时避免偏移下溢。
       if (offset) {
 	o->extent_map.request_reshard(offset - 1, offset + length);
       } else {
@@ -14653,11 +15562,13 @@ void BlueStore::_do_truncate(
     }
   }
 
+  // 收缩和扩展都要记录新的对象大小。
   o->onode.size = offset;
 
   txc->write_onode(o);
 }
 
+// 在修改映射之前拒绝达到对象上限的目标大小。
 int BlueStore::_truncate(TransContext *txc,
 			 CollectionRef& c,
 			 OnodeRef& o,
@@ -14693,6 +15604,7 @@ int BlueStore::_truncate(TransContext *txc,
   return r;
 }
 
+// 删除对象的数据、附属键与主键，再检查剩余对象能否独占原共享块。
 int BlueStore::_do_remove(
   TransContext *txc,
   CollectionRef& c,
@@ -14701,13 +15613,17 @@ int BlueStore::_do_remove(
   set<SharedBlob*> maybe_unshared_blobs;
   bool is_gen = !o->oid.is_no_gen();
   bool is_snap = o->oid.hobj.is_snap();
+  // 带代次或快照的对象才收集解除共享候选，普通删除只结算空间。
   _do_truncate(txc, c, o, 0, (is_gen || is_snap) ? &maybe_unshared_blobs : nullptr);
   if (o->onode.has_omap()) {
+    // 等待先前对象变更进入数据库，再删除整段映射表键。
     o->flush();
     _do_omap_clear(txc, o);
   }
+  // 先在内存中标记不存在，防止后续操作把空节点当作有效对象。
   o->exists = false;
   string key;
+  // 逐片删除扩展键，单独删除主键不会覆盖这些记录。
   for (auto &s : o->extent_map.shards) {
     dout(20) << __func__ << "  removing shard 0x" << std::hex
 	     << s.shard_info->offset << std::dec << dendl;
@@ -14718,11 +15634,13 @@ int BlueStore::_do_remove(
     );
   }
   txc->t->rmkey(PREFIX_OBJ, o->key.c_str(), o->key.size());
+  // 登记删除并重置内存布局，避免批末重新编码已删除的旧内容。
   txc->note_removed_object(o);
   o->extent_map.clear();
   o->onode = bluestore_onode_t();
   _debug_obj_on_delete(o->oid);
 
+  // 没有可能独占的共享块就无需查找对应对象。
   if (maybe_unshared_blobs.empty()) {
     return 0;
   }
@@ -14731,18 +15649,21 @@ int BlueStore::_do_remove(
   dout(10) << __func__ << " gen and maybe_unshared_blobs "
 	   << maybe_unshared_blobs << dendl;
   ghobject_t nogen = o->oid;
+  // 先尝试去掉代次，否则从快照定位当前版本。
   if (is_gen)
     nogen.generation = ghobject_t::NO_GEN;
   else if (is_snap)
     nogen.hobj.snap = CEPH_NOSNAP;
   OnodeRef h = c->get_onode(nogen, false);
 
+  // 只有对应对象仍存在时才能核对其实际引用。
   if (h && h->exists) {
     return _maybe_unshare_on_remove(txc, c, h, std::move(maybe_unshared_blobs));
   }
   return 0;
 }
 
+// 对比剩余对象所需引用与持久引用表，完全一致才撤销共享。
 int BlueStore::_maybe_unshare_on_remove(
   TransContext *txc,
   CollectionRef& c,
@@ -14750,6 +15671,7 @@ int BlueStore::_maybe_unshare_on_remove(
   std::set<SharedBlob*>&& maybe_unshared_blobs)
 {
   //Populate the extent map structure from DB; required for shared blob processing below.
+  // 载入全对象映射，局部视图无法证明其他分片没有引用。
   h->extent_map.fault_range(db, 0, h->onode.size);
   // Set maybe_unshared_blobs contains those shared blobs that have all nref=1.
   // Is .head object is using all those segments?
@@ -14766,12 +15688,15 @@ int BlueStore::_maybe_unshare_on_remove(
     const Blob* B = e.blob.get();
     const bluestore_blob_t& b = B->get_blob();
     SharedBlob *sb = B->get_shared_blob().get();
+    // 只检查删除过程中已加载并列为候选的共享块。
     if (b.is_shared() && sb->loaded && maybe_unshared_blobs.count(sb)) {
       for (const auto& e: b.get_extents()) {
+        // 跳过物理空洞，按有效区间构造预期引用表。
         if (e.is_valid()) {
           expect[B].get(e.offset, e.length);
         }
       }
+      // 同一块可被多个逻辑区间引用，统计完即移出候选集合。
       maybe_unshared_blobs.erase(sb);
     }
   }
@@ -14782,10 +15707,12 @@ int BlueStore::_maybe_unshare_on_remove(
   for (const auto& [B, expect_refs] : expect) {
     SharedBlob* sb = B->get_shared_blob().get();
     dout(20) << __func__ << " ? " << *sb << " vs " << expect_refs << dendl;
+    // 若还有其他引用则必须保留共享记录。
     if (sb->persistent->ref_map == expect_refs) {
       // yup, .head is only one that is using the shared blob now
       dout(20) << __func__ << "  unsharing " << *sb << dendl;
       unshared_blobs.push_back(sb);
+      // 从待写共享集合撤销登记，并移除原共享编号对应的数据库键。
       txc->unshare_blob(sb);
       uint64_t sbid = c->make_blob_unshared(sb);
       string key;
@@ -14794,11 +15721,13 @@ int BlueStore::_maybe_unshare_on_remove(
     }
   }
 
+  // 没有任何块转为独占时无需重写剩余对象。
   if (unshared_blobs.empty()) {
     return 0;
   }
 
   // And now a run through .head extents to clear up freshly unshared blobs.
+  // 再遍历所有受影响的逻辑映射，清除共享标志并标脏相应分片。
   for (auto& e : h->extent_map.extent_map) {
     const bluestore_blob_t& b = e.blob->get_blob();
     SharedBlob *sb = e.blob->get_shared_blob().get();
@@ -14812,11 +15741,13 @@ int BlueStore::_maybe_unshare_on_remove(
       h->extent_map.dirty_range(e.logical_offset, e.length);
     }
   }
+  // 让新的独占布局和共享键删除在同一事务生效。
   txc->write_onode(h);
 
   return 0;
 }
 
+// 将对象删除和可能的解除共享结果交还事务解释器。
 int BlueStore::_remove(TransContext *txc,
 		       CollectionRef& c,
 		       OnodeRef& o)
@@ -14847,6 +15778,7 @@ int BlueStore::_remove(TransContext *txc,
 
 
 
+// 在对象主记录中保存单个属性，值为空也保留属性名。
 int BlueStore::_setattr(TransContext *txc,
 			CollectionRef& c,
 			OnodeRef& o,
@@ -14862,11 +15794,13 @@ int BlueStore::_setattr(TransContext *txc,
   if (val.length() == 0) {
     b = bufferptr("", 0);
   } else {
+    // 分散或只引用部分底层缓冲时先重建，确保单个缓冲能表示完整属性。
     if (!val.is_contiguous() || val.front().is_partial()) {
       val.rebuild();
     }
     b = val.front();
   }
+  // 属性随元数据缓存计费，修改后登记主记录。
   b.reassign_to_mempool(mempool::mempool_bluestore_cache_meta);
 
   txc->write_onode(o);
@@ -14877,6 +15811,7 @@ int BlueStore::_setattr(TransContext *txc,
   return r;
 }
 
+// 逐项覆盖传入的属性，未提及的属性保持不变。
 int BlueStore::_setattrs(TransContext *txc,
 			 CollectionRef& c,
 			 OnodeRef& o,
@@ -14889,15 +15824,18 @@ int BlueStore::_setattrs(TransContext *txc,
   int r = 0;
   for (map<string,bufferptr>::const_iterator p = aset.begin();
        p != aset.end(); ++p) {
+    // 部分切片单独复制，避免长期持有更大的原始缓冲。
     if (p->second.is_partial()) {
       auto& b = o->onode.attrs[p->first.c_str()] =
 	bufferptr(p->second.c_str(), p->second.length());
       b.reassign_to_mempool(mempool::mempool_bluestore_cache_meta);
     } else {
+      // 完整缓冲可直接引用并转入元数据内存池。
       auto& b = o->onode.attrs[p->first.c_str()] = p->second;
       b.reassign_to_mempool(mempool::mempool_bluestore_cache_meta);
     }
   }
+  // 整批更新完成后只登记一次对象写入。
   txc->write_onode(o);
   logger->tinc_with_max(l_bluestore_change_attr_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->cid << " " << o->oid
@@ -14907,6 +15845,7 @@ int BlueStore::_setattrs(TransContext *txc,
 }
 
 
+// 删除单个属性，找不到指定名字时仍返回成功。
 int BlueStore::_rmattr(TransContext *txc,
 		       CollectionRef& c,
 		       OnodeRef& o,
@@ -14917,6 +15856,7 @@ int BlueStore::_rmattr(TransContext *txc,
   auto start = mono_clock::now();
   int r = 0;
   auto it = o->onode.attrs.find(name.c_str());
+  // 缺失时跳过主记录更新，重复删除不会增加写入。
   if (it == o->onode.attrs.end())
     goto out;
 
@@ -14930,6 +15870,7 @@ out:
   return r;
 }
 
+// 清除全部属性，已有空表时避免重复编码。
 int BlueStore::_rmattrs(TransContext *txc,
 			CollectionRef& c,
 			OnodeRef& o)
@@ -14950,12 +15891,14 @@ int BlueStore::_rmattrs(TransContext *txc,
   return r;
 }
 
+// 将对象映射表从头键到尾标记完整移除，同时清除节点标志。
 void BlueStore::_do_omap_clear(TransContext *txc, OnodeRef& o)
 {
   const string& omap_prefix = o->get_omap_prefix();
   string prefix, tail;
   o->get_omap_header(&prefix);
   o->get_omap_tail(&tail);
+  // 范围删除不包含右端点，尾标记要单独删除。
   txc->t->rm_range_keys(omap_prefix, prefix, tail);
   txc->t->rmkey(omap_prefix, tail);
   o->onode.clear_omap_flag();
@@ -14964,6 +15907,7 @@ void BlueStore::_do_omap_clear(TransContext *txc, OnodeRef& o)
            << pretty_binary_string(tail) << dendl;
 }
 
+// 对已建立映射表的对象执行清空并持久化标志变化。
 int BlueStore::_omap_clear(TransContext *txc,
 			   CollectionRef& c,
 			   OnodeRef& o)
@@ -14973,6 +15917,7 @@ int BlueStore::_omap_clear(TransContext *txc,
 
   int r = 0;
   if (o->onode.has_omap()) {
+    // 等先前变更提交后再安排范围删除，避免遗漏较早写入的键。
     o->flush();
     _do_omap_clear(txc, o);
     txc->write_onode(o);
@@ -14983,6 +15928,7 @@ int BlueStore::_omap_clear(TransContext *txc,
   return r;
 }
 
+// 按对象所属键空间批量设置映射表条目。
 int BlueStore::_omap_setkeys(TransContext *txc,
 			     CollectionRef& c,
 			     OnodeRef& o,
@@ -14993,7 +15939,9 @@ int BlueStore::_omap_setkeys(TransContext *txc,
   int r;
   auto p = bl.cbegin();
   __u32 num;
+  // 首次写入需要在主记录中确定布局并创建尾标记。
   if (!o->onode.has_omap()) {
+    // 归置组元数据使用专用布局，普通对象按当前映射表模式选择。
     if (o->oid.is_pgmeta()) {
       o->onode.set_omap_flags_pgmeta();
     } else {
@@ -15005,22 +15953,27 @@ int BlueStore::_omap_setkeys(TransContext *txc,
     string key_tail;
     bufferlist tail;
     o->get_omap_tail(&key_tail);
+    // 空值尾键界定本对象的键区间，后续扫描到此停止。
     txc->t->set(prefix, key_tail, tail);
   } else {
+    // 已有映射表时只登记附属键变化，仍需参与对象提交等待。
     txc->note_modified_object(o);
   }
   const string& prefix = o->get_omap_prefix();
   string final_key;
+  // 先编码一次对象前缀，循环内只替换用户键后缀。
   o->get_omap_key(string(), &final_key);
   size_t base_key_len = final_key.size();
   decode(num, p);
   auto num0 = num;
   uint64_t total_bytes = 0;
+  // 按负载声明的条目数解码，每轮取一对键和值。
   while (num--) {
     string key;
     bufferlist value;
     decode(key, p);
     decode(value, p);
+    // 截掉上一个用户键，防止相邻条目的名字串接。
     final_key.resize(base_key_len); // keep prefix
     final_key += key;
     dout(20) << __func__ << "  " << pretty_binary_string(final_key)
@@ -15037,6 +15990,7 @@ int BlueStore::_omap_setkeys(TransContext *txc,
   return r;
 }
 
+// 单独更新映射表头部，允许先有头部再写普通键。
 int BlueStore::_omap_setheader(TransContext *txc,
 			       CollectionRef& c,
 			       OnodeRef& o,
@@ -15046,6 +16000,7 @@ int BlueStore::_omap_setheader(TransContext *txc,
   auto start = mono_clock::now();
   int r;
   string key;
+  // 首次设置头部同样要选定键空间并创建尾标记。
   if (!o->onode.has_omap()) {
     if (o->oid.is_pgmeta()) {
       o->onode.set_omap_flags_pgmeta();
@@ -15060,9 +16015,11 @@ int BlueStore::_omap_setheader(TransContext *txc,
     o->get_omap_tail(&key_tail);
     txc->t->set(prefix, key_tail, tail);
   } else {
+    // 已有布局只更新独立键，登记等待而无需重写主记录。
     txc->note_modified_object(o);
   }
   const string& prefix = o->get_omap_prefix();
+  // 头键与普通用户键分开编码，空用户键也不会代替头部。
   o->get_omap_header(&key);
   txc->t->set(prefix, key, bl);
   logger->inc(l_bluestore_omap_setheader_count);
@@ -15073,6 +16030,7 @@ int BlueStore::_omap_setheader(TransContext *txc,
   return r;
 }
 
+// 按输入键集逐项删除，保留映射表头部和尾标记。
 int BlueStore::_omap_rmkeys(TransContext *txc,
 			    CollectionRef& c,
 			    OnodeRef& o,
@@ -15084,6 +16042,7 @@ int BlueStore::_omap_rmkeys(TransContext *txc,
   auto p = bl.cbegin();
   __u32 num;
   string final_key;
+  // 对象没有映射表时删除请求直接成功。
   if (!o->onode.has_omap()) {
     goto out;
   }
@@ -15093,6 +16052,7 @@ int BlueStore::_omap_rmkeys(TransContext *txc,
     size_t base_key_len = final_key.size();
     decode(num, p);
     logger->inc(l_bluestore_omap_rmkeys_count, num);
+    // 每轮复用对象前缀，只替换要删除的用户键。
     while (num--) {
       string key;
       decode(key, p);
@@ -15103,6 +16063,7 @@ int BlueStore::_omap_rmkeys(TransContext *txc,
       txc->t->rmkey(prefix, final_key);
     }
   }
+  // 主记录未变，也要让后续读取等到这些删除已提交。
   txc->note_modified_object(o);
 
  out:
@@ -15111,6 +16072,7 @@ int BlueStore::_omap_rmkeys(TransContext *txc,
   return r;
 }
 
+// 将用户键的半开区间转换为对象专属的数据库键区间。
 int BlueStore::_omap_rmkey_range(TransContext *txc,
 				 CollectionRef& c,
 				 OnodeRef& o,
@@ -15120,11 +16082,13 @@ int BlueStore::_omap_rmkey_range(TransContext *txc,
   auto start = mono_clock::now();
   string key_first, key_last;
   int r = 0;
+  // 没有映射表就没有待删键，直接结束。
   if (!o->onode.has_omap()) {
     goto out;
   }
   {
     const string& prefix = o->get_omap_prefix();
+    // 等先前键更新进入数据库，再构造本对象内的范围边界。
     o->flush();
     o->get_omap_key(first, &key_first);
     o->get_omap_key(last, &key_last);
@@ -15134,6 +16098,7 @@ int BlueStore::_omap_rmkey_range(TransContext *txc,
              << pretty_binary_string(key_first) << " end: "
              << pretty_binary_string(key_last) << dendl;
   }
+  // 登记附属键变化，后续对象等待会覆盖本次范围删除。
   txc->note_modified_object(o);
 
  out:
@@ -15141,6 +16106,7 @@ int BlueStore::_omap_rmkey_range(TransContext *txc,
   return r;
 }
 
+// 将对象大小、预期写入字节数与访问提示随节点保存，供后续选取写策略。
 int BlueStore::_set_alloc_hint(
   TransContext *txc,
   CollectionRef& c,
@@ -15169,6 +16135,7 @@ int BlueStore::_set_alloc_hint(
   return r;
 }
 
+// 完整克隆复制数据、属性与映射表，要求源和目标具有相同哈希。
 int BlueStore::_clone(TransContext *txc,
 		      CollectionRef& c,
 		      OnodeRef& oldo,
@@ -15177,6 +16144,7 @@ int BlueStore::_clone(TransContext *txc,
   dout(15) << __func__ << " " << c->cid << " " << oldo->oid << " -> "
 	   << newo->oid << dendl;
   int r = 0;
+  // 哈希不同时在改动目标前返回参数错误。
   if (oldo->oid.hobj.get_hash() != newo->oid.hobj.get_hash()) {
     derr << __func__ << " mismatched hash on " << oldo->oid
 	 << " and " << newo->oid << dendl;
@@ -15186,24 +16154,30 @@ int BlueStore::_clone(TransContext *txc,
   _assign_nid(txc, newo);
 
   // clone data
+  // 先等待源对象的数据库变更，再清除目标原有数据。
   oldo->flush();
   _do_truncate(txc, c, newo, 0);
+  // 启用写时复制时共享范围映射，否则读取源数据重新写入。
   if (cct->_conf->bluestore_clone_cow) {
     _do_clone_range(txc, c, oldo, newo, 0, oldo->onode.size, 0);
   } else {
     bufferlist bl;
     r = _do_read(c.get(), oldo, 0, oldo->onode.size, bl, 0);
+    // 读取失败就跳过后续复制，保留错误交给事务解释器。
     if (r < 0)
       goto out;
+    // 实体复制在这里直接调用传统写路径。
     r = _do_write(txc, c, newo, 0, oldo->onode.size, bl, 0);
     if (r < 0)
       goto out;
   }
 
   // clone attrs
+  // 数据安排成功后以源属性完整替换目标属性。
   newo->onode.attrs = oldo->onode.attrs;
 
   // clone omap
+  // 先删除目标旧映射表，避免保留源对象没有的键。
   if (newo->onode.has_omap()) {
     dout(20) << __func__ << " clearing old omap data" << dendl;
     newo->flush();
@@ -15211,6 +16185,7 @@ int BlueStore::_clone(TransContext *txc,
   }
   if (oldo->onode.has_omap()) {
     dout(20) << __func__ << " copying omap data" << dendl;
+    // 按目标身份重建布局，源与目标的映射表标志必须一致。
     if (newo->oid.is_pgmeta()) {
       newo->onode.set_omap_flags_pgmeta();
     } else {
@@ -15223,6 +16198,7 @@ int BlueStore::_clone(TransContext *txc,
     string head, tail;
     oldo->get_omap_header(&head);
     oldo->get_omap_tail(&tail);
+    // 只扫描源对象头键到尾键之间的记录。
     KeyValueDB::Iterator it = db->get_iterator(prefix, 0, KeyValueDB::IteratorBounds{head, tail});
     it->lower_bound(head);
     while (it->valid()) {
@@ -15233,6 +16209,7 @@ int BlueStore::_clone(TransContext *txc,
 	dout(30) << __func__ << "  got header/data "
 		 << pretty_binary_string(it->key()) << dendl;
         string key;
+	// 将源键改写到目标对象名下，值保持原样。
 	newo->rewrite_omap_key(it->key(), &key);
 	txc->t->set(prefix, key, it->value());
       }
@@ -15240,10 +16217,12 @@ int BlueStore::_clone(TransContext *txc,
     }
     string new_tail;
     bufferlist new_tail_value;
+    // 源尾键未参与复制，需为目标补建独立尾标记。
     newo->get_omap_tail(&new_tail);
     txc->t->set(prefix, new_tail, new_tail_value);
   }
 
+  // 最后登记目标主记录，使属性与映射表标志一起提交。
   txc->write_onode(newo);
   r = 0;
 
@@ -15254,6 +16233,7 @@ int BlueStore::_clone(TransContext *txc,
   return r;
 }
 
+// 载入源和目标映射后按共享块模式复制指定逻辑范围。
 int BlueStore::_do_clone_range(
   TransContext *txc,
   CollectionRef& c,
@@ -15270,10 +16250,12 @@ int BlueStore::_do_clone_range(
   oldo->extent_map.fault_range(db, srcoff, length);
   newo->extent_map.fault_range(db, dstoff, length);
   // it is possible the onode had previous buffers written
+  // 共享新映射之前先丢弃目标旧缓存，避免命中被覆盖的数据。
   newo->bc.discard(c->cache, dstoff, length);
   _dump_onode<30>(cct, *oldo);
   _dump_onode<30>(cct, *newo);
 
+  // 根据弹性共享配置选择对应的映射复制实现。
   if (elastic_shared_blobs) {
     oldo->extent_map.dup_esb(this, txc, c, oldo, newo, srcoff, length, dstoff);
   } else {
@@ -15285,6 +16267,7 @@ int BlueStore::_do_clone_range(
   return 0;
 }
 
+// 范围克隆分别校验源与目标边界，仅更新指定的数据区间。
 int BlueStore::_clone_range(TransContext *txc,
 			    CollectionRef& c,
 			    OnodeRef& oldo,
@@ -15296,24 +16279,29 @@ int BlueStore::_clone_range(TransContext *txc,
 	   << " to offset 0x" << dstoff << std::dec << dendl;
   int r = 0;
   auto start = mono_clock::now();
+  // 任一端达到对象大小上限都不能继续。
   if (srcoff + length >= OBJECT_MAX_SIZE ||
       dstoff + length >= OBJECT_MAX_SIZE) {
     r = -E2BIG;
     goto out;
   }
+  // 源范围越过实际末尾属于参数错误，不能自行补零。
   if (srcoff + length > oldo->onode.size) {
     r = -EINVAL;
     goto out;
   }
 
+  // 长度为零也先建立目标身份，随后跳过数据复制。
   _assign_nid(txc, newo);
 
   if (length > 0) {
     if (cct->_conf->bluestore_clone_cow) {
+      // 先清空目标区间，保证源中的空洞不会留下目标旧数据。
       _do_zero(txc, c, newo, dstoff, length);
       _do_clone_range(txc, c, oldo, newo, srcoff, length, dstoff);
     } else {
       bufferlist bl;
+      // 关闭写时复制时按源偏移读取，按目标偏移写回实际读到的字节。
       r = _do_read(c.get(), oldo, srcoff, length, bl, 0);
       if (r < 0)
 	goto out;
@@ -15323,6 +16311,7 @@ int BlueStore::_clone_range(TransContext *txc,
     }
   }
 
+  // 成功后登记目标节点，保留范围外其他内容。
   txc->write_onode(newo);
   r = 0;
 
@@ -15335,6 +16324,7 @@ int BlueStore::_clone_range(TransContext *txc,
   return r;
 }
 
+// 在同一集合中迁移对象主键、映射分片键和缓存索引。
 int BlueStore::_rename(TransContext *txc,
 		       CollectionRef& c,
 		       OnodeRef& oldo,
@@ -15349,6 +16339,7 @@ int BlueStore::_rename(TransContext *txc,
   mempool::bluestore_cache_meta::string new_okey;
 
   if (newo) {
+    // 目标已存在时拒绝覆盖，尚未删除任何源键。
     if (newo->exists) {
       r = -EEXIST;
       goto out;
@@ -15356,13 +16347,16 @@ int BlueStore::_rename(TransContext *txc,
     ceph_assert(txc->onodes.count(newo) == 0);
   }
 
+  // 旧主键加入删除批次，新主键将在节点汇总编码时写入。
   txc->t->rmkey(PREFIX_OBJ, oldo->key.c_str(), oldo->key.size());
 
   // rewrite shards
   {
+    // 换名前必须按旧键载入所有分片，否则改名后无法再按原位置读取。
     oldo->extent_map.fault_range(db, 0, oldo->onode.size);
     get_object_key(cct, new_oid, &new_okey);
     string key;
+    // 删除旧分片键并逐一标脏，使它们按新前缀重新编码。
     for (auto &s : oldo->extent_map.shards) {
       generate_extent_shard_key_and_apply(oldo->key, s.shard_info->offset, &key,
         [&](const string& final_key) {
@@ -15373,6 +16367,7 @@ int BlueStore::_rename(TransContext *txc,
     }
   }
 
+  // 目标槽接管原节点，缓存改名会在源槽留下空节点。
   newo = oldo;
   txc->write_onode(newo);
 
@@ -15384,6 +16379,7 @@ int BlueStore::_rename(TransContext *txc,
   // hold a ref to new Onode in old name position, to ensure we don't drop
   // it from the cache before this txc commits (or else someone may come along
   // and read newo's metadata via the old name).
+  // 保留旧名占位节点，阻止提交前从数据库重新读出旧对象。
   txc->note_modified_object(oldo);
 
  out:
@@ -15395,6 +16391,7 @@ int BlueStore::_rename(TransContext *txc,
 
 // collections
 
+// 将预创建的集合从暂存表移入活跃表，持久化其前缀位数。
 int BlueStore::_create_collection(
   TransContext *txc,
   const coll_t &cid,
@@ -15407,11 +16404,13 @@ int BlueStore::_create_collection(
   bufferlist bl;
 
   {
+    // 用集合表写锁覆盖查重、发布和移出暂存表的整个过程。
     std::unique_lock l(coll_lock);
     if (*c) {
       r = -EEXIST;
       goto out;
     }
+    // 创建操作必须已有对应句柄，沿用预先绑定的排序器与缓存分片。
     auto p = new_coll_map.find(cid);
     ceph_assert(p != new_coll_map.end());
     *c = p->second;
@@ -15419,6 +16418,7 @@ int BlueStore::_create_collection(
     coll_map[cid] = *c;
     new_coll_map.erase(p);
   }
+  // 把集合元数据加入当前事务，内存发布先于数据库同步。
   encode((*c)->cnode, bl);
   txc->t->set(PREFIX_COLL, stringify(cid), bl);
   r = 0;
@@ -15429,6 +16429,7 @@ int BlueStore::_create_collection(
   return r;
 }
 
+// 结合缓存与数据库枚举判断集合是否已空，避免误删仍有对象的集合。
 int BlueStore::_remove_collection(TransContext *txc, const coll_t &cid,
 				  CollectionRef *c)
 {
@@ -15436,8 +16437,10 @@ int BlueStore::_remove_collection(TransContext *txc, const coll_t &cid,
   auto start = mono_clock::now();
   int r;
 
+  // 排除当前事务，只等待前序事务提交后再检查集合内容。
   (*c)->flush_all_but_last();
   {
+    // 在集合表写锁内完成判空与摘除，阻止同名集合并发替换。
     std::unique_lock l(coll_lock);
     if (!*c) {
       r = -ENOENT;
@@ -15445,6 +16448,7 @@ int BlueStore::_remove_collection(TransContext *txc, const coll_t &cid,
     }
     size_t nonexistent_count = 0;
     ceph_assert((*c)->exists);
+    // 缓存中发现有效对象即可拒绝删除，同时统计已不存在的占位节点。
     if ((*c)->onode_space.map_any([&](Onode* o) {
       if (o->exists) {
         dout(1) << __func__ << " " << o->oid << " " << o
@@ -15462,15 +16466,18 @@ int BlueStore::_remove_collection(TransContext *txc, const coll_t &cid,
     // Enumerate onodes in db, up to nonexistent_count + 1
     // then check if all of them are marked as non-existent.
     // Bypass the check if (next != ghobject_t::get_max())
+    // 多取一个对象，区分全部旧键都已有删除占位与仍有其他对象两种情况。
     r = _collection_list(c->get(), ghobject_t(), ghobject_t::get_max(),
                          nonexistent_count + 1, false, &ls, &next);
     if (r >= 0) {
       // If true mean collecton has more objects than nonexistent_count,
       // so bypass check.
+      // 存在下一页时无法证明集合为空，当前页也需逐项核对缓存。
       bool exists = (!next.is_max());
       for (auto it = ls.begin(); !exists && it < ls.end(); ++it) {
         dout(10) << __func__ << " oid " << *it << dendl;
         auto onode = (*c)->onode_space.lookup(*it);
+        // 只有缓存明确表示已删除时才能忽略数据库中尚存的旧键。
         exists = !onode || onode->exists;
         if (exists) {
           dout(1) << __func__ << " " << *it
@@ -15479,6 +16486,7 @@ int BlueStore::_remove_collection(TransContext *txc, const coll_t &cid,
 	  << dendl;
         }
       }
+      // 确认没有存活对象后才进入实际摘除流程。
       if (!exists) {
         _do_remove_collection(txc, c);
         r = 0;
@@ -15495,17 +16503,21 @@ out:
   return r;
 }
 
+// 从活跃表摘除集合，保留引用供事务结束后的延迟回收。
 void BlueStore::_do_remove_collection(TransContext *txc,
 				      CollectionRef *c)
 {
   coll_map.erase((*c)->cid);
   txc->removed_collections.push_back(*c);
   (*c)->exists = false;
+  // 排序器单独登记，防止同名集合重建时绕过尚未结束的事务。
   _osr_register_zombie((*c)->osr.get());
   txc->t->rmkey(PREFIX_COLL, stringify((*c)->cid));
+  // 清空操作索引中的集合引用，后续操作不能沿用旧句柄。
   c->reset();
 }
 
+// 按新的归置组位数拆分集合，迁移缓存并更新源集合记录。
 int BlueStore::_split_collection(TransContext *txc,
 				CollectionRef& c,
 				CollectionRef& d,
@@ -15514,6 +16526,7 @@ int BlueStore::_split_collection(TransContext *txc,
   dout(15) << __func__ << " " << c->cid << " to " << d->cid << " "
 	   << " bits " << bits << dendl;
   auto start = mono_clock::now();
+  // 依次锁住源和目标，防止对象在迁移期间按旧归属被修改。
   std::unique_lock l(c->lock);
   std::unique_lock l2(d->lock);
   int r;
@@ -15523,6 +16536,7 @@ int BlueStore::_split_collection(TransContext *txc,
   // before we split as the new collection's sequencer may need to order
   // this after those writes, and we don't bother with the complexity of
   // moving those TransContexts over to the new osr.
+  // 当前事务仍在源队列中，只能等它之前的事务排尽。
   _osr_drain_preceding(txc);
 
   // move any cached items (onodes and referenced shared blobs) that will
@@ -15538,10 +16552,12 @@ int BlueStore::_split_collection(TransContext *txc,
   ceph_assert(is_pg);
 
   // the destination should initially be empty.
+  // 目标必须是按新位数准备好的空集合，不能混入旧缓存。
   ceph_assert(d->onode_space.empty());
   ceph_assert(d->shared_blob_set.empty());
   ceph_assert(d->cnode.bits == bits);
 
+  // 先按目标边界迁移缓存，再缩小源集合的覆盖范围。
   c->split_cache(d.get());
 
   // adjust bits.  note that this will be redundant for all but the first
@@ -15551,6 +16567,7 @@ int BlueStore::_split_collection(TransContext *txc,
   r = 0;
 
   bufferlist bl;
+  // 目标位数已在创建时设置，此处只重写源集合元数据。
   encode(c->cnode, bl);
   txc->t->set(PREFIX_COLL, stringify(c->cid), bl);
 
@@ -15560,6 +16577,7 @@ int BlueStore::_split_collection(TransContext *txc,
   return r;
 }
 
+// 合并时先排尽源队列，再将对象缓存移交给覆盖范围扩大的目标。
 int BlueStore::_merge_collection(
   TransContext *txc,
   CollectionRef *c,
@@ -15569,6 +16587,7 @@ int BlueStore::_merge_collection(
   dout(15) << __func__ << " " << (*c)->cid << " to " << d->cid
 	   << " bits " << bits << dendl;
   auto start = mono_clock::now();
+  // 同时持有源与目标写锁，使位数变化和缓存迁移对集合读写互斥。
   std::unique_lock l((*c)->lock);
   std::unique_lock l2(d->lock);
   int r;
@@ -15579,6 +16598,7 @@ int BlueStore::_merge_collection(
   // that all deferred writes complete before we merge as the target collection's
   // sequencer may need to order new ops after those writes.
 
+  // 合并需要等待源排序器整体排空，避免旧写仍在访问迁移中的缓存。
   _osr_drain((*c)->osr.get());
 
   // move any cached items (onodes and referenced shared blobs) that will
@@ -15595,6 +16615,7 @@ int BlueStore::_merge_collection(
 
   // adjust bits.  note that this will be redundant for all but the first
   // merge call for the parent/target.
+  // 先扩大目标覆盖范围，迁移时才能接收待合并集合的全部对象。
   d->cnode.bits = bits;
 
   // behavior depends on target (d) bits, so this after that is updated.
@@ -15602,6 +16623,7 @@ int BlueStore::_merge_collection(
 
   // remove source collection
   {
+    // 修改全局集合表时再取表锁，删除源记录并保留其回收引用。
     std::unique_lock l3(coll_lock);
     _do_remove_collection(txc, c);
   }
@@ -15609,6 +16631,7 @@ int BlueStore::_merge_collection(
   r = 0;
 
   bufferlist bl;
+  // 目标的新边界与源集合删除一起写入当前事务。
   encode(d->cnode, bl);
   txc->t->set(PREFIX_COLL, stringify(d->cid), bl);
 
@@ -15911,6 +16934,7 @@ mono_clock::duration BlueStore::BlueStoreThrottle::log_state_latency(
   return lat;
 }
 
+// 先取得普通额度，仅对延迟写额度使用非阻塞尝试。
 bool BlueStore::BlueStoreThrottle::try_start_transaction(
   KeyValueDB &db,
   TransContext &txc,
@@ -15930,8 +16954,10 @@ bool BlueStore::BlueStoreThrottle::try_start_transaction(
     }
   }
 
+  // 普通额度这里就可能阻塞，函数名中的尝试只针对下一项。
   throttle_bytes.get(txc.cost);
 
+  // 无延迟日志时无需第二份额度，申请失败时仍持有普通额度。
   if (!txc.deferred_txn || throttle_deferred_bytes.get_or_fail(txc.cost)) {
     emit_initial_tracepoint(db, txc, start_throttle_acquire);
     return true;
@@ -15940,12 +16966,14 @@ bool BlueStore::BlueStoreThrottle::try_start_transaction(
   }
 }
 
+// 调用方已推动旧延迟批次提交，此处只等待尚缺的延迟写额度。
 void BlueStore::BlueStoreThrottle::finish_start_transaction(
   KeyValueDB &db,
   TransContext &txc,
   mono_clock::time_point start_throttle_acquire)
 {
   ceph_assert(txc.deferred_txn);
+  // 按同一事务成本申请，设备完成后由延迟写回调归还。
   throttle_deferred_bytes.get(txc.cost);
   emit_initial_tracepoint(db, txc, start_throttle_acquire);
 }
@@ -16100,6 +17128,7 @@ void BlueStore::generate_db_histogram(Formatter *f)
 
 }
 
+// 关闭时先清空数据缓存，再释放持有映射和共享引用的对象节点。
 void BlueStore::_shutdown_cache()
 {
   dout(10) << __func__ << dendl;
@@ -16109,6 +17138,7 @@ void BlueStore::_shutdown_cache()
   }
   for (auto& p : coll_map) {
     // Clear deferred write buffers before clearing up Onodes
+    // 在集合写锁下清理节点，随后检查是否仍有共享块或额外集合引用。
     std::unique_lock l(p.second->lock);
 
     p.second->onode_space.clear();
@@ -16144,6 +17174,7 @@ int BlueStore::flush_cache(ostream *os)
   return 0;
 }
 
+// 将已确认是空洞的首尾字节补零，构成对齐写入数据。
 void BlueStore::_apply_padding(uint64_t head_pad,
 			       uint64_t tail_pad,
 			       bufferlist& padded)
@@ -16161,16 +17192,20 @@ void BlueStore::_apply_padding(uint64_t head_pad,
   }
 }
 
+// 汇总对象映射后编码主记录，确保分片索引与本次写出的分片一致。
 void BlueStore::_record_onode(OnodeRef& o, KeyValueDB::Transaction &txn)
 {
   // finalize extent_map shards
+  // 先尝试按现有边界更新，再按编码结果判断是否需要重新分片。
   o->extent_map.update(txn, false);
   if (o->extent_map.needs_reshard()) {
+    // 按对象分段约束重新划分，并强制写回新的分片布局。
     o->extent_map.reshard(db, txn, o->onode.segment_size);
     o->extent_map.update(txn, true);
     if (o->extent_map.needs_reshard()) {
       dout(20) << __func__ << " warning: still wants reshard, check options?"
 		<< dendl;
+      // 第二次仍请求调整时清除请求，本次不会无限重复分片。
       o->extent_map.clear_needs_reshard();
     }
     logger->inc(l_bluestore_onode_reshard);
@@ -16179,8 +17214,10 @@ void BlueStore::_record_onode(OnodeRef& o, KeyValueDB::Transaction &txn)
   // bound encode
   size_t bound = 0;
   uint64_t flag = segment_size != 0 ? 0 : bluestore_onode_t::FLAG_DEBUG_FORCE_V2;
+  // 预估主记录与跨分片块编码容量，分配时一次留足空间。
   denc(o->onode, bound, flag);
   o->extent_map.bound_encode_spanning_blobs(bound);
+  // 无外部分片时逻辑映射直接存入主记录。
   if (o->onode.extent_map_shards.empty()) {
     denc(o->extent_map.inline_bl, bound);
   }
@@ -16190,10 +17227,12 @@ void BlueStore::_record_onode(OnodeRef& o, KeyValueDB::Transaction &txn)
   unsigned onode_part, blob_part, extent_part;
   {
     auto p = bl.get_contiguous_appender(bound, true);
+    // 按估算时相同的格式写入对象元数据，再编码跨分片引用的块。
     denc(o->onode, p, flag);
     onode_part = p.get_logical_offset();
     o->extent_map.encode_spanning_blobs(p);
     blob_part = p.get_logical_offset() - onode_part;
+    // 只有未分片的对象才追加内联映射内容。
     if (o->onode.extent_map_shards.empty()) {
       denc(o->extent_map.inline_bl, p);
     }
@@ -16207,6 +17246,7 @@ void BlueStore::_record_onode(OnodeRef& o, KeyValueDB::Transaction &txn)
 	    << dendl;
 
 
+  // 以包含二进制字段的完整键和显式长度写入当前数据库事务。
   txn->set(PREFIX_OBJ, o->key.c_str(), o->key.size(), bl);
 }
 
