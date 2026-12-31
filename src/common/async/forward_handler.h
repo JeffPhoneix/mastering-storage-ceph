@@ -37,16 +37,21 @@ namespace ceph::async {
  *
  * @see forward_handler
  */
+// 适配以左值调用任务的执行端，让内层处理器仍可消费自身。
 template <typename Handler>
 struct ForwardingHandler {
+  // 保存待交付的处理器，调用后不应依赖其原有状态。
   Handler handler;
 
+  // 构造时接管内层对象。
   ForwardingHandler(Handler&& handler)
     : handler(std::move(handler))
   {}
 
+  // 保留调用实参的值类别并以右值调用处理器。
   template <typename ...Args>
   void operator()(Args&& ...args) {
+    // 内层为 CompletionHandler 时会选中移动参数元组的重载。
     std::move(handler)(std::forward<Args>(args)...);
   }
 };
@@ -56,15 +61,18 @@ struct ForwardingHandler {
 namespace boost::asio {
 
 // forward the handler's associated executor, allocator, cancellation slot, etc
+// 查询关联属性时跳过转发层，保留内层执行器和分配器。
 template <template <typename, typename> class Associator,
           typename Handler, typename DefaultCandidate>
 struct associator<Associator,
     ceph::async::ForwardingHandler<Handler>, DefaultCandidate>
   : Associator<Handler, DefaultCandidate>
 {
+  // 直接向原处理器查询默认属性。
   static auto get(const ceph::async::ForwardingHandler<Handler>& h) noexcept {
     return Associator<Handler, DefaultCandidate>::get(h.handler);
   }
+  // 将显式候选值一起传入原处理器的属性查询。
   static auto get(const ceph::async::ForwardingHandler<Handler>& h,
                   const DefaultCandidate& c) noexcept {
     return Associator<Handler, DefaultCandidate>::get(h.handler, c);
@@ -95,9 +103,11 @@ namespace ceph::async {
  *
  * @see ForwardingHandler
  */
+// 为一次性完成路径创建能移动内层处理器的包装。
 template <typename Handler>
 auto forward_handler(Handler&& h)
 {
+  // 将传入的处理器交给转发对象持有。
   return ForwardingHandler{std::forward<Handler>(h)};
 }
 

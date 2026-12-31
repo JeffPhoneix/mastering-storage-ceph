@@ -30,12 +30,14 @@ namespace ceph::async {
 
 /// The constraint from functions taking an ExecutionContext packed
 /// into a concept.
+// 通过引用转换约束上下文，允许公开派生的执行上下文参与重载。
 template<typename ExecutionContext>
 concept execution_context =
   std::is_convertible_v<ExecutionContext&,
                         boost::asio::execution_context&>;
 /// A concept for Asio 'disposition's, a generalization of error
 /// codes/exception pointers, etc.
+// 沿用 Asio 对完成状态类型的判定，区分错误通道和普通结果。
 template<typename T>
 concept disposition =
   boost::asio::is_disposition_v<T>;

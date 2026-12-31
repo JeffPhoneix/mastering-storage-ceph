@@ -39,6 +39,7 @@ namespace ceph::async {
 ///   co_await parallel_for_each(tasks.begin(), tasks.end(), child);
 /// }
 /// \endcode
+// 为每个元素启动一个无结果协程，整批提交后统一等待。
 template <typename Iterator, typename Sentinel, typename VoidAwaitableFactory,
           typename Value = std::iter_reference_t<Iterator>,
           typename VoidAwaitable = std::invoke_result_t<
@@ -54,19 +55,27 @@ auto parallel_for_each(Iterator begin, Sentinel end,
                        cancel_on_error on_error = cancel_on_error::none)
     -> boost::asio::awaitable<void, AwaitableExecutor>
 {
+  // 先求距离再遍历，调用方须保证计数不会耗尽后续遍历所需的输入。
   const size_t count = std::ranges::distance(begin, end);
+  // 空范围无需分配任务组和取消槽。
   if (!count) {
     co_return;
   }
+  // 继承父协程执行器，多线程下应保证组内操作串行。
   auto ex = co_await boost::asio::this_coro::executor;
+  // 按元素总数预留整批容量，并传递失败时的取消范围。
   auto group = co_spawn_group{ex, count, on_error};
+  // 再次遍历范围，为每个元素创建独立任务。
   for (Iterator i = begin; i != end; ++i) {
+    // 立即移交生成的协程，不在循环内等待单项结束。
     group.spawn(factory(*i));
   }
+  // 收齐本批完成后才返回或重抛记录的首个异常。
   co_await group.wait();
 }
 
 /// \overload
+// 范围重载沿用工厂返回的执行器类型。
 template <typename Range, typename VoidAwaitableFactory,
           typename Value = std::ranges::range_reference_t<Range>,
           typename VoidAwaitable = std::invoke_result_t<
@@ -80,6 +89,7 @@ auto parallel_for_each(Range&& range, VoidAwaitableFactory&& factory,
                        cancel_on_error on_error = cancel_on_error::none)
     -> boost::asio::awaitable<void, AwaitableExecutor>
 {
+  // 返回迭代器版本的等待对象，原范围及被引用的工厂须在使用期间有效。
   return parallel_for_each(std::begin(range), std::end(range),
                            std::move(factory), on_error);
 }
