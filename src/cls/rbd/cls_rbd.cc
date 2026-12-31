@@ -225,7 +225,7 @@ static int write_key(cls_method_context_t hctx, const string &key, const T &t) {
   bufferlist bl;
   encode(t, bl);
 
-  // 返回值说明本次子操作是否成功，外层写请求仍需提交。
+  // 经典 OSD 将 OMAPSETVALS 加入当前请求的事务，子操作成功时事务仍待提交。
   int r = cls_cxx_map_set_val(hctx, key, &bl);
   if (r < 0) {
     CLS_ERR("failed to set omap key: %s", key.c_str());
@@ -512,7 +512,7 @@ int read_migration(cls_method_context_t hctx,
         return -ENXIO;
       }
     }
-    // 在解码迁移键之前检查传入结构中的源端类型。
+    // 两个调用方传入的默认类型都是源端，此时尚未解码磁盘上的迁移描述。
     if (migration_spec->header_type != cls::rbd::MIGRATION_HEADER_TYPE_SRC) {
       CLS_LOG(10, "v1 format image can only be migration source");
       return -EINVAL;
@@ -614,7 +614,7 @@ int iterate(cls_method_context_t hctx, L& lambda) {
     }
 
     cls_rbd_snap snap_meta;
-    // 每个映射值解码后立即交给回调，损坏记录终止整次遍历。
+    // 同一页复用这份记录，回调若要跨轮保留内容就需自行复制。
     for (auto& val : vals) {
       auto iter = val.second.cbegin();
       try {
@@ -622,7 +622,7 @@ int iterate(cls_method_context_t hctx, L& lambda) {
       } catch (const ceph::buffer::error &err) {
 	CLS_ERR("error decoding snapshot metadata for snap : %s",
 	        val.first.c_str());
-	// 磁盘值损坏与回调主动结束使用不同的返回路径。
+	// 本条解码失败就终止遍历，不把部分字段交给回调。
 	return -EIO;
       }
 
@@ -2367,7 +2367,7 @@ int get_snapcontext(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
   // 固定宽度键按升序返回，写入上下文要求最新编号在前。
   std::reverse(snap_ids.begin(), snap_ids.end());
 
-  // 客户端先解码序号，再解码编号向量。
+  // 客户端按 SnapContext 解码这两项，还会检查编号严格降序且不超过序号。
   encode(snap_seq, *out);
   encode(snap_ids, *out);
 
@@ -2635,7 +2635,7 @@ int snapshot_add(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
   uint64_t total_read = 0;
   auto pre_check_lambda =
     [&snap_meta, &total_read, snap_limit](const cls_rbd_snap& old_meta) {
-      // 跨页累计已有快照数，限额检查发生在每条已有记录的回调内。
+      // 跨页累计已有快照数，空表不会调用此回调，即使限额为零也会跳过检查。
       ++total_read;
       // 达到上限先报配额不足，再考虑同一条记录是否重名。
       if (total_read >= snap_limit) {
@@ -2658,7 +2658,7 @@ int snapshot_add(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 
   // 扫描中任意负值都在修改序号之前返回。
   r = image::snapshot::iterate(hctx, pre_check_lambda);
-  // 配额不足、重名和记录损坏都透传到创建请求的完成回调。
+  // 配额不足或重名时，客户端保存错误并异步释放本次申请的快照编号。
   if (r < 0) {
     return r;
   }
@@ -2698,7 +2698,7 @@ int snapshot_add(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
   key_from_snap_id(snap_meta.id, &snapshot_key);
   // 按服务端能力保存父引用，成功时只返回状态码。
   r = image::snapshot::write(hctx, snapshot_key, std::move(snap_meta));
-  // 上报写入错误，客户端只有收到头对象操作成功回调才进入对象映射阶段。
+  // 头对象操作成功后，客户端回调才按配置决定是否为对象映射创建快照。
   if (r < 0) {
     return r;
   }
@@ -2812,7 +2812,7 @@ int snapshot_remove(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
   key_from_snap_id(snap_id, &snapshot_key);
   // 先显式读取快照，底层删除缺失键本身可能仍返回成功。
   int r = read_key(hctx, snapshot_key, &snap);
-  // 重复删除缺失的编号明确返回不存在。
+  // 这里只对缺键提前返回，其他读错仍会进入保护状态和引用计数检查。
   if (r == -ENOENT) {
     return -ENOENT;
   }
@@ -3039,7 +3039,7 @@ int sparse_copyup(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
   }
 
   int r = check_exists(hctx);
-  // 子对象已经存在时不再回填父数据。
+  // 只有查询成功才跳过回填，查询出错时未区分缺对象和其他错误。
   if (r == 0) {
     return 0;
   }
@@ -4098,7 +4098,7 @@ int object_map_snap_remove(cls_method_context_t hctx, bufferlist *in,
   auto dst_it_end = dst_object_map.end();
   uint64_t i = 0;
   for (; dst_it != dst_it_end; ++dst_it) {
-    // 后继标为干净但源端已变或没有对应项时，保守地改为已存在。
+    // 后继为干净状态时，仅源项为 OBJECT_EXISTS 或源向量过短才撤销干净标记。
     if (*dst_it == OBJECT_EXISTS_CLEAN &&
         (i >= src_object_map.size() || *src_it == OBJECT_EXISTS)) {
       *dst_it = OBJECT_EXISTS;
@@ -4343,7 +4343,7 @@ int snapshot_set_limit(cls_method_context_t hctx, bufferlist *in,
   rc = snap_read_header(hctx, bl);
 
   // error when reading header
-  // 只有旧头格式不符才改走键枚举，其他读取错误直接上报。
+  // 仅凭 -EINVAL 转入键枚举，定长头短读也会走这条路径，这里不核对旧头签名。
   if (rc < 0 && rc != -EINVAL) {
     return rc;
   } else if (rc >= 0) {
@@ -4547,7 +4547,7 @@ int child_detach(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
     return r;
   }
 
-  // 当前快照仍有子引用时无需检查其他快照。
+  // write 按引用更新父字段，仍可用刚递减的计数判断是否需要扫描其他快照。
   if (snap.child_count == 0) {
     auto clone_in_use_lambda = [snap_id](const cls_rbd_snap& snap_meta) {
       // 用已存在错误提前通知外层还有其他快照被引用。
@@ -6219,7 +6219,7 @@ int image_instance_list(cls_method_context_t hctx,
       }
 
       entity_inst_t instance;
-      // 单个镜像查不到活动实例时跳过，不消耗返回名额。
+      // 单项查询的所有负值都跳过，包括状态解码失败，跳过的镜像不占名额。
       r = image_instance_get(hctx, mirror_image.global_image_id, watchers,
                              &instance);
       if (r < 0) {
@@ -9036,7 +9036,7 @@ int sparsify(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
     return -EINVAL;
   }
 
-  // 缺少对象时直接返回，由客户端决定是否视作已经完成。
+  // librbd 将缺对象视为完成，收到 -EOPNOTSUPP 才回退到读出并裁剪零尾的路径。
   int r = check_exists(hctx);
   if (r < 0) {
     return r;
@@ -9062,7 +9062,7 @@ int sparsify(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
       }
     } else if (bl.length() > 0) {
       CLS_LOG(20, "truncate");
-      // 调用方要求保留对象时，仅把非空的全零对象截短，空对象无需再写。
+      // 有父端重叠时保留零长度对象，避免读取时重新露出父数据。
       bufferlist write_bl;
       // 替换操作先截断到零，再以空内容写入。
       r = cls_cxx_replace(hctx, 0, 0, &write_bl);
@@ -9113,7 +9113,7 @@ int sparsify(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
         CLS_ERR("write failed: %s", cpp_strerror(r).c_str());
         return r;
       }
-      // 游标已经越过分隔零块，下一段从此处重新累计。
+      // 遇零时游标已越过分隔块，若由末尾非零块收段则游标已到对象末尾。
       write_offset = offset;
       write_length = 0;
     }
