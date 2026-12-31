@@ -394,7 +394,7 @@ void JournalTrimmerImpl::config_t::validate() const
   // 回退距离必须可由设备偏移表示，两个启动阈值都要早于阻塞上限。
   ceph_assert(max_journal_bytes <= DEVICE_OFF_MAX);
   ceph_assert(max_journal_bytes > target_journal_dirty_bytes);
-  // 脏日志达到启动条件后，保留最小窗口仍应有可裁剪部分。
+  // 常规裁剪要求脏窗口严格超过启动阈值，即使两个阈值相等也有可裁剪的余量。
   ceph_assert(target_journal_dirty_bytes >= min_journal_dirty_bytes);
   ceph_assert(target_journal_dirty_bytes > rewrite_dirty_bytes_per_cycle);
   ceph_assert(max_journal_bytes > target_journal_alloc_bytes);
@@ -499,7 +499,7 @@ JournalTrimmerImpl::JournalTrimmerImpl(
   register_metrics(store_index);
 }
 
-// 接收已提交记录的起始位置，更新裁剪和限流共同使用的日志头。
+// 打开日志时用起始位置初始化日志头，之后由提交回调用记录起点推进。
 void JournalTrimmerImpl::set_journal_head(journal_seq_t head)
 {
   LOG_PREFIX(JournalTrimmerImpl::set_journal_head);
@@ -548,7 +548,7 @@ void JournalTrimmerImpl::update_journal_tails(
 {
   LOG_PREFIX(JournalTrimmerImpl::update_journal_tails);
 
-  // 空值表示本次不更新脏尾，恢复时允许先知道尾再知道头。
+  // 最老脏区间的序号尚未确定时传入空序号，保留原脏尾。
   if (dirty_tail != JOURNAL_SEQ_NULL) {
     ceph_assert(journal_head == JOURNAL_SEQ_NULL ||
                 journal_head >= dirty_tail);
@@ -691,7 +691,7 @@ std::size_t JournalTrimmerImpl::get_alloc_journal_size() const
   return static_cast<std::size_t>(ret);
 }
 
-// 同时发起两类裁剪的判断，等待两条异步路径都结束。
+// 两类裁剪可以同时发起，各笔写事务仍共用一个写许可，整轮要等两条路径都结束。
 seastar::future<> JournalTrimmerImpl::trim(bool force) {
   return seastar::when_all(
     [this, force] {
@@ -751,7 +751,7 @@ JournalTrimmerImpl::trim_alloc()
       auto target = get_alloc_tail_target();
       DEBUGT("start, alloc_tail={}, target={}",
              t, journal_alloc_tail, target);
-      // 按序号成组应用增删，在每组开始前检查新反向映射节点的字节预算。
+      // 合并序号不晚于目标的整组变更，只在组间检查新建节点的字节预算。
       return backref_manager.merge_cached_backrefs(
         t,
         target,
@@ -1337,7 +1337,7 @@ void SegmentCleaner::maybe_adjust_thresholds()
       (config.available_ratio_gc_max + target_gc_max) / 2.0;
   // 目标上升时立即跟上，下降时只收窄一半差距。
   config.available_ratio_gc_max = std::max(decayed_gc_max, target_gc_max);
-  // 即便没有突发预留，也让常规回收比阻塞至少提前一个段的空间。
+  // 仅当回收阈值未高于硬限制时才补一个段的差距，已有的正差可以更小。
   if (config.available_ratio_gc_max <= new_hard_limit) {
     config.available_ratio_gc_max = new_hard_limit + segment_ratio;
   }
@@ -1470,7 +1470,7 @@ do_reclaim_space_ret do_reclaim_space(
   // 	tree doesn't match the extent's paddr
   // 3. the extent is physical and doesn't exist in the
   // 	lba tree, backref tree or backref cache;
-  // 读阶段结束后再申请写许可，写阶段不会因冲突重新执行。
+  // 写阶段只执行一次，若写事务返回 EAGAIN，包装器会触发断言。
   return run_writer_once([&extent_callback, &backref_extents,
 			&shard_stats, &pin_list, &reclaimed,
 			&runs, is_cold, &backref_manager,
@@ -1504,7 +1504,7 @@ do_reclaim_space_ret do_reclaim_space(
       {
         LOG_PREFIX(SegmentCleaner::do_reclaim_space);
         // calculate live extents
-        // 读树与取得写许可之间可能发生提交，此时补取尚未并入树的变更。
+        // 等待写许可时可能有新提交，按起点补取本轮左闭右开范围内尚未入树的变更。
         auto cached_backref_entries =
           backref_manager.get_cached_backref_entries_in_range(start_pos, end_pos);
         backref_entry_query_set_t backref_entries;
@@ -1631,7 +1631,7 @@ SegmentCleaner::clean_space_ret SegmentCleaner::clean_space()
   return seastar::do_with(
     std::pair<std::vector<CachedExtentRef>, backref_mapping_list_t>(),
     [this](auto &weak_read_ret) {
-    // 读冲突时重新执行两次范围查询，其他错误继续向上传播。
+    // 任一查询遇到 EAGAIN 都从新读事务开始重查同一范围，设备错误则退出本轮。
     return repeat_eagain([this, &weak_read_ret] {
       // Note: not tracked by shard_stats_t intentionally.
       // 虽然结果变量名含有弱读，这里实际使用普通可中断读事务。
@@ -1697,7 +1697,7 @@ SegmentCleaner::clean_space_ret SegmentCleaner::clean_space()
 	  reclaim_state->end_pos,
 	  reclaim_state->target_generation
       ).safe_then([this, FNAME, pavail_ratio, start, &reclaimed, &runs] {
-        // 仅在直接提交成功后，才把本轮候选长度累计到当前段。
+        // 写事务成功收尾后累计本批候选字节，后续设备释放不再占用写许可。
         stats.reclaiming_bytes += reclaimed;
         auto d = seastar::lowres_system_clock::now() - start;
         DEBUG("duration: {}, pavail_ratio before: {}, repeats: {}",
@@ -1714,7 +1714,7 @@ SegmentCleaner::clean_space_ret SegmentCleaner::clean_space()
           stats.reclaiming_bytes = 0;
           // 发起设备释放前就清除扫描进度，此时段表仍保留已封状态。
           reclaim_state.reset();
-          // 等待所属段管理器释放，失败时向上返回错误，不会执行标空回调。
+          // 释放失败不会标空，输入输出错误交给后台调度器断言，其他错误在此断言。
           return sm_group->release_segment(segment_to_release
           ).handle_error(
             clean_space_ertr::pass_further{},
@@ -1838,7 +1838,7 @@ SegmentCleaner::mount_ret SegmentCleaner::mount()
     if (!tail_valid && header.type == segment_type_t::JOURNAL) {
       co_await scan_no_tail_segment(header, segment_id
       ).handle_error(
-        // 扫描报告不存在或无数据时继续挂载，输入输出错误仍向上传播。
+        // 扫描返回不存在或无数据时跳过封段，条目仍为空段，输入输出错误则中止挂载。
         crimson::ct_error::enoent::handle([](auto) {
           return mount_ertr::now();
         }),

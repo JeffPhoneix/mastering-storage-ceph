@@ -545,7 +545,7 @@ public:
    *
    * Submits transaction without any space throttling.
    */
-  // 直接提交沿用事务错误类型，后台已自行安排空间预算。
+  // 直接提交跳过前台预留阶段，仍需等待日志提交和流水线收尾。
   using submit_transaction_direct_iertr = base_iertr;
   using submit_transaction_direct_ret =
     submit_transaction_direct_iertr::future<>;
@@ -651,7 +651,7 @@ public:
   JournalTrimmer(bool tail_include_alloc)
     : tail_include_alloc(tail_include_alloc) {}
   // get the committed journal head
-  // 返回已提交的日志头位置，可能落后于已打开段。
+  // 返回打开日志时的起点或最近提交的记录起点，换段后可能仍指向前一段。
   virtual journal_seq_t get_journal_head() const = 0;
 
   // set the committed journal head
@@ -675,7 +675,7 @@ public:
   virtual journal_seq_t get_alloc_tail() const = 0;
 
   // set the committed journal tails
-  // 两个尾独立推进，空参数保留原值。
+  // 空序号保留对应的旧尾，未启用分配尾时即使传入有效序号也忽略。
   virtual void update_journal_tails(
       journal_seq_t dirty_tail, journal_seq_t alloc_tail) = 0;
 
@@ -730,7 +730,7 @@ public:
            get_journal_tail().segment_seq;
   }
 protected:
-  // 纯随机块配置通常可忽略分配尾，只要有一层使用分段后端就必须保留它。
+  // 只有各层均为随机块且未开启 seastore_lbc_test_stress 时，工厂才关闭分配尾约束。
   bool tail_include_alloc = true;
 };
 
@@ -800,7 +800,7 @@ public:
    * JournalTrimmer interfaces
    */
 
-  // 读取提交回调最近发布的记录位置。
+  // 日志打开后即可取得初始位置，无需等待首笔事务提交。
   journal_seq_t get_journal_head() const final {
     return journal_head;
   }
@@ -1002,7 +1002,7 @@ private:
   segment_seq_t journal_head_seq = NULL_SEG_SEQ;
   // 已提交日志位置，计算各类目标时共用的基准。
   journal_seq_t journal_head;
-  // 最老脏区间对应的日志位置，没有脏区间时提交回调使用本次记录起点。
+  // 提交时脏列表为空则取本次记录起点，最老区间尚无序号则沿用旧尾。
   journal_seq_t journal_dirty_tail;
   // 最老未合并分配变更的位置，启用此约束且无待合并项时使用本次记录起点。
   journal_seq_t journal_alloc_tail;
@@ -1584,7 +1584,7 @@ public:
   // 返回存活字节占总容量的比例，供后台判断高占用状态。
   virtual double get_alive_ratio() const = 0;
 
-  // 单轮回收的异步结果向调度器传播底层错误。
+  // 单轮回收可向后台调度器返回输入输出错误，调度器将其视为致命错误。
   using clean_space_ertr = base_ertr;
   using clean_space_ret = clean_space_ertr::future<>;
   // 完成一轮不保证已经释放整段。
@@ -1987,7 +1987,7 @@ private:
       }
     }
   };
-  // 空值表示下一轮需重新选段，部分完成时保留进度。
+  // 跨轮保留扫描进度，最后一批提交后即清空，段能否复用仍看段表状态。
   std::optional<reclaim_state_t> reclaim_state;
 
   /*
@@ -2298,7 +2298,7 @@ public:
   // 释放成功申请的预计数据字节额度。
   void release_projected_usage(size_t) final;
 
-  // 随机块不会等待整段清理，预留时仍可能因其他在途需求而等待。
+  // 唤醒检查不等待整段清理，醒来后仍须在预留时重新核算其他在途需求。
   bool should_block_io_on_clean() const final {
     return false;
   }
