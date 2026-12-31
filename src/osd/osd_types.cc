@@ -3511,13 +3511,13 @@ list<object_stat_collection_t> object_stat_collection_t::generate_test_instances
 
 // -- pg_stat_t --
 
-// 允许优先匹配主 OSD，未命中仍搜索整个实际服务集合。
+// primary 为真时只匹配当前主 OSD，即使其他成员在 acting 中也返回假。
 bool pg_stat_t::is_acting_osd(int32_t osd, bool primary) const
 {
   if (primary && osd == acting_primary) {
     return true;
   } else if (!primary) {
-    // 主副本快速匹配失败后，普通成员仍可通过列表匹配。
+    // 未限定主 OSD 时遍历整个 acting 列表，主 OSD 也可命中。
     for(auto it = acting.cbegin(); it != acting.cend(); ++it)
     {
       if (*it == osd)
@@ -5747,7 +5747,7 @@ void ObjectModDesc::visit(Visitor *visitor) const
 	vector<shard_id_set> shards;
 	decode(gen, bp);
 	decode(extents, bp);
-	// 老格式没有未填充对象的实际大小，用最大值避免额外截断。
+	// 旧纠删码布局已按条带补齐，用最大值让回滚时的分片克隆免于截短。
 	if (struct_v < 3) {
 	  // Object size is used by optimized EC pools that do not pad objects to a
 	  // multiple of the strip size. Rollback clone operations for each shard
@@ -6069,7 +6069,7 @@ void ObjectCleanRegions::trim()
   }
 }
 
-// 合并多次修改时只保留双方都能确认干净的部分。
+// 只合并数据区间和 OMAP 的干净状态，保留当前记录的对象新建标志。
 void ObjectCleanRegions::merge(const ObjectCleanRegions &other)
 {
   clean_offsets.intersection_of(other.clean_offsets);
@@ -6276,7 +6276,7 @@ void pg_log_entry_t::encode(ceph::buffer::list &bl) const
   else
     encode(prior_version, bl);
 
-  // 请求号供主 PG 识别重投，同一对象的不同写入可有不同请求号。
+  // 普通日志仅为 MODIFY、DELETE、ERROR 和 REPLACE 的非空请求号建立主请求索引。
   encode(reqid, bl);
   encode(mtime, bl);
   // 回退操作额外保存真正的前一版本，避免与回退目标混淆。
@@ -6285,13 +6285,14 @@ void pg_log_entry_t::encode(ceph::buffer::list &bl) const
   encode(snaps, bl);
   // 用户可见版本独立于内部版本，重复回复需要保留原值。
   encode(user_version, bl);
-  // 回滚描述用于恢复旧状态，附带请求列表则扩展可查重的请求范围。
+  // 回滚描述记录如何撤销本次修改，能否本地回滚取决于描述中的标志。
   encode(mod_desc, bl);
+  // 随对象复制来的请求各自保留用户版本，查重时共用本条日志的内部版本。
   encode(extra_reqids, bl);
-  // 错误日志沿用较早的返回码槽位，后面不能再写一次。
+  // ERROR 条目让重试能取回原错误，不进入恢复用的对象索引。
   if (op == ERROR)
     encode(return_code, bl);
-  // 附带请求非空才写按列表下标关联的返回码。
+  // 列表非空才写下标到错误码的映射，查重时本条日志的负返回码优先。
   if (!extra_reqids.empty())
     encode(extra_reqid_return_codes, bl);
   // 保留仍可复用的区域，供缺失对象增量恢复。
@@ -6299,10 +6300,11 @@ void pg_log_entry_t::encode(ceph::buffer::list &bl) const
   // 普通操作的整体结果放在干净区间之后。
   if (op != ERROR)
     encode(return_code, bl);
-  // 分项结果按原请求顺序编码，使允许返回向量的重试能复用输出。
+  // 普通写只在允许 RETURNVEC 时填入子操作结果，空向量也要编码长度。
   encode(op_returns, bl);
-  // 记录本次写入涉及的分片并保留后续空集合槽位。
+  // 纠删码部分写可列出涉及的分片，空集合表示按全部分片写入处理。
   encode(written_shards, bl);
+  // 第二个集合仅占位，读端仍需按集合格式消费。
   shard_id_set unused;
   encode(unused, bl);
   ENCODE_FINISH(bl);
@@ -6385,7 +6387,7 @@ void pg_log_entry_t::decode(ceph::buffer::list::const_iterator &bl)
     decode(clean_regions, bl);
   else
     clean_regions.mark_fully_dirty();
-  // 第十四版补齐普通操作的返回码及所有操作的分项结果。
+  // 第十四版起非 ERROR 条目也有整体返回码，所有类型都带可为空的结果向量。
   if (struct_v >= 14) {
     // 错误条目已经读过整体返回码，直接进入分项结果。
     if (op != ERROR) {
@@ -6529,7 +6531,7 @@ void pg_log_dup_t::encode(ceph::buffer::list &bl) const
   encode(reqid, bl);
   encode(version, bl);
   encode(user_version, bl);
-  // 整体返回码与各子操作输出分别保存，失败结果也可以被重放。
+  // PGLog 裁剪时为附带请求单建的记录只保留整体返回码，分项结果向量为空。
   encode(return_code, bl);
   encode(op_returns, bl);
   ENCODE_FINISH(bl);
@@ -6721,7 +6723,7 @@ list<pg_log_t> pg_log_t::generate_test_instances()
 // 复制日志后按目标头版本补齐保留窗口内的去重记录。
 static void _handle_dups(CephContext* cct, pg_log_t &target, const pg_log_t &other, unsigned maxdups)
 {
-  // 按版本序号计算含下界的窗口，头部不足窗口宽度时避免无符号下溢。
+  // 窗口限制版本序号跨度，同一版本可保留多条记录，头序号不足窗口宽度时下界取零。
   auto earliest_dup_version =
 	        target.head.version < maxdups ? 0u : target.head.version - maxdups + 1;
   lgeneric_subdout(cct, osd, 20) << __func__ << " earliest_dup_version "
@@ -6749,7 +6751,7 @@ static void _handle_dups(CephContext* cct, pg_log_t &target, const pg_log_t &oth
       lgeneric_subdout(cct, osd, 20)
 		<< "copy_up_to/copy_after copy dup from log version "
 		<< i->version << dendl;
-      // 转换保留主请求号、两种版本和返回结果，不再保存对象修改描述。
+      // 每条普通日志只转出主请求，PGLog 裁剪时才会另为附带请求生成记录。
       target.dups.push_back(pg_log_dup_t(*i));
     }
   }
@@ -7093,10 +7095,12 @@ void object_copy_data_t::encode(ceph::buffer::list& bl, uint64_t features) const
   encode(flags, bl);
   encode(data_digest, bl);
   encode(omap_digest, bl);
-  // 保留历史请求、截断边界和对应结果，供目标端接续对象状态。
+  // 普通 COPY_GET 只在最后一批附上至多十个请求号及用户版本，缺对象的回复也会查历史。
   encode(reqids, bl);
+  // 截断序号和字节边界随对象传到目标端，与请求历史是否为空无关。
   encode(truncate_seq, bl);
   encode(truncate_size, bl);
+  // 按 reqids 下标传递已记录的错误码，复制载荷中没有逐个请求的子操作输出。
   encode(reqid_return_codes, bl);
   // 观察者地址也需遵循对端支持的编码特性。
   encode(watchers, bl, features);
@@ -7173,7 +7177,7 @@ void object_copy_data_t::decode(ceph::buffer::list::const_iterator& bl)
       decode(truncate_seq, bl);
       decode(truncate_size, bl);
     }
-    // 第八版起可恢复历史请求各自的返回码。
+    // 第八版起可恢复有错误记录的请求在列表中的下标和对应返回码。
     if (struct_v >= 8) {
       decode(reqid_return_codes, bl);
     }
@@ -8420,7 +8424,7 @@ void object_info_t::encode(ceph::buffer::list& bl, uint64_t features) const
     encode(osd_reqid_t(), bl);  // used to be wrlock_by
   else
     encode((uint32_t)0, bl);    // was legacy_snaps
-  // 截断序号与截断后的字节长度共同界定旧写入的有效范围。
+  // 保存截断序号和字节边界，读请求带来更高序号时再按请求中的截断点检查读范围。
   encode(truncate_seq, bl);
   encode(truncate_size, bl);
   encode(is_lost(), bl);
@@ -9528,7 +9532,7 @@ ostream& operator<<(ostream& out, const OSDOp& op)
 void OSDOp::split_osd_op_vector_out_data(vector<OSDOp>& ops, ceph::buffer::list& in)
 {
   auto datap = in.begin();
-  // 所有子操作共用同一游标，零长度项不占用任何回复字节。
+  // 所有子操作共用同一游标，零长度项既不消费字节也不清空已有输出。
   for (unsigned i = 0; i < ops.size(); i++) {
     if (ops[i].op.payload_len) {
       // 按声明的字节数推进游标，载荷不足会由缓冲区读取报告错误。
@@ -9543,7 +9547,7 @@ void OSDOp::merge_osd_op_vector_out_data(vector<OSDOp>& ops, ceph::buffer::list&
   for (unsigned i = 0; i < ops.size(); i++) {
     // 即使没有输出也要写零，防止沿用请求阶段的载荷长度。
     ops[i].op.payload_len = ops[i].outdata.length();
-    // 非空输出依次追加，接收端依靠前面的长度字段划分边界。
+    // 追加数据后仍保留各项输出，MOSDOpReply 用 bdata_encode 防止再次编码时重复拼接。
     if (ops[i].outdata.length()) {
       out.append(ops[i].outdata);
     }
