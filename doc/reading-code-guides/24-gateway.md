@@ -84,7 +84,7 @@ if (ret < 0) {
 
 </a>
 
-调度器拒绝和这里限流可以产生相同错误。要分清两者，可回看是否已经执行 verify_requester 和 pre_exec。脚本也有独立的错误出口。
+调度器拒绝和这里限流可以产生相同错误。要分清两者，可回看是否已经执行 verify_requester 和 pre_exec。脚本出口还要看返回码的来源。[没有脚本或读取失败](../../src/rgw/rgw_process.cc#L324)时，这个辅助函数返回零。[执行调用自身失败](../../src/rgw/rgw_process.cc#L337)会写日志，真正拒绝请求的条件是[脚本返回的整数等于 -EPERM](../../src/rgw/rgw_process.cc#L345)。
 
 **[执行操作并进入协议完成阶段 · rgw_process.cc L519–528](../../src/rgw/rgw_process.cc#L519)**
 

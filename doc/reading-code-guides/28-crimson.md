@@ -51,7 +51,7 @@ return peers->all_committed.get_shared_future();
 
 </a>
 
-两条远端回复还要先[按事务号查找](../../src/crimson/osd/replicated_backend.cc#L363)，再核对来源。按每个远端正常回复一次推演，第一次变成 1，第二次变成 0。
+这里假定两条远端回复已经通过 PG 的过滤，例如[来源已下线时的丢弃判断](../../src/crimson/osd/pg.cc#L2566)。进入后端后还要先[按事务号查找](../../src/crimson/osd/replicated_backend.cc#L363)，再核对来源。按每个远端正常回复一次推演，第一次变成 1，第二次变成 0。
 
 **[记录分片落盘进度再判断是否结束 · replicated_backend.cc L373–383](../../src/crimson/osd/replicated_backend.cc#L373)**
 
@@ -119,7 +119,7 @@ void ReplicatedBackend::on_actingset_changed(bool same_primary)
 
 </a>
 
-一旦走到这里，等待者会得到集合变化异常。旧回复后来到达时，[查不到对应事务](../../src/crimson/osd/replicated_backend.cc#L365)就直接返回。晚到消息不会在这条分支创建新的等待项。
+一旦走到这里，已经拿到共享 future 的等待者会得到集合变化异常。若仍在等本地存储，继续执行前还要经过[可中断的本地回调](../../src/crimson/osd/replicated_backend.cc#L287)。旧回复后来到达时，[查不到对应事务](../../src/crimson/osd/replicated_backend.cc#L365)就直接返回。晚到消息不会在这条分支创建新的等待项。
 
 ## 顺着源码复盘
 

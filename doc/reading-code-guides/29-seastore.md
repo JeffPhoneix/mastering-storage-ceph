@@ -129,7 +129,7 @@ if (has_extra && !epm->try_reserve_projected_usage(extra)) {
 
 ## 从外置写入到日志确认
 
-**[等外置写结束再更新逻辑映射 · transaction_manager.cc L1053–1063](../../src/crimson/os/seastore/transaction_manager.cc#L1053)**
+**[等待延迟分配的外置区间写完，再更新逻辑映射 · transaction_manager.cc L1053–1063](../../src/crimson/os/seastore/transaction_manager.cc#L1053)**
 
 <a href="../../src/crimson/os/seastore/transaction_manager.cc#L1053">
 
@@ -149,7 +149,7 @@ co_await update_lba_mappings(tref, allocated_extents);
 
 </a>
 
-此时能追到对象数据的去向。要找提交边界，继续看缓存如何[准备记录](../../src/crimson/os/seastore/transaction_manager.cc#L1094)，再看提交回调使用了哪些新值。
+注意预分配区间的顺序不同。allocated_extents 从有效预分配列表取出，在更新映射后才[写入预分配区间](../../src/crimson/os/seastore/transaction_manager.cc#L1071)。这两类外置写分别位于映射更新的两侧。要找提交边界，继续看缓存如何[准备记录](../../src/crimson/os/seastore/transaction_manager.cc#L1094)，再看提交回调使用了哪些新值。
 
 **[从提交结果提取日志序号和记录基址 · transaction_manager.cc L1110–1124](../../src/crimson/os/seastore/transaction_manager.cc#L1110)**
 
@@ -198,7 +198,7 @@ journal_seq_t get_journal_tail() const {
 
 ## 顺着源码复盘
 
-[新建 OSD 的后端配置与候选值](../../src/common/options/global.yaml.in#L4227) → [将有效配置和数据目录交给工厂](../../src/crimson/osd/main.cc#L251) → [按名称直接构造原生后端](../../src/crimson/os/futurized_store.cc#L20) → [进入预留阶段后重新估算用量](../../src/crimson/os/seastore/transaction_manager.cc#L833) → [分别计算三个维度的正差](../../src/crimson/os/seastore/transaction_manager.cc#L848) → [尝试补足失败时记录超量](../../src/crimson/os/seastore/transaction_manager.cc#L866) → [等外置写结束再更新逻辑映射](../../src/crimson/os/seastore/transaction_manager.cc#L1053) → [从提交结果提取日志序号和记录基址](../../src/crimson/os/seastore/transaction_manager.cc#L1110) → [两种尾部位置何时共同约束回收](../../src/crimson/os/seastore/async_cleaner.h#L696)
+[新建 OSD 的后端配置与候选值](../../src/common/options/global.yaml.in#L4227) → [将有效配置和数据目录交给工厂](../../src/crimson/osd/main.cc#L251) → [按名称直接构造原生后端](../../src/crimson/os/futurized_store.cc#L20) → [进入预留阶段后重新估算用量](../../src/crimson/os/seastore/transaction_manager.cc#L833) → [分别计算三个维度的正差](../../src/crimson/os/seastore/transaction_manager.cc#L848) → [尝试补足失败时记录超量](../../src/crimson/os/seastore/transaction_manager.cc#L866) → [等待延迟分配的外置区间写完，再更新逻辑映射](../../src/crimson/os/seastore/transaction_manager.cc#L1053) → [从提交结果提取日志序号和记录基址](../../src/crimson/os/seastore/transaction_manager.cc#L1110) → [两种尾部位置何时共同约束回收](../../src/crimson/os/seastore/async_cleaner.h#L696)
 
 能否在外置写结束时直接完成流水线句柄？回查[句柄完成的位置](../../src/crimson/os/seastore/transaction_manager.cc#L1145)，它位于等待日志提交和处理返回结果之后。
 

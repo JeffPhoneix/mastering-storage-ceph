@@ -119,9 +119,26 @@ if (r != -ETIMEDOUT) {
 
 反过来，若进入非超时分支，即使 cancel 自身失败，代码仍会设置 meta.canceled。所以观察到这个标志只能说明走过本地取消分支，不能证明索引取消成功。
 
+**[区分对象操作成功与通知送达 · rgw_op.cc L6097–6102](../../src/rgw/rgw_op.cc#L6097)**
+
+<a href="../../src/rgw/rgw_op.cc#L6097">
+
+```cpp
+auto ret = res->publish_commit(this, s->obj_size, mtime, etag, s->object->get_instance());
+// 通知错误只记日志，不覆盖已经返回的写入结果。
+if (ret < 0) {
+  ldpp_dout(this, 1) << "ERROR: publishing notification failed, with error: " << ret << dendl;
+  // too late to rollback operation, hence op_ret is not set here
+}
+```
+
+</a>
+
+回到 PUT 调用者。写入器完成成功后，通知提交把返回值放在另一个局部变量 ret 中。若这个调用失败，这一段记录错误，未把失败覆盖到 op_ret。即使客户端看到成功，也不能据此推断通知接收方已经看到了事件。
+
 ## 顺着源码复盘
 
-[过滤器成功后才增加偏移](../../src/rgw/rgw_op.cc#L5842) → [完成阶段带入条件头与属性](../../src/rgw/rgw_op.cc#L6083) → [已有准备记录时不重复准备](../../src/rgw/driver/rados/rgw_rados.cc#L4082) → [用池号、版本和对象属性完成索引](../../src/rgw/driver/rados/rgw_rados.cc#L4144) → [超时分支保留待定项](../../src/rgw/driver/rados/rgw_rados.cc#L4211)
+[过滤器成功后才增加偏移](../../src/rgw/rgw_op.cc#L5842) → [完成阶段带入条件头与属性](../../src/rgw/rgw_op.cc#L6083) → [已有准备记录时不重复准备](../../src/rgw/driver/rados/rgw_rados.cc#L4082) → [用池号、版本和对象属性完成索引](../../src/rgw/driver/rados/rgw_rados.cc#L4144) → [超时分支保留待定项](../../src/rgw/driver/rados/rgw_rados.cc#L4211) → [区分对象操作成功与通知送达](../../src/rgw/rgw_op.cc#L6097)
 
 若头对象操作已有结果而索引完成调用超时，应在记录中区分哪两件事？保留头对象已返回的版本信息，把索引最终状态标为待核实。
 
