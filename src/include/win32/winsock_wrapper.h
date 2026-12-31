@@ -16,11 +16,13 @@
 #ifndef WINSOCK_WRAPPER_H
 #define WINSOCK_WRAPPER_H 1
 
+// C++ 编译单元先让 Asio 引入套接字依赖，C 编译单元直接使用后面的系统声明。
 #ifdef __cplusplus
 // Boost complains if winsock2.h (or windows.h) is included before asio.hpp.
 #include <boost/asio.hpp>
 #endif
 
+// 先提供 SOCKET 和轮询接口，再引入双栈地址结构以及地址解析和转换函数。
 #include <winsock2.h>
 #include <ws2ipdef.h>
 #include <ws2tcpip.h>

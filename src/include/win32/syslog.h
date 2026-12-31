@@ -17,6 +17,7 @@
 #ifndef SYSLOG_H
 #define SYSLOG_H 1
 
+// 优先级占低三位，Windows 事件日志将前四级归为错误，警告、信息和调试另行映射。
 #define LOG_EMERG       0       /* system is unusable */
 #define LOG_ALERT       1       /* action must be taken immediately */
 #define LOG_CRIT        2       /* critical conditions */
@@ -26,6 +27,7 @@
 #define LOG_INFO        6       /* informational */
 #define LOG_DEBUG       7       /* debug-level messages */
 
+// 来源编号左移三位，LogEntry 可将它与优先级按位或后作为一个参数传入。
 #define LOG_KERN      (0<<3)  /* kernel messages */
 #define LOG_USER      (1<<3)  /* user-level messages */
 #define LOG_MAIL      (2<<3)  /* mail system */
@@ -39,6 +41,7 @@
 #define LOG_AUTHPRIV  (10<<3) /* security/authorization messages */
 #define LOG_FTP       (11<<3) /* FTP daemon */
 
+// 配置中的 local0 到 local7 也按来源编码，Windows 写事件时不会据此切换事件源。
 #define LOG_LOCAL0      (16<<3) /* reserved for local use */
 #define LOG_LOCAL1      (17<<3) /* reserved for local use */
 #define LOG_LOCAL2      (18<<3) /* reserved for local use */
@@ -48,16 +51,19 @@
 #define LOG_LOCAL6      (22<<3) /* reserved for local use */
 #define LOG_LOCAL7      (23<<3) /* reserved for local use */
 
+// 写事件前只提取低三位，例如 LOG_USER 与 LOG_INFO 的组合仍按信息事件上报。
 #define	LOG_PRIMASK	0x07	/* mask to extract priority part (internal) */
 				/* extract priority */
 #define	LOG_PRI(p)	((p) & LOG_PRIMASK)
 
 
+// 此入口不保存参数，首次写事件时才按进程名注册事件源，并发注册时释放未被采用的句柄。
 static inline void
 openlog(const char *ident, int option, int facility)
 {
 }
 
+// 每次调用自行分配并释放格式化缓冲区，分配或注册失败时直接返回，调用方收不到写入结果。
 void
 syslog(int priority, const char *format, ...);
 
