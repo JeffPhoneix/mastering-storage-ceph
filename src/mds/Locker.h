@@ -80,7 +80,7 @@ public:
   // 有等待者被权威端在途持锁变更阻塞时催刷，返回是否已发起刷新。
   bool nudge_log(SimpleLock *lock);
 
-  // 原地补齐并合并锁集合，返回假时停止本轮，非阻塞固定失败还会标记请求中止。
+  // 原地补齐并合并锁集合，返回假时停止本轮，本地非阻塞固定失败会置 aborted 而不排队。
   bool acquire_locks(const MDRequestRef& mdr,
 		     MutationImpl::LockOpVec& lov,
 		     CInode *auth_pin_freeze=NULL,
@@ -101,7 +101,7 @@ public:
   void set_xlocks_done(MutationImpl *mut, bool skip_dentry=false);
   // 保留读锁与缓存引用，结束其余持锁模式。
   void drop_non_rdlocks(MutationImpl *mut, std::set<CInode*> *pneed_issue=0);
-  // 提前应答时保留快照和策略读锁，并按需催刷日志。
+  // 早回复并提交日志后仅释放快照和策略以外的读锁，按需催刷日志。
   void handle_locks_for_early_reply(MutationImpl *mut);
   // 从变更持锁表中释放匹配的单把锁。
   void drop_lock(MutationImpl* mut, SimpleLock* what);
@@ -123,7 +123,7 @@ public:
   bool find_and_attach_lock_cache(const MDRequestRef& mdr, CInode *diri);
   // 冻结分片前使依赖其权威固定的缓存失效。
   void invalidate_lock_caches(CDir *dir);
-  // 锁状态切换前阻止关联缓存继续出借锁。
+  // 锁状态切换受阻时发起关联缓存失效，撤权在途时仍可能附着。
   void invalidate_lock_caches(SimpleLock *lock);
   // 启动单份缓存失效，已发出的目录权限可能需要等待客户端归还。
   void invalidate_lock_cache(MDLockCache *lock_cache);
@@ -211,7 +211,7 @@ public:
 
   // 按更新时间催促脏锁，每轮检查的项数不超过初始队列长度。
   void scatter_tick();
-  // 推动统计合并，非空回调交给解冻、归属或稳定等待队列。
+  // 推动统计合并，按阻塞原因排队重查，权威端只读且锁稳定时不登记回调。
   void scatter_nudge(ScatterLock *lock, MDSContext *c, bool forcelockchange=false);
 
   // 标脏并首次入队计时，重复更新保留原时间。
@@ -314,7 +314,7 @@ public:
   bool check_inode_max_size(CInode *in, bool force_wrlock=false,
                             uint64_t newmax=0, uint64_t newsize=0,
 			    utime_t mtime=utime_t());
-  // 向目标写者发送新上限，省略目标时遍历全部客户端。
+  // 从指定能力开始检查写入上限通知，省略时遍历全部客户端，受抑制的项直接跳过。
   void share_inode_max_size(CInode *in, Capability *only_cap=0);
 
   // -- client leases --
@@ -381,7 +381,7 @@ protected:
   void handle_client_caps(const cref_t<MClientCaps> &m);
   // 按脏位和协商特性合并字段，零脏位允许空消息。
   void _update_cap_fields(CInode *in, int dirty, const cref_t<MClientCaps> &m, mempool_inode *pi);
-  // 更新指定快照覆盖的版本，目标已删除时可直接确认。
+  // 更新指定快照覆盖的版本，快照号为 CEPH_NOSNAP 时直接发送已有确认。
   void _do_snap_update(CInode *in, snapid_t snap, int dirty, snapid_t follows, client_t client, const cref_t<MClientCaps> &m, const ref_t<MClientCaps> &ack);
   // 补齐严格早于上界的空回写，默认覆盖所有待处理快照。
   void _do_null_snapflush(CInode *head_in, client_t client, snapid_t last=CEPH_NOSNAP);

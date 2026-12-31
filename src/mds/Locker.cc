@@ -75,10 +75,10 @@ public:
   }
 };
 
-// 日志完成回调共用此入口，在提交之后继续更新锁和能力。
+// 日志正常完成时，逐条和批量回调都在持有 mds_lock 时进入派生类的 finish。
 class LockerLogContext : public MDSLogContextBase {
 protected:
-  // 保存发起日志操作的 Locker，供完成路径回调。
+  // 借用发起方，日志回调只负责保留各自的变更和目标对象。
   Locker *locker;
   // 日志上下文从同一 rank 取得执行环境。
   MDSRank *get_mds() override
@@ -139,7 +139,7 @@ void Locker::dispatch(const cref_t<Message> &m)
   }
 }
 
-// 周期任务分别推进分散更新回写和能力回收。
+// 周期推进分散更新和快照回写，同时检查超时未归还的能力。
 void Locker::tick()
 {
   scatter_tick();
@@ -548,7 +548,7 @@ bool Locker::acquire_locks(const MDRequestRef& mdr,
       mdr->disable_lock_cache();
       drop_locks(mdr.get());
       mdr->drop_local_auth_pins();
-      // 非阻塞调用用 aborted 向上层报告中止，此处没有登记重试。
+      // 本地固定失败且不允许阻塞时，置 aborted 返回，不登记解冻重试。
       if (auth_pin_nonblocking) {
 	dout(10) << " can't auth_pin (freezing?) " << *object << ", nonblocking" << dendl;
 	mdr->aborted = true;
@@ -638,7 +638,7 @@ bool Locker::acquire_locks(const MDRequestRef& mdr,
       mds->send_message_mds(req, p.first);
 
       // put in waiting list
-      // 每个目标只登记一次，收到应答后由请求路径继续。
+      // 阻塞通知让主端禁用缓存并退锁，最终应答才移除该 rank，收齐后再分派请求。
       auto ret = mdr->more()->waiting_on_peer.insert(p.first);
       ceph_assert(ret.second);
     }
@@ -684,7 +684,7 @@ bool Locker::acquire_locks(const MDRequestRef& mdr,
 	  if (mdr->locking && lock != mdr->locking)
 	    cancel_locking(mdr.get(), &issue_set);
 	  marker.message = "waiting for remote wrlocks";
-	  // 发出请求即退出本轮，等待对端确认后再检查本地部分。
+	  // 对端未就绪时等激活，否则等写锁确认，重入后再检查本地部分。
 	  remote_wrlock_start(lock, p.wrlock_target, mdr);
           marker.message = "failed to wrlock, dropping remote wrlock and waiting";
 	  goto out;
@@ -897,7 +897,7 @@ void Locker::notify_freeze_waiter(MDSCacheObject *o)
   }
 }
 
-// 标记独占修改已完成，锁引用仍由原请求持有。
+// 早回复前清除锁对请求的反向引用，退锁时才由 put_xlock 递减独占计数。
 void Locker::set_xlocks_done(MutationImpl *mut, bool skip_dentry)
 {
   for (const auto &p : mut->locks) {
@@ -905,7 +905,7 @@ void Locker::set_xlocks_done(MutationImpl *mut, bool skip_dentry)
       continue;
     MDSCacheObject *obj = p.lock->get_parent();
     ceph_assert(obj->is_auth());
-    // 需要继续隔离目录项时连同目录项版本锁一起跳过。
+    // 重命名完成时不会另发链接变更通知，保留目录项及其版本锁以免新副本看到投影链接。
     if (skip_dentry &&
 	(p.lock->get_type() == CEPH_LOCK_DN || p.lock->get_type() == CEPH_LOCK_DVERSION))
       continue;
@@ -1041,7 +1041,7 @@ void Locker::drop_non_rdlocks(MutationImpl *mut, set<CInode*> *pneed_issue)
     issue_caps_set(*pneed_issue);
 }
 
-// 提前应答只让出部分读锁，日志提交仍可能依赖其余保护。
+// Server 已发出 unsafe 应答并提交日志，此处只提前释放部分读锁。
 void Locker::handle_locks_for_early_reply(MutationImpl *mut)
 {
   set<CInode*> need_issue;
@@ -1051,7 +1051,7 @@ void Locker::handle_locks_for_early_reply(MutationImpl *mut)
 
   for (auto it = mut->locks.begin(); it != mut->locks.end(); ) {
     SimpleLock *lock = it->lock;
-    // 一次成功催刷即可覆盖本轮等待日志的锁。
+    // 首次发起日志刷新后不再重复催刷，仍要逐把检查能否退读锁。
     if (!nudged) {
       /* A request may finally early reply only after another request has
        * triggered an unstable state change. We need to nudge the log now to
@@ -1059,12 +1059,13 @@ void Locker::handle_locks_for_early_reply(MutationImpl *mut)
        */
       nudged = nudge_log(lock);
     }
+    // 写锁和独占锁留给最终应答路径，标记独占完成并未退锁。
     if (!it->is_rdlock()) {
       ++it;
       continue;
     }
     // make later mksnap/setlayout (at other mds) wait for this unsafe request
-    // 快照与策略读锁继续保护父链，直到后续完整清理。
+    // 保留快照和策略读锁，让其他 rank 的建快照或改布局操作等到本请求清理。
     if (lock->get_type() == CEPH_LOCK_ISNAP ||
 	lock->get_type() == CEPH_LOCK_IPOLICY) {
       ++it;
@@ -1206,7 +1207,7 @@ void Locker::invalidate_lock_cache(MDLockCache *lock_cache)
   }
   if (!cap) {
     /* the cap is removed or we lost relevant op rights */
-    // 用独立标志避免重复失效时多减一次引用。
+    // 只归还能力持有的那一份引用，已附着的请求各自退锁时再归还。
     if (lock_cache->cap_ref) {
       put_lock_cache(lock_cache);
       lock_cache->cap_ref = false;
@@ -1244,7 +1245,7 @@ void Locker::invalidate_lock_caches(CDir *dir)
 }
 
 // ask lock caches to release locks
-// 让依赖这把锁的所有活跃缓存停止接纳新请求。
+// 只向尚未失效的缓存发起撤权，已在等客户端归还的缓存不重复处理。
 void Locker::invalidate_lock_caches(SimpleLock *lock)
 {
   dout(10) << "invalidate_lock_caches " << *lock << " on " << *lock->get_parent() << dendl;
@@ -1450,7 +1451,7 @@ bool Locker::find_and_attach_lock_cache(const MDRequestRef& mdr, CInode *diri)
   int opcode = mdr->client_request->get_op();
   for (auto p = cap->lock_caches.begin(); !p.end(); ++p) {
     MDLockCache *lock_cache = *p;
-    // 操作码相同仍需验证缓存是否可供新请求使用。
+    // 撤权在途时仍可附着，直到能力被移除或缓存放掉 cap_ref。
     if (lock_cache->opcode == opcode && lock_cache->attachable()) {
       dout(10) << "found lock cache " << *lock_cache << " on " << *diri << dendl;
       mdr->lock_cache = lock_cache;
@@ -1838,7 +1839,7 @@ void Locker::try_eval(MDSCacheObject *p, int mask)
     return;
   }
 
-  // 目录项只含这一类锁，无需发放 inode 能力。
+  // 目录项在这里仅评估名称锁，无需发放 inode 能力。
   if (mask & CEPH_LOCK_DN) {
     ceph_assert(mask == CEPH_LOCK_DN);
     bool need_issue = false;  // ignore this, no caps on dentries
@@ -2125,7 +2126,7 @@ bool Locker::rdlock_start(SimpleLock *lock, const MDRequestRef& mut, bool as_ano
   else
     wait_on = SimpleLock::WAIT_STABLE;  // REQRDLOCK is ignored if lock is unstable, so we need to retry.
   dout(7) << "rdlock_start waiting on " << *lock << " on " << *lock->get_parent() << dendl;
-  // 登记等待后再催刷可能阻碍迁移的日志。
+  // 先登记等待者，nudge_log 才能识别有人在等持锁变更完成。
   lock->add_waiter(wait_on, new C_MDS_RetryRequest(mdcache, mut));
   nudge_log(lock);
   return false;
@@ -2176,7 +2177,7 @@ bool Locker::rdlock_try_set(MutationImpl::LockOpVec& lov, const MDRequestRef& md
   for (const auto& p : lov) {
     auto lock = p.lock;
     ceph_assert(p.is_rdlock());
-    // 已持有的读锁无需再推动状态转换。
+    // 已持有时只跳过可读性探测，下方仍会增加读引用。
     if (!mdr->is_rdlocked(lock) && !rdlock_try(lock, mdr->get_client())) {
       lock->add_waiter(SimpleLock::WAIT_STABLE|SimpleLock::WAIT_RD,
                        new C_MDS_RetryRequest(mdcache, mdr));
@@ -2419,7 +2420,7 @@ void Locker::remote_wrlock_start(SimpleLock *lock, mds_rank_t target, const MDRe
   lock->get_parent()->set_object_info(r->get_object_info());
   mds->send_message_mds(r, target);
 
-  // 同一轮请求对该目标只能有一个待处理应答。
+  // Server 收到匹配本轮 attempt 的 WRLOCKACK 后才登记远端写权并重派请求。
   ceph_assert(mut->more()->waiting_on_peer.count(target) == 0);
   mut->more()->waiting_on_peer.insert(target);
 }
@@ -2557,7 +2558,7 @@ bool Locker::xlock_start(SimpleLock *lock, const MDRequestRef& mut)
     mds->send_message_mds(r, auth);
 
     ceph_assert(mut->more()->waiting_on_peer.count(auth) == 0);
-    // 应答会通过等待集合驱动请求重入。
+    // Server 收到本轮 XLOCKACK 后先解码锁状态、登记独占权，再重派请求。
     mut->more()->waiting_on_peer.insert(auth);
 
     return false;
@@ -2720,9 +2721,10 @@ public:
     // 日志等待期间禁止回收目标 inode。
     in->get(CInode::PIN_PTRWAITER);
   }
-  // 完整收尾后才归还回调持有的引用。
+  // 基类遇到 -EBLOCKLISTED 或 -ETIMEDOUT 会重启 MDS，这里不按 r 重试。
   void finish(int r) override {
     locker->file_update_finish(in, mut, flags, client, ack);
+    // 投影应用、确认处理和退锁都结束后，才归还回调自己的引用。
     in->put(CInode::PIN_PTRWAITER);
   }
 };
@@ -3699,7 +3701,7 @@ bool Locker::check_inode_max_size(CInode *in, bool force_wrlock,
 }
 
 
-// 向仍具备写入或缓冲权限的客户端发送最新写入上限。
+// 按最近通知的目标权限筛选写者，向其发送最新写入上限。
 void Locker::share_inode_max_size(CInode *in, Capability *only_cap)
 {
   /*
@@ -3716,7 +3718,7 @@ void Locker::share_inode_max_size(CInode *in, Capability *only_cap)
   for (; it != in->client_caps.end(); ++it) {
     const client_t client = it->first;
     Capability *cap = &it->second;
-    // 正在合并应答的客户端暂不单独通知。
+    // 抑制期间跳过单独通知，此处也会跳过循环末尾的 only_cap 退出判断。
     if (cap->is_suppress())
       continue;
     if (cap->pending() & (CEPH_CAP_FILE_WR|CEPH_CAP_FILE_BUFFER)) {
@@ -3997,13 +3999,13 @@ bool Locker::should_defer_client_caps_for_snap(const cref_t<MClientCaps> &m)
     if (follows <= realm->get_newest_seq()) {
       return false;
     }
-    // 从客户端报告的边界起查，保留默认的开放上界。
+    // 从客户端报告的边界起查，上界沿用 CEPH_NOSNAP。
     first = follows;
   } else {
     return false;
   }
 
-  // 没有匹配的准备中事务就继续，不能只凭序号差无限等待。
+  // 在闭区间内选快照编号最小的待提交事务，编号有缺口但没有待提交事务时无需等待。
   version_t tid = mds->snapclient->get_pending_tid(first, last);
   if (!tid) {
     return false;
@@ -4012,7 +4014,7 @@ bool Locker::should_defer_client_caps_for_snap(const cref_t<MClientCaps> &m)
   dout(7) << "handle_client_caps " << ceph_cap_op_name(m->get_op())
 	  << " follows " << follows << " on " << *head_in
 	  << ", waiting for snap update (snap table tid " << tid << ")" << dendl;
-  // 首条消息持有引用并注册一次提交回调，后续消息共享队列。
+  // 队列持有消息引用，提交回调只保存 inode 号，后续消息共用这次等待。
   caps_waiting_for_snap[ino].push_back(m);
   mds->snapclient->wait_for_commit(tid, new C_Locker_RetryClientCapsForSnap(this, ino));
   return true;
@@ -4259,10 +4261,10 @@ void Locker::handle_client_caps(const cref_t<MClientCaps> &m)
       if (in == head_in)
 	cap->client_follows = snap < CEPH_NOSNAP ? snap : realm->get_newest_seq();
    
-      // 真实更新由日志回调确认，快照已删除时可以直接确认。
+      // 有目标快照时把确认交给日志回调，否则可直接确认。
       _do_snap_update(in, snap, dirty, follows, client, m, ack);
 
-      // 历史版本已接收该笔更新，从当前版本移除等待项。
+      // 提交后先从当前版本移除该客户端的等待项，历史版本的写引用留到日志完成后释放。
       if (in != head_in)
 	head_in->remove_need_snapflush(in, snap, client);
     } else {
@@ -4622,7 +4624,7 @@ void Locker::_do_snap_update(CInode *in, snapid_t snap, int dirty, snapid_t foll
 	   << " follows " << follows << " snap " << snap
 	   << " on " << *in << dendl;
 
-  // 目标快照已删除时无需记日志，有确认就直接返回给客户端。
+  // 找不到 follows 之后的快照时无需记日志，有确认就直接返回给客户端。
   if (snap == CEPH_NOSNAP) {
     // hmm, i guess snap was already deleted?  just ack!
     dout(10) << " wow, the snap following " << follows
@@ -4894,7 +4896,7 @@ bool Locker::_do_cap_update(CInode *in, Capability *cap,
 	  new_max = old_max;
       }
     } else {
-      // 已无可写需求时把旧范围标为待删除。
+      // 未传 cap 或已发与申请的写权都未通过静默掩码时，将旧范围标为待删除。
       if (old_max) {
 	change_max = true;
 	new_max = 0;
@@ -5850,7 +5852,7 @@ bool Locker::simple_sync(SimpleLock *lock, bool *need_issue)
     // 现有写者退出前不能对外公布同步视图。
     if (lock->is_wrlocked()) {
       gather++;
-      // 缓存可能长期保留写引用，先禁止继续复用。
+      // 缓存可能长期保留写引用，先发起失效，等最后一个引用归还后再退锁。
       if (lock->is_cached())
 	invalidate_lock_caches(lock);
 
@@ -6127,7 +6129,7 @@ void Locker::simple_xlock(SimpleLock *lock)
   }
 
   int gather = 0;
-  // 等待读写引用退出，并停止借用持有这些引用的缓存。
+  // 缓存中的读写引用也会阻塞预独占，存在冲突时启动撤权。
   if (lock->is_rdlocked())
     gather++;
   if (lock->is_wrlocked())
@@ -6374,7 +6376,7 @@ void Locker::mark_updated_scatterlock(ScatterLock *lock)
  * we need to lock|scatter in order to push fnode changes into the
  * inode.dirstat.
  */
-// 周期任务和日志裁剪都可推动分散回写，有回调时移交给对应等待条件。
+// 周期催促不带回调，日志段过期检查则传入子回调，唤醒后还要重查过期条件。
 void Locker::scatter_nudge(ScatterLock *lock, MDSContext *c, bool forcelockchange)
 {
   CInode *p = static_cast<CInode *>(lock->get_parent());
@@ -6423,7 +6425,7 @@ void Locker::scatter_nudge(ScatterLock *lock, MDSContext *c, bool forcelockchang
 	}
 	*/
 
-	// 只读模式只尝试同步，不主动开放分散写。
+	// 只读时至多发起同步就退出，此分支没有把 c 挂到稳定等待队列。
 	if (mdcache->is_readonly()) {
 	  if (lock->get_state() != LOCK_SYNC) {
 	    dout(10) << "scatter_nudge auth, read-only FS, syncing " << *lock << " on " << *p << dendl;
@@ -6643,7 +6645,7 @@ void Locker::local_wrlock_finish(const MutationImpl::lock_iterator& it, Mutation
   }
 }
 
-// 申请本地独占前先撤销缓存持有的引用。
+// 申请本地独占前先发起缓存失效，缓存持有的引用可能尚未释放。
 bool Locker::local_xlock_start(LocalLockC *lock, const MDRequestRef& mut)
 {
   dout(7) << "local_xlock_start  on " << *lock
@@ -6861,7 +6863,7 @@ void Locker::scatter_mix(ScatterLock *lock, bool *need_issue)
     }
 
     int gather = 0;
-    // 读者可能来自缓存，需要同时撤销缓存复用。
+    // 缓存也可能持有读引用，发起失效以便读者退出。
     if (lock->is_rdlocked()) {
       if (lock->is_cached())
 	invalidate_lock_caches(lock);
@@ -6948,7 +6950,7 @@ void Locker::file_excl(ScatterLock *lock, bool *need_issue)
   }
   int gather = 0;
   
-  // 尚有读写引用时禁止继续从缓存借用这些锁。
+  // 尚有读写引用时启动缓存失效，等实际退锁后再检查独占条件。
   if (lock->is_rdlocked())
     gather++;
   if (lock->is_wrlocked())
@@ -7118,7 +7120,7 @@ void Locker::handle_file_lock(ScatterLock *lock, const cref_t<MLock> &m)
     if (lock->get_state() == LOCK_MIX) {
       lock->set_state(LOCK_MIX_SYNC);
       eval_gather(lock, true);
-      // 仍有持锁者时停止复用缓存，并推动在途日志释放引用。
+      // 仍有持锁者时发起缓存失效，并推动在途日志释放引用。
       if (lock->is_unstable_and_locked()) {
 	if (lock->is_cached())
 	  invalidate_lock_caches(lock);
