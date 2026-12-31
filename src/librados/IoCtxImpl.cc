@@ -1090,7 +1090,7 @@ int librados::IoCtxImpl::aio_read(const object_t oid, AioCompletionImpl *c,
 #if defined(WITH_EVENTTRACE)
   ((C_aio_Complete *) oncomplete)->oid = oid;
 #endif
-  // 读不参加写刷新，保留上下文用于派发用户回调。
+  // 读只借用上下文派发回调，不像排队写那样为上下文增加引用。
   c->is_read = true;
   c->io = this;
   // 完成时从调用者列表的实际长度计算返回值。
@@ -1186,7 +1186,7 @@ int librados::IoCtxImpl::aio_sparse_read(const object_t oid,
 #if defined(WITH_EVENTTRACE)
   ((C_aio_Complete *) nested)->oid = oid;
 #endif
-  // 保留回调所需的读上下文，不按普通连续读结算字节数。
+  // 借用上下文派发回调，未设置 blp，完成时不按数据长度改写返回码。
   c->is_read = true;
   c->io = this;
 
@@ -1254,7 +1254,7 @@ int librados::IoCtxImpl::aio_cmpext(const object_t& oid,
   c->is_read = true;
   c->io = this;
 
-  // 从指定对象偏移开始比较原缓冲区中的指定字节数。
+  // cmpext 从原指针另复制 cmp_len 字节，提交后不再借用这段输入。
   onack->m_ops.cmpext(off, cmp_len, cmp_buf, NULL);
 
   // 整体不接收数据，由比较结果码表达是否匹配。
@@ -1266,7 +1266,7 @@ int librados::IoCtxImpl::aio_cmpext(const object_t& oid,
   return 0;
 }
 
-// 提交单段异步写，先检查本地参数，再建立请求和刷新所需的两份引用。
+// 单段写通过本地检查后，完成处理器持有完成对象，写队列另持有 IoCtx。
 int librados::IoCtxImpl::aio_write(const object_t &oid, AioCompletionImpl *c,
 				   const bufferlist& bl, size_t len,
 				   uint64_t off, const blkin_trace_info *info)
@@ -1306,10 +1306,10 @@ int librados::IoCtxImpl::aio_write(const object_t &oid, AioCompletionImpl *c,
     // 偏移和长度均以字节计，写快照集合描述应保留的历史视图。
     off, len, snapc, bl, ut, extra_op_flags,
     oncomplete, &c->objver, nullptr, 0, &trace);
-  // 暂停时引擎可暂缓发送，正常登记后才回填事务号，允许重试的应答不会让写提前出队。
+  // Objecter 可能先等限流额度，暂停发送时仍可登记事务号，期间这笔写已计入刷新范围。
   objecter->op_submit(o, &c->tid);
 
-  // 即使引擎已因池错误完成请求，这里仍返回零，实际结果应从完成对象取得。
+  // 若定位时发现池带 FLAG_EIO，引擎可在回填事务号前以 -EIO 完成请求，这里仍返回零。
   return 0;
 }
 
@@ -1517,7 +1517,7 @@ int librados::IoCtxImpl::aio_getxattr(const object_t& oid, AioCompletionImpl *c,
   prepare_assert_ops(&rd);
   // 指定名称和属性值的接收列表。
   rd.getxattr(name, &bl, NULL);
-  // 复用复合读提交路径，返回的是提交状态。
+  // 复合读把属性值交给 bl，外层接口的内部回调再按实际长度结算用户结果。
   int r = aio_operate_read(oid, &rd, c, 0, &bl);
   return r;
 }
@@ -1611,10 +1611,10 @@ int librados::IoCtxImpl::aio_getxattrs(const object_t& oid, AioCompletionImpl *c
   return aio_operate_read(oid, &rd, comp, 0, NULL);
 }
 
-// 以提交时保存的事务号向引擎申请取消。
+// 按首次提交的事务号申请取消，请求已结束或换号重提时即使未命中也可返回零。
 int librados::IoCtxImpl::aio_cancel(AioCompletionImpl *c)
 {
-  // 命中在途请求时以取消错误触发完成，已结束或重提交后换号的请求可能查不到。
+  // 普通请求命中后以 -ECANCELED 完成，拆分读则逐个取消子请求，由子请求汇合收尾。
   return objecter->op_cancel(c->tid, -ECANCELED);
 }
 
@@ -2061,12 +2061,12 @@ int librados::IoCtxImpl::rmxattr(const object_t& oid, const char *name)
 int librados::IoCtxImpl::setxattr(const object_t& oid,
 				    const char *name, bufferlist& bl)
 {
-  // 在新值生效前检查对象版本。
   ::ObjectOperation op;
-  // 以属性名绑定待写入的二进制值。
+  // 将待用的版本断言排在属性更新前。
   prepare_assert_ops(&op);
-  // 依照当前写快照提交并等待执行结果。
+  // 以属性名绑定待写入的二进制值。
   op.setxattr(name, bl);
+  // 依照当前写快照提交并等待执行结果。
   return operate(oid, &op, NULL);
 }
 
@@ -2682,7 +2682,7 @@ librados::IoCtxImpl::C_aio_Complete::C_aio_Complete(AioCompletionImpl *_c)
   c->get();
 }
 
-// 接收引擎的最终状态，正常应答、取消和超时都可进入此处。
+// 接收最终状态，Objecter 收到 -EAGAIN 且未设 FAIL_ON_EAGAIN 时会先重提，写仍留在原队列。
 void librados::IoCtxImpl::C_aio_Complete::finish(int r)
 {
   // 在同一把锁下更新完成状态和最终返回值，等待者不能看到中途结果。

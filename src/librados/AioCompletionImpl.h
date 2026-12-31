@@ -38,7 +38,7 @@ struct librados::AioCompletionImpl {
   bool complete = false;
   // Objecter 可在完成前写回对象版本，禁用读版本的路径会改填最大值。
   version_t objver = 0;
-  // 保存提交时回填的事务号，供 aio_cancel 查找请求。
+  // aio_cancel 用首次提交回填的事务号查找请求，Objecter 换号重提时不会同步更新这里。
   ceph_tid_t tid = 0;
 
   // 两个回调均可省略，执行完毕后清空函数指针供等待者判断。
@@ -58,7 +58,7 @@ struct librados::AioCompletionImpl {
 
   // 借用提交上下文，排队写另由队列持有上下文引用。
   IoCtxImpl *io = nullptr;
-  // 零表示未登记写，非零序号只在所属上下文内划定刷新范围。
+  // 零表示未登记写，摘链后序号仍保留，不能据此判断写是否还在队列中。
   ceph_tid_t aio_write_seq = 0;
   // 内嵌节点让乱序完成的写直接将自己从链表摘下。
   xlist<AioCompletionImpl*>::item aio_write_list_item;
@@ -66,7 +66,7 @@ struct librados::AioCompletionImpl {
   // 节点反向指向本对象，队首可据此取得最早未完成的写序号。
   AioCompletionImpl() : aio_write_list_item(this) { }
 
-  // 注册完成回调时一并保存参数，此处不会为已完成的请求补发回调。
+  // 提交前登记函数和参数，派发任务在锁外读取它们，不能与执行中的任务并发改写。
   int set_complete_callback(void *cb_arg, rados_callback_t cb) {
     // 与完成路径检查是否需要派发回调的步骤互斥。
     std::scoped_lock l{lock};
@@ -102,7 +102,7 @@ struct librados::AioCompletionImpl {
   int is_safe() {
     return is_complete();
   }
-  // 要回收回调参数时，还要等两类回调都退出。
+  // 等待两种回调指针清空，stat 和 stat2 仅注册 safe 时没有任务负责清空它。
   int wait_for_complete_and_cb() {
     std::unique_lock l{lock};
     // 已登记的函数指针在调用期间仍非空，回调不能在自身内部等这个条件。

@@ -119,7 +119,7 @@ struct librados::IoCtxImpl {
   void queue_aio_write(struct AioCompletionImpl *c);
   // 从写队列摘除本请求，推进已满足的刷新并归还上下文。
   void complete_aio_write(struct AioCompletionImpl *c);
-  // 按调用时的写序号登记刷新，结果由执行器异步发布。
+  // 以持锁采样时的写序号为界，队列为空也交给执行器发布刷新结果。
   void flush_aio_writes_async(AioCompletionImpl *c);
   // 等待调用时已登记的写出队，不汇总各笔写的错误。
   void flush_aio_writes();
@@ -211,9 +211,11 @@ struct librados::IoCtxImpl {
   int remove(const object_t& oid);
   // 指定删除标志时由调用方决定是否强制。
   int remove(const object_t& oid, int flags);
-  // 将对象调整为给定字节长度。
+  // 查询对象字节数和整秒修改时间，两项输出均可省略。
   int stat(const object_t& oid, uint64_t *psize, time_t *pmtime);
+  // 查询同一组属性，时间输出保留纳秒部分。
   int stat2(const object_t& oid, uint64_t *psize, struct timespec *pts);
+  // 将对象调整为给定字节长度。
   int trunc(const object_t& oid, uint64_t size);
   // 比较指定起点的数据，透传比较操作状态。
   int cmpext(const object_t& oid, uint64_t off, bufferlist& cmp_bl);
@@ -342,7 +344,7 @@ struct librados::IoCtxImpl {
   // 将删除属性的最终结果交给指定完成对象。
   int aio_rmxattr(const object_t& oid, AioCompletionImpl *c,
 		  const char *name);
-  // 根据提交时保存的事务号尝试取消，返回取消查找与处理状态。
+  // 按提交时的事务号尝试取消，返回零也可能未命中，最终状态仍从完成对象读取。
   int aio_cancel(AioCompletionImpl *c);
 
   // 查询目标放置组中命中集合覆盖的时间段。

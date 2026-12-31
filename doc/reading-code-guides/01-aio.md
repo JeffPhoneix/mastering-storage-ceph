@@ -48,10 +48,10 @@ Objecter::Op *o = objecter->prepare_write_op(
   // 偏移和长度均以字节计，写快照集合描述应保留的历史视图。
   off, len, snapc, bl, ut, extra_op_flags,
   oncomplete, &c->objver, nullptr, 0, &trace);
-// 暂停时引擎可暂缓发送，正常登记后才回填事务号，允许重试的应答不会让写提前出队。
+// Objecter 可能先等限流额度，暂停发送时仍可登记事务号，期间这笔写已计入刷新范围。
 objecter->op_submit(o, &c->tid);
 
-// 即使引擎已因池错误完成请求，这里仍返回零，实际结果应从完成对象取得。
+// 若定位时发现池带 FLAG_EIO，引擎可在回填事务号前以 -EIO 完成请求，这里仍返回零。
 return 0;
 ```
 

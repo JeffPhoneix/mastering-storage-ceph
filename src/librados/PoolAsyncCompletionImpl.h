@@ -55,7 +55,7 @@ namespace librados {
       callback_arg = cb_arg;
       return 0;
     }
-    // 等待命令产生结果，实际错误需另取返回码。
+    // 仅在提交成功后等待，wait 返回零时仍须另取命令结果。
     int wait() {
       std::unique_lock l(lock);
       // 睡眠时让出锁，每次醒来重查完成位以排除虚假唤醒。
@@ -80,7 +80,7 @@ namespace librados {
       // 在锁内增加计数，避免与其他持有者的归还操作相互覆盖。
       ref++;
     }
-    // 此处只登记外部释放，调用者仍需通过 put 归还引用。
+    // 此处只标记释放，IoCtxImpl::application_enable 另调 put 才归还初始引用。
     void release() {
       std::scoped_lock l(lock);
       // 持锁检查并标记，重复释放将触发断言。
@@ -114,7 +114,7 @@ namespace librados {
     boost::intrusive_ptr<PoolAsyncCompletionImpl> p;
 
   public:
-    // 以独立的强引用接收本次命令的完成句柄。
+    // 池创建和删除在取得 OSDMap 后才构造此任务，此前失败会直接返回错误。
     explicit CB_PoolAsync_Safe(boost::intrusive_ptr<PoolAsyncCompletionImpl> p)
       : p(p) {}
     // 未转出时由成员析构自动归还引用。
