@@ -28,10 +28,13 @@
 namespace ceph {
 
   namespace extblkdev {
+    // 按配置加载设备插件，串行重复调用会沿用首次结果，包括失败码。
     int preload(CephContext *cct);
+    // 按注册名顺序探测逻辑设备，首个成功的工厂把实例交给调用方。
     int detect_device(CephContext *cct,
 			  const std::string &logdevname,
 			  ExtBlkDevInterfaceRef& ebd_impl);
+    // 清空调用方的设备引用，传入空引用也返回成功。
     int release_device(ExtBlkDevInterfaceRef& ebd_impl);
   }
 }
