@@ -86,10 +86,10 @@ drain_all();
 
 tn->unset_flag(RGW_SNS_FLAG_ACTIVE);
 
-// 竞标落后时仅刷新可提交前缀，保留全量阶段。
+// 竞标落后时尝试刷新完成前缀，即使刷新失败也在下方返回忙。
 if (lost_bid) {
   yield call(marker_tracker->flush());
-// 未记录失租且未让出竞标时，进入增量切换分支。
+// 这里只看取页前记录的标志，排空后不再复查租约或竞标结果。
 } else if (!lost_lock) {
   /* update marker to reflect we're done with full sync */
   sync_marker.state = rgw_data_sync_marker::IncrementalSync;

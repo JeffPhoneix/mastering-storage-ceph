@@ -98,7 +98,7 @@ std::string to_string(const rgw_bucket_shard& bs, std::optional<uint64_t> gen)
   // 生成桶实例和分片键时预留方括号与代号的空间。
   auto str = bs.get_key('/', ':', ':', reserve);
   str.append(1, '[');
-  // 未指定代号与显式第零代在这个字符串中相同。
+  // 日志显示时缺省代号也写成零，重试键的二进制编码仍区分两者。
   str.append(std::to_string(gen.value_or(0)));
   str.append(1, ']');
   return str;
@@ -120,7 +120,7 @@ class RGWReadDataSyncStatusMarkersCR : public RGWShardCollectCR {
   map<uint32_t, rgw_data_sync_marker>& markers;
   std::vector<RGWObjVersionTracker>& objvs;
 
-  // 收集器根据这里返回的负值记录最后一次分片错误。
+  // 收集器遇错仍继续派发，收齐后返回最后一个未忽略的负值。
   int handle_result(int r) override {
     // 允许分片对象尚未建立，不能据此判定整个源区未初始化。
     if (r == -ENOENT) { // ENOENT is not a fatal error
@@ -153,10 +153,10 @@ bool RGWReadDataSyncStatusMarkersCR::spawn_next()
     return false;
   }
   using CR = RGWSimpleRadosReadCR<rgw_data_sync_marker>;
-  // 在本地日志池按源区和分片定位对象，允许缺失时返回空值。
+  // 按源区和分片定位本地对象，读完成时若对象缺失就填入默认游标。
   spawn(new CR(env->dpp, env->driver,
                rgw_raw_obj(env->svc->zone->get_zone_params().log_pool, RGWDataSyncStatusManager::shard_obj_name(sc->source_zone, shard_id)),
-               // 读取内容时一并取得后续条件写要用的对象版本。
+               // 游标和读版本共用分片下标，后续建表回写时按此版本检查冲突。
                &markers[shard_id], true, &objvs[shard_id]),
         false);
   // 派发后立即换槽，不能让并发读取覆盖同一结果。
@@ -1737,7 +1737,7 @@ public:
 
         // loop until the latest obligation is satisfied, because other callers
         // may update the obligation while we're syncing
-        // 零时间要求主动检查，否则仅在尚未追平且有新需求时执行。
+        // 计数变化才发起检查，零时间只免去进度比较，避免同一通知反复触发。
         while ((state->obligation->timestamp == ceph::real_time() ||
                 state->progress_timestamp < state->obligation->timestamp) &&
                obligation_counter != state->counter) {
@@ -1806,7 +1806,7 @@ public:
             tn->log(0, SSTR("ERROR: failed to log sync failure in error repo: retcode=" << retcode));
           }
         }
-      // 成功处理来自重试集合的需求后再尝试清除对应键。
+      // 被合并的重试项也能走到这里，清除旧键不必等原执行者完成。
       } else if (complete->retry) {
         // 条件删除只覆盖不晚于本次需求的记录，保留并发写入的新失败。
         yield call(rgw::error_repo::remove_cr(sync_env->driver->getRados()->get_rados_handle(), error_repo,
@@ -1829,7 +1829,7 @@ public:
           return set_cr_error(retcode);
         }
       }
-      // 没有业务错误时才采用最后一次协程调用结果。
+      // 若缺桶后既未删重试键也未结算游标，这里会重新取回原来的缺桶错误。
       if (sync_status == 0) {
         sync_status = retcode;
       }
@@ -1921,7 +1921,7 @@ public:
                             });
         }
       }
-      // 收回剩余写任务，逐项检查返回值。
+      // 这里只检查剩余写任务，回调返回负值会在排空后直接退出，保留整桶键。
       drain_all_cb([&](uint64_t stack_id, int ret) {
                    if (ret < 0) {
                      tn->log(10, SSTR("writing to error repo returned error: " << ret));
@@ -1930,7 +1930,7 @@ public:
                  });
 
       // once everything succeeds, remove the full sync obligation from the error repo
-      // 请求按原时间清除整桶键，此处没有依据删除结果另行分支。
+      // 窗口回调先前记下的错误不阻止删键，删除结果也未单独检查。
       yield call(rgw::error_repo::remove_cr(sync_env->driver->getRados()->get_rados_handle(), error_repo,
                                             error_marker, timestamp));
       return set_cr_done();
@@ -1963,7 +1963,7 @@ RGWCoroutine* data_sync_single_entry(RGWDataSyncCtx *sc, const rgw_bucket_shard&
                                       lease_cr.get(), tn);
 }
 
-// 用目标桶分片对应的数据日志时间作为全量任务的时间基准。
+// 用源桶分片所属的数据日志分片时间作为全量任务的时间基准。
 static ceph::real_time timestamp_for_bucket_shard(rgw::sal::RadosStore* driver,
                                                 const rgw_data_sync_status& sync_status,
                                                 const rgw_bucket_shard& bs) {
@@ -2063,7 +2063,7 @@ public:
           // 按实际桶分片重新确定重试对象和对应日志时间。
           error_repo = datalog_oid_for_error_repo(sc, sync_env->driver, pool, source_bs);
           timestamp = timestamp_for_bucket_shard(sync_env->driver, sync_status, source_bs);
-          // 已观察到失败时将后续工作转为带代号的重试记录。
+          // 只有带着负值进入本轮才直接写重试项，首片或窗口报错会提前退出。
           if (retcode < 0) {
             tn->log(10, SSTR("Write " << source_bs.shard_id << " to error repo for retry"));
             yield_spawn_window(rgw::error_repo::write_cr(sync_env->driver->getRados()->get_rados_handle(), error_repo,
@@ -2084,7 +2084,7 @@ public:
               return set_cr_error(retcode);
             }
           } else {
-            // 其余分片按动态窗口派发，回收时保留负返回码。
+            // 窗口回调返回负值会排空并退出，跳过后面的整桶游标结算。
             yield_spawn_window(shard_cr, sc->lcc.adj_concurrency(cct->_conf->rgw_data_sync_spawn_window),
                               [&](uint64_t stack_id, int ret) {
                                 if (ret < 0) {
@@ -2095,7 +2095,7 @@ public:
             }
           }
         }
-        // 等在途分片全部退出后再处理整桶入口。
+        // 最后一批分片也要检查，回调报错同样会在整桶结算前退出。
         drain_all_cb([&](uint64_t stack_id, int ret) {
                 if (ret < 0) {
                   retcode = ret;
@@ -2291,10 +2291,10 @@ public:
 
       tn->unset_flag(RGW_SNS_FLAG_ACTIVE);
 
-      // 竞标落后时仅刷新可提交前缀，保留全量阶段。
+      // 竞标落后时尝试刷新完成前缀，即使刷新失败也在下方返回忙。
       if (lost_bid) {
         yield call(marker_tracker->flush());
-      // 未记录失租且未让出竞标时，进入增量切换分支。
+      // 这里只看取页前记录的标志，排空后不再复查租约或竞标结果。
       } else if (!lost_lock) {
         /* update marker to reflect we're done with full sync */
         sync_marker.state = rgw_data_sync_marker::IncrementalSync;
@@ -2455,7 +2455,7 @@ public:
           }
           tn->log(20, SSTR("received async update notification: "
 			   << modified_iter->key));
-          // 空游标使通知无法结算日志位置，零时间要求主动检查源桶。
+          // 通知本身不推进游标，若执行期间被新日志替换，则由执行者结算新位置。
           spawn(data_sync_single_entry(sc, source_bs, modified_iter->gen, {},
 				       ceph::real_time{}, lease_cr,
 				       bucket_shard_cache, bucket_gen_cache, &*marker_tracker,
@@ -2535,7 +2535,7 @@ public:
 						   sync_marker.marker,
                                                    &next_marker, &log_entries,
 						   &truncated, &last_update));
-        // 缺失分片允许继续，其他读取错误先收回在途任务再返回。
+        // 缺失分片时继续执行，读协程未替换输出，仍可能遍历上一页的记录。
         if (retcode < 0 && retcode != -ENOENT) {
           tn->log(0, SSTR("ERROR: failed to read remote data log info: ret="
 			  << retcode));
@@ -3142,7 +3142,7 @@ public:
   }
 };
 
-// 默认模块把同步、删除和创建删除标记分派给不同对象协程。
+// 默认模块用拉取协程复制对象，普通删除和创建删除标记共用移除协程。
 class RGWDefaultDataSyncModule : public RGWDataSyncModule {
 public:
   RGWDefaultDataSyncModule() {}
@@ -5202,7 +5202,7 @@ class RGWBucketSyncSingleEntryCR : public RGWCoroutine {
   RGWDataSyncCtx *sc;
   RGWDataSyncEnv *sync_env;
 
-  // 管道及源分片由父协程持有，条目仅在派发期间借用。
+  // 条目执行期间借用管道及其中的源分片，父协程须等对象任务退出。
   rgw_bucket_sync_pipe& sync_pipe;
   rgw_bucket_shard& bs;
 
@@ -5377,7 +5377,7 @@ public:
               key.instance = "null";
             }
             tn->log(10, SSTR("removing obj: " << sc->source_zone << "/" << bs.bucket << "/" << key << "[" << versioned_epoch.value_or(0) << "]"));
-            // 将源时间、版本化标志和可选纪元传给删除实现。
+            // 默认模块按源时间和版本删除，归档模块返回空任务，call 将其按成功结算。
             call(data_sync_module->remove_object(dpp, sc, sync_pipe, key, timestamp, versioned, versioned_epoch.value_or(0), &zones_trace));
             // our copy of the object is more recent, continue as if it succeeded
           // 逻辑头指向删除标记时保留标记所有者，单独调用创建入口。
@@ -5712,7 +5712,7 @@ int RGWBucketFullSyncCR::operate(const DoutPrefixProvider *dpp)
       return set_cr_error(retcode);
     }
     /* update sync state to incremental */
-    // 只有全部对象处理成功才允许发布增量阶段。
+    // 对象任务均未上报失败才发布增量阶段，策略跳过的对象也算完成。
     if (sync_result == 0) {
       sync_status.state = BucketSyncState::Incremental;
       tn->log(5, SSTR("set bucket state=" << sync_status.state));
@@ -6188,7 +6188,7 @@ int RGWBucketShardIncrementalSyncCR::operate(const DoutPrefixProvider *dpp)
     });
     tn->unset_flag(RGW_SNS_FLAG_ACTIVE);
 
-    // 停止指令优先走状态交接，跳过下面的常规刷新和换代。
+    // 停止指令优先返回成功，跳过常规刷新、对象错误检查和换代。
     if (syncstopped) {
       // transition to StateStopped in RGWSyncBucketShardCR. if sync is
       // still disabled, we'll delete the sync status object. otherwise we'll
@@ -6213,7 +6213,7 @@ int RGWBucketShardIncrementalSyncCR::operate(const DoutPrefixProvider *dpp)
 
     // 本代已无截断且明确存在后继时才报告本分片完成。
     if (!truncated && extended_result.next_log) {
-      // 等整桶完成位合并成功，再清理本代分片状态。
+      // 汇报成功即可清理本分片，整桶已换代时汇报协程也会直接返回成功。
       yield call(new RGWBucketShardIsDoneCR(sc, bucket_status_obj, bs.shard_id, *extended_result.next_log, generation));
       // 汇报失败保留旧分片对象，便于后续重读。
       if (retcode < 0) {
@@ -6233,7 +6233,7 @@ int RGWBucketShardIncrementalSyncCR::operate(const DoutPrefixProvider *dpp)
         if (retcode < 0) {
           return set_cr_error(retcode);
         }
-        // 移交对象引用发起删除，此时其他分片不一定都已完成。
+        // 将旧代对象引用移交删除协程，同一 yield 块内的判断还拿不到删除结果。
         call(new RGWRadosRemoveOidCR(sync_env->driver, std::move(status_obj)));
         if (retcode < 0) {
           ldpp_dout(dpp, 20) << "failed to remove shard status object: " << cpp_strerror(retcode) << dendl;
@@ -7228,7 +7228,7 @@ int RGWSyncBucketCR::operate(const DoutPrefixProvider *dpp)
       assert(bucket_status.state == BucketSyncState::Incremental || 
           bucket_status.state == BucketSyncState::Full);
 
-      // 需要全量时在整桶租约下遍历对象版本。
+      // 后台全量使用整桶租约，显式免租运行时传入空引用。
       if (bucket_status.state == BucketSyncState::Full) {
         yield call(new RGWBucketFullSyncCR(sc, sync_pipe, status_obj,
                                            bucket_lease_cr, bucket_status,
@@ -7299,7 +7299,7 @@ int RGWSyncBucketCR::operate(const DoutPrefixProvider *dpp)
 		return ret;
 	      });
 	    }
-	    // 即使本轮受限未补写，也要让未来代请求稍后再试。
+	    // 限频跳过或排空成功都返回稍后重试，覆盖窗口回调先前记录的错误。
 	    retcode = -EAGAIN;
 	    tn->log(10, SSTR("ERROR: requested sync of future generation "
 			     << *gen << " > " << current_gen
