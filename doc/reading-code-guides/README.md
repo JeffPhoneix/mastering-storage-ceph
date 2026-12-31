@@ -96,7 +96,7 @@
 | 0028 | mds · 迁移与均衡 · Migrator | 2 | [23 目录迁移、快照和隔离](23-migration.md) | [Migrator.cc](../../src/mds/Migrator.cc#L1106) |
 | 0029 | mgr · 服务与会话 · DaemonState、Mgr | 8 | [16 Manager 与集群调节](16-manager.md) | [Mgr.cc](../../src/mgr/Mgr.cc#L370) |
 | 0030 | librbd/io · ImageRequest、IoOperations | 12 | [17 RBD 镜像读写与缓存](17-rbd.md) | [ImageRequest.cc](../../src/librbd/io/ImageRequest.cc#L489) |
-| 0031 | osd · 副本事务 · PGBackend | 2 | [07 副本提交与回包](07-replication.md) | [PGBackend.cc](../../src/osd/PGBackend.cc#L256) |
+| 0031 | osd · 副本事务 · PGBackend | 2 | [07 副本提交与回包](07-replication.md) | [PGBackend.cc](../../src/osd/PGBackend.cc#L257) |
 | 0032 | librados · 库入口 · librados_c | 2 | [01 RADOS 客户端提交与异步完成](01-aio.md) | [librados_c.cc](../../src/librados/librados_c.cc#L3088) |
 | 0033 | os · Transaction、kv | 3 | [08 对象事务与 BlueStore](08-bluestore.md) | [Transaction.h](../../src/os/Transaction.h#L556) |
 | 0034 | os · FuseStore、ObjectStore | 5 | [08 对象事务与 BlueStore](08-bluestore.md) | [FuseStore.cc](../../src/os/FuseStore.cc#L512) |

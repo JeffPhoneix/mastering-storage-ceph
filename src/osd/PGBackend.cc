@@ -77,7 +77,7 @@ void PGBackend::recover_delete_object(const hobject_t &oid, eversion_t v,
 	       << shard << dendl;
       // 按目标分片保存对象和目标版本，等本轮恢复统一发出。
       h->deletes[shard].push_back(make_pair(oid, v));
-      // 先把对端已持有的版本记为零，收到回包后再按版本消除缺失。
+      // 此时只把对端缺失项的 have 置零，need 仍保留到对端确认。
       get_parent()->begin_peer_recover(shard, oid);
     }
   }
@@ -97,7 +97,7 @@ void PGBackend::send_recovery_deletes(int prio,
     ConnectionRef con = get_parent()->get_con_osd_cluster(
       shard.osd,
       get_osdmap_epoch());
-    // 无连接时跳过整个目标，本轮不重发，也不消除它的缺失记录。
+    // 无连接时跳过该目标，缺失项仍在，但本轮句柄随后会释放，不会留作重发队列。
     if (!con)
       continue;
     // 游标跨消息保留，直到这个分片的所有对象都已装入消息。
@@ -158,7 +158,8 @@ bool PGBackend::handle_message(OpRequestRef op)
     break;
   }
 
-  // 普通副本写及其提交回包在 ReplicatedBackend 的分派函数中处理。
+  // 副本池在此将写请求和提交回复分别交给 do_repop 和 do_repop_reply。
+  // 纠删码池由 ECSwitch 分派，子类返回假时父 PG 继续识别消息。
   return _handle_message(op);
 }
 
@@ -176,14 +177,14 @@ void PGBackend::handle_recovery_delete(OpRequestRef op)
   C_GatherBuilder gather(cct);
   // 每对对象和版本各占一个子回调，避免只等最后入队的事务。
   for (const auto &p : m->objects) {
-    // PG 先删对象和快照映射，完成后持 PG 锁复查重置，未重置才排入记录恢复状态的第二笔事务。
-    // 子回调等第二笔事务应用和提交都完成，若复查时已重置则由 PG 解锁后直接通知重试。
+    // 删除对象和快照映射的事务完成后，PG 持锁复查重置，若已重置则解锁并以 -EAGAIN 完成子回调。
+    // 否则 PG 把子回调交给记录恢复进度的第二笔事务，等应用和提交都完成。
     get_parent()->remove_missing_object(p.first, p.second, gather.new_sub());
   }
 
   // 在请求仍可访问时准备回包，异步完成时无需重读请求。
   auto reply = make_message<MOSDPGRecoveryDeleteReply>();
-  // 标出实际完成删除的分片，主端据此更新对应的缺失表。
+  // 先填入本地分片身份，主端收到确认后据此选择缺失表。
   reply->from = get_parent()->whoami_shard();
   // 回复沿用请求优先级，并把目标分片换回请求发送方。
   reply->set_priority(m->get_priority());
@@ -196,16 +197,16 @@ void PGBackend::handle_recovery_delete(OpRequestRef op)
   // 持有原连接引用，使延后发送仍能走请求来路。
   ConnectionRef conn = m->get_connection();
 
-  // 闭包按值保留回包和连接，交给汇合器在所有子项结束后执行。
+  // 闭包持有回包和连接的引用，捕获的 this 指针本身不延长后端寿命。
   gather.set_finisher(new LambdaContext(
     [=, this](int r) {
-      // PG 重置会使子项返回负的 EAGAIN，此时不向旧主端确认整批删除。
+      // 子项报告重置时抑制整批回复，此处不再检查 epoch，也不自行重试。
       if (r != -EAGAIN) {
 	// 这里只排除重试信号，没有逐项编码错误码。
 	get_parent()->send_message_osd_cluster(reply, conn.get());
       }
     }));
-  // 先安装完成动作再激活，子项若已全部结束可在这里触发回复。
+  // 非空批次若已全部完成可在激活时立即回复，空批次未创建汇合器，不会调用完成动作。
   gather.activate();
 }
 
@@ -222,7 +223,7 @@ void PGBackend::handle_recovery_delete_reply(OpRequestRef op)
     hobject_t oid = p.first;
     // 使用对端确认的版本，不用主端此刻的最新版本替换它。
     recovery_info.version = p.second;
-    // 先更新发送方的缺失记录和位置表，后面的遍历才能看到本次进展。
+    // 对端必须仍有该缺失项，got 允许删除项跳过版本下界检查，移除后再更新位置表。
     get_parent()->on_peer_recover(m->from, oid, recovery_info);
     // 从全部完成的假设出发，遇到第一个仍缺失的分片即可停止检查。
     bool peers_recovered = true;
@@ -246,7 +247,7 @@ void PGBackend::handle_recovery_delete_reply(OpRequestRef op)
       object_stat_sum_t stat_diff;
       // 按恢复完成的对象计一次，不按副本回包数累加。
       stat_diff.num_objects_recovered = 1;
-      // 标明是删除恢复，由 PG 释放恢复读标记并唤醒等待者。
+      // PG 仅在对象上下文带恢复读标记时释放它，随后注销恢复任务并唤醒等待者。
       get_parent()->on_global_recover(p.first, stat_diff, true);
     }
   }
@@ -997,7 +998,7 @@ PGBackend *PGBackend::build_pg_backend(
       &ss);
     // 后续条带布局依赖有效编码器，创建失败时不能继续。
     ceph_assert(ec_impl);
-    // 将编码器、池条带宽度和共享区间缓存交给纠删码后端。
+    // ECSwitch 按池是否启用纠删码优化选择 ECBackend 或 ECBackendL 提交事务。
     return new ECSwitch(
       l,
       coll,

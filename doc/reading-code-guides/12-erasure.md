@@ -24,7 +24,7 @@ is_optimized_actual(get_parent()->get_pool().allows_ecoptimizations()) {}
 
 </a>
 
-从 [创建后端](../../src/osd/PGBackend.cc#L969) 继续追到 ECSwitch。看到两个实现成员同时存在，不代表同一次写会执行两遍。以下核对 ECBackend。跟踪兼容路径时要改查 ECBackendL。
+从 [创建后端](../../src/osd/PGBackend.cc#L970) 继续追到 ECSwitch。看到两个实现成员同时存在，不代表同一次写会执行两遍。以下核对 ECBackend。跟踪兼容路径时要改查 ECBackendL。
 
 **[将完成处理和请求身份交给读改写操作 · ECBackend.cc L1381–1387](../../src/osd/ECBackend.cc#L1381)**
 

@@ -156,7 +156,7 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      /**
       * Called to remove an object.
       */
-     // 接管非空完成回调，删除完成后若发现 PG 已重置则解锁并回报负的 EAGAIN。
+     // 接管非空回调，删除后若发现 PG 重置则解锁并回报 -EAGAIN，否则交给恢复进度事务完成。
      virtual void remove_missing_object(
        const hobject_t &oid,
        eversion_t v,
@@ -183,7 +183,7 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
       * Wraps a context in whatever outer layers the parent usually
       * uses to call into the PGBackend
       */
-     // 包装器接管回调，异步完成时先取 PG 锁，发现期间发生重置就丢弃旧回调。
+     // 包装器持有 PG 引用并接管回调，异步完成时取 PG 锁，若已重置就丢弃旧回调。
      virtual Context *bless_context(Context *c) = 0;
      // 为携带线程池句柄的异步任务提供同样的持锁检查。
      virtual GenContext<ThreadPool::TPHandle&> *bless_gencontext(
@@ -199,7 +199,7 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
        ObjectStore::Transaction&& t,
        OpRequestRef op = OpRequestRef()
        ) = 0;
-     // 一次交付有序事务列表，副本可把日志事务排在对象事务之前。
+     // 副本先排日志事务，再排带提交回调的对象事务，即使对象事务为空也要回报提交。
      virtual void queue_transactions(
        std::vector<ObjectStore::Transaction>& tls,
        OpRequestRef op = OpRequestRef()
@@ -277,7 +277,7 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      // 通过 PG 释放管理器记录的对象锁，让阻塞请求有机会重排。
      virtual void release_locks(ObcLockManager &manager) = 0;
 
-     // 报告本地已应用的非零版本，副本后端另等提交回调才移除本地等待项。
+     // 副本池主端在本地入队后即报告非零版本的应用进度，移除本地等待项仍须等提交回调。
      virtual void op_applied(
        const eversion_t &applied_version) = 0;
 
@@ -475,7 +475,7 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
    virtual RecoveryHandle *open_recovery_op() = 0;
 
    /// run_recovery_op: finish the operation represented by h
-   // 交出批次和消息优先级，副本实现发送后释放句柄，无需等待网络回复。
+   // 副本和两种纠删码实现均在派发本批恢复工作后释放句柄，不等网络回复。
    virtual void run_recovery_op(
      RecoveryHandle *h,     ///< [in] op to finish
      int priority           ///< [in] msg priority
@@ -523,7 +523,7 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
     *
     * If it returns true, handle_message *must* also return true
     */
-   // 若允许 PG 未激活时提前分派，后端随后必须接手这条消息。
+   // PG 尚未完成 peering 时，副本后端只提前接收拉取请求，普通写和恢复删除仍须等待。
    virtual bool can_handle_while_inactive(OpRequestRef op) = 0;
 
    /// gives PGBackend a crack at an incoming message
@@ -549,7 +549,7 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
     * implementation should clear itself, contexts blessed prior to on_change
     * won't be called after on_change()
     */
-   // 丢弃旧区间的在途状态，副本实现销毁尚未触发的提交回调，防止旧确认推进新请求。
+   // 区间切换时 PG 先中止旧写，仍为主时重排请求，再由副本后端销毁待触发的提交回调。
    virtual void on_change() = 0;
    // 清理后端恢复跟踪及其持有的资源。
    virtual void clear_recovery_state() = 0;
@@ -677,7 +677,7 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
 
    /// execute implementation specific transaction
    // 主 PG 在 issue_repop 中移交逻辑事务，副本实现先登记等待者并发出子操作，再排队本地事务。
-   // 返回后首次 eval_repop 仍检查全部提交标志，未中止的写在提交回调中置位并重新检查。
+   // 调用方在 issue_repop 返回后先执行 eval_repop，总回调置位 all_committed 后仅对未中止的写再检查一次。
    virtual void submit_transaction(
      const hobject_t &hoid,               ///< [in] object
      // 统计差额在副本后端生成本地事务前交给父 PG。
@@ -695,7 +695,8 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      /// [in] hitset history (if updated with this transaction)
      // 仅当本次写更新命中集历史时才附带新值。
      std::optional<pg_hit_set_history_t> &hset_history,
-     // 副本实现由最后清空等待集合的本地提交或对端落盘确认触发回调，区间切换可取消它。
+     // 副本后端的在途记录接管回调，回调持有 PG 和 RepGather 引用，区间切换可取消它。
+     // 本地提交与对端 ONDISK 确认没有固定到达顺序，最后清空等待集合的一方触发回调。
      Context *on_all_commit,              ///< [in] called when all commit
      // 副本回包按内部复制事务号查找在途操作，找不到时不再推进提交。
      ceph_tid_t tid,                      ///< [in] tid
@@ -750,7 +751,7 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
 
  protected:
 
-   // 接收端等批内各对象恢复完成后沿原连接确认，重置时抑制回复。
+   // 非空批次收齐子回调后沿原连接确认，汇总结果为 -EAGAIN 时不回包。
    void handle_recovery_delete(OpRequestRef op);
    // 主端先更新回复分片，再用本地和其余分片的缺失表判定对象是否恢复。
    void handle_recovery_delete_reply(OpRequestRef op);
@@ -888,7 +889,7 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
    int check_direct_read(const std::vector<OSDOp> &ops) {
      // 一次请求可混合多种操作，仅检查带有读区间的这两类操作。
      for (auto &o : ops) {
-       // 纠删码后端按区间在本分片上的长度判断是否有交集。
+       // 优化版纠删码按本分片上的区间长度判断交集，旧版纠删码不支持直读。
        if ((o.op.op == CEPH_OSD_OP_READ || o.op.op == CEPH_OSD_OP_SPARSE_READ) &&
            !is_direct_read_local(o.op.extent.offset, o.op.extent.length)) {
          // 任一受检区间在本地没有数据就拒绝整次直读。
