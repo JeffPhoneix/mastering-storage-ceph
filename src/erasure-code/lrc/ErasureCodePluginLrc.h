@@ -21,8 +21,10 @@
 
 #include "erasure-code/ErasureCodePlugin.h"
 
+// 注册表按插件名取得此工厂，每份配置单独创建一个分层编解码器。
 class ErasureCodePluginLrc : public ceph::ErasureCodePlugin {
 public:
+  // 成功时交出已初始化的接口引用，失败时通过返回码和输出流报告原因。
   int factory(const std::string &directory,
 	      ceph::ErasureCodeProfile &profile,
 	      ceph::ErasureCodeInterfaceRef *erasure_code,
