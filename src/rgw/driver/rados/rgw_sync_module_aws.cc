@@ -23,15 +23,19 @@
 #define dout_subsys ceph_subsys_rgw
 
 
+// 分段阈值和最小片长都默认为 32 MiB。
 #define DEFAULT_MULTIPART_SYNC_PART_SIZE (32 * 1024 * 1024)
 
 using namespace std;
 
+// 默认将站点组和同步实例号放入目标桶名，桶名变量成为对象前缀。
 static string default_target_path = "rgw-${zonegroup}-${sid}/${bucket}";
 
+// 将源版本编码进云端对象名，写入和删除使用相同规则。
 static string get_key_oid(const rgw_obj_key& key)
 {
   string oid = key.name;
+  // 缺省版本和显式空版本都保留原名，其他版本追加冒号和实例标识。
   if (!key.instance.empty() &&
       !key.have_null_instance()) {
     oid += string(":") + key.instance;
@@ -39,6 +43,7 @@ static string get_key_oid(const rgw_obj_key& key)
   return oid;
 }
 
+// 组合云端桶和对象名，用于分段上传的控制请求。
 static string obj_to_aws_path(const rgw_obj& obj)
 {
   return obj.bucket.name + "/" + get_key_oid(obj.key);
@@ -121,30 +126,40 @@ owner: bucket owner
 
 */
 
+// 单条授权规则把源主体映射成目标端认可的身份。
 struct ACLMapping {
+  // 目标主体默认按规范用户标识解释。
   ACLGranteeTypeEnum type{ACL_TYPE_CANON_USER};
+  // 用源授权表中的主体标识查找规则。
   string source_id;
+  // 目标标识与类型共同组成授权请求头的值。
   string dest_id;
 
+  // 解析配置数组时先以默认类型构造规则。
   ACLMapping() = default;
 
+  // 允许同时给出目标类型及两端标识。
   ACLMapping(ACLGranteeTypeEnum t,
              const string& s,
              const string& d) : type(t),
   source_id(s),
   dest_id(d) {}
 
+  // 从配置读取身份类型和映射两端。
   void init(const JSONFormattable& config) {
     const string& t = config["type"];
 
+    // 邮件地址和组地址分别对应不同的授权头语法。
     if (t == "email") {
       type = ACL_TYPE_EMAIL_USER;
     } else if (t == "uri") {
       type = ACL_TYPE_GROUP;
     } else {
+      // 缺失或未知的类型都按规范用户处理。
       type = ACL_TYPE_CANON_USER;
     }
 
+    // 源标识用于查表，只有目标标识会写入新授权。
     source_id = config["source_id"];
     dest_id = config["dest_id"];
   }
@@ -169,14 +184,19 @@ struct ACLMapping {
   }
 };
 
+// 一组可以被多条桶规则共用的身份映射。
 struct ACLMappings {
+  // 以源主体为唯一键，同一主体只保留一条映射。
   map<string, ACLMapping> acl_mappings;
 
+  // 将授权数组整理成上传时可直接查询的表。
   void init(const JSONFormattable& config) {
+    // 每个配置项独立解析类型和标识。
     for (auto& c : config.array()) {
       ACLMapping m;
       m.init(c);
 
+      // 插入不覆盖已有值，重复源标识以第一条为准。
       acl_mappings.emplace(std::make_pair(m.source_id, m));
     }
   }
@@ -189,16 +209,22 @@ struct ACLMappings {
   }
 };
 
+// 按配置名称管理可复用的授权映射组。
 struct AWSSyncConfig_ACLProfiles {
+  // 桶规则通过共享引用持有选中的组。
   map<string, std::shared_ptr<ACLMappings> > acl_profiles;
 
+  // 加载命名授权组，供后续桶规则解析引用。
   void init(const JSONFormattable& config) {
+    // 每个组独立建立源主体查找表。
     for (auto& c : config.array()) {
       const string& profile_id = c["id"];
 
       std::shared_ptr<ACLMappings> ap{new ACLMappings};
+      // 只把当前组中的授权数组交给映射解析器。
       ap->init(c["acls"]);
 
+      // 同名组再次出现时替换原引用。
       acl_profiles[profile_id] = ap;
     }
   }
@@ -212,8 +238,10 @@ struct AWSSyncConfig_ACLProfiles {
     }
   }
 
+  // 按名称检查组是否存在，命中后把映射复制给调用者。
   bool find(const string& profile_id, ACLMappings *result) const {
     auto iter = acl_profiles.find(profile_id);
+    // 未命中时保持输出不变，引用方据此拒绝配置。
     if (iter == acl_profiles.end()) {
       return false;
     }
@@ -222,27 +250,41 @@ struct AWSSyncConfig_ACLProfiles {
   }
 };
 
+// 保存目标连接参数及显式配置标志，供默认值合并使用。
 struct AWSSyncConfig_Connection {
+  // 名称供桶规则引用同一份连接配置。
   string connection_id;
+  // 目标服务地址将在实例初始化时传给连接。
   string endpoint;
+  // 访问标识和密钥作为一组继承。
   RGWAccessKey key;
+  // 签名区域可缺省，合并逻辑没有单独继承此项。
   std::optional<string> region;
+  // 默认在路径中携带桶名。
   HostStyle host_style{PathStyle};
 
+  // 区分未配置端点与显式空地址。
   bool has_endpoint{false};
+  // 只要给出任一凭据字段就不再继承整组默认凭据。
   bool has_key{false};
+  // 显式指定寻址方式时不受默认连接覆盖。
   bool has_host_style{false};
 
+  // 先记录字段是否存在，再解析实际值。
   void init(const JSONFormattable& config) {
+    // 后续合并依赖这些标志，不能仅按字符串是否为空判断。
     has_endpoint = config.exists("endpoint");
     has_key = config.exists("access_key") || config.exists("secret");
     has_host_style = config.exists("host_style");
 
+    // 读取引用名称及目标端点。
     connection_id = config["id"];
     endpoint = config["endpoint"];
 
+    // 将两个配置字段合成目标请求使用的凭据。
     key = RGWAccessKey(config["access_key"], config["secret"]);
 
+    // 缺省区域时清除可选值，交给连接按未指定区域处理。
     if (config.exists("region")) {
       region = config["region"];
     } else {
@@ -250,6 +292,7 @@ struct AWSSyncConfig_Connection {
     }
 
     string host_style_str = config["host_style"];
+    // 只有明确写成 virtual 才使用虚拟主机寻址。
     if (host_style_str != "virtual") {
       host_style = PathStyle;
     } else {
@@ -273,12 +316,16 @@ struct AWSSyncConfig_Connection {
   }
 };
 
+// 对存在的配置项执行十进制转换，缺项保持调用者给定的值。
 static int conf_to_uint64(const DoutPrefixProvider *dpp, CephContext *cct, const JSONFormattable& config, const string& key, uint64_t *pval)
 {
   string sval;
+  // 读取不到该项时直接以成功结束。
   if (config.find(key, &sval)) {
     string err;
+    // 使用有符号解析器后保存为无符号数，此处没有另行拒绝负值。
     uint64_t val = strict_strtoll(sval.c_str(), 10, &err);
+    // 格式或范围解析失败时返回参数错误，不修改输出。
     if (!err.empty()) {
       ldpp_dout(dpp, 0) << "ERROR: could not parse configurable value for cloud sync module: " << key << ": " << sval << dendl;
       return -EINVAL;
@@ -288,21 +335,30 @@ static int conf_to_uint64(const DoutPrefixProvider *dpp, CephContext *cct, const
   return 0;
 }
 
+// 统一保存所有目标规则共用的分段上传参数。
 struct AWSSyncConfig_S3 {
+  // 对象字节数达到该值时选择分段上传。
   uint64_t multipart_sync_threshold{DEFAULT_MULTIPART_SYNC_PART_SIZE};
+  // 规划片长时取此下限和按总大小估算值中较大者。
   uint64_t multipart_min_part_size{DEFAULT_MULTIPART_SYNC_PART_SIZE};
 
+  // 分别读取分段阈值和片长下限，解析错误阻止实例创建。
   int init(const DoutPrefixProvider *dpp, CephContext *cct, const JSONFormattable& config) {
+    // 先读影响整对象与分段分流的阈值。
     int r = conf_to_uint64(dpp, cct, config, "multipart_sync_threshold", &multipart_sync_threshold);
+    // 阈值无效时不再尝试解析片长。
     if (r < 0) {
       return r;
     }
 
+    // 片长从独立配置读取，不随阈值自动变化。
     r = conf_to_uint64(dpp, cct, config, "multipart_min_part_size", &multipart_min_part_size);
+    // 片长解析失败直接交回配置错误。
     if (r < 0) {
       return r;
     }
 #define MULTIPART_MIN_POSSIBLE_PART_SIZE (5 * 1024 * 1024)
+    // 将过小的配置片长提高到 5 MiB，末片仍按剩余字节截取。
     if (multipart_min_part_size < MULTIPART_MIN_POSSIBLE_PART_SIZE) {
       multipart_min_part_size = MULTIPART_MIN_POSSIBLE_PART_SIZE;
     }
@@ -316,36 +372,51 @@ struct AWSSyncConfig_S3 {
   }
 };
 
+// 一条桶路由将源名称规则绑定到目标路径、连接和授权映射。
 struct AWSSyncConfig_Profile {
+  // 去掉尾星号后的名称也用作有序映射的键。
   string source_bucket;
+  // 仅尾星号允许候选名称后面还有其他字符。
   bool prefix{false};
+  // 路径模板分实例初始化和逐对象两个阶段展开。
   string target_path;
+  // 指定时从命名连接表解析引用。
   string connection_id;
+  // 指定时优先选择命名授权组。
   string acls_id;
 
+  // 共享解析后的连接参数，实际连接稍后创建。
   std::shared_ptr<AWSSyncConfig_Connection> conn_conf;
+  // 缺省时不会从源授权表生成映射授权头。
   std::shared_ptr<ACLMappings> acls;
 
+  // 在途操作持有规则即可保持目标连接存活。
   std::shared_ptr<RGWRESTConn> conn;
 
+  // 初步解析单条规则，引用校验留给配置汇总阶段。
   void init(const JSONFormattable& config) {
     source_bucket = config["source_bucket"];
 
+    // 只有非空名称才检查最后一个字符。
     prefix = (!source_bucket.empty() && source_bucket[source_bucket.size() - 1] == '*');
 
+    // 前缀规则删除通配符后参与排序。
     if (prefix) {
       source_bucket = source_bucket.substr(0, source_bucket.size() - 1);
     }
 
+    // 保留路径和两个组名，稍后统一查找。
     target_path = config["target_path"];
     connection_id = config["connection_id"];
     acls_id = config["acls_id"];
 
+    // 内联连接先独立解析，稍后检查是否也指定了连接名。
     if (config.exists("connection")) {
       conn_conf = make_shared<AWSSyncConfig_Connection>();
       conn_conf->init(config["connection"]);
     }
 
+    // 内联授权只解析本规则对应的数组。
     if (config.exists("acls")) {
       acls = make_shared<ACLMappings>();
       acls->init(config["acls"]);
@@ -371,20 +442,24 @@ struct AWSSyncConfig_Profile {
   }
 };
 
+// 在副本上替换路径变量，使输入和输出可以指向同一字符串。
 static void find_and_replace(const string& src, const string& find, const string& replace, string *dest)
 {
   string s = src;
 
   size_t pos = s.find(find);
+  // 每轮替换一处，下一轮从原匹配串末尾的偏移继续查找。
   while (pos != string::npos) {
     size_t next_ofs = pos + find.size();
     s = s.substr(0, pos) + replace + s.substr(next_ofs);
     pos = s.find(find, next_ofs);
   }
 
+  // 全部查找结束后才覆盖调用者的路径。
   *dest = s;
 }
 
+// 将参数名包成模板占位符后执行文本替换。
 static void apply_meta_param(const string& src, const string& param, const string& val, string *dest)
 {
   string s = string("${") + param + "}";
@@ -392,49 +467,68 @@ static void apply_meta_param(const string& src, const string& param, const strin
 }
 
 
+// 汇总命名配置和桶规则，并为每个对象选择目标。
 struct AWSSyncConfig {
+  // 默认配置为具体规则提供缺省字段。
   AWSSyncConfig_Profile default_profile;
+  // 无显式匹配时使用顶层配置解析出的根规则。
   std::shared_ptr<AWSSyncConfig_Profile> root_profile;
 
+  // 命名连接按标识复用，缺省查找也通过这张表。
   map<string, std::shared_ptr<AWSSyncConfig_Connection> > connections;
+  // 命名授权组在根规则和显式规则解析前加载。
   AWSSyncConfig_ACLProfiles acl_profiles;
 
+  // 按去掉通配符的源桶名排序，根规则也会插入。
   map<string, std::shared_ptr<AWSSyncConfig_Profile> > explicit_profiles;
 
+  // 片长与分流阈值在同一实例内共用。
   AWSSyncConfig_S3 s3;
 
+  // 解析引用并补齐缺项，具体目标必须能取得连接配置。
   int init_profile(const DoutPrefixProvider *dpp, CephContext *cct, const JSONFormattable& profile_conf, AWSSyncConfig_Profile& profile,
                    bool connection_must_exist) {
+    // 非空连接名必须唯一指向已加载的命名连接。
     if (!profile.connection_id.empty()) {
+      // 同时提供内联连接和连接名会产生歧义，拒绝该规则。
       if (profile.conn_conf) {
         ldpp_dout(dpp, 0) << "ERROR: ambiguous profile connection configuration, connection_id=" << profile.connection_id << dendl;
         return -EINVAL;
       }
+      // 未知连接名返回参数错误，不回退到默认连接。
       if (connections.find(profile.connection_id) == connections.end()) {
         ldpp_dout(dpp, 0) << "ERROR: profile configuration reference non-existent connection_id=" << profile.connection_id << dendl;
         return -EINVAL;
       }
+      // 共享命名连接，后续补齐字段也作用于该对象。
       profile.conn_conf = connections[profile.connection_id];
     } else if (!profile.conn_conf) {
+      // 两种连接都未提供时用默认连接名查表。
       profile.connection_id = default_profile.connection_id;
       auto i = connections.find(profile.connection_id);
+      // 只有表中存在对应项才取得连接，未直接复制默认内联对象。
       if (i != connections.end()) {
         profile.conn_conf = i->second;
       }
     }
 
+    // 根规则和显式目标缺少连接时不能继续创建。
     if (connection_must_exist && !profile.conn_conf) {
       ldpp_dout(dpp, 0) << "ERROR: remote connection undefined for sync profile" << dendl;
       return -EINVAL;
     }
 
+    // 两边都有配置对象时才按字段合并。
     if (profile.conn_conf && default_profile.conn_conf) {
+      // 未声明端点才复制默认地址。
       if (!profile.conn_conf->has_endpoint) {
         profile.conn_conf->endpoint = default_profile.conn_conf->endpoint;
       }
+      // 未声明寻址方式才继承默认样式。
       if (!profile.conn_conf->has_host_style) {
         profile.conn_conf->host_style = default_profile.conn_conf->host_style;
       }
+      // 两个凭据字段均未提供时才整组继承。
       if (!profile.conn_conf->has_key) {
         profile.conn_conf->key = default_profile.conn_conf->key;
       }
@@ -442,22 +536,29 @@ struct AWSSyncConfig {
 
     ACLMappings acl_mappings;
 
+    // 指定授权组名时优先于内联授权。
     if (!profile.acls_id.empty()) {
+      // 引用不存在的组会终止本条规则初始化。
       if (!acl_profiles.find(profile.acls_id, &acl_mappings)) {
         ldpp_dout(dpp, 0) << "ERROR: profile configuration reference non-existent acls id=" << profile.acls_id << dendl;
         return -EINVAL;
       }
+      // 校验通过后保留组的共享引用。
       profile.acls = acl_profiles.acl_profiles[profile.acls_id];
     } else if (!profile.acls) {
+      // 没有组名也没有内联映射时才考虑默认授权。
       if (default_profile.acls) {
+        // 默认授权存在时连同标识一起继承。
         profile.acls = default_profile.acls;
         profile.acls_id = default_profile.acls_id;
       }
     }
 
+    // 先尝试继承默认规则的路径。
     if (profile.target_path.empty()) {
       profile.target_path = default_profile.target_path;
     }
+    // 仍为空时才使用内置路径模板。
     if (profile.target_path.empty()) {
       profile.target_path = default_target_path;
     }
@@ -465,11 +566,14 @@ struct AWSSyncConfig {
     return 0;
   }
 
+  // 构造可用于上传的规则并登记到有序表。
   int init_target(const DoutPrefixProvider *dpp, CephContext *cct, const JSONFormattable& profile_conf, std::shared_ptr<AWSSyncConfig_Profile> *ptarget) {
     std::shared_ptr<AWSSyncConfig_Profile> profile;
     profile.reset(new AWSSyncConfig_Profile);
+    // 解析内联字段和桶名通配符。
     profile->init(profile_conf);
 
+    // 强制校验连接，失败的规则不进入路由表。
     int ret = init_profile(dpp, cct, profile_conf, *profile, true);
     if (ret < 0) {
       return ret;
@@ -477,70 +581,90 @@ struct AWSSyncConfig {
 
     auto& sb = profile->source_bucket;
 
+    // 去掉星号后的同名规则会冲突，警告后继续覆盖。
     if (explicit_profiles.find(sb) != explicit_profiles.end()) {
       ldpp_dout(dpp, 0) << "WARNING: duplicate target configuration in sync module" << dendl;
     }
 
+    // 后登记的规则替换同键的旧项。
     explicit_profiles[sb] = profile;
+    // 解析根规则时额外保留独立的回退引用。
     if (ptarget) {
       *ptarget = profile;
     }
     return 0;
   }
 
+  // 从有序表中只检查一个候选，未实现逐级回溯。
   bool do_find_profile(const rgw_bucket bucket, std::shared_ptr<AWSSyncConfig_Profile> *result) {
+    // 匹配使用带命名空间的源桶名称。
     const string& name = bucket.get_namespaced_name();
+    // 找到首个更大的键，取其前驱作为候选。
     auto iter = explicit_profiles.upper_bound(name);
+    // 没有前驱时不能命中任何规则。
     if (iter == explicit_profiles.begin()) {
       return false;
     }
 
     --iter;
+    // 候选比桶名长时不可能是该桶的前缀。
     if (iter->first.size() > name.size()) {
       return false;
     }
+    // 字典序相邻仍须逐字验证开头是否相同。
     if (name.compare(0, iter->first.size(), iter->first) != 0) {
       return false;
     }
 
     std::shared_ptr<AWSSyncConfig_Profile>& target = iter->second;
 
+    // 精确规则还要求长度相同，前缀规则允许剩余字符。
     if (!target->prefix &&
         name.size() != iter->first.size()) {
       return false;
     }
 
+    // 交出命中规则的共享引用，供在途上传持有。
     *result = target;
     return true;
   }
 
+  // 候选无效时直接使用根规则。
   void find_profile(const rgw_bucket bucket, std::shared_ptr<AWSSyncConfig_Profile> *result) {
     if (!do_find_profile(bucket, result)) {
       *result = root_profile;
     }
   }
 
+  // 先构造空配置，具体规则由工厂随后加载。
   AWSSyncConfig() {}
 
+  // 依次装载默认值、命名表、分段参数和目标路由。
   int init(const DoutPrefixProvider *dpp, CephContext *cct, const JSONFormattable& config) {
     auto& default_conf = config["default"];
 
+    // 默认规则先于命名表解析，此处没有检查合并返回码。
     if (config.exists("default")) {
       default_profile.init(default_conf);
       init_profile(dpp, cct, default_conf, default_profile, false);
     }
 
+    // 逐条建立命名连接，供后续具体目标引用。
     for (auto& conn : config["connections"].array()) {
       auto new_conn = conn;
 
       std::shared_ptr<AWSSyncConfig_Connection> c{new AWSSyncConfig_Connection};
+      // 解析连接参数并保留字段存在标志。
       c->init(new_conn);
 
+      // 重复连接名以最后加载的一项为准。
       connections[new_conn["id"]] = c;
     }
 
+    // 在具体目标查找组名之前建好授权表。
     acl_profiles.init(config["acl_profiles"]);
 
+    // 解析所有目标共用的分段参数，失败即停止。
     int r = s3.init(dpp, cct, config["s3"]);
     if (r < 0) {
       return r;
@@ -548,11 +672,13 @@ struct AWSSyncConfig {
 
     auto new_root_conf = config;
 
+    // 根规则也必须有连接，失败时不能只靠显式规则启动。
     r = init_target(dpp, cct, new_root_conf, &root_profile); /* the root profile config */
     if (r < 0) {
       return r;
     }
 
+    // 逐条注册额外桶规则，任一失败都向工厂返回错误。
     for (auto target_conf : config["profiles"].array()) {
       int r = init_target(dpp, cct, target_conf, nullptr);
       if (r < 0) {
@@ -570,21 +696,28 @@ struct AWSSyncConfig {
     return 0;
   }
 
+  // 用同步实例和站点信息展开路径中不随对象改变的参数。
   void expand_target(RGWDataSyncCtx *sc, const string& sid, const string& path, string *dest) {
+      // 调用方传入同一路径作为输入输出，后续替换能看到前面的结果。
       apply_meta_param(path, "sid", sid, dest);
 
+      // 分别展开站点组名称和标识。
       const RGWZoneGroup& zg = sc->env->svc->zone->get_zonegroup();
       apply_meta_param(path, "zonegroup", zg.get_name(), dest);
       apply_meta_param(path, "zonegroup_id", zg.get_id(), dest);
 
+      // 再展开当前站点的名称和标识。
       const RGWZone& zone = sc->env->svc->zone->get_zone();
       apply_meta_param(path, "zone", zone.name, dest);
       apply_meta_param(path, "zone_id", zone.id, dest);
   }
 
+  // 在创建连接前原地更新各目标模板。
   void update_config(const DoutPrefixProvider *dpp, RGWDataSyncCtx *sc, const string& sid) {
+    // 先展开回退规则，即使表中同键后来被覆盖也能使用。
     expand_target(sc, sid, root_profile->target_path, &root_profile->target_path);
     ldpp_dout(dpp, 20) << "updated target: (root) -> " << root_profile->target_path << dendl;
+    // 遍历当前表中全部规则，仍在表中的根规则也会经过此处。
     for (auto& t : explicit_profiles) {
       expand_target(sc, sid, t.second->target_path, &t.second->target_path);
       ldpp_dout(dpp, 20) << "updated target: " << t.first << " -> " << t.second->target_path << dendl;
@@ -612,47 +745,58 @@ struct AWSSyncConfig {
     }
   }
 
+  // 由目标桶信息和源对象键补全路径，写入与删除共用。
   string get_path(std::shared_ptr<AWSSyncConfig_Profile>& profile,
                   const RGWBucketInfo& bucket_info,
                   const rgw_obj_key& obj) {
     string bucket_str;
     string owner;
+    // 只有租户非空才给桶名和所有者加租户前缀，否则所有者变量保持为空。
     if (!bucket_info.bucket.tenant.empty()) {
       bucket_str = owner = bucket_info.bucket.tenant + "-";
       owner += to_string(bucket_info.owner);
     }
+    // 桶名主体始终来自传入的目标桶信息。
     bucket_str += bucket_info.bucket.name;
 
     const string& path = profile->target_path;
 
     string new_path;
+    // 先替换桶名，再在已有结果上替换所有者。
     apply_meta_param(path, "bucket", bucket_str, &new_path);
     apply_meta_param(new_path, "owner", owner, &new_path);
 
+    // 最后追加包含非空版本后缀的对象名。
     new_path += string("/") + get_key_oid(obj);
 
     return new_path;
   }
 
+  // 把展开后的完整路径拆成建桶和写对象所需的两部分。
   void get_target(std::shared_ptr<AWSSyncConfig_Profile>& profile,
                   const RGWBucketInfo& bucket_info,
                   const rgw_obj_key& obj,
                   string *bucket_name,
                   string *obj_name) {
+    // 先完成逐桶变量和版本名的展开。
     string path = get_path(profile, bucket_info, obj);
+    // 只按首个斜杠分隔，其余目录层次归入对象键。
     size_t pos = path.find('/');
 
     *bucket_name = path.substr(0, pos);
     *obj_name = path.substr(pos + 1);
   }
 
+  // 实例号确定后初始化根规则及表内各规则的目标连接。
   void init_conns(RGWDataSyncCtx *sc, const string& id) {
     auto sync_env = sc->env;
 
+    // 先替换实例级变量，逐对象阶段只需补齐桶和所有者。
     update_config(sync_env->dpp, sc, id);
 
     auto& root_conf = root_profile->conn_conf;
 
+    // 根连接使用已合并的端点、凭据、区域和寻址方式。
     root_profile->conn.reset(new S3RESTConn(sc->cct,
                                            id,
                                            { root_conf->endpoint },
@@ -661,9 +805,11 @@ struct AWSSyncConfig {
                                            root_conf->region,
                                            root_conf->host_style));
 
+    // 逐项为规则创建连接，若同一根规则还在表内则会重设其连接。
     for (auto i : explicit_profiles) {
       auto& c = i.second;
 
+      // 通过共享规则保存连接，后续读取规则即可发起目标请求。
       c->conn.reset(new S3RESTConn(sc->cct,
                                    id,
                                    { c->conn_conf->endpoint },
@@ -676,63 +822,88 @@ struct AWSSyncConfig {
 };
 
 
+// 将解析好的配置与一次数据同步的实例号关联。
 struct AWSSyncInstanceEnv {
+  // 配置按值保存，内部以共享指针管理规则和连接。
   AWSSyncConfig conf;
+  // 十六进制实例号同时用于路径变量和连接标识。
   string id;
 
+  // 复制工厂的局部配置，使工厂返回后规则仍可使用。
   explicit AWSSyncInstanceEnv(AWSSyncConfig& _conf) : conf(_conf) {}
 
+  // 由驱动传入同步状态中保存的实例号。
   void init(RGWDataSyncCtx *sc, uint64_t instance_id) {
     char buf[32];
+    // 转成不补前导零的十六进制字符串。
     snprintf(buf, sizeof(buf), "%llx", (unsigned long long)instance_id);
     id = buf;
 
+    // 以相同标识展开路径并建立目标连接。
     conf.init_conns(sc, id);
   }
 
+  // 按源桶选择上传或删除规则，未匹配时配置层提供根规则。
   void get_profile(const rgw_bucket& bucket, std::shared_ptr<AWSSyncConfig_Profile> *ptarget) {
     conf.find_profile(bucket, ptarget);
+    // 断言检查的是输出指针本身。
     ceph_assert(ptarget);
   }
 };
 
+// 将源端响应头和二进制访问策略整理成上传所需的对象信息。
 static int do_decode_rest_obj(const DoutPrefixProvider *dpp, CephContext *cct, map<string, bufferlist>& attrs, map<string, string>& headers, rgw_rest_obj *info)
 {
+  // 逐个提取长度或保留文本属性。
   for (auto header : headers) {
     const string& val = header.second;
+    // 专用大小头经整数转换后用于设置发送长度。
     if (header.first == "RGWX_OBJECT_SIZE") {
       info->content_len = atoi(val.c_str());
     } else {
+      // 其余响应头先保留，发送时再按允许列表过滤。
       info->attrs[header.first] = val;
     }
   }
 
+  // 访问策略从扩展属性读取，不能从普通响应头直接恢复。
   auto aiter = attrs.find(RGW_ATTR_ACL);
+  // 有策略才尝试按二进制格式解码。
   if (aiter != attrs.end()) {
     bufferlist& bl = aiter->second;
     auto bliter = bl.cbegin();
     try {
+      // 将授权信息解到目标请求准备阶段可访问的对象中。
       info->acls.decode(bliter);
     } catch (buffer::error& err) {
       ldpp_dout(dpp, 0) << "ERROR: failed to decode policy off attrs" << dendl;
+      // 已提供但无法解码的策略会使本次解析失败。
       return -EIO;
     }
   } else {
+    // 缺少策略只记录警告，仍可继续上传。
     ldpp_dout(dpp, 0) << "WARNING: acl attrs not provided" << dendl;
   }
 
   return 0;
 }
 
+// 为流式复制准备带源快照条件的整对象或范围读取。
 class RGWRESTStreamGetCRF : public RGWStreamReadHTTPResourceCRF
 {
+  // 借用上下文获取网络管理器和属性解析环境。
   RGWDataSyncCtx *sc;
+  // 使用源站点连接读取数据，目标连接由写端另行持有。
   RGWRESTConn *conn;
+  // 引用上层协程保存的源桶、对象名和版本。
   const rgw_obj& src_obj;
+  // 请求参数在发起读取前按整传或分片方式填充。
   RGWRESTConn::get_obj_params req_params;
 
+  // 保存源快照副本，时间条件指针指向该副本。
   rgw_sync_aws_src_obj_properties src_properties;
 public:
+  // 把源键和调用协程交给读端基类，用于属性解析及异步唤醒。
   RGWRESTStreamGetCRF(CephContext *_cct,
                                RGWCoroutinesEnv *_env,
                                RGWCoroutine *_caller,
@@ -745,71 +916,94 @@ public:
                                                                                  src_properties(_src_properties) {
   }
 
+  // 先准备读取请求，关联回调后再交给网络管理器。
   int init(const DoutPrefixProvider *dpp) override {
     /* init input connection */
 
 
+    // 请求对象正文，并让源端在正文前附带元数据。
     req_params.get_op = true;
     req_params.prepend_metadata = true;
 
+    // 以源修改时间限制后续读取，标签非空时还要匹配源标签。
     req_params.unmod_ptr = &src_properties.mtime;
     req_params.etag = src_properties.etag;
+    // 连接层仅为非零的站点短标识和归置组版本生成对应的请求头。
     req_params.mod_zone_id = src_properties.zone_short_id;
     req_params.mod_pg_ver = src_properties.pg_ver;
 
+    // 只有上传单片时才设置字节范围。
     if (range.is_set) {
       req_params.range_is_set = true;
       req_params.range_start = range.ofs;
+      // 请求末端包含在范围内，因此由偏移加长度再减一。
       req_params.range_end = range.ofs + range.size - 1;
     }
 
     RGWRESTStreamRWRequest *in_req;
+    // 传入假值只构造请求，暂不发送。
     int ret = conn->get_obj(dpp, src_obj, req_params, false /* send */, &in_req);
+    // 构造失败时没有可交给基类的请求。
     if (ret < 0) {
       ldpp_dout(dpp, 0) << "ERROR: " << __func__ << "(): conn->get_obj() returned ret=" << ret << dendl;
       return ret;
     }
 
+    // 将请求交给读端管理，再由基类登记输入回调并发送。
     set_req(in_req);
 
     return RGWStreamReadHTTPResourceCRF::init(dpp);
   }
 
+  // 从正文前的附加区提取源属性，再与响应头合并。
   int decode_rest_obj(const DoutPrefixProvider *dpp, map<string, string>& headers, bufferlist& extra_data) override {
     map<string, bufferlist> src_attrs;
 
     ldpp_dout(dpp, 20) << __func__ << ":" << " headers=" << headers << " extra_data.length()=" << extra_data.length() << dendl;
 
+    // 没有附加数据时仍可处理已有响应头。
     if (extra_data.length() > 0) {
       JSONParser jp;
+      // 附加区不是有效的 JSON 时停止复制并报告输入输出错误。
       if (!jp.parse(extra_data.c_str(), extra_data.length())) {
         ldpp_dout(dpp, 0) << "ERROR: failed to parse response extra data. len=" << extra_data.length() << " data=" << extra_data.c_str() << dendl;
         return -EIO;
       }
 
+      // 从属性字段恢复二进制值供访问策略解码。
       JSONDecoder::decode_json("attrs", src_attrs, &jp);
     }
+    // 整传和分段初始化共用同一套长度及策略解析规则。
     return do_decode_rest_obj(dpp, sc->cct, src_attrs, headers, &rest_obj);
   }
 
+  // 通知读取框架需要等待前置元数据。
   bool need_extra_data() override {
     return true;
   }
 };
 
+// 除云端扩展头外，仅透传这些描述内容的标准头。
 static std::set<string> keep_headers = { "CONTENT_TYPE",
                                          "CONTENT_ENCODING",
                                          "CONTENT_DISPOSITION",
                                          "CONTENT_LANGUAGE" };
 
+// 把读取端提供的属性和数据流转换成目标端上传请求。
 class RGWAWSStreamPutCRF : public RGWStreamWriteHTTPResourceCRF
 {
+  // 借用本轮同步环境准备发送属性。
   RGWDataSyncCtx *sc;
+  // 保存源时间、标签和版本代次供目标元数据使用。
   rgw_sync_aws_src_obj_properties src_properties;
+  // 持有规则引用，保证异步写入期间连接和授权映射有效。
   std::shared_ptr<AWSSyncConfig_Profile> target;
+  // 目标对象由等待传输完成的外层协程持有。
   const rgw_obj& dest_obj;
+  // 缓存目标响应标签，供分段完成清单使用。
   string etag;
 public:
+  // 将写端绑定到与读取端共用的网络管理器。
   RGWAWSStreamPutCRF(CephContext *_cct,
                                RGWCoroutinesEnv *_env,
                                RGWCoroutine *_caller,
@@ -820,36 +1014,44 @@ public:
                                                      sc(_sc), src_properties(_src_properties), target(_target), dest_obj(_dest_obj) {
   }
 
+  // 先构造目标请求，实际发送由流转发协程在属性就绪后启动。
   int init() override {
     /* init output connection */
     RGWRESTStreamS3PutObj *out_req{nullptr};
     int ret = -1;
 
+    // 分段写必须同时携带上传标识和十进制片号。
     if (multipart.is_multipart) {
       char buf[32];
       snprintf(buf, sizeof(buf), "%d", multipart.part_num);
       rgw_http_param_pair params[] = { { "uploadId", multipart.upload_id.c_str() },
                                        { "partNumber", buf },
                                        { nullptr, nullptr } };
+      // 对同一对象按会话及片号准备单片写入。
       ret = target->conn->put_obj_send_init(dest_obj, params, &out_req);
     } else {
+      // 整对象上传没有分段查询参数。
       ret = target->conn->put_obj_send_init(dest_obj, nullptr, &out_req);
     }
 
+    // 出错或没有得到请求时原样返回初始化返回码。
     if (ret < 0 || !out_req) {
       return ret;
     }
 
+    // 将请求交给写端基类，后续由它发送并等待写完。
     set_req(out_req);
 
     return RGWStreamWriteHTTPResourceCRF::init();
   }
 
+  // 只选取标准内容头和以 X_AMZ_ 开头的扩展头。
   static bool keep_attr(const string& h) {
     return (keep_headers.find(h) != keep_headers.end() ||
             boost::algorithm::starts_with(h, "X_AMZ_"));
   }
 
+  // 为整对象写入或分段初始化构造一次对象级元数据。
   static void init_send_attrs(const DoutPrefixProvider *dpp,
                               CephContext *cct,
                               const rgw_rest_obj& rest_obj,
@@ -858,19 +1060,25 @@ public:
                               map<string, string> *attrs) {
     auto& new_attrs = *attrs;
 
+    // 清空输出，避免混入上次准备的属性。
     new_attrs.clear();
 
+    // 遍历源端文本属性，只复制允许透传的头。
     for (auto& hi : rest_obj.attrs) {
       if (keep_attr(hi.first)) {
         new_attrs.insert(hi);
       }
     }
 
+    // 从源策略提取授权表。
     auto acl = rest_obj.acls.get_acl();
 
+    // 按权限位聚合目标主体，每种权限只生成一个请求头。
     map<int, vector<string> > access_map;
 
+    // 没有映射表时不从源策略生成授权头。
     if (target->acls) {
+      // 逐条将源授权主体与目标规则配对。
       for (auto& grant : acl.get_grant_map()) {
         auto& orig_grantee = grant.first;
         auto& perm = grant.second;
@@ -879,16 +1087,20 @@ public:
 
         const auto& am = target->acls->acl_mappings;
 
+        // 用授权表中的源标识查找目标身份。
         auto iter = am.find(orig_grantee);
+        // 找不到映射就跳过该主体，不直接沿用源标识。
         if (iter == am.end()) {
           ldpp_dout(dpp, 20) << "acl_mappings: Could not find " << orig_grantee << " .. ignoring" << dendl;
           continue;
         }
 
+        // 使用映射后的目标身份生成授权值。
         grantee = iter->second.dest_id;
 
         string type;
 
+        // 规范用户、邮件地址和组分别采用目标协议对应的类型名。
         switch (iter->second.type) {
           case ACL_TYPE_CANON_USER:
             type = "id";
@@ -899,19 +1111,25 @@ public:
           case ACL_TYPE_GROUP:
             type = "uri";
             break;
+          // 未支持的主体类型不加入权限分组。
           default:
             continue;
         }
 
+        // 将主体类型和目标标识组成一个授权项。
         string tv = type + "=" + grantee;
 
+        // 取得源授权的权限位掩码。
         int flags = perm.get_permission().get_permissions();
+        // 全部控制位齐全时按完整掩码分组，不再拆分单项权限。
         if ((flags & RGW_PERM_FULL_CONTROL) == RGW_PERM_FULL_CONTROL) {
           access_map[flags].push_back(tv);
           continue;
         }
 
+        // 其他授权逐位检查到写访问策略权限为止。
         for (int i = 1; i <= RGW_PERM_WRITE_ACP; i <<= 1) {
+          // 仅为已设置的位追加该主体。
           if (flags & i) {
             access_map[i].push_back(tv);
           }
@@ -919,11 +1137,13 @@ public:
       }
     }
 
+    // 每个权限分组生成一个目标授权头。
     for (auto aiter : access_map) {
       int grant_type = aiter.first;
 
       string header_str("x-amz-grant-");
 
+      // 根据权限区分读写对象、读写访问策略和完全控制。
       switch (grant_type) {
         case RGW_PERM_READ:
           header_str.append("read");
@@ -944,7 +1164,9 @@ public:
 
       string s;
 
+      // 将同一权限的多个目标主体拼接成逗号分隔的值。
       for (auto viter : aiter.second) {
+        // 首项前不加分隔符。
         if (!s.empty()) {
           s.append(", ");
         }
@@ -953,48 +1175,61 @@ public:
 
       ldpp_dout(dpp, 20) << "acl_mappings: set acl: " << header_str << "=" << s << dendl;
 
+      // 写入组装后的授权头，供后续请求签名和发送。
       new_attrs[header_str] = s;
     }
 
     char buf[32];
+    // 把源事件的版本代次转成十进制元数据。
     snprintf(buf, sizeof(buf), "%llu", (long long)src_properties.versioned_epoch);
     new_attrs["x-amz-meta-rgwx-versioned-epoch"] = buf;
 
+    // 修改时间按秒和九位纳秒小数组合，保留源时间精度。
     utime_t ut(src_properties.mtime);
     snprintf(buf, sizeof(buf), "%lld.%09lld",
              (long long)ut.sec(),
              (long long)ut.nsec());
 
+    // 同时保存源时间、源标签以及经过网址编码的原始键名。
     new_attrs["x-amz-meta-rgwx-source-mtime"] = buf;
     new_attrs["x-amz-meta-rgwx-source-etag"] = src_properties.etag;
     new_attrs["x-amz-meta-rgwx-source-key"] = url_encode(rest_obj.key.name);
+    // 只要源版本字符串非空就另存版本标识，包括字面量 null。
     if (!rest_obj.key.instance.empty()) {
       new_attrs["x-amz-meta-rgwx-source-version-id"] = url_encode(rest_obj.key.instance);
     }
   }
 
+  // 源属性就绪后设置发送长度并准备目标请求。
   void send_ready(const DoutPrefixProvider *dpp, const rgw_rest_obj& rest_obj) override {
     RGWRESTStreamS3PutObj *r = static_cast<RGWRESTStreamS3PutObj *>(req);
 
     map<string, string> new_attrs;
+    // 仅整对象写入携带对象属性，分段上传在创建会话时已处理。
     if (!multipart.is_multipart) {
       init_send_attrs(dpp, sc->cct, rest_obj, src_properties, target.get(), &new_attrs);
     }
 
+    // 发送长度取读端提供的内容长度。
     r->set_send_length(rest_obj.content_len);
 
     RGWAccessControlPolicy policy;
 
+    // 将目标凭据和筛选后的属性交给请求，实际发送由基类执行。
     r->send_ready(dpp, target->conn->get_key(), new_attrs, policy);
   }
 
+  // 写端等待请求结束后从响应头提取目标标签。
   void handle_headers(const map<string, string>& headers) {
+    // 缺少标签时保留空值，由分片协程决定是否报错。
     if (auto h = headers.find("ETAG"); h != headers.end()) {
       etag = h->second;
     }
   }
 
+  // 仅在取得非空目标标签时才写回调用者。
   bool get_etag(string *petag) {
+    // 空标签无法用于构造合并清单。
     if (etag.empty()) {
       return false;
     }
@@ -1004,19 +1239,29 @@ public:
 };
 
 
+// 小于分段阈值的对象用一次流式读写完成复制。
 class RGWAWSStreamObjToCloudPlainCR : public RGWCoroutine {
+  // 从同步上下文借用网络管理器。
   RGWDataSyncCtx *sc;
+  // 读取连接属于源站点服务。
   RGWRESTConn *source_conn;
+  // 目标规则在整次上传期间保持有效。
   std::shared_ptr<AWSSyncConfig_Profile> target;
+  // 源对象引用包含要读取的版本。
   const rgw_obj& src_obj;
+  // 目标对象引用包含映射后的桶和键。
   const rgw_obj& dest_obj;
 
+  // 复制条件读取及设置目标元数据所需的源属性。
   rgw_sync_aws_src_obj_properties src_properties;
 
+  // 保留读端直到流转发协程结束。
   std::shared_ptr<RGWStreamReadHTTPResourceCRF> in_crf;
+  // 写端与转发协程共享，负责等待目标请求完成。
   std::shared_ptr<RGWStreamWriteHTTPResourceCRF> out_crf;
 
 public:
+  // 固定两端对象引用并复制本次源快照。
   RGWAWSStreamObjToCloudPlainCR(RGWDataSyncCtx *_sc,
                                 RGWRESTConn *_source_conn,
                                 const rgw_obj& _src_obj,
@@ -1030,22 +1275,28 @@ public:
                                                    dest_obj(_dest_obj),
                                                    src_properties(_src_properties) {}
 
+  // 组合整对象读取与无分段参数的写入。
   int operate(const DoutPrefixProvider *dpp) override {
     reenter(this) {
       /* init input */
+      // 读端沿用属性查询得到的条件，不设置范围。
       in_crf.reset(new RGWRESTStreamGetCRF(cct, get_env(), this, sc,
                                            source_conn, src_obj,
                                            src_properties));
 
       /* init output */
+      // 写端取得目标路径和规则，待源属性就绪后准备上传。
       out_crf.reset(new RGWAWSStreamPutCRF(cct, get_env(), this, sc,
                                            src_properties, target, dest_obj));
 
+      // 等待转发协程分块读写并排空目标发送队列。
       yield call(new RGWStreamSpliceCR(cct, sc->env->http_manager, in_crf, out_crf));
+      // 任一端失败均使整对象复制返回错误。
       if (retcode < 0) {
         return set_cr_error(retcode);
       }
 
+      // 转发及目标请求均结束后才向上报告完成。
       return set_cr_done();
     }
 
@@ -1053,25 +1304,38 @@ public:
   }
 };
 
+// 对一个片号执行范围读取和目标上传，并回填合并所需的标签。
 class RGWAWSStreamObjToCloudMultipartPartCR : public RGWCoroutine {
+  // 借用同步上下文连接读写两端。
   RGWDataSyncCtx *sc;
+  // 通过源站点连接发出范围请求。
   RGWRESTConn *source_conn;
+  // 共享本次上传选定的目标连接配置。
   std::shared_ptr<AWSSyncConfig_Profile> target;
+  // 源对象由外层回调保存到所有分片结束。
   const rgw_obj& src_obj;
+  // 每片使用相同的目标桶和对象名。
   const rgw_obj& dest_obj;
 
+  // 按上传状态保存的源快照限制范围读取。
   rgw_sync_aws_src_obj_properties src_properties;
 
+  // 同一次分段上传的所有片共用此标识。
   string upload_id;
 
+  // 复制本片编号、字节偏移和实际长度。
   rgw_sync_aws_multipart_part_info part_info;
 
+  // 读端保存本片的读取范围。
   std::shared_ptr<RGWStreamReadHTTPResourceCRF> in_crf;
+  // 写端保留响应标签，转发结束后仍需访问。
   std::shared_ptr<RGWStreamWriteHTTPResourceCRF> out_crf;
 
+  // 借用父协程分片表中标签字段的地址。
   string *petag;
 
 public:
+  // 复制分片参数并保留回写位置，父协程等待本片结束。
   RGWAWSStreamObjToCloudMultipartPartCR(RGWDataSyncCtx *_sc,
                                 RGWRESTConn *_source_conn,
                                 const rgw_obj& _src_obj,
@@ -1091,31 +1355,40 @@ public:
                                                    part_info(_part_info),
                                                    petag(_petag) {}
 
+  // 本片的数据发送和响应标签获取都成功才可记入上传进度。
   int operate(const DoutPrefixProvider *dpp) override {
     reenter(this) {
       /* init input */
+      // 先用会话的源属性构造条件读取端。
       in_crf.reset(new RGWRESTStreamGetCRF(cct, get_env(), this, sc,
                                            source_conn, src_obj,
                                            src_properties));
 
+      // 用本片实际长度限制读取，末片不会按整片长度请求。
       in_crf->set_range(part_info.ofs, part_info.size);
 
       /* init output */
+      // 同一目标写端随后附加分段参数。
       out_crf.reset(new RGWAWSStreamPutCRF(cct, get_env(), this, sc,
                                            src_properties, target, dest_obj));
 
+      // 将读取范围对应到指定上传标识和片号。
       out_crf->set_multipart(upload_id, part_info.part_num, part_info.size);
 
+      // 等待转发结束，写端此时才有机会收取响应头。
       yield call(new RGWStreamSpliceCR(cct, sc->env->http_manager, in_crf, out_crf));
+      // 传输失败时不从响应中取标签。
       if (retcode < 0) {
         return set_cr_error(retcode);
       }
 
+      // 即使传输返回成功，缺少合并所需的标签仍按输入输出错误处理。
       if (!(static_cast<RGWAWSStreamPutCRF *>(out_crf.get()))->get_etag(petag)) {
         ldpp_dout(dpp, 0) << "ERROR: failed to get etag from PUT request" << dendl;
         return set_cr_error(-EIO);
       }
 
+      // 标签已写回父协程的分片表，允许保存本片状态。
       return set_cr_done();
     }
 
@@ -1123,14 +1396,20 @@ public:
   }
 };
 
+// 中止目标端指定的分段会话，本地状态由上层另行清理。
 class RGWAWSAbortMultipartCR : public RGWCoroutine {
+  // 使用当前同步环境调度删除请求。
   RGWDataSyncCtx *sc;
+  // 借用创建上传会话的目标连接。
   RGWRESTConn *dest_conn;
+  // 引用原上传对象，确保请求路径一致。
   const rgw_obj& dest_obj;
 
+  // 保留待取消的会话标识。
   string upload_id;
 
 public:
+  // 复制上传标识，目标对象仍由等待清理的父协程持有。
   RGWAWSAbortMultipartCR(RGWDataSyncCtx *_sc,
                         RGWRESTConn *_dest_conn,
                         const rgw_obj& _dest_obj,
@@ -1140,16 +1419,20 @@ public:
                                                    dest_obj(_dest_obj),
                                                    upload_id(_upload_id) {}
 
+  // 发出带上传标识的删除请求并等待应答。
   int operate(const DoutPrefixProvider *dpp) override {
     reenter(this) {
 
       yield {
+        // 用查询参数限定要中止的会话，区别于普通对象删除。
         rgw_http_param_pair params[] = { { "uploadId", upload_id.c_str() }, {nullptr, nullptr} };
         bufferlist bl;
+        // 向目标对象路径提交会话清理请求。
         call(new RGWDeleteRESTResourceCR(sc->cct, dest_conn, sc->env->http_manager,
                                          obj_to_aws_path(dest_obj), params));
       }
 
+      // 本层如实回传失败，外层决定是否继续清理本地状态。
       if (retcode < 0) {
         ldpp_dout(dpp, 0) << "ERROR: failed to abort multipart upload for dest object=" << dest_obj << " (retcode=" << retcode << ")" << dendl;
         return set_cr_error(retcode);
@@ -1162,23 +1445,36 @@ public:
   }
 };
 
+// 创建目标端分段上传会话并将返回标识交给状态机。
 class RGWAWSInitMultipartCR : public RGWCoroutine {
+  // 借用同步服务发送初始化请求。
   RGWDataSyncCtx *sc;
+  // 指向选定规则的云端连接。
   RGWRESTConn *dest_conn;
+  // 目标对象路径在各个分段控制请求中保持一致。
   const rgw_obj& dest_obj;
 
+  // 保存传入的对象大小，本协程没有用它构造请求。
   uint64_t obj_size;
+  // 初始化时一次发送对象级元数据和映射授权。
   map<string, string> attrs;
 
+  // 跨挂起保留服务端返回的原始 XML。
   bufferlist out_bl;
 
+  // 指向父协程上传状态中的会话标识。
   string *upload_id;
 
+  // 对应创建上传会话的响应内容。
   struct InitMultipartResult {
+    // 应答中报告的目标桶。
     string bucket;
+    // 应答中的目标对象名。
     string key;
+    // 后续上传、合并和中止使用的远端标识。
     string upload_id;
 
+    // 解开结果节点中的桶、键和上传标识。
     void decode_xml(XMLObj *obj) {
       RGWXMLDecoder::decode_xml("Bucket", bucket, obj);
       RGWXMLDecoder::decode_xml("Key", key, obj);
@@ -1187,6 +1483,7 @@ class RGWAWSInitMultipartCR : public RGWCoroutine {
   } result;
 
 public:
+  // 复制请求头并保留输出地址，以便异步应答后写回。
   RGWAWSInitMultipartCR(RGWDataSyncCtx *_sc,
                         RGWRESTConn *_dest_conn,
                         const rgw_obj& _dest_obj,
@@ -1200,16 +1497,20 @@ public:
                                                    attrs(_attrs),
                                                    upload_id(_upload_id) {}
 
+  // 分两步检查请求结果和返回的会话信息。
   int operate(const DoutPrefixProvider *dpp) override {
     reenter(this) {
 
       yield {
+        // 用 uploads 查询项发起会话创建。
         rgw_http_param_pair params[] = { { "uploads", nullptr }, {nullptr, nullptr} };
         bufferlist bl;
+        // 以空正文和对象级请求头提交创建请求，接收原始响应。
         call(new RGWPostRawRESTResourceCR <bufferlist> (sc->cct, dest_conn, sc->env->http_manager,
                                                  obj_to_aws_path(dest_obj), params, &attrs, bl, &out_bl));
       }
 
+      // 请求失败时尚未取得可供中止的会话标识。
       if (retcode < 0) {
         ldpp_dout(dpp, 0) << "ERROR: failed to initialize multipart upload for dest object=" << dest_obj << dendl;
         return set_cr_error(retcode);
@@ -1221,11 +1522,13 @@ public:
          * the least of our problem.
          */
         RGWXMLDecoder::XMLParser parser;
+        // 无法初始化解析器就不能识别会话，按输入输出错误返回。
         if (!parser.init()) {
           ldpp_dout(dpp, 0) << "ERROR: failed to initialize xml parser for parsing multipart init response from server" << dendl;
           return set_cr_error(-EIO);
         }
 
+        // 按完整响应长度解析，格式错误时不能据此发起分片。
         if (!parser.parse(out_bl.c_str(), out_bl.length(), 1)) {
           string str(out_bl.c_str(), out_bl.length());
           ldpp_dout(dpp, 5) << "ERROR: failed to parse xml: " << str << dendl;
@@ -1233,16 +1536,19 @@ public:
         }
 
         try {
+          // 要求存在创建结果节点，此处未另行检查标识是否为空。
           RGWXMLDecoder::decode_xml("InitiateMultipartUploadResult", result, &parser, true);
         } catch (RGWXMLDecoder::err& err) {
           string str(out_bl.c_str(), out_bl.length());
           ldpp_dout(dpp, 5) << "ERROR: unexpected xml: " << str << dendl;
+          // 响应结构无法解码时同样返回输入输出错误。
           return set_cr_error(-EIO);
         }
       }
 
       ldpp_dout(dpp, 20) << "init multipart result: bucket=" << result.bucket << " key=" << result.key << " upload_id=" << result.upload_id << dendl;
 
+      // 解码完成后才写回上传标识，供下一阶段引用。
       *upload_id = result.upload_id;
 
       return set_cr_done();
@@ -1252,23 +1558,35 @@ public:
   }
 };
 
+// 用已上传的片号和目标标签请求服务端合并对象。
 class RGWAWSCompleteMultipartCR : public RGWCoroutine {
+  // 借用同步环境调度合并请求。
   RGWDataSyncCtx *sc;
+  // 沿用创建会话时选定的目标连接。
   RGWRESTConn *dest_conn;
+  // 合并请求发往上传各片所用的对象路径。
   const rgw_obj& dest_obj;
 
+  // 保留合并响应，等待请求结束后解析。
   bufferlist out_bl;
 
+  // 合并操作必须指向对应的上传会话。
   string upload_id;
 
+  // 将本次合并使用的分片清单封装为请求体。
   struct CompleteMultipartReq {
+    // 以片号为键保存快照，输出时依次取对应标签。
     map<int, rgw_sync_aws_multipart_part_info> parts;
 
+    // 复制分片表，序列化期间不再读取父协程的活动状态。
     explicit CompleteMultipartReq(const map<int, rgw_sync_aws_multipart_part_info>& _parts) : parts(_parts) {}
 
+    // 按目标协议生成分片列表。
     void dump_xml(Formatter *f) const {
+      // 有序映射按片号递增遍历，每项形成一个分片节点。
       for (auto p : parts) {
         f->open_object_section("Part");
+        // 传入映射键和目标端返回的标签，不发送源字节偏移。
         encode_xml("PartNumber", p.first, f);
         encode_xml("ETag", p.second.etag, f);
         f->close_section();
@@ -1276,13 +1594,20 @@ class RGWAWSCompleteMultipartCR : public RGWCoroutine {
     }
   } req_enc;
 
+  // 接收合并后的目标对象信息。
   struct CompleteMultipartResult {
+    // 声明了位置字段，但下方解码没有写入它。
     string location;
+    // 桶字段同时被用作位置和桶名的解码目标。
     string bucket;
+    // 保存应答中的对象名。
     string key;
+    // 这是合并结果的标签，与逐片标签不同。
     string etag;
 
+    // 解码合并结果，当前路径没有逐项校验回显值。
     void decode_xml(XMLObj *obj) {
+      // 位置先写入桶字段，随后读取桶名时可被覆盖。
       RGWXMLDecoder::decode_xml("Location", bucket, obj);
       RGWXMLDecoder::decode_xml("Bucket", bucket, obj);
       RGWXMLDecoder::decode_xml("Key", key, obj);
@@ -1291,6 +1616,7 @@ class RGWAWSCompleteMultipartCR : public RGWCoroutine {
   } result;
 
 public:
+  // 固定会话和分片清单以供异步提交。
   RGWAWSCompleteMultipartCR(RGWDataSyncCtx *_sc,
                         RGWRESTConn *_dest_conn,
                         const rgw_obj& _dest_obj,
@@ -1302,25 +1628,31 @@ public:
                                                    upload_id(_upload_id),
                                                    req_enc(_parts) {}
 
+  // 发送合并清单并核对响应是否包含预期结果节点。
   int operate(const DoutPrefixProvider *dpp) override {
     reenter(this) {
 
       yield {
+        // 查询参数选择已经上传各片的会话。
         rgw_http_param_pair params[] = { { "uploadId", upload_id.c_str() }, {nullptr, nullptr} };
         stringstream ss;
         XMLFormatter formatter;
 
+        // 用合并请求根节点包裹按片号排列的清单。
         encode_xml("CompleteMultipartUpload", req_enc, &formatter);
 
+        // 将序列化结果转入待发送的缓冲区。
         formatter.flush(ss);
 
         bufferlist bl;
         bl.append(ss.str());
 
+        // 向目标对象提交清单并保存原始响应。
         call(new RGWPostRawRESTResourceCR <bufferlist> (sc->cct, dest_conn, sc->env->http_manager,
                                                  obj_to_aws_path(dest_obj), params, nullptr, bl, &out_bl));
       }
 
+      // 此处失败的是合并请求，父协程将尝试中止会话。
       if (retcode < 0) {
         ldpp_dout(dpp, 0) << "ERROR: failed to initialize multipart upload for dest object=" << dest_obj << dendl;
         return set_cr_error(retcode);
@@ -1332,11 +1664,13 @@ public:
          * the least of our problem.
          */
         RGWXMLDecoder::XMLParser parser;
+        // 无法初始化结果解析器时返回输入输出错误。
         if (!parser.init()) {
           ldpp_dout(dpp, 0) << "ERROR: failed to initialize xml parser for parsing multipart init response from server" << dendl;
           return set_cr_error(-EIO);
         }
 
+        // 即使请求已返回，也必须能解析完整响应。
         if (!parser.parse(out_bl.c_str(), out_bl.length(), 1)) {
           string str(out_bl.c_str(), out_bl.length());
           ldpp_dout(dpp, 5) << "ERROR: failed to parse xml: " << str << dendl;
@@ -1344,16 +1678,19 @@ public:
         }
 
         try {
+          // 强制要求合并结果节点，只有错误节点的响应不能视为成功。
           RGWXMLDecoder::decode_xml("CompleteMultipartUploadResult", result, &parser, true);
         } catch (RGWXMLDecoder::err& err) {
           string str(out_bl.c_str(), out_bl.length());
           ldpp_dout(dpp, 5) << "ERROR: unexpected xml: " << str << dendl;
+          // 解码失败时向上报告错误，无法据此确认远端最终状态。
           return set_cr_error(-EIO);
         }
       }
 
       ldpp_dout(dpp, 20) << "complete multipart result: location=" << result.location << " bucket=" << result.bucket << " key=" << result.key << " etag=" << result.etag << dendl;
 
+      // 请求和结果结构均通过后才允许父协程清除上传状态。
       return set_cr_done();
     }
 
@@ -1362,16 +1699,23 @@ public:
 };
 
 
+// 依次尝试中止远端会话和删除本地进度，两步都允许失败。
 class RGWAWSStreamAbortMultipartUploadCR : public RGWCoroutine {
+  // 同步环境同时提供目标请求调度和本地存储驱动。
   RGWDataSyncCtx *sc;
+  // 借用目标规则持有的连接。
   RGWRESTConn *dest_conn;
+  // 目标对象由等待清理的上层协程持有。
   const rgw_obj& dest_obj;
+  // 复制本地状态对象地址，独立于远端对象路径。
   const rgw_raw_obj status_obj;
 
+  // 保留要中止的旧会话标识。
   string upload_id;
 
 public:
 
+  // 同时绑定远端会话与本地进度，清理时依次使用。
   RGWAWSStreamAbortMultipartUploadCR(RGWDataSyncCtx *_sc,
                                 RGWRESTConn *_dest_conn,
                                 const rgw_obj& _dest_obj,
@@ -1382,18 +1726,24 @@ public:
                                                             status_obj(_status_obj),
                                                             upload_id(_upload_id) {}
 
+  // 清理协程只报告尝试结束，原始业务错误由调用方保存。
   int operate(const DoutPrefixProvider *dpp) override {
     reenter(this) {
+      // 先等待目标服务中止该会话。
       yield call(new RGWAWSAbortMultipartCR(sc, dest_conn, dest_obj, upload_id));
+      // 即使远端中止失败，也继续尝试删除本地记录。
       if (retcode < 0) {
         ldpp_dout(dpp, 0) << "ERROR: failed to abort multipart upload dest obj=" << dest_obj << " upload_id=" << upload_id << " retcode=" << retcode << dendl;
         /* ignore error, best effort */
       }
+      // 再通过本地驱动删除日志池中的状态对象。
       yield call(new RGWRadosRemoveCR(sc->env->driver, status_obj));
+      // 删除失败可能留下旧进度，此处只记录错误。
       if (retcode < 0) {
         ldpp_dout(dpp, 0) << "ERROR: failed to remove sync status obj obj=" << status_obj << " retcode=" << retcode << dendl;
         /* ignore error, best effort */
       }
+      // 两步均已尝试，不代表两端都已清理成功。
       return set_cr_done();
     }
 
@@ -1401,31 +1751,49 @@ public:
   }
 };
 
+// 管理单个对象从读取已有进度到分片上传、合并和清理的全过程。
 class RGWAWSStreamObjToCloudMultipartCR : public RGWCoroutine {
+  // 借用同步上下文取得源站点标识。
   RGWDataSyncCtx *sc;
+  // 日志池和状态读写驱动由同步环境提供。
   RGWDataSyncEnv *sync_env;
+  // 引用实例配置以读取最小片长。
   AWSSyncConfig& conf;
+  // 所有范围读取使用同一源站点连接。
   RGWRESTConn *source_conn;
+  // 持有目标规则，保证各阶段共用同一目标连接。
   std::shared_ptr<AWSSyncConfig_Profile> target;
+  // 借用上层回调保存的源对象。
   const rgw_obj& src_obj;
+  // 借用已完成路径映射的目标对象。
   const rgw_obj& dest_obj;
 
+  // 本轮属性查询得到的对象总字节数。
   uint64_t obj_size;
+  // 此成员未参与恢复比较，实际使用源属性中的标签。
   string src_etag;
+  // 当前源快照用于判定旧进度是否适用。
   rgw_sync_aws_src_obj_properties src_properties;
+  // 新建会话时从这份对象信息构造授权和元数据。
   rgw_rest_obj rest_obj;
 
+  // 保存或恢复会话标识、分片游标和已收集的标签。
   rgw_sync_aws_multipart_upload_info status;
 
+  // 仅初始化会话时准备对象级请求头。
   map<string, string> new_attrs;
 
+  // 指向有序表中的当前片，挂起恢复后可访问回填的标签。
   rgw_sync_aws_multipart_part_info *pcur_part_info{nullptr};
 
+  // 清理子协程会改写返回码，先用此字段保留原错误。
   int ret_err{0};
 
+  // 同步日志池中的单对象进度记录。
   rgw_raw_obj status_obj;
 
 public:
+  // 复制源快照和对象属性，并用同步管道确定进度对象地址。
   RGWAWSStreamObjToCloudMultipartCR(RGWDataSyncCtx *_sc,
 				    rgw_bucket_sync_pipe& _sync_pipe,
                                 AWSSyncConfig& _conf,
@@ -1446,59 +1814,83 @@ public:
                                                    obj_size(_obj_size),
                                                    src_properties(_src_properties),
                                                    rest_obj(_rest_obj),
+                                                   // 状态放在当前站点的日志池中。
                                                    status_obj(sync_env->svc->zone->get_zone_params().log_pool,
+                                                              // 名称包含来源站点、源桶、对象名和版本，异桶映射时还包含目标桶。
                                                               RGWBucketPipeSyncStatusManager::obj_status_oid(_sync_pipe, sc->source_zone, src_obj)) {
   }
 
 
+  // 尝试沿用已有会话，逐片写入进度后提交合并。
   int operate(const DoutPrefixProvider *dpp) override {
     reenter(this) {
+      // 关闭缺失时返回空值的选项，保留未找到状态这一分支。
       yield call(new RGWSimpleRadosReadCR<rgw_sync_aws_multipart_upload_info>(
 		   dpp, sync_env->driver, status_obj, &status, false));
 
+      // 除不存在以外的读取错误直接返回，避免覆盖无法读取的进度。
       if (retcode < 0 && retcode != -ENOENT) {
         ldpp_dout(dpp, 0) << "ERROR: failed to read sync status of object " << src_obj << " retcode=" << retcode << dendl;
         return retcode;
       }
 
+      // 只有成功读到状态才检查源对象是否仍与上次一致。
       if (retcode >= 0) {
         /* check here that mtime and size did not change */
 
+        // 修改时间、大小或标签任一变化就放弃旧会话，未比较版本代次。
         if (status.src_properties.mtime != src_properties.mtime || status.obj_size != obj_size ||
             status.src_properties.etag != src_properties.etag) {
+          // 等待旧会话和本地状态的清理尝试结束。
           yield call(new RGWAWSStreamAbortMultipartUploadCR(sc, target->conn.get(), dest_obj, status_obj, status.upload_id));
+          // 强制走新建分支，此处没有重置内存中的偏移和分片表。
           retcode = -ENOENT;
         }
       }
 
+      // 初次上传与放弃旧会话共用此入口。
       if (retcode == -ENOENT) {
+        // 会话创建前一次性生成对象元数据和授权头。
         RGWAWSStreamPutCRF::init_send_attrs(dpp, sc->cct, rest_obj, src_properties, target.get(), &new_attrs);
 
+        // 输出地址指向会话标识，此处传入的状态大小尚未按本轮赋值，初始化协程也不使用该大小发请求。
         yield call(new RGWAWSInitMultipartCR(sc, target->conn.get(), dest_obj, status.obj_size, std::move(new_attrs), &status.upload_id));
+        // 初始化失败时不进入发片循环。
         if (retcode < 0) {
           return set_cr_error(retcode);
         }
 
+        // 取得会话标识后再保存本轮大小和源属性。
         status.obj_size = obj_size;
         status.src_properties = src_properties;
 #define MULTIPART_MAX_PARTS 10000
+        // 按一万片估算片长下界，这里使用整数除法向下取整。
         uint64_t min_part_size = obj_size / MULTIPART_MAX_PARTS;
+        // 取配置下限与估算值中的较大者，结果存入三十二位片长字段。
         status.part_size = std::max(conf.s3.multipart_min_part_size, min_part_size);
+        // 总片数向上取整以覆盖末尾不足一片的字节。
         status.num_parts = (obj_size + status.part_size - 1) / status.part_size;
+        // 新会话从片号一开始，此处只重设片号。
         status.cur_part = 1;
       }
 
+      // 恢复时直接使用读出的片号，每轮保存状态之后才递增。
       for (; (uint32_t)status.cur_part <= status.num_parts; ++status.cur_part) {
         yield {
+          // 取出或新建当前片记录，重用片号时会改写原有范围。
           rgw_sync_aws_multipart_part_info& cur_part_info = status.parts[status.cur_part];
           cur_part_info.part_num = status.cur_part;
+          // 本片从当前字节偏移开始，末片长度按剩余字节截取。
           cur_part_info.ofs = status.cur_ofs;
           cur_part_info.size = std::min((uint64_t)status.part_size, status.obj_size - status.cur_ofs);
 
+          // 保留表项地址供子协程结束后读取。
           pcur_part_info = &cur_part_info;
 
+          // 在提交前就按整片长度推进偏移，此时片号仍指向本片。
           status.cur_ofs += status.part_size;
 
+          // 子协程使用已保存的源条件读取本片，将目标标签写回表项。
           call(new RGWAWSStreamObjToCloudMultipartPartCR(sc,
                                                              source_conn, src_obj,
                                                              target,
@@ -1509,14 +1901,19 @@ public:
                                                              &cur_part_info.etag));
         }
 
+        // 传输失败或缺失目标标签都放弃本次会话。
         if (retcode < 0) {
           ldpp_dout(dpp, 0) << "ERROR: failed to sync obj=" << src_obj << ", sync via multipart upload, upload_id=" << status.upload_id << " part number " << status.cur_part << " (error: " << cpp_strerror(-retcode) << ")" << dendl;
+          // 先保存本片错误，防止清理结果掩盖失败原因。
           ret_err = retcode;
+          // 等待两端清理尝试，再把原错误传给外层。
           yield call(new RGWAWSStreamAbortMultipartUploadCR(sc, target->conn.get(), dest_obj, status_obj, status.upload_id));
           return set_cr_error(ret_err);
         }
 
+        // 写协程构造时就编码本片片号和下一片偏移，恢复时会用原片号读取新位置。
         yield call(new RGWSimpleRadosWriteCR<rgw_sync_aws_multipart_upload_info>(dpp, sync_env->driver, status_obj, status));
+        // 保存失败只记日志，后续仍可用内存中的分片表继续上传。
         if (retcode < 0) {
           ldpp_dout(dpp, 0) << "ERROR: failed to store multipart upload state, retcode=" << retcode << dendl;
           /* continue with upload anyway */
@@ -1524,79 +1921,110 @@ public:
         ldpp_dout(dpp, 20) << "sync of object=" << src_obj << " via multipart upload, finished sending part #" << status.cur_part << " etag=" << pcur_part_info->etag << dendl;
       }
 
+      // 所有片已返回标签，向目标端提交按片号排序的合并清单。
       yield call(new RGWAWSCompleteMultipartCR(sc, target->conn.get(), dest_obj, status.upload_id, status.parts));
+      // 合并请求或响应解析失败都进入中止路径。
       if (retcode < 0) {
         ldpp_dout(dpp, 0) << "ERROR: failed to complete multipart upload of obj=" << src_obj << " (error: " << cpp_strerror(-retcode) << ")" << dendl;
+        // 单独保留合并错误，清理完毕后仍返回它。
         ret_err = retcode;
+        // 尝试中止该会话并删除本地进度。
         yield call(new RGWAWSStreamAbortMultipartUploadCR(sc, target->conn.get(), dest_obj, status_obj, status.upload_id));
         return set_cr_error(ret_err);
       }
 
       /* remove status obj */
+      // 合并成功后只需删除本地进度，无需再中止远端会话。
       yield call(new RGWRadosRemoveCR(sync_env->driver, status_obj));
+      // 本地清理失败不改变上传成功的返回值。
       if (retcode < 0) {
         ldpp_dout(dpp, 0) << "ERROR: failed to abort multipart upload obj=" << src_obj << " upload_id=" << status.upload_id << " part number " << status.cur_part << " (" << cpp_strerror(-retcode) << ")" << dendl;
         /* ignore error, best effort */
       }
+      // 上层据此结束本次对象传输，进度对象仍有可能残留。
       return set_cr_done();
     }
 
     return 0;
   }
 };
+// 按目标类型解码可选的源属性，区分缺省值和损坏值。
 template <class T>
 int decode_attr(map<string, bufferlist>& attrs, const char *attr_name, T *result, T def_val)
 {
   map<string, bufferlist>::iterator iter = attrs.find(attr_name);
+  // 属性不存在时写入调用者给定的默认值并返回成功。
   if (iter == attrs.end()) {
     *result = def_val;
     return 0;
   }
   bufferlist& bl = iter->second;
+  // 存在但为空也视同缺省。
   if (bl.length() == 0) {
     *result = def_val;
     return 0;
   }
   auto bliter = bl.cbegin();
   try {
+    // 非空时按调用者指定的整数类型解码。
     decode(*result, bliter);
   } catch (buffer::error& err) {
+    // 损坏值返回输入输出错误，是否继续上传由回调决定。
     return -EIO;
   }
   return 0;
 }
 
 // maybe use Fetch Remote Obj instead?
+// 源端查询成功后选择目标、准备桶并决定上传方式。
 class RGWAWSHandleRemoteObjCBCR: public RGWStatRemoteObjCBCR {
+  // 管道副本同时保留源桶和目标桶信息。
   rgw_bucket_sync_pipe sync_pipe;
+  // 从模块实例借用配置和连接，生命周期覆盖本次回调。
   AWSSyncInstanceEnv& instance;
 
+  // 源事件代次将写入目标对象的自定义元数据。
   uint64_t versioned_epoch{0};
 
+  // 按源站点查找的连接仅用于下载。
   RGWRESTConn *source_conn{nullptr};
+  // 目标规则同时决定上传连接、路径和授权映射。
   std::shared_ptr<AWSSyncConfig_Profile> target;
+  // 该缓冲区未接收建桶响应，实际响应存入下方输出缓冲区。
   bufferlist res;
+  // 建桶记录属于本对象回调，其他对象的回调不会共享。
   unordered_map <string, bool> bucket_created;
+  // 分段分支另建同名局部对象来解析源属性。
   rgw_rest_obj rest_obj;
+  // 保存源属性解码结果，与子协程返回码分开。
   int ret{0};
 
+  // 来源站点短标识缺省为零。
   uint32_t src_zone_short_id{0};
+  // 源归置组版本会随条件读取传入。
   uint64_t src_pg_ver{0};
 
+  // 建桶失败时从原始应答中识别已拥有该桶的情形。
   bufferlist out_bl;
 
+  // 仅提取判断建桶错误能否接受所需的代码。
   struct CreateBucketResult {
+    // 服务端错误代码决定能否继续上传。
     string code;
 
+    // 从错误节点提取代码供精确匹配。
     void decode_xml(XMLObj *obj) {
       RGWXMLDecoder::decode_xml("Code", code, obj);
     }
   } result;
 
+  // 为下层读取协程持有源对象及版本。
   rgw_obj src_obj;
+  // 为建桶及后续上传持有最终映射路径。
   rgw_obj dest_obj;
 
 public:
+  // 以源桶初始化查询回调，另外保留管道和日志代次。
   RGWAWSHandleRemoteObjCBCR(RGWDataSyncCtx *_sc,
                             rgw_bucket_sync_pipe& _sync_pipe,
                             rgw_obj_key& _key,
@@ -1609,13 +2037,18 @@ public:
   ~RGWAWSHandleRemoteObjCBCR(){
   }
 
+  // 补全源条件和两端地址，等待目标桶可用后启动传输。
   int operate(const DoutPrefixProvider *dpp) override {
     reenter(this) {
+      // 先读取归置组版本，缺项以零代替。
       ret = decode_attr(attrs, RGW_ATTR_PG_VER, &src_pg_ver, (uint64_t)0);
+      // 解码失败只记录错误，并跳过来源站点解码。
       if (ret < 0) {
         ldpp_dout(dpp, 0) << "ERROR: failed to decode pg ver attr, ignoring" << dendl;
       } else {
+        // 归置组版本可读时再取来源站点短标识。
         ret = decode_attr(attrs, RGW_ATTR_SOURCE_ZONE, &src_zone_short_id, (uint32_t)0);
+        // 来源站点解码失败时清零归置组版本，仍继续复制。
         if (ret < 0) {
           ldpp_dout(dpp, 0) << "ERROR: failed to decode source zone short_id attr, ignoring" << dendl;
           src_pg_ver = 0; /* all or nothing */
@@ -1627,30 +2060,39 @@ public:
                               << " zone_short_id=" << src_zone_short_id << " pg_ver=" << src_pg_ver
                               << dendl;
 
+      // 通过站点服务查找本轮同步来源的读取连接。
       source_conn = sync_env->svc->zone->get_zone_conn(sc->source_zone);
+      // 没有源连接就无法下载，建桶之前返回参数错误。
       if (!source_conn) {
         ldpp_dout(dpp, 0) << "ERROR: cannot find http connection to zone " << sc->source_zone << dendl;
         return set_cr_error(-EINVAL);
       }
 
+      // 规则匹配使用管道的源桶。
       instance.get_profile(sync_pipe.info.source_bs.bucket, &target);
+      // 路径展开使用目标桶信息，源桶与目标桶可以不同。
       instance.conf.get_target(target, sync_pipe.dest_bucket_info, key, &dest_obj.bucket.name, &dest_obj.key.name);
 
+      // 本回调尚未确认目标桶时先发起建桶请求。
       if (bucket_created.find(dest_obj.bucket.name) == bucket_created.end()){
         yield {
           ldpp_dout(dpp, 0) << "AWS: creating bucket " << dest_obj.bucket.name << dendl;
           bufferlist bl;
+          // 使用目标连接对桶名执行空正文写入，并保留错误响应。
           call(new RGWPutRawRESTResourceCR <bufferlist> (sc->cct, target->conn.get(),
                                                   sync_env->http_manager,
                                                   dest_obj.bucket.name, nullptr, bl, &out_bl));
         }
+        // 仅在建桶请求失败时尝试识别可接受的重复创建。
         if (retcode < 0 ) {
           RGWXMLDecoder::XMLParser parser;
+          // 解析器初始化失败时保留建桶请求的错误码。
           if (!parser.init()) {
             ldpp_dout(dpp, 0) << "ERROR: failed to initialize xml parser for parsing multipart init response from server" << dendl;
             return set_cr_error(retcode);
           }
 
+          // 响应不是有效的 XML 时不能推定桶归当前身份所有。
           if (!parser.parse(out_bl.c_str(), out_bl.length(), 1)) {
             string str(out_bl.c_str(), out_bl.length());
             ldpp_dout(dpp, 5) << "ERROR: failed to parse xml: " << str << dendl;
@@ -1658,53 +2100,68 @@ public:
           }
 
           try {
+            // 必须能从错误根节点提取服务端错误信息。
             RGWXMLDecoder::decode_xml("Error", result, &parser, true);
           } catch (RGWXMLDecoder::err& err) {
             string str(out_bl.c_str(), out_bl.length());
             ldpp_dout(dpp, 5) << "ERROR: unexpected xml: " << str << dendl;
+            // 响应结构不符时原样返回建桶错误。
             return set_cr_error(retcode);
           }
 
+          // 只有明确表示该桶已归当前请求者所有的冲突才允许继续。
           if (result.code != "BucketAlreadyOwnedByYou") {
             return set_cr_error(retcode);
           }
         }
 
+        // 建桶成功或确认已有所有权后记录桶名。
         bucket_created[dest_obj.bucket.name] = true;
       }
 
       yield {
+        // 在父协程成员中保存源对象，子协程可跨挂起引用它。
         src_obj.bucket = src_bucket;
         src_obj.key = key;
 
         /* init output */
+        // 把属性查询结果和事件代次组装成同一份源快照。
         rgw_sync_aws_src_obj_properties src_properties;
         src_properties.mtime = mtime;
         src_properties.etag = etag;
+        // 传入可用的来源标识和版本，供后续条件读取。
         src_properties.zone_short_id = src_zone_short_id;
         src_properties.pg_ver = src_pg_ver;
         src_properties.versioned_epoch = versioned_epoch;
 
+        // 仅严格小于阈值时整传，恰好相等也会走分段路径。
         if (size < instance.conf.s3.multipart_sync_threshold) {
+          // 整传从流式读取取得属性并准备一次目标写入。
           call(new RGWAWSStreamObjToCloudPlainCR(sc, source_conn, src_obj,
                                                  src_properties,
                                                  target,
                                                  dest_obj));
         } else {
+          // 分段上传必须在读取第一片之前准备对象级属性。
           rgw_rest_obj rest_obj;
+          // 先记录源键，生成目标元数据时需要原始名称和版本。
           rest_obj.init(key);
+          // 将查询返回的头和策略转成上传属性，解析错误在这里转为参数错误。
           if (do_decode_rest_obj(dpp, sc->cct, attrs, headers, &rest_obj)) {
             ldpp_dout(dpp, 0) << "ERROR: failed to decode rest obj out of headers=" << headers << ", attrs=" << attrs << dendl;
             return set_cr_error(-EINVAL);
           }
+          // 将对象大小和快照一并交给分段状态机。
           call(new RGWAWSStreamObjToCloudMultipartCR(sc, sync_pipe, instance.conf, source_conn, src_obj,
                                                      target, dest_obj, size, src_properties, rest_obj));
         }
       }
+      // 两条上传路径的失败都通过查询回调返回。
       if (retcode < 0) {
         return set_cr_error(retcode);
       }
 
+      // 目标传输协程成功结束后才完成本次对象回调。
       return set_cr_done();
     }
 
@@ -1712,11 +2169,16 @@ public:
   }
 };
 
+// 在公共远端属性查询流程上接入云端上传。
 class RGWAWSHandleRemoteObjCR : public RGWCallStatRemoteObjCR {
+  // 保存源桶与目标桶之间的映射，供查询完成后使用。
   rgw_bucket_sync_pipe sync_pipe;
+  // 引用已完成连接初始化的模块环境。
   AWSSyncInstanceEnv& instance;
+  // 保留日志代次，属性查询不会重新生成它。
   uint64_t versioned_epoch;
 public:
+  // 以源桶及版本键发起查询，另存构造回调所需的信息。
   RGWAWSHandleRemoteObjCR(RGWDataSyncCtx *_sc,
                               rgw_bucket_sync_pipe& _sync_pipe, rgw_obj_key& _key,
                               AWSSyncInstanceEnv& _instance, uint64_t _versioned_epoch) : RGWCallStatRemoteObjCR(_sc, _sync_pipe.info.source_bs.bucket, _key),
@@ -1726,38 +2188,53 @@ public:
 
   ~RGWAWSHandleRemoteObjCR() {}
 
+  // 由基类在属性查询成功后创建云端上传协程。
   RGWStatRemoteObjCBCR *allocate_callback() override {
     return new RGWAWSHandleRemoteObjCBCR(sc, sync_pipe, key, instance, versioned_epoch);
   }
 };
 
+// 普通删除事件直接转换成云端对象删除请求。
 class RGWAWSRemoveRemoteObjCBCR : public RGWCoroutine {
+  // 从借用的上下文取得网络请求管理器。
   RGWDataSyncCtx *sc;
+  // 目标规则由源桶匹配，保留到删除应答返回。
   std::shared_ptr<AWSSyncConfig_Profile> target;
+  // 管道副本提供计算目标路径所需的桶信息。
   rgw_bucket_sync_pipe sync_pipe;
+  // 版本键与上传时使用相同的名称编码。
   rgw_obj_key key;
+  // 事件时间用于记录日志，未作为删除条件发送。
   ceph::real_time mtime;
+  // 通过实例复用上传时的路径模板。
   AWSSyncInstanceEnv& instance;
+  // 此成员未用于接收删除结果，实际判断协程返回码。
   int ret{0};
 public:
+  // 复制事件参数，删除无需再查询可能已不存在的源对象。
   RGWAWSRemoveRemoteObjCBCR(RGWDataSyncCtx *_sc,
                           rgw_bucket_sync_pipe& _sync_pipe, rgw_obj_key& _key, const ceph::real_time& _mtime,
                           AWSSyncInstanceEnv& _instance) : RGWCoroutine(_sc->cct), sc(_sc),
                                                         sync_pipe(_sync_pipe), key(_key),
                                                         mtime(_mtime), instance(_instance) {}
+  // 重新计算云端路径并等待删除结果。
   int operate(const DoutPrefixProvider *dpp) override {
     reenter(this) {
       ldpp_dout(dpp, 0) << ": remove remote obj: z=" << sc->source_zone
                               << " b=" <<sync_pipe.info.source_bs.bucket << " k=" << key << " mtime=" << mtime << dendl;
       yield {
+        // 和上传一样按源桶选择目标规则。
         instance.get_profile(sync_pipe.info.source_bs.bucket, &target);
+        // 用目标桶信息和源版本键展开完整路径。
         string path =  instance.conf.get_path(target, sync_pipe.dest_bucket_info, key);
         ldpp_dout(dpp, 0) << "AWS: removing aws object at" << path << dendl;
 
+        // 直接删除映射对象，不附加上传会话或版本查询参数。
         call(new RGWDeleteRESTResourceCR(sc->cct, target->conn.get(),
                                          sc->env->http_manager,
                                          path, nullptr /* params */));
       }
+      // 远端错误直接回传，是否忽略由上层决定。
       if (retcode < 0) {
         return set_cr_error(retcode);
       }
@@ -1769,59 +2246,78 @@ public:
 };
 
 
+// 把数据同步驱动的对象事件分派给云端上传或删除协程。
 class RGWAWSDataSyncModule: public RGWDataSyncModule {
+  // 保存创建模块时提供的网关上下文。
   CephContext *cct;
+  // 数据处理器持有实例配置，多个对象回调借用它。
   AWSSyncInstanceEnv instance;
 public:
+  // 将工厂解析的配置复制到实例环境。
   RGWAWSDataSyncModule(CephContext *_cct, AWSSyncConfig& _conf) :
                   cct(_cct),
                   instance(_conf) {
   }
 
+  // 由驱动提供同步实例号，再展开路径和构造连接。
   void init(RGWDataSyncCtx *sc, uint64_t instance_id) override {
     instance.init(sc, instance_id);
   }
 
   ~RGWAWSDataSyncModule() {}
 
+  // 为新增或逻辑头关联事件安排查询和上传，不转发站点轨迹。
   RGWCoroutine *sync_object(const DoutPrefixProvider *dpp, RGWDataSyncCtx *sc, rgw_bucket_sync_pipe& sync_pipe, rgw_obj_key& key,
                             std::optional<uint64_t> versioned_epoch,
                             const rgw_zone_set_entry& source_trace_entry,
                             rgw_zone_set *zones_trace) override {
     ldout(sc->cct, 0) << instance.id << ": sync_object: b=" << sync_pipe.info.source_bs.bucket << " k=" << key << " versioned_epoch=" << versioned_epoch.value_or(0) << dendl;
+    // 未提供版本代次时传零，真正的上传在源属性查询后启动。
     return new RGWAWSHandleRemoteObjCR(sc, sync_pipe, key, instance, versioned_epoch.value_or(0));
   }
+  // 以对象版本键决定删除路径，版本化标志不改变请求构造。
   RGWCoroutine *remove_object(const DoutPrefixProvider *dpp, RGWDataSyncCtx *sc, rgw_bucket_sync_pipe& sync_pipe, rgw_obj_key& key, real_time& mtime, bool versioned, uint64_t versioned_epoch,
                               rgw_zone_set *zones_trace) override {
     ldout(sc->cct, 0) <<"rm_object: b=" << sync_pipe.info.source_bs.bucket << " k=" << key << " mtime=" << mtime << " versioned=" << versioned << " versioned_epoch=" << versioned_epoch << dendl;
+    // 返回待调度的删除协程，不在此处访问云端。
     return new RGWAWSRemoveRemoteObjCBCR(sc, sync_pipe, key, mtime, instance);
   }
+  // 云模块未实现删除标记，返回空任务不会触发普通删除。
   RGWCoroutine *create_delete_marker(const DoutPrefixProvider *dpp, RGWDataSyncCtx *sc, rgw_bucket_sync_pipe& sync_pipe, rgw_obj_key& key, real_time& mtime,
                                      rgw_bucket_entry_owner& owner, bool versioned, uint64_t versioned_epoch,
                                      rgw_zone_set *zones_trace) override {
     ldout(sc->cct, 0) <<"AWS Not implemented: create_delete_marker: b=" << sync_pipe.info.source_bs.bucket << " k=" << key << " mtime=" << mtime
                             << " versioned=" << versioned << " versioned_epoch=" << versioned_epoch << dendl;
+    // 调用栈将空任务的返回码置零，源端标记不会在目标端生成对应请求。
     return NULL;
   }
 };
 
+// 站点模块实例内嵌云端数据处理器。
 class RGWAWSSyncModuleInstance : public RGWSyncModuleInstance {
+  // 处理器随实例一同销毁，调用方不能单独释放。
   RGWAWSDataSyncModule data_handler;
 public:
+  // 从已校验的配置建立实例内的处理器。
   RGWAWSSyncModuleInstance(CephContext *cct, AWSSyncConfig& _conf) : data_handler(cct, _conf) {}
+  // 借出成员地址供同步驱动分派事件。
   RGWDataSyncModule *get_data_handler() override {
     return &data_handler;
   }
 };
 
+// 先解析云端规则和分段参数，再向站点服务交付实例。
 int RGWAWSSyncModule::create_instance(const DoutPrefixProvider *dpp, CephContext *cct, const JSONFormattable& config,  RGWSyncModuleInstanceRef *instance){
   AWSSyncConfig conf;
 
+  // 配置初始化包括根规则和每条显式路由的校验。
   int r = conf.init(dpp, cct, config);
+  // 失败时保持调用方原有的实例引用不变。
   if (r < 0) {
     return r;
   }
 
+  // 实例保存配置副本，局部配置可随工厂返回销毁。
   instance->reset(new RGWAWSSyncModuleInstance(cct, conf));
   return 0;
 }
