@@ -68,18 +68,26 @@ void MetaRequest::dump(Formatter *f) const
   f->dump_unsigned("owner_gid", head.owner_gid);
 }
 
+// 固定主路径对应的目录项，供发送时编码租约和回包时更新缓存。
 void MetaRequest::set_dentry(DentryRef dn) {
+  // 已关联有效目录项时禁止覆盖，避免路径与释放记录失配。
   ceph_assert(_dentry.get() == NULL);
+  // 将参数持有的引用移入请求，调用方结束局部作用域后仍可访问。
   _dentry = std::move(dn);
 }
+// 借用主目录项，未绑定目录项的请求返回空指针。
 Dentry *MetaRequest::dentry() {
   return _dentry.get();
 }
 
+// 为重命名单独保留源目录项，目标目录项仍由主路径持有。
 void MetaRequest::set_old_dentry(DentryRef dn) {
+  // 源目录项槽位也只允许在空闲时写入。
   ceph_assert(_old_dentry.get() == NULL);
+  // 保留源项直到请求释放，供编码旧目录的能力和名称租约。
   _old_dentry = std::move(dn);
 }
+// 仅返回源项地址，调用者不会因此多持有一个引用。
 Dentry *MetaRequest::old_dentry() {
   return _old_dentry.get();
 }
