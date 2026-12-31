@@ -5,4 +5,5 @@
 #include <vector>
 #include "common/options.h"
 
+// 调用方按值取得全部配置项定义，按名称建索引时仍需检查重名。
 std::vector<Option> build_options();
