@@ -20,8 +20,11 @@ namespace journal {
 
 class JournalMetadata;
 
+// 接收日志头缓存更新，监听者由注册方持有并在销毁前移除。
 struct JournalMetadataListener {
+  // 派生监听者自行释放资源，元数据对象只登记指针。
   virtual ~JournalMetadataListener() {};
+  // 在元数据锁外读取新缓存，回调内同步增删监听者会等待本轮通知结束。
   virtual void handle_update(JournalMetadata *) = 0;
 };
 
