@@ -18,4 +18,5 @@
 
 #include "include/buffer_fwd.h"
 
+// 管理命令完成时一并传递状态、借用的错误文本和可修改的输出缓冲链，跨回调保留内容需自行接管或复制。
 typedef std::function<void(int,std::string_view,ceph::buffer::list&)> asok_finisher;
