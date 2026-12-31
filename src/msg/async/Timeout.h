@@ -22,6 +22,7 @@
 
 #include <time.h> // for struct timeval
 
+// 将事件中心给出的有限等待时间换算成轮询接口使用的整数毫秒。
 /**
  * Convert the given `struct timeval` to milliseconds.
  *
@@ -32,9 +33,11 @@ constexpr int
 timeout_to_milliseconds(const struct timeval &tv) noexcept
 {
   /* round up to the next millisecond so we don't wake up too early */
+  // 整秒直接换算，剩余微秒向上取整，例如一微秒传给轮询接口的是一毫秒。
   return tv.tv_sec * 1000 + div_round_up(tv.tv_usec, 1000);
 }
 
+// 允许调用方用空指针表示没有等待期限。
 /**
  * This overload makes the timeout optional; on nullptr, it returns
  * -1.
@@ -42,6 +45,7 @@ timeout_to_milliseconds(const struct timeval &tv) noexcept
 constexpr int
 timeout_to_milliseconds(const struct timeval *tv) noexcept
 {
+  // 空指针传给轮询接口的是负一，显式零时长则立即检查并返回。
   return tv != nullptr ? timeout_to_milliseconds(*tv) : -1;
 }
 
