@@ -6,12 +6,15 @@
 
 namespace librbd {
 
+// 删除请求只需声明队列指针，这里无需引入队列实现。
 namespace asio { struct ContextWQ; }
 
 namespace image {
 
+// 按镜像上下文类型集中选择镜像请求依赖的工作队列类型。
 template <typename ImageCtxT>
 struct TypeTraits {
+  // RemoveRequest 用此别名接收调度异步操作的队列。
   typedef asio::ContextWQ ContextWQ;
 };
 
