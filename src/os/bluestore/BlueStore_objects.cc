@@ -97,7 +97,7 @@ bluestore::OnodeRef bluestore::OnodeSpace::add_onode(const ghobject_t& oid,
     return p.first->second;
   }
   ldout(cache->cct, 20) << __func__ << " " << oid << " " << o << dendl;
-  // 将新节点计入缓存，固定期间不要求立即进入淘汰链表。
+  // 调用者和名字表都持有新节点，_add 只计数，解除固定时再按 exists 决定挂入 LRU 或摘表。
   cache->_add(o.get(), 1);
   // 新增条目后尝试回收分片中可淘汰的节点。
   cache->_trim_some();
@@ -196,7 +196,7 @@ void bluestore::OnodeSpace::rename(
   OnodeRef o = po->second;
 
   // install a non-existent onode at old location
-  // 沿用旧键构造 exists 为假的节点，交还调用者在事务中保活。
+  // 沿用旧键构造不存在的占位，_rename 返回前会用 note_modified_object 将它留在事务中。
   oldo.reset(new Onode(o->c, old_oid, o->key));
   // 让旧名查询命中占位，防止旧键删除生效前从 KV 读回原对象。
   po->second = oldo;
@@ -282,7 +282,7 @@ bluestore::Collection::Collection(BlueStore* store_,
 {
 }
 
-// 由排序队列判断是否还需等待队尾的 KV_DONE。
+// 在排序队列锁内检查队尾并按需挂入回调，与 _txc_committed_kv 分发回调互斥。
 bool bluestore::Collection::flush_commit(Context* c)
 {
   // 返回假表示回调已挂到队尾事务，返回真时没有接管回调。
@@ -292,7 +292,7 @@ bool bluestore::Collection::flush_commit(Context* c)
 // 等到集合队尾已提交给 KV 或队列清空。
 void bluestore::Collection::flush()
 {
-  // 排序队列按秒复查，超时只记录日志并继续等待。
+  // 每轮最多等一秒，超时继续复查队尾是否达到 KV_SUBMITTED，无需等到 KV_DONE。
   osr->flush();
 }
 
@@ -461,7 +461,7 @@ BlueStore::OnodeRef bluestore::Collection::get_onode(
   // 显式创建跳过读取时沿用缺失结果。
   int r = -ENOENT;
   Onode* on;
-  // 普通写虽允许隐式创建，仍需先恢复可能已有的元数据。
+  // 缓存未命中时只有 OP_CREATE 跳过查库，OP_WRITE 即使允许创建也要先查旧值。
   if (!is_createop) {
     // 以显式字节长度传递二进制键，保留其中的零字节。
     r = store->get_kv()->get(PREFIX_OBJ, key.c_str(), key.size(), &v);
@@ -1714,7 +1714,7 @@ bluestore::Onode* bluestore::Onode::create_decode(
   auto on = std::unique_ptr<Onode>(
     new Onode(c.get(), oid, (const mempool::bluestore_cache_meta::string)(key)));
 
-  // 非空值需完整恢复 Blob、引用和属性。
+  // 非空主记录包含属性和跨片 Blob，独立映射分片留待按范围加载。
   if (v.length()) {
     // 让完整解码器把映射装入新节点自己的索引。
     BlueStore::ExtentMap::ExtentDecoderFull edecoder(on->extent_map);
@@ -1752,7 +1752,7 @@ bluestore::Onode* bluestore::Onode::create_decode(
   return on.release();
 }
 
-// 等待本对象修改已提交给 KV，使直接查库的路径能读到相应变化。
+// 直接查询 OMAP 前等本对象的修改提交给 KV，延迟数据写入仍可能在途。
 void bluestore::Onode::flush()
 {
   // 没有在途修改时无需获取条件变量锁。
@@ -1823,7 +1823,7 @@ void bluestore::Onode::decode_omap_key(const string& key, string *user_key)
   *user_key = key.substr(calc_userkey_offset_in_omap_key());
 }
 
-// 事务最终收尾时，结束指定对象区间中仍属于该事务的写缓冲。
+// _txc_finish 经 finish_writing 交回写入范围，延迟写要经过 DEFERRED_CLEANUP 才到这里。
 void bluestore::Onode::finish_write(TransContext* txc, uint32_t offset, uint32_t length)
 {
   // 每轮重新读取当前分片，允许等锁期间发生集合迁移。
@@ -1843,7 +1843,7 @@ void bluestore::Onode::finish_write(TransContext* txc, uint32_t offset, uint32_t
     ldout(c->store->cct, 10) << __func__ << " txc " << txc << std::hex
                              << " 0x" << offset << "~" << length << std::dec
                              << dendl;
-    // 仅处理仍匹配 txc 的写缓冲，按缓存标志删除或转为干净状态。
+    // 跳过已被后续事务覆盖的缓冲，本事务仍在写的缓冲按 NOCACHE 标志删除或转为干净状态。
     bc._finish_write(cache, txc, offset, length);
     // 已在正确分片完成缓存收尾，无需再次扫描。
     break;
@@ -3618,7 +3618,7 @@ void bluestore::ExtentMap::fault_range(
   // 分别查找起点和末端，末端先按对象上界截断以防回绕。
   auto start = seek_shard(offset);
   auto last = seek_shard(range_end(offset, length));
-  // 以含首尾的下标区间发起加载。
+  // 末端恰在片界时也加载右片，dirty_range 则按最后一个实际字节标脏。
   maybe_load_shard(db, start, last);
 }
 

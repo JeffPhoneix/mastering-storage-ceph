@@ -205,7 +205,7 @@ namespace bluestore {
     OnodeRef add_onode(const ghobject_t& oid, OnodeRef& o);
     // 返回空引用仅表示未缓存，命中后仍需检查 exists。
     OnodeRef lookup(const ghobject_t& o);
-    // 将原节点移到新名，并把旧名占位节点写回引用参数。
+    // 将原节点移到新名，调用者须保留写回的旧名占位，防止提交前按旧键重新装入。
     void rename(OnodeRef& o, const ghobject_t& old_oid,
       const ghobject_t& new_oid,
       const mempool::bluestore_cache_meta::string& new_okey);
@@ -398,7 +398,7 @@ namespace bluestore {
     // 将匹配目标 PG 的缓存对象及其关联状态迁往目标集合。
     void split_cache(Collection* dest);
 
-    // 队尾已完成 KV 提交或队列为空时返回真，否则接管回调。
+    // 队列为空或队尾已到 KV_DONE 时返回真并由调用者保留回调，否则队尾接管回调。
     bool flush_commit(Context* c) override;
     // 等到队列为空或队尾达到 KV_SUBMITTED。
     void flush() override;
@@ -1235,12 +1235,12 @@ namespace bluestore {
     uint16_t prev_spanning_cnt = 0; /// spanning blobs count
     // 关联本对象已加载的逻辑映射及跨片表。
     ExtentMap extent_map;
-    // 按对象字节范围保存写入中或可复用的数据。
+    // 按对象字节范围保存数据，读路径即使绕过干净缓存也会查找在写缓冲。
     BlueStore::BufferSpace bc;             ///< buffer cache
 
     // track txc's that have not been committed to kv store (and whose
     // effects cannot be read via the kvdb read methods)
-    // 写节点时增加，_txc_apply_kv 提交后扣减，归零即可结束对象级等待。
+    // _txc_write_nodes 对重写节点和仅登记修改的对象去重计数，_txc_apply_kv 在 KV_SUBMITTED 后扣减。
     std::atomic<int> flushing_count = {0};
     // 等待者先登记，最后一次扣减据此决定是否需要通知。
     std::atomic<int> waiting_count = {0};
@@ -1316,7 +1316,7 @@ namespace bluestore {
 
     void dump(ceph::Formatter* f) const;
 
-    // 等待本对象在途修改提交给 KV，便于随后直接查库。
+    // 等到 flushing_count 归零即可直接查库，无需等待提交回调执行。
     void flush();
     // 同时增加生命周期计数和固定计数。
     void get();
@@ -1374,7 +1374,7 @@ namespace bluestore {
     // 从内部键提取用户可见的二进制键。
     void decode_omap_key(const std::string& key, std::string *user_key);
 
-    // 事务收尾时只结束该事务在指定对象范围内仍拥有的写缓冲。
+    // 按对象内字节偏移和长度收尾，借用 txc 辨认仍属于这笔事务的写缓冲。
     void finish_write(TransContext* txc, uint32_t offset, uint32_t length);
 
     // 从驻留映射估算读布局的碎片分值，压缩 Blob 按实例去重。
