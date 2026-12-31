@@ -29,9 +29,11 @@ namespace ceph {
  * Subscribe for configuration changes by calling the md_config_t::add_observer() method
  * and unsubscribe using md_config_t::remove_observer().
  */
+// 代理类型决定回调从哪个配置上下文读取新值。
 template<class ConfigProxy>
 class md_config_obs_impl {
 public:
+  // 基类不负责注销，派生对象须在释放回调所用资源前解除订阅。
   virtual ~md_config_obs_impl() {}
 
   /**
@@ -43,14 +45,17 @@ public:
    * (ostensibly the observer manager) is expected to move them into its
    * map.
    */
+  // 注册时一次取出全部键名，管理器可移动这些字符串建立索引。
   virtual std::vector<std::string> get_tracked_keys() const noexcept = 0;
 
   /// React to a configuration change.
+  // 每批只传命中的键集合，回调需从代理重读当时的有效值。
   virtual void handle_conf_change(const ConfigProxy& conf,
 				  const std::set <std::string> &changed) = 0;
 };
 }
 
+// 普通 Ceph 组件通过此别名订阅本进程的 ConfigProxy。
 using md_config_obs_t = ceph::md_config_obs_impl<ConfigProxy>;
 
 #endif
