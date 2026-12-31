@@ -30,12 +30,19 @@ namespace crimson {
     // we're using double to represent time, but we could change it by
     // changing the following declarations (and by making sure a min
     // function existed)
+    // 调度时间用浮点秒表示，允许在绝对时间上加减不足一秒的成本间隔。
     using Time = double;
+    // 零用作初始到达时间，也表示没有设置唤醒时间。
     static const Time TimeZero = 0.0;
+    // 挑选下次调度时间时从最大有限值开始，未找到更小值就没有候选。
     static const Time TimeMax = std::numeric_limits<Time>::max();
+    // 提供非数值常量，与表示禁用标签的正负极值分开。
     static const double NaN = nan("");
 
 
+    // 返回系统实时时钟的秒数，供请求到达、调度比较和外层定时等待共用。
+    // Linux 将纳秒除以十亿，其他分支将微秒除以百万后加到整秒上。
+    // 两条路径只用断言检查取时结果，没有向调度方返回错误码。
     inline Time get_time() {
 #if defined(__linux__)
       struct timespec now;
