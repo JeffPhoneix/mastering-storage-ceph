@@ -23,9 +23,13 @@ std::string_view MDSCacheObject::generic_pin_name(int p) const {
   }
 }
 
+// 在当前调用栈完成这批等待，MDSContext::complete 要求调用线程持有对应的 mds_lock。
 void MDSCacheObject::finish_waiting(waitmask_t mask, int result) {
+  // 单独保存本轮回调，重试请求时新登记的等待留给下一次通知。
   MDSContext::vec finished;
+  // 先从对象摘下整批匹配项，避免回调重入时再次取到同一项。
   take_waiting(mask, finished);
+  // 逐个调用 complete(result)，具体回调决定如何使用结果或重新分派请求。
   finish_contexts(g_ceph_context, finished, result);
 }
 
@@ -85,32 +89,46 @@ void MDSCacheObject::dump_states(ceph::Formatter *f) const
     f->dump_string("state", "rejoinundef");
 }
 
+// 只探测是否有等待者关心本次事件，保留原队列和引用。
 bool MDSCacheObject::is_waiter_for(waitmask_t mask) {
+  // 队列按顺序号索引，事件位存放在每条记录中。
   for ([[maybe_unused]] auto& [seq, waiter] : waiting) {
+    // 例如同时等待读和稳定状态时，只查询读事件也能命中。
     if ((waiter.mask & mask).any()) {
       return true;
     }
   }
+  // 空队列和所有事件位均不相交时都无需唤醒。
   return false;
 }
 
+// 按队列次序把命中的回调追加给调用方，由调用方安排完成时机。
 void MDSCacheObject::take_waiting(waitmask_t mask, MDSContext::vec& ls) {
+  // 原本为空时没有对应的 PIN_WAITER 可释放。
   if (waiting.empty()) {
     return;
   }
+  // 顺序号与事件无关，命中后仍须检查后面的记录。
   for (auto it = waiting.begin(); it != waiting.end(); ) {
     auto& waiter = it->second;
+    // 任一事件到达就摘下整条记录，其余事件随后到达也不会重复完成它。
     if ((waiter.mask & mask).any()) {
+      // 先交出回调指针，再删除持有它的队列项。
       ls.push_back(waiter.c);
+      // erase 返回下一条尚未检查的记录。
       it = waiting.erase(it);
     } else {
+      // 未命中项保留原顺序号，继续等自己的事件。
       ++it;
     }
   }
+  // 只有取走最后一项才撤销整条队列共用的引用。
   if (waiting.empty()) {
     put(PIN_WAITER);
+    // 释放空容器的内部存储，已移入 ls 的回调仍由调用方负责。
     waiting.clear(); // free internal map
   }
 }
 
+// 所有对象共用序号来源，首次有序登记先递增到一，零留给普通等待。
 uint64_t MDSCacheObject::last_wait_seq = 0;
