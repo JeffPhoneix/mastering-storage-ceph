@@ -12,19 +12,24 @@ struct ImageCtx;
 
 namespace exclusive_lock {
 
+// 短期显式持锁期间让对端等待当前持有者自行释放。
 template <typename ImageCtxT = ImageCtx>
 class TransientPolicy : public Policy {
 public:
+  // 将这次短期持锁策略关联到指定镜像。
   TransientPolicy(ImageCtxT* image_ctx) : m_image_ctx(image_ctx) {
   }
 
+  // 短期锁释放后，本地 I/O 不能凭此策略重新取锁。
   bool may_auto_request_lock() override {
     return false;
   }
 
+  // 接受等待请求，释放时机仍由当前持有者决定。
   int lock_requested(bool force) override;
 
 private:
+  // 借用镜像以检查让锁通知所针对的锁实例。
   ImageCtxT* m_image_ctx;
 };
 
