@@ -29,6 +29,7 @@ struct RGWOIDCProviderInfo;
 
 namespace rgwrados::oidcs {
 
+// 按去除前缀后的网址登记提供商，数量上限只约束新增条目。
 /// Add the given OIDC provider to the list.
 int add(const DoutPrefixProvider* dpp,
         optional_yield y,
@@ -37,6 +38,7 @@ int add(const DoutPrefixProvider* dpp,
         const RGWOIDCProviderInfo& info,
         bool exclusive, uint32_t limit);
 
+// 调用者传入目录中保存的网址形式，删除不会再去除前缀。
 /// Remove the given OIDC provider from the list.
 int remove(const DoutPrefixProvider* dpp,
            optional_yield y,
@@ -44,6 +46,7 @@ int remove(const DoutPrefixProvider* dpp,
            const rgw_raw_obj& obj,
            std::string_view provider_url);
 
+// 追加一页提供商网址，非空末页也可能返回最后扫描的键。
 /// Return a paginated listing of OIDC provider URLs.
 int list(const DoutPrefixProvider* dpp,
          optional_yield y,
