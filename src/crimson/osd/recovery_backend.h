@@ -109,7 +109,7 @@ public:
     Ref<MOSDFastDispatchOp> m,
     crimson::net::ConnectionXcoreRef conn);
 
-  // 按所需版本恢复对象，调用前须已登记等待器。
+  // 调用前须登记等待器，EC 路径派发消息后即可返回，全局完成另看 wait_for_recovered。
   virtual interruptible_future<> recover_object(
     const hobject_t& soid,
     eversion_t need) = 0;
@@ -150,7 +150,7 @@ public:
 
   // 停机时先解除恢复资源，再让派生后端执行额外收尾。
   seastar::future<> stop() {
-    // 逐对象释放邻接克隆锁，防止外部引用延迟管理器析构。
+    // 外部引用可能让等待器活得比 obc_loader 更久，须趁加载器仍在时销毁锁管理器。
     for (auto& [soid, recovery_waiter] : recovering) {
       // release now: obc_loader is destroyed before this backend, so
       // the Manager dtors must not run after it
@@ -206,7 +206,7 @@ protected:
     // locks on neighbor clones used as clone-overlap sources
     // 管理器持有选中来源的读锁，重算或拉取结束时释放。
     std::vector<ObjectContextLoader::Manager> clone_locks;
-    // 只有复制范围走完且映射已完成才算拉取结束。
+    // 按本地重算的复制范围末端和映射完成位判断，空范围只需等映射。
     bool is_complete() const {
       return recovery_progress.is_complete(recovery_info);
     }
@@ -329,7 +329,7 @@ public:
       }
       return pulled->get_shared_future();
     }
-    // 主端判断对象可读时唤醒当前订阅者。
+    // 主端在 on_local_recover 中即可通知可读，此时恢复事务还未提交。
     void set_readable() {
       // 无人订阅时跳过，已通知的承诺不留给下一轮。
       if (readable) {
@@ -362,7 +362,7 @@ public:
 	pulled.reset();
       }
     }
-    // 来源失效时让拉取循环重新选择来源。
+    // 仅重启拉取这一阶段，合并进来的请求继续等原来的全局恢复通知。
     void repeat_pull() {
       // 重试要求已有正在等待的拉取。
       ceph_assert(pulled);

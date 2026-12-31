@@ -30,7 +30,7 @@ public:
     Ref<MOSDFastDispatchOp> m,
     crimson::net::ConnectionXcoreRef conn) final;
 
-  // 调用者先登记对象，本接口衔接本地拉取和远端恢复。
+  // 调用者先登记对象，正常路径串联拉取和推送，加载错误被忽略时不会通知全局完成。
   interruptible_future<> recover_object(
     const hobject_t& soid,
     eversion_t need) final;
@@ -61,7 +61,7 @@ protected:
     const crimson::osd::subsets_t& subsets,
     const SnapSet push_info_ss,
     std::vector<ObjectContextLoader::Manager>&& clone_locks = {});
-  // 选取来源并同步初始化请求和本地留存的拉取状态。
+  // 从非空来源集合取首项，初始请求与本地状态均留待首块确定版本。
   void prepare_pull(
     const crimson::osd::ObjectContextRef &head_obc,
     PullOp& pull_op,
@@ -135,7 +135,7 @@ protected:
   interruptible_future<std::optional<PushOp>> _handle_push_reply(
     pg_shard_t peer,
     const PushReplyOp &op);
-  // 通用停止流程已结束所有等待，复制实现没有额外异步工作。
+  // 基类已通知各阶段等待者，复制实现直接返回，不在此等待在途存储或发送结束。
   seastar::future<> on_stop() final {
     return seastar::now();
   }

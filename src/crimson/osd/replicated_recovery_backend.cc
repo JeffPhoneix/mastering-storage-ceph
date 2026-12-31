@@ -60,7 +60,7 @@ ReplicatedRecoveryBackend::recover_object(
       
 	      // if client delete request sent MOSDPGRecoveryDelete, we need to wait 
 	      // for MOSDPGRecoveryDeleteReply from peers. 
-	      // 复用同一对象的等待器，检查并发删除留下的确认。
+	      // 并发删除通过 send_recovery_deletes 在同一等待器中登记各目标。
 	      auto& recovery_waiter = get_recovering(soid);
 	      // 只有已登记的目标才需要等待，避免为不存在的推送新建承诺。
 	      if (recovery_waiter.has_pushes()) {
@@ -174,7 +174,7 @@ ReplicatedRecoveryBackend::maybe_push_shards(
     recovery.drop_clone_locks();
     // 删除失败登记，使后续恢复可重新登记此对象。
     recovering.erase(soid);
-    // 将失败交还调用方，避免被当作成功恢复。
+    // 向发起方传播异常，此处没有调用 set_recovered 唤醒合并等待者。
     return seastar::make_exception_future<>(e);
   });
 }
@@ -194,7 +194,7 @@ ReplicatedRecoveryBackend::maybe_pull_missing_obj(
     // object is not missing, don't pull
     return seastar::make_ready_future<>();
   }
-  // 来源失效触发的可重试错误从这里重新选择副本。
+  // 仅 EAGAIN 重新准备拉取，区间变化或停机由外层中断路径处理。
   return interruptor::repeat_eagain([this, soid, need] {
     // 将重试信号加入加载上下文可能返回的错误集合。
     using prepare_pull_iertr =
@@ -235,7 +235,7 @@ ReplicatedRecoveryBackend::maybe_pull_missing_obj(
               std::move(msg),
               pg.get_osdmap_epoch()
             ).then([this, soid]() -> prepare_pull_iertr::future<> {
-                // 发送返回后重新取得等待器，订阅本轮拉取结果。
+                // 拉取在发送返回后才订阅，依赖响应处理时本轮承诺已经建立。
                 auto& recovery_waiter = get_recovering(soid);
                 // 末块提交唤醒此处，来源失效则由外层循环重试。
                 return recovery_waiter.wait_for_pull();
@@ -652,7 +652,7 @@ void ReplicatedRecoveryBackend::prepare_pull(
   LOG_PREFIX(ReplicatedRecoveryBackend::prepare_pull);
   DEBUGDPP("{}, {}", pg, soid, need);
 
-  // 使用本机缺失项判断映射内容是否需要重传。
+  // need 未写入首轮请求，先按本机缺失项决定是否重传映射，版本由源端首块提供。
   pg_missing_tracker_t local_missing = pg.get_local_missing();
   const auto missing_iter = local_missing.get_items().find(soid);
   // 可用来源由 PG 的缺失位置表提供，调用前必须已找到来源。
@@ -740,7 +740,7 @@ ReplicatedRecoveryBackend::set_recovery_info(
   return {std::move(recovery_info), std::move(clone_locks)};
 }
 
-// 在单块预算内依次收集元数据、映射键值与稀疏数据。
+// 首块元数据单独读取，映射键值和稀疏数据共用每块的字节预算。
 RecoveryBackend::interruptible_future<PushOp>
 ReplicatedRecoveryBackend::build_push_op(
     const ObjectRecoveryInfo& recovery_info,
@@ -1028,7 +1028,7 @@ ReplicatedRecoveryBackend::read_omap_for_push_op(
       if (ret == ObjectStore::omap_iter_ret_t::NEXT) {
         new_progress.omap_complete = true;
       } else {
-        // 因额度停止时保留未完成状态，后续仍需读取映射。
+        // 停在额度边界时只清完成位，续块若沿用原游标会从相同的键开始读取。
         new_progress.omap_complete = false;
       }
     }).handle_error(
@@ -1143,7 +1143,7 @@ ReplicatedRecoveryBackend::handle_pull(Ref<MOSDPGPull> m)
   });
 }
 
-// 主端将单个响应块写入本地事务，返回是否还需继续拉取。
+// 主端提交一个拉取响应块，返回 true 表示已收齐，false 表示还要发送下一轮请求。
 RecoveryBackend::interruptible_future<bool>
 ReplicatedRecoveryBackend::_handle_pull_response(
   pg_shard_t from,
@@ -1387,7 +1387,7 @@ ReplicatedRecoveryBackend::handle_pull_response(
   if (push_op.version == eversion_t()) {
     // replica doesn't have it!
     ERRORDPP("{} does not have {}, failing the pull", pg, m->from, push_op.soid);
-    // 取回发起拉取时登记的等待器，定位本轮所需版本。
+    // 用拉取状态中已知的版本报告失败，首块就失败时该版本可能仍为零。
     auto &recovery_waiter = get_recovering(push_op.soid);
     // 先将发送方记缺，防止重选来源时继续依赖它。
     pg.get_recovery_handler()->on_failed_recover({ m->from }, push_op.soid,
@@ -1399,7 +1399,7 @@ ReplicatedRecoveryBackend::handle_pull_response(
     // repeat_pull() completes it with eagain so recovery retries, and since
     // the peer has just been marked missing the retry picks another shard.
     // Classic does the same via _failed_pull() -> on_failed_pull()+clear_pull().
-    // 用可重试异常解除旧等待，外层拉取循环重新查询来源。
+    // 以 EAGAIN 结束本轮等待，重试会重新查表，prepare_pull 要求仍有可用来源。
     recovery_waiter.repeat_pull();
     // 失败响应不进入数据写入或正常完成分支。
     co_return;
@@ -1574,7 +1574,7 @@ ReplicatedRecoveryBackend::_handle_push_reply(
     DEBUGDPP("huh, i wasn't pushing {} to osd.{}", pg, soid, peer);
     return seastar::make_ready_future<std::optional<PushOp>>();
   } else {
-    // 只取该副本的进度，其他副本可能尚在处理更早的块。
+    // pushing 会保留已完成目标的统计，命中该表并不能排除重复确认。
     auto& push_info = recovering_iter->second->pushing[peer];
     // 错误状态取自本地构造进度。
     bool error = push_info.recovery_progress.error;
@@ -1611,7 +1611,7 @@ ReplicatedRecoveryBackend::_handle_push_reply(
     }
     // 在通知发送链前释放此目标的克隆读锁。
     push_info.clone_locks.clear();
-    // 核销仍在等待的目标，所有目标核销后外层才全局收尾。
+    // 若对象仍在恢复表中但此目标已核销，重复的末块确认会触发 set_pushed 的断言。
     recovering_iter->second->set_pushed(peer);
     return seastar::make_ready_future<std::optional<PushOp>>();
   }

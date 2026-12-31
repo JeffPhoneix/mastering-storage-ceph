@@ -68,7 +68,7 @@ WatchTimeoutRequest::get_do_osd_ops_params() const
   osd_reqid_t reqid;
   // 仅填写请求来源名，其余请求标识字段沿用默认值。
   reqid.name = watch->entity_name;
-  // 沿用监听连接和登记地址，时间及地图版本取构造参数时的值。
+  // 参数借用监听的连接字段，登记地址、当前时间和地图版本则按值保存。
   PG::do_osd_ops_params_t params{
     watch->conn,
     reqid,
@@ -119,7 +119,7 @@ void Watch::do_watch_timeout()
   // 在所属 PG 的分片服务启动操作，传入强引用维持监听寿命。
   auto [op, fut] = pg->get_shard_services().start_operation<WatchTimeoutRequest>(
     shared_from_this(), pg);
-  // 此处不阻塞定时回调，内部请求可能已将中断转成正常返回。
+  // 内部请求会把中断和 std::system_error 转为正常返回，进入回调不能证明取消监听已提交。
   std::ignore = std::move(fut).then(
     [op=std::move(op), conn=std::move(conn), this]() mutable {
       // 操作引用保持监听存活，保存的连接若已为空，发送函数会直接返回。

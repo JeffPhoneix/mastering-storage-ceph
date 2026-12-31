@@ -76,7 +76,7 @@ public:
   // 即使 PG 已可见，只要仍有交接未完成，新请求就应入队。
   bool contains(const Key &key) const { return entries.contains(key); }
 
-  // 返回未来量之前同步登记顺序，可选取消源须覆盖等待期。
+  // 返回前同步登记顺序，调用方须让取消源和排序器存活到取许可的回调结束。
   seastar::future<Turn> get(const Key &key,
                            seastar::abort_source *abort = nullptr) {
     // 已取消的请求直接携原异常返回，不占队列位置。
@@ -109,7 +109,7 @@ public:
           }
           return seastar::make_exception_future<Turn>(error);
         }
-        // 成功后由轮次持有许可，直到调用方释放或销毁它。
+        // 成功后由轮次接管许可，稍后发生的取消由调用方检查并释放轮次。
         return seastar::make_ready_future<Turn>(
           *this, entry, result.get());
       });

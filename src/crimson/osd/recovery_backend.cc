@@ -46,7 +46,7 @@ void RecoveryBackend::add_temp_obj(const hobject_t &oid)
   backend->add_temp_obj(oid);
 }
 
-// 转正事务准备好后撤销登记，实际改名由事务完成。
+// 末块编排改名操作前撤销内存登记，实际替换要等事务提交。
 void RecoveryBackend::clear_temp_obj(const hobject_t &oid)
 {
   backend->clear_temp_obj(oid);
@@ -56,7 +56,7 @@ void RecoveryBackend::clear_temp_obj(const hobject_t &oid)
 void RecoveryBackend::clean_up(ceph::os::Transaction& t,
 			       interrupt_cause_t why)
 {
-  // 遍历所有尚未完成改名的临时对象。
+  // 只遍历仍登记的临时对象，已交给末块事务替换的对象不在其中。
   for_each_temp_obj([&](auto &soid) {
     // 按本地集合和 PG 分片号指定待删对象，删除尚未提交。
     t.remove(pg.get_collection_ref()->get_cid(),
@@ -74,7 +74,7 @@ void RecoveryBackend::clean_up(ceph::os::Transaction& t,
     recovery_waiter->drop_clone_locks();
     // 尚未建立目标上下文的拉取只需中断阶段等待。
     if (recovery_waiter->obc) {
-      // 中断对象上的等待，并告知调用方本机是否仍为主。
+      // 中断对象锁等待并清除恢复读标记，异常携带本机当前的主副本身份。
       recovery_waiter->obc->interrupt(
 	  ::crimson::common::actingset_changed(
 	      pg.is_primary()));
@@ -606,7 +606,7 @@ std::unique_ptr<RecoveryBackend> RecoveryBackend::create(
     return std::make_unique<ReplicatedRecoveryBackend>(
       pg, shard_services, coll, backend);
   case pg_pool_t::TYPE_ERASURE:
-    // 纠删码恢复需要对应的专用数据后端，转换依赖两者池类型一致。
+    // 纠删码池由 ECBackend 提供条带布局和读取流水线，恢复由 ECCommon 驱动。
     return std::make_unique<ECRecoveryBackend>(
       pg, shard_services, coll, static_cast<ECBackend*>(backend));
   default:

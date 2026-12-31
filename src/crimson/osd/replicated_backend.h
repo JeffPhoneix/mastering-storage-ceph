@@ -37,7 +37,7 @@ public:
 		    DoutPrefixProvider &dpp);
   // 由 PG 转交通过时效检查的复制回复。
   void got_rep_op_reply(const MOSDRepOpReply& reply) final;
-  // 让仍等待提交的请求收到关闭异常。
+  // 用关闭异常结束调用时仍登记在表中的等待。
   seastar::future<> stop() final;
   // 成员变化时结束旧批次，异常携带本机是否仍为主的信息。
   void on_actingset_changed(bool same_primary) final;
@@ -83,7 +83,7 @@ private:
 	at_version(at_version),
 	last_complete(last_complete)
     {}
-    // 初值含本机，每次本地提交或匹配的远端确认扣一。
+    // 初值取 acting_recovery_backfill 的成员数，本地提交和各远端回复各占一份。
     unsigned pending;
     // The order of pending_txns' at_version must be the same as their
     // corresponding ceph_tid_t, as we rely on this condition for checking
@@ -94,7 +94,7 @@ private:
     const eversion_t at_version;
     // 保留提交前的完整进度，供最后一个确认者调用 complete_write。
     const eversion_t last_complete;
-    // 保存远端分片身份及其回复报告的磁盘完整版本。
+    // 每次发送前登记目标，回包只更新版本，表长不能表示尚缺的确认数。
     crimson::osd::acked_peers_t acked_peers;
     // 原请求和重发请求可共同等待同一次提交或中断。
     seastar::shared_promise<> all_committed;

@@ -199,7 +199,7 @@ ReplicatedBackend::submit_transaction(
   // 分开记录提交后需要补推克隆和补删对象的目标。
   std::vector<pg_shard_t> to_push_clone;
   std::vector<pg_shard_t> to_push_delete;
-  // 保存每个远端发送的未来量，供提交阶段汇合。
+  // 保存各次发送的 future，末尾用 finally 持有这个数组直到所有发送结束。
   auto sends = std::make_unique<std::vector<seastar::future<>>>();
   // 对每个参与成员单独判断能否执行真实对象操作。
   for (auto &pg_shard : pg_shards) {
@@ -249,7 +249,7 @@ ReplicatedBackend::submit_transaction(
 	}
       }
     }
-    // 在发出消息前登记回复来源，完整版本待回包填写。
+    // 空事务也要等副本提交日志后回包，发送前一律登记来源。
     pending_txn->second.acked_peers.push_back({pg_shard, eversion_t{}});
     // TODO: set more stuff. e.g., pg_states
     // 保存发送结果，远端提交由另一条回包路径报告。
@@ -314,7 +314,7 @@ ReplicatedBackend::submit_transaction(
   }).then_interruptible([pending_txn, this, _new_clone, hoid,
 			to_push_delete=std::move(to_push_delete),
 			to_push_clone=std::move(to_push_clone)] {
-    // 全部确认后移出回包记录，再删除事务节点。
+    // 仅正常完成链用捕获的迭代器移除表项，区间变化时由清表路径接管。
     auto acked_peers = std::move(pending_txn->second.acked_peers);
     pending_trans.erase(pending_txn);
     // 新克隆存在且有遗漏目标才排入回填，使用克隆自身的版本。
@@ -337,7 +337,7 @@ ReplicatedBackend::submit_transaction(
   auto sends_complete = seastar::when_all_succeed(
     sends->begin(), sends->end()
   ).finally([sends=std::move(sends)] {});
-  // 客户端流水线先等发送，再在等待复制阶段等全部提交。
+  // 两条链已并行启动，客户端先等发送，再进入 wait_repop 等全部提交。
   co_return std::make_tuple(std::move(sends_complete), std::move(all_completed));
 }
 
@@ -387,7 +387,7 @@ void ReplicatedBackend::got_rep_op_reply(const MOSDRepOpReply& reply)
   }
 }
 
-// 停止时终止所有尚在等待复制提交的请求。
+// PG 停止时已先调用 on_actingset_changed(false)，这里只有剩余表项会收到关闭异常。
 seastar::future<> ReplicatedBackend::stop()
 {
   LOG_PREFIX(ReplicatedBackend::stop);
