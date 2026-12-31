@@ -22,37 +22,50 @@
 #include "msg/MessageRef.h"
 #include "mon/MonMap.h"
 
+// 直接取图和满足订阅条件时都可通过此消息交付完整的监视器成员表。
 class MMonMap final : public Message {
 public:
+  // 保存嵌套编码的 MonMap，成员表版本在这段内容内部。
   ceph::buffer::list monmapbl;
 
+  // 接收端先建立空消息，等待正文提供成员表字节。
   MMonMap() : Message{CEPH_MSG_MON_MAP} { }
+  // 发送端交出已按连接特性编码的成员表。
   explicit MMonMap(ceph::buffer::list &bl) : Message{CEPH_MSG_MON_MAP} {
+    // 移动缓冲链后由消息持有内容，调用方不能再依赖原缓冲中的图。
     monmapbl = std::move(bl);
   }
 private:
+  // 最后一个引用释放时回收消息持有的缓冲链。
   ~MMonMap() final {}
 
 public:
+  // 将带图的回复与空正文取图请求区分开。
   std::string_view get_type_name() const override { return "mon_map"; }
 
+  // 在封装外层消息前检查目标能否读取嵌套的成员表。
   void encode_payload(uint64_t features) override { 
+    // 有图且缺少 MONENC 或 MSG_ADDR2 任一特性时，按目标能力重新编码。
     if (monmapbl.length() &&
 	((features & CEPH_FEATURE_MONENC) == 0 ||
 	 (features & CEPH_FEATURE_MSG_ADDR2) == 0)) {
       // reencode old-format monmap
       MonMap t;
+      // 先完整解出旧图，清空原缓冲后再写入兼容格式。
       t.decode(monmapbl);
       monmapbl.clear();
       t.encode(monmapbl, features);
     }
 
     using ceph::encode;
+    // 外层只封装一段带长度的成员表字节。
     encode(monmapbl, payload);
   }
+  // 消息解码只拆出缓冲链，成员视图由消费者更新。
   void decode_payload() override { 
     using ceph::decode;
     auto p = payload.cbegin();
+    // MonClient 随后解出 MonMap，若原连接地址无法对应成员则重开会话。
     decode(monmapbl, p);
   }
 private:
