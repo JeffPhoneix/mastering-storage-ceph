@@ -83,7 +83,7 @@ class UserspaceEventManager {
     impl->listening_mask |= mask;
     // 有可交付位且尚未排队时才追加一次。
     if (impl->activating_mask & impl->listening_mask && !impl->waiting_idx) {
-      // 这里比较当前尾标，下一行写入使用递增后的下标。
+      // 与 notify 一样，这里检查旧尾标，未计入即将占用的新槽。
       if (waiting_fds.size() <= max_wait_idx)
         waiting_fds.resize(waiting_fds.size()*2);
       // 同时记录反向索引，便于撤销时定位。

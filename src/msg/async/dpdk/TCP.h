@@ -555,7 +555,7 @@ class tcp {
     // Clock granularity
     // 计算超时时给时钟误差至少一毫秒余量。
     static constexpr std::chrono::microseconds _rto_clk_granularity{1000};
-    // 超时重试预算为五次，数据段另累计快速重传次数。
+    // SYN 和 FIN 各可超时重试五次，数据段判断是否还能超时重试时也计入快速重传。
     static constexpr uint16_t _max_nr_retransmit{5};
     // 可重复绑定到新重传期限的回调对象。
     EventCallbackRef retransmit_event;
@@ -640,12 +640,12 @@ class tcp {
         _tcp._inet.wait_l2_dst_address(_foreign_ip, Packet(), [tcb] (const ethernet_address &dst, Packet p, int r) {
           // 解析成功后将下一跳 MAC 和连接一起交给轮询队列。
           if (r == 0) {
-            // 解析回调把控制块和下一跳地址配对，包提供函数随后按需取包。
+            // 闭包按值捕获且未声明 mutable，传给 poll_tcb 时复制强引用，回调结束后队列仍持有控制块。
             tcb->_tcp.poll_tcb(dst, std::move(tcb));
           // 地址解析超时只在下面的主动握手状态直接结束连接。
           } else if (r == -ETIMEDOUT) {
             // in other states connection should time out
-            // 仍在等待 SYN 响应才向连接方报告超时。
+            // 只有 SYN_SENT 在这里清理，其他状态既不清除 _poll_active 也不重新排队。
             if (tcb->in_state(SYN_SENT)) {
               tcb->_errno = -ETIMEDOUT;
               // 清理连接表和收发队列，通知读者复查错误。
@@ -656,7 +656,7 @@ class tcp {
             // retry later
             // 先解除轮询占用，否则超时回调会被入口去重。
             tcb->_poll_active = false;
-            // 借重传定时器安排后续尝试。
+            // 到期由 retransmit 检查握手、FIN 和在途段，未组包的积压本身不会触发重发。
             tcb->start_retransmit_timer();
           }
         });
@@ -683,7 +683,7 @@ class tcp {
       return left;
     }
 
-    // 非阻塞连接查询优先报告终止状态。
+    // AsyncConnection 建连时将负值交给协议故障路径，零继续等待，正值才进入协议握手。
     int is_connected() const {
       // 错误或流结束覆盖此前握手成功的标志。
       if (_errno <= 0)
@@ -767,7 +767,7 @@ class tcp {
         return 1;
       }
       // Can not send more than advertised window allows
-      // 用通告窗口右界减下一发送序号，并以未发积压量封顶。
+      // 窗口右界与发送游标之差先转无符号数，若右界退到游标之前，负差不会截为零。
       auto x = std::min(uint32_t(_snd.unacknowledged + _snd.window - _snd.next), _snd.unsent_len);
       // Can not send more than congestion window allows
       // 再以当前拥塞窗口限制本次取数。
@@ -1814,7 +1814,7 @@ int tcp<InetTraits>::tcb::send(Packet p) {
   _snd.queued_len += len;
   _snd.unsent_len += len;
   _snd.queued_len -= len;
-  // 未发队列接管包，底层片段可继续被重发副本持有。
+  // 套接字把已接纳的 bufferlist 存进包的删除器，共享载荷的重传副本也能延长其寿命。
   _snd.unsent.push_back(std::move(p));
   // 当前窗口允许时主动请求输出，否则由后续确认等事件推动。
   if (can_send() > 0) {
@@ -1827,7 +1827,7 @@ int tcp<InetTraits>::tcb::send(Packet p) {
 // 关闭上层读写入口，按是否有积压选择立即收尾或等待回调。
 template <typename InetTraits>
 void tcp<InetTraits>::tcb::close() {
-  // 已经关闭或已进入最终发送收尾时无需重复执行。
+  // shutdown、close 和句柄析构都能到达这里，等待排空期间 _snd.closed 仍为假。
   if (in_state(CLOSED) || _snd.closed) {
     return ;
   }
@@ -1841,7 +1841,7 @@ void tcp<InetTraits>::tcb::close() {
   bool acked = is_all_data_acked();
   // 有积压时不立即发 FIN。
   if (!acked) {
-    // 为排空等待另分配一个描述符，与已撤销订阅的主编号隔离。
+    // 此处不检查已有等待编号，排空前再次关闭会覆盖上次登记的编号。
     _snd._all_data_acked_fd = manager.get_eventfd();
     // 注册可读回调后返回，正常确认或复位可唤醒收尾。
     center->create_file_event(_snd._all_data_acked_fd, EVENT_READABLE, all_data_ack_event);
@@ -1967,7 +1967,7 @@ void tcp<InetTraits>::tcb::trim_receive_data_after_window() {
   abort();
 }
 
-// 快速重传优先补发最早缺失的段，不等待计时器到期。
+// 快速重传优先补发最早未确认的段，不等待计时器到期。
 template <typename InetTraits>
 void tcp<InetTraits>::tcb::fast_retransmit() {
   // 没有在途数据时不能访问重传队首。
@@ -2036,7 +2036,7 @@ void tcp<InetTraits>::tcb::update_cwnd(uint32_t acked_bytes) {
 // 复位、超时和关闭共用此清理路径，具体错误与状态由入口决定。
 template <typename InetTraits>
 void tcp<InetTraits>::tcb::cleanup() {
-  // 激活读事件让使用者复查状态，通知本身不等于收到数据。
+  // 这里只激活主编号，超时直接进入 cleanup 时不会像 do_reset 那样另行唤醒排空回调。
   manager.notify(fd, EVENT_READABLE);
   // 禁止新发送并丢弃未发及等待重传的载荷。
   _snd.closed = true;

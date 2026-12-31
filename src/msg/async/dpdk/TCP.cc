@@ -197,7 +197,7 @@ bool ipv4_tcp::forward(forward_hash& out_hash_data, Packet& p, size_t off)
 int tcpv4_listen(tcp<ipv4_traits>& tcpv4, uint16_t port, const SocketOptions &opts,
                  int type, unsigned addr_slot, ServerSocket *sock)
 {
-  // 端口用于建立监听对象，地址类型和槽号交给服务端套接字保存。
+  // 包装器保存地址类型和槽号，构造监听者时未采用 opts 中的设置，积压上限沿用默认值 100。
   auto p = new DPDKServerSocketImpl<tcp<ipv4_traits>>(tcpv4, port, opts,
 						      type, addr_slot);
   // 此时才向当前 TCP 实例登记端口并分配监听事件编号。
@@ -448,7 +448,7 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, Packet p)
 
   // In the following it is assumed that the segment is the idealized
   // segment that begins at RCV.NXT and does not exceed the window.
-  // 首部落在已接收区时只保留尚未确认的后缀。
+  // 段首早于下一期待序号时，裁掉已连续收到的前缀，即使本端还没发出 ACK。
   if (seg_seq < _rcv.next) {
     // ignore already acknowledged data
     // 重复字节数不能超过本段载荷。
@@ -471,7 +471,7 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, Packet p)
     insert_out_of_order(seg_seq, std::move(p));
     // A TCP receiver SHOULD send an immediate duplicate ACK
     // when an out-of-order segment arrives.
-    // 立即请求输出以告知对端缺口所在。
+    // 请求回复当前累计确认号并返回，本段携带的 ACK 和 FIN 也不会进入下方状态机。
     return output();
   }
 
@@ -591,7 +591,7 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, Packet p)
       // 只有累计确认前移且未越过发送边界，才按新确认处理。
       if (_snd.unacknowledged < seg_ack && seg_ack <= _snd.next) {
         // Remote ACKed data we sent
-        // 从重传队列扣除已覆盖的数据，返回本次新增确认字节数。
+        // 返回本次推进的序号数，被动握手的末次 ACK 也可能只确认 SYN。
         auto acked_bytes = data_segment_acked(seg_ack);
 
         // If SND.UNA < SEG.ACK =< SND.NXT, the send window should be updated.
@@ -857,7 +857,7 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, Packet p)
       // Send ACK for the FIN!
       // 请求立即确认数据和 FIN。
       output();
-      // 通知读者复查连接，并用零标记接收结束。
+      // 通知读者复查连接，zero_copy_read 会先检查结束标志，再尝试取队列里的数据。
       signal_data_received();
       _errno = 0;
 
@@ -1008,13 +1008,13 @@ void tcp<InetTraits>::tcb::retransmit()
   }
 
   // Retransmit Data
-  // 控制段处理后没有数据在途就无需再生成重传包。
+  // 没有在途段就返回，即使地址解析报忙时还有未组包的数据。
   if (_snd.data.empty()) {
     return;
   }
 
   // If there are unacked data, retransmit the earliest segment
-  // 累计确认之前的段已经删除，队首是最早缺失的数据。
+  // 队首是最早未获确认的载荷，超时本身无法区分数据丢失和确认丢失。
   auto& unacked_seg = _snd.data.front();
 
   // According to RFC5681

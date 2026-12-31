@@ -69,7 +69,7 @@ int UserspaceEventManager::notify(int fd, int mask)
 
   // 本次通知命中订阅才需要新占一个待交付位置。
   if (impl->listening_mask & mask) {
-    // 扩容判断用的是递增前的尾标，需留意最后一个可用下标。
+    // 检查使用旧尾标，若它已是最后一个有效下标，递增后写入的位置就超出数组。
     if (waiting_fds.size() <= max_wait_idx)
       waiting_fds.resize(waiting_fds.size()*2);
     // 先递增以避开保留槽，再写入正向和反向映射。
@@ -109,7 +109,7 @@ void UserspaceEventManager::close(int fd)
       ceph_assert(impl->waiting_idx == max_wait_idx);
       --max_wait_idx;
     }
-    // 让轮询跳过旧通知，避免把它交给复用编号的新连接。
+    // 按反向索引撤销旧通知，依赖该编号仍在记录的位置。
     waiting_fds[impl->waiting_idx] = -1;
   }
   // 销毁该槽的订阅状态。
@@ -148,7 +148,7 @@ int UserspaceEventManager::poll(int *events, int *masks, int num_events, struct 
     if (++count >= num_events)
       break;
   }
-  // 部分交付会前移剩余编号，此处没有同步改写它们的 waiting_idx。
+  // 若前 513 槽均有效，交付 512 项后第 513 项移到首槽，撤销时用的 waiting_idx 仍为 513。
   if (i < max_wait_idx) {
     memmove(&waiting_fds[1], &waiting_fds[i+1], sizeof(int)*(max_wait_idx-i));
   }

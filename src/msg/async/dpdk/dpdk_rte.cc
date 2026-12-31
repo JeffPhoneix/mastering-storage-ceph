@@ -213,7 +213,7 @@ namespace dpdk {
     // 启动方持同一把锁检查结果，等待期间允许新线程发布状态。
     std::unique_lock locker(lock);
     cond.wait(locker, [&] { return done; });
-    // 将线程内初始化失败统一映射成输入输出错误。
+    // 线程内的 EAL 初始化失败返回 -EIO，DPDKStack::spawn_worker 遇到负值会中止进程。
     return initialized ? 0 : -EIO;
   }
 
@@ -237,7 +237,7 @@ namespace dpdk {
     return memsize;
   }
 
-  // 最后一个工作核回收后结束主线程。
+  // join_worker 等待编号 i+1 的核返回后，若 i+1 等于工作线程数就调用这里。
   void eal::stop()
   {
     // 只允许已启动且尚未停止的实例进入这里。
