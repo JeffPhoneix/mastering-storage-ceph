@@ -270,7 +270,7 @@ static int get_x_attrs(optional_yield y, const DoutPrefixProvider* dpp, int fd,
       ret = errno;
       ldpp_dout(dpp, 0) << "ERROR: could not get attribute " << keyptr << " for " << display << ": " << cpp_strerror(ret) << dendl;
       return -ret;
-    // 零长度属性不进入结果表，后续按缺失处理。
+    // 跳过零长度属性，调用方表中若已有同名值则仍保留。
     } else if (vallen == 0) {
       /* No attribute value for this name */
       buflen -= keylen;
@@ -734,7 +734,7 @@ int File::write(int64_t ofs, bufferlist& bl, const DoutPrefixProvider* dpp,
     return -ret;
   }
 
-  // 短写后继续写剩余部分，空数据跳过正文循环。
+  // 短写后继续补齐，末尾空块也要先经过 fchmod 和 lseek。
   while (left > 0) {
     ret = ::write(fd, curp, left);
     // 中途失败返回负错误码，先前写入的字节仍留在文件中。
@@ -904,7 +904,7 @@ int File::link_temp_file(const DoutPrefixProvider *dpp, optional_yield y, std::s
 
   // 改名成功才切换最终目录项，列举缓存仍需上层另行更新。
   ret = renameat(parent->get_fd(), temp_fname.c_str(), parent->get_fd(), get_name().c_str());
-  // 此时临时硬链接已建立，失败分支没有清除该名字。
+  // 改名失败时这里不清理临时硬链接，关闭描述符也不会删除它。
   if(ret < 0) {
     ret = errno;
     ldpp_dout(dpp, 0) << "ERROR: renameat for object could not finish: "
@@ -1576,7 +1576,7 @@ int MPDirectory::stat(const DoutPrefixProvider* dpp, bool force)
   }
 
   uint64_t total_size{0};
-  // 本轮总量从零计算，遍历返回值未用于阻止后面的大小赋值。
+  // 总长从零重算，但未清空定位用的 parts，已删除的段可能仍在表中。
   for_each(dpp, [this, &total_size, &dpp](const char *name) {
     int ret;
     struct statx stx;
@@ -1609,7 +1609,7 @@ int MPDirectory::stat(const DoutPrefixProvider* dpp, bool force)
     return 0;
   });
 
-  // 用分段总长替代目录自身的文件系统大小。
+  // 未检查遍历结果，中途出错也会用已累计的字节数替换目录大小。
   stx.stx_size = total_size;
 
   return 0;
@@ -1939,7 +1939,7 @@ int VersionedDirectory::link_temp_file(const DoutPrefixProvider *dpp, optional_y
   if (ret < 0)
     return ret;
 
-  // 此步失败时实例名已经建立，当前链接可能仍未建立。
+  // 若旧链接已删而新链接创建失败，已具名的实例仍可留在目录中。
   return set_cur_version_ent(dpp, cur_version.get());
 }
 
@@ -2083,7 +2083,7 @@ int VersionedDirectory::add_delete_marker(const DoutPrefixProvider* dpp,
   }
 
   // Link temp file to final name atomically
-  // 先让标记取得实例名，调用方还需更新当前版本链接。
+  // 调用方传入的中间名就是标记的实例名，硬链接建立后仍需另设当前链接。
   ret = marker->link_temp_file(dpp, y, name);
   if (ret < 0) {
     // removing the temporary files before returning failure
@@ -3093,7 +3093,7 @@ int POSIXDriver::mint_listing_entry(const std::string &bname,
     if (ret < 0)
       return ret;
 
-    // 回调每次覆盖同一输出，实体发出多项时只留下最后一项。
+    // 通知线程同步收集条目，版本目录发出多项时只留下最后一项。
     ret = pobj->fill_cache(nullptr, null_yield,
         [&bde](const DoutPrefixProvider *dpp, rgw_bucket_dir_entry &nbde) -> int {
 	  // 复制回调参数，避免把临时条目的引用留给通知线程。
@@ -3101,6 +3101,7 @@ int POSIXDriver::mint_listing_entry(const std::string &bname,
 	  return 0;
         });
 
+    // 通知端即使收到负值仍会序列化当前条目，不会据此重试扫描。
     return ret;
 }
 
@@ -3277,7 +3278,7 @@ void POSIXDriver::meta_list_keys_complete(void* handle)
 int POSIXBucket::fill_cache(const DoutPrefixProvider* dpp, optional_yield y,
                             fill_cache_cb_t& cb)
 {
-  // 缓存层在填充期间持有该桶的互斥锁，回调在同一次写事务中收集条目。
+  // 缓存层持桶锁收集条目，扫描返回负值也会提交已收集的项并标记为已填充。
   return dir->fill_cache(dpp, y, cb, FSEnt::FLAG_NONE);
 }
 
@@ -3303,7 +3304,7 @@ if (max <= 0) {
   }
 
   //params.list_versions
-  // 缓存层持桶锁完成首次填充，释放桶锁后才用只读事务遍历。
+  // 缓存层按需填充后释放桶锁，再打开只读事务，本轮游标看不到之后提交的更新。
   int ret = driver->get_bucket_cache()->list_bucket(
     dpp, y, this, params.marker.name, [&](const rgw_bucket_dir_entry& bde) -> bool
       {
@@ -3452,7 +3453,7 @@ if (max <= 0) {
         return true;
     });
 
-  // 缓存列举报错时只清空对象数组，其他结果字段没有一并重置。
+  // 只有列举入口报错才清空对象数组，首次扫描的错误不会由 list_bucket 传到这里。
   if (ret < 0) {
     ldpp_dout(dpp, 0) << "ERROR: could not list bucket " << get_name() << ": "
       << cpp_strerror(ret) << dendl;
@@ -3619,7 +3620,7 @@ int POSIXBucket::read_stats(const DoutPrefixProvider *dpp, optional_yield y,
   return 0;
 }
 
-// 异步统计入口直接返回，没有提交工作或调用完成回调。
+// 直接返回时释放形参持有的引用，没有后台任务接管 ctx 或调用完成回调。
 int POSIXBucket::read_stats_async(const DoutPrefixProvider *dpp,
 				  const bucket_index_layout_generation& idx_layout,
 				  int shard_id, boost::intrusive_ptr<ReadStatsCB> ctx)
@@ -3933,7 +3934,7 @@ int POSIXObject::delete_object(const DoutPrefixProvider* dpp,
       }
       return ret;
   }
-  // 实体删除结果保存在局部变量，但下方没有按其返回码中止。
+  // 未向实体传递 objv，也未检查删除结果，元对象删除无法靠这一步触发版本冲突重试。
   ret = ent->remove(dpp, y, /*delete_children=*/false, &del_result);
 
   cls_rgw_obj_key key;
@@ -4626,10 +4627,10 @@ int POSIXObject::link_temp_file(const DoutPrefixProvider *dpp, optional_yield y)
     return ret;
   }
 
-  // 同步调用条目生成器，外层没有检查其返回码。
+  // 回调同步借用桶指针，生成条目失败也不会把错误传给写入器。
   fill_cache( nullptr, null_yield,
       [&](const DoutPrefixProvider *dpp, rgw_bucket_dir_entry &bde) -> int {
-	// 只向已经存在的桶缓存写入条目，桶尚未缓存时由首次列举扫描目录。
+	// 命中桶缓存时解锁后另开写事务提交该项，未命中则留给首次列举扫描目录。
 	driver->get_bucket_cache()->add_entry(dpp, b->get_name(), bde);
 	// 即使缓存入口没有写入条目，也允许生成器继续处理下一项。
 	return 0;
@@ -4873,7 +4874,7 @@ const std::string POSIXObject::get_fname(bool use_version)
 std::string POSIXObject::gen_temp_fname()
 {
   std::string temp_fname;
-  // 八个随机字符之外再留一个字符串结束字节。
+  // 生成函数把结束符计入传入长度，传入八时实际生成七个随机字符。
   enum { RAND_SUFFIX_SIZE = 8 };
   char buf[RAND_SUFFIX_SIZE + 1];
 
@@ -4984,7 +4985,7 @@ void POSIXMPObj::init_gen(POSIXDriver* driver, const std::string& _oid, ACLOwner
   std::string new_id = MULTIPART_UPLOAD_ID_PREFIX; /* v2 upload id */
   /* Generate an upload ID */
 
-  // 随机部分占三十二个字符，缓冲末尾留给结束符。
+  // 传入的三十二字节包含结束符，实际追加三十一个随机字符。
   gen_rand_alphanumeric(driver->ctx(), buf, sizeof(buf) - 1);
   new_id.append(buf);
   // 用对象名、上传号和所有者初始化上传元信息。
@@ -5258,7 +5259,7 @@ int POSIXMultipartUpload::complete(const DoutPrefixProvider *dpp,
   // 分别累计列举到的段数和实际参与匹配的段数。
   int total_parts = 0;
   int handled_parts = 0;
-  // 每页最多请求一千段，从段号零之后开始。
+  // 从段号零之后开始，每页请求一千段，list_parts 会向桶多取一项判断截断。
   int max_parts = 1000;
   int marker = 0;
   // 配置给出非末段允许的最小字节数。
@@ -5281,7 +5282,7 @@ int POSIXMultipartUpload::complete(const DoutPrefixProvider *dpp,
     if (ret < 0)
       return ret;
 
-    // 每轮累加成员表大小，跨页时需留意前一页的记录是否仍在表中。
+    // list_parts 未清空成员表，跨页累加时会重复计入保留的旧段。
     total_parts += parts.size();
     // 直到末页才比较列举总数与请求清单长度。
     if (!truncated && total_parts != (int)part_etags.size()) {
@@ -5408,7 +5409,7 @@ int POSIXMultipartUpload::complete(const DoutPrefixProvider *dpp,
   }
 
   // Rename to target_obj
-  // 通过目录移动或交换发布各段，无需把正文拼成单个文件。
+  // 此路径未检查传入的 if_match 和 if_nomatch，直接移动或交换整个分段目录。
   ret = shadow->rename(dpp, y, target_obj);
   // 改名入口也可能在交换后清理旧项时失败，不能据此断言目标未变。
   if (ret < 0) {
@@ -5538,7 +5539,7 @@ std::unique_ptr<Writer> POSIXMultipartUpload::get_writer(
   // 尝试加载暂存目录，这里没有检查加载返回码。
   load(dpp);
 
-  // 构造函数克隆暂存目录，上传会话离开作用域后仍能写入该段。
+  // 请求层已复制放置规则，写入器另持目录副本和段文件，局部上传会话可随即析构。
   return std::make_unique<POSIXMultipartWriter>(dpp, y, shadow.get(), part_key,
                                                 driver, owner,
                                                 ptail_placement_rule, part_num);
@@ -5547,7 +5548,7 @@ std::unique_ptr<Writer> POSIXMultipartUpload::get_writer(
 // 在上传目录中直接创建具名分段文件。
 int POSIXMultipartWriter::prepare(optional_yield y)
 {
-  // 未使用匿名文件，重复写同一段号时创建入口也未要求截断旧文件。
+  // 具名创建不截断旧文件，重传同一段号且新正文更短时可能保留旧尾部。
   int ret = part_file->create(dpp, /*existed=*/nullptr, /*tempfile=*/false);
   if (ret < 0) {
     return ret;
@@ -5583,7 +5584,7 @@ int POSIXMultipartWriter::complete(
 
   // 这里仅处理匹配条件，检查发生在该段正文写入之后。
   if (if_match) {
-    // 通配条件依赖文件包装的存在标志，此处没有重新查询磁盘。
+    // 新包装的存在标志初始为假，具名创建和写入都不更新它，已有段也可能被拒绝。
     if (strcmp(if_match, "*") == 0) {
       // test the object is existing
       if (!part_file->exists()) {
@@ -5642,7 +5643,7 @@ int POSIXAtomicWriter::prepare(optional_yield y)
 {
   int ret;
 
-  // 按桶的版本状态选择版本容器或普通文件，已有实体由构造入口复用。
+  // 暂停版本控制的桶仍满足 versioned()，普通 PUT 此时已由 RGWPutObj 清空实例号。
   if (obj->versioned()) {
     ret = obj->make_ent(ObjectType::VERSIONED);
   } else {
@@ -5655,7 +5656,7 @@ int POSIXAtomicWriter::prepare(optional_yield y)
   }
   // 尝试读取旧属性，新对象可能不存在，此处没有按读取结果中止。
   obj->get_obj_attrs(y, dpp);
-  // 尝试关闭旧描述符，保留对象包装及已读到的属性。
+  // 忽略关闭错误并复用原包装，已读属性和状态快照都未清空。
   obj->close();
   // 同时要求创建和暂存，普通文件由此打开匿名文件。
   return obj->open(dpp, true, true);
@@ -5664,7 +5665,7 @@ int POSIXAtomicWriter::prepare(optional_yield y)
 // 每次接收一块正文并同步写到指定偏移，空块也经过同一入口。
 int POSIXAtomicWriter::process(bufferlist&& data, uint64_t offset)
 {
-  // 写入成功不改变最终目录项，最终名字在完成阶段才切换。
+  // 普通文件同步写入，不保留本块供异步回调使用，末尾空块也不触发改名或 fsync。
   return obj->write(offset, data, dpp, null_yield);
 }
 
@@ -5683,7 +5684,7 @@ int POSIXAtomicWriter::complete(size_t accounted_size, const std::string& etag,
   int ret;
   // 缺省旧大小为零，存在性检查依据对象状态而非临时文件已写字节数。
   uint64_t orig_size = 0;
-  // 检查只返回存在标志，状态查询的具体错误没有单独传到这里。
+  // 普通文件按最终名查询或复用快照，查询失败和目标缺失都会使存在标志为假。
   auto exists = obj->check_exists(dpp);
   // 只有状态查询表明存在时才采用原对象大小。
   if (exists) {
@@ -5713,7 +5714,7 @@ int POSIXAtomicWriter::complete(size_t accounted_size, const std::string& etag,
   }
   // 不匹配条件独立检查，即使前面的匹配条件已通过。
   if (if_nomatch) {
-    // 通配不匹配只允许创建不存在的目标。
+    // 通配条件只检查上面取得的存在标志，后续改名并未要求目标仍不存在。
     if (strcmp(if_nomatch, "*") == 0) {
       // test the object is not existing
       if (exists) {
@@ -5774,7 +5775,7 @@ int POSIXAtomicWriter::complete(size_t accounted_size, const std::string& etag,
   driver->get_quota_handler()->update_stats(b->get_owner(), b->get_key(),
                                             (exists ? 0 : 1), orig_size, accounted_size);
 
-  // 完成入口没有显式关闭普通文件，文件同步在后续关闭路径中执行。
+  // 普通文件由请求对象持有，后续关闭时才调用 fsync，其错误无法改变本次返回值。
   return 0;
 }
 
