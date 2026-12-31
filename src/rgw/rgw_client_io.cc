@@ -13,9 +13,12 @@
 namespace rgw {
 namespace io {
 
+// 从最外层客户端启动一次请求环境初始化。
 [[nodiscard]] int BasicClient::init(CephContext *cct) {
+  // 经过装饰器逐层转交，由具体前端填充请求环境。
   int init_error = init_env(cct);
 
+  // 保留前端错误码，避免继续读取未成功初始化的环境。
   if (init_error != 0)
     return init_error;
 
@@ -27,6 +30,7 @@ namespace io {
       ldout(cct, 20) << iter.first << "=" << (x) << dendl;
     }
   }
+  // 将初始化结果交回请求分派入口。
   return init_error;
 }
 

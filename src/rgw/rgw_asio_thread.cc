@@ -19,6 +19,7 @@
 #include "common/dout.h"
 #include "include/ceph_assert.h"
 
+// 普通线程初始未标记，网关线程池启动回调会单独设置各工作线程的副本。
 thread_local bool is_asio_thread = false;
 
 void maybe_warn_about_blocking(const DoutPrefixProvider* dpp)
