@@ -12,6 +12,7 @@
 #include "common/Formatter.h"
 #include "common/strescape.h"
 
+// 验证当前线程已持有客户端锁，引用计数和淘汰状态依赖同一把锁串行修改。
 void Dentry::assert_client_locked() const
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client->client_lock));
@@ -55,12 +56,16 @@ void Dentry::print(std::ostream& os) const
   os << "]";
 }
 
+// 智能指针取得目录项时沿用缓存的引用及固定规则。
 void intrusive_ptr_add_ref(Dentry* dn)
 {
+  // 首个额外引用会阻止 LRU 淘汰此项。
   dn->get();
 }
 
+// 智能指针放弃目录项时由目录项自身决定是否销毁。
 void intrusive_ptr_release(Dentry* dn)
 {
+  // 最后一次释放可能删除对象，调用后不再访问它。
   dn->put();
 }

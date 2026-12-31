@@ -18,7 +18,10 @@
 
 #include <boost/intrusive_ptr.hpp>
 class Dentry;
+// 拷贝引用时调用，调用线程须持有客户端锁。
 void intrusive_ptr_add_ref(Dentry *in);
+// 析构或重置时交还引用，同样要求持有客户端锁。
 void intrusive_ptr_release(Dentry *in);
+// 让请求在目录项脱离名称索引后仍能持有该对象。
 typedef boost::intrusive_ptr<Dentry> DentryRef;
 #endif
