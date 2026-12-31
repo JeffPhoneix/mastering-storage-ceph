@@ -346,7 +346,7 @@ class RGWGetObj_BlockDecrypt : public RGWGetObj_Filter {
   // 消费缓存中已到达的段尾，回填剩余数据在当前段内的明文位置。
   int process_part_boundaries(size_t& plain_part_ofs_out);
 
-  // 分别扣除每段标签，避免把前一段的短块并入后一段。
+  // 一次只换算一段密文，跨段时由调用方逐段扣除标签。
   size_t encrypted_to_plaintext_size(size_t encrypted_size) const {
     return crypt_enc_to_plaintext_size(encrypted_size, block_size, encrypted_block_size);
   }
@@ -404,7 +404,7 @@ public:
    * For AEAD: removes the 16-byte auth tag overhead per chunk.
    * Public wrapper for use by callers that need to adjust Content-Length.
    */
-  // 返回去掉加密开销后的长度，若有压缩仍需另算原始大小。
+  // 按单条连续流去掉加密开销，不查分段表，也不还原压缩前的大小。
   uint64_t get_plaintext_size(uint64_t encrypted_size) const {
     return encrypted_to_plaintext_size(encrypted_size);
   }
@@ -425,7 +425,7 @@ class RGWPutObj_BlockEncrypt : public rgw::putobj::Pipe
   bufferlist cache; /**< stores extra data that could not (yet) be processed by BlockCrypt */
   // 构造时固定攒块大小，按字节对齐输入。
   const size_t block_size; /**< snapshot of \ref BlockCrypt.get_block_size() (plaintext block size) */
-  // 下游写入位置从零起算，按密文流计入标签。
+  // 传给下游的密文字节偏移，从零起按每次调用返回后缓冲区的剩余长度累加。
   uint64_t encrypted_offset = 0; /**< tracks write position in encrypted stream (differs from plaintext for GCM) */
   // 向可能让出协程的加密实现传递调用上下文。
   optional_yield y;
@@ -437,7 +437,7 @@ public:
                          std::unique_ptr<BlockCrypt> crypt,
                          optional_yield y);
 
-  // 空输入表示结束，须先提交缓存尾部再向后传递空输入。
+  // 空输入先刷新尾块再通知下游结束，返回零不代表对象已提交。
   int process(bufferlist&& data, uint64_t logical_offset) override;
 }; /* RGWPutObj_BlockEncrypt */
 
@@ -473,7 +473,7 @@ int rgw_prepare_reencrypt_object(const DoutPrefixProvider* dpp,
 // 根据桶加密配置检查能否使用客户密钥，禁止时返回访问拒绝。
 int rgw_s3_check_sse_c_blocked(req_state* s);
 
-// 准备对象属性和响应头，初始化分段上传时可省略算法输出。
+// 初始化分段上传可省略算法输出，普通 PUT 还须检查返回的实例才能安装过滤器。
 int rgw_s3_prepare_encrypt(req_state* s, optional_yield y,
                            std::map<std::string, ceph::bufferlist>& attrs,
                            std::unique_ptr<BlockCrypt>* block_crypt,
@@ -481,7 +481,8 @@ int rgw_s3_prepare_encrypt(req_state* s, optional_yield y,
                                     std::string>& crypt_http_responses,
                            uint32_t part_number = 0);
 
-// 按存储模式恢复密钥，复制源使用单独的请求头与对象身份，两个输出均可省略。
+// 按已有属性恢复算法，复制源使用单独的请求头与对象身份，UploadPart 则读取上传元数据。
+// 两个输出均可省略，省略实例输出仍须通过相应模式的密钥检查。
 int rgw_s3_prepare_decrypt(req_state* s, optional_yield y,
                            std::map<std::string, ceph::bufferlist>& attrs,
                            std::unique_ptr<BlockCrypt>* block_crypt,
@@ -537,5 +538,5 @@ static inline std::string get_str_attribute(const std::map<std::string, bufferli
   return iter->second.to_str();
 }
 
-// 删除桶时只尝试清理符合当前桶专属模板的后端密钥。
+// 删桶时仅在已存标识匹配当前展开值且模板含 %bucket_id 字样时请求清理密钥。
 int rgw_remove_sse_s3_bucket_key(req_state *s, optional_yield y);

@@ -90,7 +90,7 @@ canonical_char_sorter<M>::compare_helper (const M*a, const M*b)
     std::u32string af, bf;
     af.resize(afl); bf.resize(bfl);
     auto *astr{af.c_str()}, *bstr{bf.c_str()};
-    // 将两个键转为等宽码点序列后再比较。
+    // 两次转换共用状态码，比较器没有把转换错误传回写入方。
     aw.toUTF32((int32_t*)astr, afl, status);
     bw.toUTF32((int32_t*)bstr, bfl, status);
     // 相同键不再按值区分，这里也不合并重复成员。
@@ -156,7 +156,7 @@ sort_and_write(rapidjson::Value &d, H &writer, canonical_char_sorter<MyMember>& 
         std::vector<MyMember*> q;
         for (auto &m: d.GetObject())
             q.push_back(&m);
-        // 对已完成 NFC 转换的键排序。
+        // 只对成员指针排序，规范化后同名的键仍会输出，彼此顺序无保证。
         std::sort(q.begin(), q.end(), cmp_functor);
         // 每个键紧跟其递归序列化的值。
         for (auto m: q) {
@@ -349,7 +349,7 @@ mec_option::empty };
 	s->err.message = "context: internal error adding defaults";
         return -ERR_INVALID_REQUEST;
     }
-    // 任一层出现数字或字符串转换失败都拒绝整个上下文。
+    // 任一层出现数值或字符串转换失败都报同一请求错误，局部改写随文档丢弃。
     b = make_everything_canonical(d, allocator, ccs, options) == mec_error::success;
     if (!b) {
 	ldpp_dout(s, -1) << "ERROR: can't make canonical json <"
@@ -1283,7 +1283,7 @@ public:
     output.clear();
 
     // write-path nonce-uniqueness guards: fresh per-part salt + chunk-aligned offset
-    // 非零分段号必须配有本次上传的盐，防止重传沿用相同派生输入。
+    // 这里只检查非零分段号是否带盐，重传时由 UploadPart 入口重新生成盐。
     if (part_number_ > 0 && !part_salt_applied_) {
       ldpp_dout(dpp, 0) << "GCM: multipart part " << part_number_
                         << " missing per-part salt; refusing to encrypt" << dendl;
@@ -1816,7 +1816,7 @@ int RGWGetObj_BlockDecrypt::fixup_range(off_t& bl_ofs, off_t& bl_end) {
   // ofs/end are plaintext-space offsets used by process().
   // 首块多读的前缀按解密后的字节计，只在第一次交付时跳过。
   enc_begin_skip = range.enc_begin_skip;
-  // 明文游标退回块首，交付上限仍是原请求的末字节。
+  // 游标退回块首，交付上限仍按加密前的流计算，有压缩时取压缩区间末字节。
   ofs = pre_enc_ofs - enc_begin_skip;
   end = pre_enc_end;
   // 密文游标从实际读盘位置起算，供后续与段长比较。
@@ -1844,7 +1844,7 @@ int RGWGetObj_BlockDecrypt::process(bufferlist& in, size_t part_ofs, size_t size
   bufferlist data;
   // 输入从缓存头开始，算法按分段内明文位置重建向量。
   if (!crypt->decrypt(in, 0, size, data, part_ofs, y)) {
-    // 解密或认证失败时尚未调用下游，也未消费缓存。
+    // 本批解密失败时不消费缓存，之前已交给下游的分段不会回滚。
     return -ERR_INTERNAL_ERROR;
   }
 
@@ -1989,7 +1989,7 @@ int RGWGetObj_BlockDecrypt::flush() {
   if (res < 0) return res;
 
   // Flush remaining data (possibly unaligned final block)
-  // 只有明确收到结束信号才把剩余不足一块的字节当作尾块。
+  // 已知段尾已在上一步处理，结束信号允许解密没有段长记录的短尾。
   if (cache.length() > 0) {
     res = process(cache, plain_part_ofs, cache.length());
     // 尾块失败时跳过下游刷新，保留原错误。
@@ -2047,9 +2047,9 @@ int RGWPutObj_BlockEncrypt::process(bufferlist&& data, uint64_t logical_offset)
     }
     // For size-expanding ciphers (GCM), out.length() > proc_size
     // Use encrypted_offset for downstream writes, not plaintext logical_offset
-    // 下游接收密文及其存储偏移，返回值表示本次处理结果。
+    // 下游可接管密文，RADOS 写入器返回成功时仍可能有异步写在途。
     int r = Pipe::process(std::move(out), encrypted_offset);
-    // 此处取的是下游调用返回后的缓冲区长度，取值受下游是否移走内容影响。
+    // 在检查错误前按返回时的剩余长度累加，下游取空缓冲区时偏移不会前进。
     encrypted_offset += out.length();
     // 下游拒绝本批时直接返回，不再传递结束信号。
     if (r < 0)
@@ -2249,11 +2249,11 @@ static int get_sse_s3_bucket_key(req_state *s, optional_yield y,
       attrs[RGW_ATTR_BUCKET_ENCRYPTION_KEY_ID] = key_id_bl;
       // 通过存储层合并写回，等待时使用请求携带的协程上下文。
       res = s->bucket->merge_and_store_attrs(s, attrs, s->yield);
-      // 只有并发更新产生的取消结果才进入刷新重试。
+      // 仅将 -ECANCELED 视为更新冲突，其他结果直接结束写回循环。
       if (res != -ECANCELED) {
         break;
       }
-      // 刷新结果会覆盖写入结果，最后一轮刷新成功也不会再执行写入。
+      // 刷新结果覆盖写入结果，第十五次冲突后刷新成功也会返回零，未再确认写回。
       res = s->bucket->try_refresh_info(s, nullptr, s->yield);
       // 刷新失败时无法取得新的桶状态，停止重试。
       if (res != 0) {
@@ -2703,7 +2703,7 @@ int rgw_s3_prepare_encrypt(req_state* s, optional_yield y,
         std::string_view context =
           crypt_attributes.get(X_AMZ_SERVER_SIDE_ENCRYPTION_CONTEXT);
         std::string cooked_context;
-        // 格式错误直接返回，在此之前尚未调用 KMS。
+        // 普通 PUT 在 execute 内校验上下文，失败经 op_ret 回包，尚未检查密钥标识或调用 KMS。
         if ((res = make_canonical_context(s, context, cooked_context)))
           return res;
         std::string_view key_id =
@@ -2724,7 +2724,7 @@ int rgw_s3_prepare_encrypt(req_state* s, optional_yield y,
         set_attr(attrs, RGW_ATTR_CRYPT_KEYID, key_id);
         set_attr(attrs, RGW_ATTR_CRYPT_CONTEXT, cooked_context);
         std::string actual_key;
-        // 传递请求环境中的缓存和可选协程上下文，后端可补充封装密钥属性。
+        // 新写入时 Vault 直接取钥，其他后端走可用缓存的密钥恢复流程。
         res = make_actual_key_from_kms(s, attrs, s->penv.kms_cache.get(), y, actual_key);
         // 后端失败时写明涉及的标识并保留原错误码。
         if (res != 0) {
@@ -2837,7 +2837,7 @@ int rgw_s3_prepare_encrypt(req_state* s, optional_yield y,
         return res;
 
       std::string key_id;
-      // 取得或创建桶密钥，属性更新失败也会中止本次准备。
+      // 桶密钥准备返回非零时停止，已创建的后端密钥不会在这里撤销。
       res = get_sse_s3_bucket_key(s, y, key_id);
       if (res != 0) {
         return res;
@@ -3663,7 +3663,7 @@ int rgw_s3_prepare_decrypt(req_state* s, optional_yield y,
   }
 
   /*no decryption*/
-  // 没有匹配的模式时返回成功且不设置实例，调用者以空指针决定跳过。
+  // 缺失和未知模式都返回零且不改输出，读过滤器工厂传入的空指针因而保持为空。
   return 0;
 }
 
@@ -3692,7 +3692,7 @@ int rgw_remove_sse_s3_bucket_key(req_state *s, optional_yield y)
     // 模板计算结果已经变化时保留历史密钥。
     return 0;
   }
-  // 模板须含桶标记占位符，否则可能由多个桶共用同一把密钥。
+  // 这里只在模板原文中查找 %bucket_id 子串，不检查它是否被双百分号转义。
   i = s->cct->_conf->rgw_crypt_sse_s3_key_template.find("%bucket_id");
   if (i == std::string_view::npos) {
     ldpp_dout(s, 5) << "Kept valid KEK ID: " << saved_key << dendl;
@@ -3704,7 +3704,7 @@ int rgw_remove_sse_s3_bucket_key(req_state *s, optional_yield y)
   if (res != 0) {
     ldpp_dout(s, 0) << "ERROR: Unable to remove KEK ID: " << saved_key << " got " << res << dendl;
   }
-  // 将后端删除结果返回调用方，本函数不重试。
+  // 本层不重试，删桶操作会继续执行并用删桶结果覆盖此返回值。
   return res;
 }
 
