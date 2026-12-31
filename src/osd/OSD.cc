@@ -212,10 +212,12 @@ static ostream& _prefix(std::ostream* _dout, int whoami, epoch_t epoch) {
 
 //Initial features in new superblock.
 //Features here are also automatically upgraded
+// 构造新建超级块的磁盘格式基线，缺少任一不兼容特性的实现不能安全打开它。
 CompatSet OSD::get_osd_initial_compat_set() {
   CompatSet::FeatureSet ceph_osd_feature_compat;
   CompatSet::FeatureSet ceph_osd_feature_ro_compat;
   CompatSet::FeatureSet ceph_osd_feature_incompat;
+  // 初始要求集中在不兼容集合，普通兼容和只读兼容集合保持为空。
   ceph_osd_feature_incompat.insert(CEPH_OSD_FEATURE_INCOMPAT_BASE);
   ceph_osd_feature_incompat.insert(CEPH_OSD_FEATURE_INCOMPAT_PGINFO);
   ceph_osd_feature_incompat.insert(CEPH_OSD_FEATURE_INCOMPAT_OLOC);
@@ -237,19 +239,24 @@ CompatSet OSD::get_osd_initial_compat_set() {
 }
 
 //Features are added here that this OSD supports.
+// 计算当前程序可识别的完整格式集合，供打开已有存储时检查。
 CompatSet OSD::get_osd_compat_set() {
   CompatSet compat =  get_osd_initial_compat_set();
   //Any features here can be set in code, but not in initial superblock
+  // 额外支持带分片标识的格式，初建时并未在基线中声明这一位。
   compat.incompat.insert(CEPH_OSD_FEATURE_INCOMPAT_SHARDS);
   return compat;
 }
 
+// 将 OSD 持有的通信和存储资源接入 PG 共用的服务，并建立独立的后台调度状态。
 OSDService::OSDService(OSD *osd, ceph::async::io_context_pool& poolctx) :
   osd(osd),
   cct(osd->cct),
+  // 借用宿主的对象存储指针，所有权仍在 OSD。
   whoami(osd->whoami), store(osd->store.get()),
   log_client(osd->log_client), clog(osd->clog),
   pg_recovery_stats(osd->pg_recovery_stats),
+  // 分离副本间通信与客户端通信，内部对象请求另用专属信使。
   cluster_messenger(osd->cluster_messenger),
   client_messenger(osd->client_messenger),
   logger(osd->logger),
@@ -257,9 +264,11 @@ OSDService::OSDService(OSD *osd, ceph::async::io_context_pool& poolctx) :
   monc(osd->monc),
   osd_max_object_size(cct->_conf, "osd_max_object_size"),
   osd_skip_data_digest(cct->_conf, "osd_skip_data_digest"),
+  // 已发布视图与预发布地图的预留计数分别同步。
   publish_lock{ceph::make_mutex("OSDService::publish_lock")},
   pre_publish_lock{ceph::make_mutex("OSDService::pre_publish_lock")},
   m_osd_scrub{cct, *this, cct->_conf},
+  // 层级代理尚未选中 PG，在途操作数和高压刷写计数从零开始。
   agent_valid_iterator(false),
   agent_ops(0),
   flush_mode_high_count(0),
@@ -267,39 +276,50 @@ OSDService::OSDService(OSD *osd, ceph::async::io_context_pool& poolctx) :
   agent_thread(this),
   agent_stop_flag(false),
   agent_timer(osd->client_messenger->cct, agent_timer_lock),
+  // 以当前时刻作为首次计算提升速率的采样起点。
   last_recalibrate(ceph_clock_now()),
   promote_max_objects(0),
   promote_max_bytes(0),
   poolctx(poolctx),
+  // 内部对象客户端复用监视器连接及异步执行池。
   objecter(make_unique<Objecter>(osd->client_messenger->cct,
 				 osd->objecter_messenger,
 				 osd->monc, poolctx)),
   m_objecter_finishers(cct->_conf->osd_objecter_finishers),
+  // 通知计时器与观察者状态共用锁，通知序号从零起步。
   watch_timer(osd->client_messenger->cct, watch_lock),
   next_notif_id(0),
+  // 恢复请求和节流休眠各自使用独立的定时器与锁。
   recovery_request_timer(cct, recovery_request_lock, false),
   sleep_timer(cct, sleep_lock, false),
   reserver_finisher(cct),
+  // 本地与远端回填分别申请名额，共用完成线程和最低恢复优先级。
   local_reserver(cct, &reserver_finisher, cct->_conf->osd_max_backfills,
 		 cct->_conf->osd_min_recovery_priority),
   remote_reserver(cct, &reserver_finisher, cct->_conf->osd_max_backfills,
 		  cct->_conf->osd_min_recovery_priority),
+  // 快照裁剪按 PG 数限制，清理任务另有并发上限。
   snap_reserver(cct, &reserver_finisher,
 		cct->_conf->osd_max_trimming_pgs),
   scrub_reserver(cct, &reserver_finisher,
 		cct->_conf->osd_max_scrubs),
+  // 已启动的恢复和已预留但未启动的推送分别记账。
   recovery_ops_active(0),
   recovery_ops_reserved(0),
   recovery_paused(false),
+  // 解码后的地图、完整编码和增量编码分别缓存。
   map_cache(cct, cct->_conf->osd_map_cache_size),
   map_bl_cache(cct->_conf->osd_map_cache_size),
   map_bl_inc_cache(cct->_conf->osd_map_cache_size),
   cur_state(NONE),
   cur_ratio(0), physical_ratio(0),
+  // 零表示本次启动、上线或重新绑定尚无对应版本。
   boot_epoch(0), up_epoch(0), bind_epoch(0)
 {
+  // 先初始化内部客户端，等正式发布地图后再启动它。
   objecter->init();
 
+  // 这里只构造各个完成队列，工作线程由服务初始化阶段启动。
   for (int i = 0; i < m_objecter_finishers; i++) {
     ostringstream str;
     str << "objecter-finisher-" << i;
@@ -341,11 +361,13 @@ void OSDService::dump_live_pgids()
 #endif
 
 
+// 以进程启动时刻为原点计算单调时间差，供心跳比较使用。
 ceph::signedspan OSDService::get_mnow() const
 {
   return ceph::mono_clock::now() - osd->startup_time;
 }
 
+// 沿池的 PG 数变化历史找出跨越多个版本时要预留的子项和合并参与者。
 void OSDService::identify_splits_and_merges(
   OSDMapRef old_map,
   OSDMapRef new_map,
@@ -355,12 +377,14 @@ void OSDService::identify_splits_and_merges(
 {
   dout(20) << __func__ << " " << pgid << " e" << old_map->get_epoch()
 	   << " to e" << new_map->get_epoch() << dendl;
+  // 旧图中尚无此池时没有可用的起始布局。
   if (!old_map->have_pg_pool(pgid.pool())) {
     dout(20) << __func__ << " " << pgid << " pool " << pgid.pool()
 	     << " does not exist in old map" << dendl;
     return;
   }
   int old_pgnum = old_map->get_pg_num(pgid.pool());
+  // 没有该池的变更记录就无需推演中间布局。
   if (!osd->pg_num_history.pg_nums.contains(pgid.pool())) {
     dout(20) << __func__ << " " << pgid << " pool " << pgid.pool()
 	     << " has no history" << dendl;
@@ -371,22 +395,27 @@ void OSDService::identify_splits_and_merges(
   dout(20) << __func__ << " " << pgid << " e" << old_map->get_epoch()
 	   << " to e" << new_map->get_epoch()
 	   << " pg_nums " << pool_pg_num_history_map << dendl;
+  // 以当前分片为起点，把后来发现的亲属也加入待检查队列。
   deque<spg_t> queue;
   queue.push_back(pgid);
   set<spg_t> did;
   while (!queue.empty()) {
     auto cur = queue.front();
     queue.pop_front();
+    // 记录已经展开的标识，避免沿父子关系反复回访。
     did.insert(cur);
     unsigned pgnum = old_pgnum;
+    // 每个候选都从旧图的 PG 数开始，按版本顺序重放变化。
     for (auto map_iter = pool_pg_num_history_map.lower_bound(old_map->get_epoch());
 	 map_iter != pool_pg_num_history_map.end();
 	 ++map_iter) {
       const auto& [new_epoch, new_pgnum] = *map_iter;
+      // 超过目标图的变化留给以后处理。
       if (new_epoch > new_map->get_epoch()) {
         // don't handle any changes recorded later than new_map's epoch
         break;
       }
+      // 数量增加时先区分已有父项和刚进入编号范围的子项。
       if (pgnum < new_pgnum) {
 	// split?
 	if (cur.ps() < pgnum) {
@@ -395,12 +424,14 @@ void OSDService::identify_splits_and_merges(
 	    dout(20) << __func__ << " " << cur << " e" << new_epoch
 		     << " pg_num " << pgnum << " -> " << new_pgnum
 		     << " children " << children << dendl;
+	    // 记录子项出现的版本，后续它还可能继续分裂。
 	    for (auto i : children) {
 	      split_children->insert(make_pair(i, new_epoch));
               if (!did.count(i))
 	        queue.push_back(i);
 	    }
 	  }
+	// 旧布局没有这个编号而新布局已有时，当前候选本身就是待建子项。
 	} else if (cur.ps() < new_pgnum) {
 	  dout(20) << __func__ << " " << cur << " e" << new_epoch
 		   << " pg_num " << pgnum << " -> " << new_pgnum
@@ -415,18 +446,22 @@ void OSDService::identify_splits_and_merges(
 		   << " pg_num " << pgnum << " -> " << new_pgnum
 		   << " is post-split, skipping" << dendl;
 	}
+      // 调用方只收集分裂时不展开合并关系。
       } else if (merge_pgs) {
 	// merge?
 	if (cur.ps() >= new_pgnum) {
+	  // 只有收缩前存在且收缩后越界的编号才可能成为合并源。
 	  if (cur.ps() < pgnum) {
 	    spg_t parent;
 	    if (cur.is_merge_source(pgnum, new_pgnum, &parent)) {
 	      set<spg_t> children;
+	      // 反向模拟分裂，找齐归入同一目标的其他来源。
 	      parent.is_split(new_pgnum, pgnum, &children);
 	      dout(20) << __func__ << " " << cur << " e" << new_epoch
 		       << " pg_num " << pgnum << " -> " << new_pgnum
 		       << " is merge source, target " << parent
 		       << ", source(s) " << children << dendl;
+	      // 同时登记目标和所有来源，跨分片准备时不能只等当前 PG。
 	      merge_pgs->insert(make_pair(parent, new_epoch));
               if (!did.count(parent)) {
                 // queue (and re-scan) parent in case it might not exist yet
@@ -446,6 +481,7 @@ void OSDService::identify_splits_and_merges(
 	  }
 	} else {
 	  set<spg_t> children;
+	  // 仍在范围内的候选也可能是目标，反推被并入的子项。
 	  if (cur.is_split(new_pgnum, pgnum, &children)) {
 	    dout(20) << __func__ << " " << cur << " e" << new_epoch
 		     << " pg_num " << pgnum << " -> " << new_pgnum
@@ -459,19 +495,23 @@ void OSDService::identify_splits_and_merges(
 	  }
 	}
       }
+      // 用本次变化后的数量作为下次比较的起点。
       pgnum = new_pgnum;
     }
   }
 }
 
+// 通知宿主重新评估心跳对端集合。
 void OSDService::need_heartbeat_peer_update()
 {
   osd->need_heartbeat_peer_update();
 }
 
+// 按对端编号共享心跳时间记录，锁内扩容并按需创建。
 HeartbeatStampsRef OSDService::get_hb_stamps(unsigned peer)
 {
   std::lock_guard l(hb_stamp_lock);
+  // 编号直接用作下标，数组至少需容纳到该编号。
   if (peer >= hb_stamps.size()) {
     hb_stamps.resize(peer + 1);
   }
@@ -481,6 +521,7 @@ HeartbeatStampsRef OSDService::get_hb_stamps(unsigned peer)
   return hb_stamps[peer];
 }
 
+// 把租约续期作为指定版本的对等事件排队，交给 PG 串行处理。
 void OSDService::queue_renew_lease(epoch_t epoch, spg_t spgid)
 {
   osd->enqueue_peering_evt(
@@ -491,6 +532,7 @@ void OSDService::queue_renew_lease(epoch_t epoch, spg_t spgid)
 	RenewLease())));
 }
 
+// 分别在对应锁下关闭后台计时器，阻止关停期间继续触发工作。
 void OSDService::start_shutdown()
 {
   {
@@ -509,12 +551,14 @@ void OSDService::start_shutdown()
   }
 }
 
+// 等待已投递的名额回调排空再停止完成线程。
 void OSDService::shutdown_reserver()
 {
   reserver_finisher.wait_for_empty();
   reserver_finisher.stop();
 }
 
+// 依次停止 PG 计时、观察者通知和内部对象请求，最后撤销地图引用。
 void OSDService::shutdown()
 {
   pg_timer.stop();
@@ -526,16 +570,19 @@ void OSDService::shutdown()
     watch_timer.shutdown();
   }
 
+  // 先停止内部请求来源，再逐个排空并停止其完成线程。
   objecter->shutdown();
   for (auto& f : objecter_finishers) {
     f->wait_for_empty();
     f->stop();
   }
 
+  // 撤销公开地图并放掉预发布引用。
   publish_map(OSDMapRef());
   next_osdmap = OSDMapRef();
 }
 
+// 快速退出只在这里暂停单调计时并关闭观察者定时器。
 void OSDService::fast_shutdown()
 {
   mono_timer.suspend();
@@ -545,12 +592,14 @@ void OSDService::fast_shutdown()
   }
 }
 
+// 在接收后台工作前启动名额和对象请求的完成线程。
 void OSDService::init()
 {
   reserver_finisher.start();
   for (auto& f : objecter_finishers) {
     f->start();
   }
+  // 初始客户端实例号先置零，正式上线时再使用地图版本。
   objecter->set_client_incarnation(0);
 
   // deprioritize objecter in daemonperf output
@@ -560,20 +609,25 @@ void OSDService::init()
   agent_timer.init();
   mono_timer.resume();
 
+  // 计时设施就绪后才运行层级代理线程。
   agent_thread.create("osd_srv_agent");
 
+  // 配置了启动延迟时暂缓恢复工作。
   if (cct->_conf->osd_recovery_delay_start)
     defer_recovery(cct->_conf->osd_recovery_delay_start);
 }
 
+// 使用已经发布的地图启动内部对象客户端。
 void OSDService::final_init()
 {
   objecter->start(osdmap.get());
 }
 
+// 按地图标志及本机活动状态调整层级代理的运行资格。
 void OSDService::activate_map()
 {
   // wake/unwake the tiering agent
+  // 在代理锁内更改等待条件并通知线程重新检查。
   std::lock_guard l{agent_lock};
   agent_active =
     !osdmap->test_flag(CEPH_OSDMAP_NOTIERAGENT) &&
@@ -581,11 +635,14 @@ void OSDService::activate_map()
   agent_cond.notify_all();
 }
 
+// 返回预发布地图并为本轮使用登记版本，调用者须配对归还。
 OSDMapRef OSDService::get_nextmap_reserved() {
+  // 与替换预发布地图串行，确保计数对应实际返回的引用。
   std::lock_guard l(pre_publish_lock);
 
   epoch_t e = next_osdmap->get_epoch();
 
+  // 同版并发使用者共用一个计数，首次使用从零开始。
   std::map<epoch_t, unsigned>::iterator i =
     map_reservations.insert(std::make_pair(e, 0)).first;
   i->second++;
@@ -594,6 +651,7 @@ OSDMapRef OSDService::get_nextmap_reserved() {
 }
 
 /// releases reservation on map
+// 按所借地图的版本归还预留，即使预发布指针已指向更新版本。
 void OSDService::release_map(OSDMapRef osdmap) {
   std::lock_guard l(pre_publish_lock);
   dout(20) << __func__  << " epoch: " << osdmap->get_epoch() << dendl;
@@ -601,9 +659,11 @@ void OSDService::release_map(OSDMapRef osdmap) {
     map_reservations.find(osdmap->get_epoch());
   ceph_assert(i != map_reservations.end());
   ceph_assert(i->second > 0);
+  // 最后一位使用者退出才删除版本键，使最早在用版本向前移动。
   if (--(i->second) == 0) {
     map_reservations.erase(i);
   }
+  // 通知切图方重查最小键，仍有其他旧版本时还要继续等。
   if (pre_publish_waiter) {
     dout(20) << __func__  << " notify all." << dendl;
     pre_publish_cond.notify_all();
@@ -611,13 +671,16 @@ void OSDService::release_map(OSDMapRef osdmap) {
 }
 
 /// blocks until there are no reserved maps prior to next_osdmap
+// 等待早于预发布版本的使用者退出，同版新请求不阻塞发布。
 void OSDService::await_reserved_maps() {
   std::unique_lock l{pre_publish_lock};
   dout(20) << __func__  << " epoch:" << next_osdmap->get_epoch() << dendl;
 
   ceph_assert(next_osdmap);
+  // 锁内登记等待者，睡眠期间释放锁让请求归还预留。
   pre_publish_waiter++;
   pre_publish_cond.wait(l, [this] {
+    // 有序表首键就是最旧的在用版本，空表也满足条件。
     auto i = map_reservations.cbegin();
     return (i == map_reservations.cend() ||
             i->first >= next_osdmap->get_epoch());
@@ -626,12 +689,14 @@ void OSDService::await_reserved_maps() {
   dout(20) << __func__  << " done " <<  pre_publish_waiter << dendl;
 }
 
+// 将 PG 所缺的最低版本交给宿主合并订阅请求。
 void OSDService::request_osdmap_update(epoch_t e)
 {
   osd->osdmap_subscribe(e, false);
 }
 
 
+// 延时回调持有 PG 引用，超时后重新选择层级代理工作模式。
 class AgentTimeoutCB : public Context {
   PGRef pg;
 public:
@@ -641,12 +706,14 @@ public:
   }
 };
 
+// 在最高优先级集合中选取 PG，按剩余配额启动层级工作。
 void OSDService::agent_entry()
 {
   dout(10) << __func__ << " start" << dendl;
   std::unique_lock agent_locker{agent_lock};
 
   while (!agent_stop_flag) {
+    // 无候选时释放代理锁等待，醒后从停机标志重新检查。
     if (agent_queue.empty()) {
       dout(20) << __func__ << " empty queue" << dendl;
       agent_cond.wait(agent_locker);
@@ -663,15 +730,18 @@ void OSDService::agent_entry()
 	     << (agent_active ? " active" : " NOT ACTIVE")
 	     << dendl;
     dout(20) << __func__ << " oids " << agent_oids << dendl;
+    // 在途操作占用总名额，低压刷写另受较小的并发额度约束。
     int max = cct->_conf->osd_agent_max_ops - agent_ops;
     int agent_flush_quota = max;
     if (!flush_mode_high_count)
       agent_flush_quota = cct->_conf->osd_agent_max_low_ops - agent_ops;
+    // 配额耗尽、最高级集合为空或代理暂停时都不能发起新工作。
     if (agent_flush_quota <= 0 || top.empty() || !agent_active) {
       agent_cond.wait(agent_locker);
       continue;
     }
 
+    // 原位置失效或已到末尾时重新从当前最高级集合开头选择。
     if (!agent_valid_iterator || agent_queue_pos == top.end()) {
       agent_queue_pos = top.begin();
       agent_valid_iterator = true;
@@ -680,6 +750,7 @@ void OSDService::agent_entry()
     dout(10) << "high_count " << flush_mode_high_count
 	     << " agent_ops " << agent_ops
 	     << " flush_quota " << agent_flush_quota << dendl;
+    // 用强引用保住选中的 PG，释放队列锁后才进入 PG 工作路径。
     agent_locker.unlock();
     if (!pg->agent_work(max, agent_flush_quota)) {
       dout(10) << __func__ << " " << pg->pg_id
@@ -688,15 +759,18 @@ void OSDService::agent_entry()
 
       logger->inc(l_osd_tier_delay);
       // Queue a timer to call agent_choose_mode for this pg in 5 seconds
+      // 暂时无法继续时交给定时器延后重试，避免立即空转。
       std::lock_guard timer_locker{agent_timer_lock};
       Context *cb = new AgentTimeoutCB(pg);
       agent_timer.add_event_after(cct->_conf->osd_agent_delay_time, cb);
     }
+    // 重新持锁后再检查队列和停止标志。
     agent_locker.lock();
   }
   dout(10) << __func__ << " finish" << dendl;
 }
 
+// 在代理队列清空后通知后台线程退出。
 void OSDService::agent_stop()
 {
   {
@@ -705,6 +779,7 @@ void OSDService::agent_stop()
     // By this time all ops should be cancelled
     ceph_assert(agent_ops == 0);
     // By this time all PGs are shutdown and dequeued
+    // 仍有排队集合说明上游清理未完成，此处直接中止。
     if (!agent_queue.empty()) {
       set<PGRef>& top = agent_queue.rbegin()->second;
       derr << "agent queue not empty, for example " << (*top.begin())->get_pgid() << dendl;
@@ -714,14 +789,17 @@ void OSDService::agent_stop()
     agent_stop_flag = true;
     agent_cond.notify_all();
   }
+  // 等待线程退出前必须释放代理锁，线程醒后还要持锁检查标志。
   agent_thread.join();
 }
 
 // -------------------------------------
 
+// 根据上个采样窗口的提升尝试和实际流量调整缓存提升概率。
 void OSDService::promote_throttle_recalibrate()
 {
   utime_t now = ceph_clock_now();
+  // 用两次校准的实际秒差折算速率，随即更新下次采样起点。
   double dur = now - last_recalibrate;
   last_recalibrate = now;
   unsigned prob = promote_probability_millis;
@@ -732,6 +810,7 @@ void OSDService::promote_throttle_recalibrate()
   unsigned min_prob = 1;
 
   uint64_t attempts, obj, bytes;
+  // 同时采样尝试数、成功对象数和字节数，并衰减旧样本的权重。
   promote_counter.sample_and_attenuate(&attempts, &obj, &bytes);
   dout(10) << __func__ << " " << attempts << " attempts, promoted "
 	   << obj << " objects and " << byte_u_t(bytes) << "; target "
@@ -741,8 +820,10 @@ void OSDService::promote_throttle_recalibrate()
 
   // calculate what the probability *should* be, given the targets
   unsigned new_prob;
+  // 有尝试且时长为正时才可从目标速率推算千分概率。
   if (attempts && dur > 0) {
     uint64_t avg_size = 1;
+    // 没有成功样本或平均不足一字节时按一字节估算。
     if (obj)
       avg_size = std::max<uint64_t>(bytes / obj, 1);
     unsigned po = (double)target_obj_sec * dur * 1000.0 / (double)attempts;
@@ -750,6 +831,7 @@ void OSDService::promote_throttle_recalibrate()
       / (double)attempts;
     dout(20) << __func__ << "  po " << po << " pb " << pb << " avg_size "
 	     << avg_size << dendl;
+    // 两种限制同时启用时选较小概率，只启用一种就按该目标计算。
     if (target_obj_sec && target_bytes_sec)
       new_prob = std::min(po, pb);
     else if (target_obj_sec)
@@ -766,15 +848,18 @@ void OSDService::promote_throttle_recalibrate()
   // correct for persistent skew between target rate and actual rate, adjust
   double ratio = 1.0;
   unsigned actual = 0;
+  // 用实际成功比例修正期望概率，补偿尝试后未能提升的情况。
   if (attempts && obj) {
     actual = obj * 1000 / attempts;
     ratio = (double)actual / (double)prob;
     new_prob = (double)new_prob / ratio;
   }
+  // 将候选值限制在千分之一到全部放行之间。
   new_prob = std::max(new_prob, min_prob);
   new_prob = std::min(new_prob, 1000u);
 
   // adjust
+  // 新旧概率取均值，降低单个采样窗口的波动。
   prob = (prob + new_prob) / 2;
   prob = std::max(prob, min_prob);
   prob = std::min(prob, 1000u);
@@ -786,12 +871,14 @@ void OSDService::promote_throttle_recalibrate()
   promote_probability_millis = prob;
 
   // set hard limits for this interval to mitigate stampedes
+  // 用两个周期的目标量作为对象数和字节数上限。
   promote_max_objects = target_obj_sec * osd->OSD_TICK_INTERVAL * 2;
   promote_max_bytes = target_bytes_sec * osd->OSD_TICK_INTERVAL * 2;
 }
 
 // -------------------------------------
 
+// 将大于一的保护阈值按百分数换算为比例。
 float OSDService::get_failsafe_full_ratio()
 {
   float full_ratio = cct->_conf->osd_failsafe_full_ratio;
@@ -799,6 +886,7 @@ float OSDService::get_failsafe_full_ratio()
   return full_ratio;
 }
 
+// 结合物理占用率和计入回填后的占用率确定空间压力级别。
 OSDService::s_names OSDService::recalc_full_state(float ratio, float pratio, string &inject)
 {
   // The OSDMap ratios take precendence.  So if the failsafe is .95 and
@@ -806,20 +894,24 @@ OSDService::s_names OSDService::recalc_full_state(float ratio, float pratio, str
   // too.  (Not that having failsafe == full is ideal, but it's better than
   // dropping writes before the clusters appears full.)
   OSDMapRef osdmap = get_osdmap();
+  // 尚无有效地图时不从缺省阈值推断空间不足。
   if (!osdmap || osdmap->get_epoch() == 0) {
     return NONE;
   }
   float nearfull_ratio = osdmap->get_nearfull_ratio();
+  // 逐级抬高阈值下界，避免更严重的状态反而先触发。
   float backfillfull_ratio = std::max(osdmap->get_backfillfull_ratio(), nearfull_ratio);
   float full_ratio = std::max(osdmap->get_full_ratio(), backfillfull_ratio);
   float failsafe_ratio = std::max(get_failsafe_full_ratio(), full_ratio);
 
+  // 旧集群不能提供完整阈值时统一回退到本机保护阈值。
   if (osdmap->require_osd_release < ceph_release_t::luminous) {
     // use the failsafe for nearfull and full; the mon isn't using the
     // flags anyway because we're mid-upgrade.
     full_ratio = failsafe_ratio;
     backfillfull_ratio = failsafe_ratio;
     nearfull_ratio = failsafe_ratio;
+  // 任一常规阈值非正时同样采用保护阈值。
   } else if (full_ratio <= 0 ||
 	     backfillfull_ratio <= 0 ||
 	     nearfull_ratio <= 0) {
@@ -834,8 +926,10 @@ OSDService::s_names OSDService::recalc_full_state(float ratio, float pratio, str
   if (injectfull_state > NONE && injectfull) {
     inject = "(Injected)";
     return injectfull_state;
+  // 最终保护看物理占用，只有严格超过阈值才触发。
   } else if (pratio > failsafe_ratio) {
     return FAILSAFE;
+  // 满盘及禁止回填使用调整值，接近满盘则再次看物理占用。
   } else if (ratio > full_ratio) {
     return FULL;
   } else if (ratio > backfillfull_ratio) {
@@ -846,6 +940,7 @@ OSDService::s_names OSDService::recalc_full_state(float ratio, float pratio, str
    return NONE;
 }
 
+// 在空间状态锁内同时更新两种比例及其对应级别。
 void OSDService::check_full_status(float ratio, float pratio)
 {
   std::lock_guard l(full_status_lock);
@@ -864,6 +959,7 @@ void OSDService::check_full_status(float ratio, float pratio)
 	   << dendl;
 
   // warn
+  // 只在级别发生变化时记录新状态，单独报告最终保护的进入与退出。
   if (cur_state != new_state) {
     dout(10) << __func__ << " " << get_full_state_name(cur_state)
 	     << " -> " << get_full_state_name(new_state) << dendl;
@@ -878,10 +974,12 @@ void OSDService::check_full_status(float ratio, float pratio)
   }
 }
 
+// 将地图里的空间标志与本机期望上报的最高级别比较。
 bool OSDService::need_fullness_update()
 {
   OSDMapRef osdmap = get_osdmap();
   s_names cur = NONE;
+  // 地图中没有本机时以无标志为基线，多位并存时优先取最严重者。
   if (osdmap->exists(whoami)) {
     if (osdmap->get_state(whoami) & CEPH_OSD_FULL) {
       cur = FULL;
@@ -892,6 +990,7 @@ bool OSDService::need_fullness_update()
     }
   }
   s_names want = NONE;
+  // 本机最终保护也归入满盘标志，只有级别不一致才需要上报。
   if (is_full())
     want = FULL;
   else if (is_backfillfull())
@@ -916,6 +1015,7 @@ bool OSDService::_check_inject_full(DoutPrefixProvider *dpp, s_names type) const
   return false;
 }
 
+// 在空间状态锁内判断当前压力是否已达指定级别或更严重。
 bool OSDService::_check_full(DoutPrefixProvider *dpp, s_names type) const
 {
   std::lock_guard l(full_status_lock);
@@ -930,6 +1030,7 @@ bool OSDService::_check_full(DoutPrefixProvider *dpp, s_names type) const
   return cur_state >= type;
 }
 
+// 用调用方提供的统计副本预测新增占用后的压力，不改写已发布状态。
 bool OSDService::_tentative_full(DoutPrefixProvider *dpp, s_names type, uint64_t adjust_used, osd_stat_t adjusted_stat)
 {
   ldpp_dout(dpp, 20) << __func__ << " type " << get_full_state_name(type) << " adjust_used " << (adjust_used >> 10) << "KiB" << dendl;
@@ -941,6 +1042,7 @@ bool OSDService::_tentative_full(DoutPrefixProvider *dpp, s_names type, uint64_t
   }
 
   float pratio;
+  // 先把预计新增字节和回填调整计入副本，再用相同阈值判定。
   float ratio = compute_adjusted_ratio(adjusted_stat, &pratio, adjust_used);
 
   string notused;
@@ -952,49 +1054,58 @@ bool OSDService::_tentative_full(DoutPrefixProvider *dpp, s_names type, uint64_t
   return tentative_state >= type;
 }
 
+// 检查是否达到需要停止更新的最终保护级别。
 bool OSDService::check_failsafe_full(DoutPrefixProvider *dpp) const
 {
   return _check_full(dpp, FAILSAFE);
 }
 
+// 满盘及更严重的保护状态都阻止普通写入放行。
 bool OSDService::check_full(DoutPrefixProvider *dpp) const
 {
   return _check_full(dpp, FULL);
 }
 
+// 按额外占用字节预测回填是否将触及空间限制。
 bool OSDService::tentative_backfill_full(DoutPrefixProvider *dpp, uint64_t adjust_used, osd_stat_t stats)
 {
   return _tentative_full(dpp, BACKFILLFULL, adjust_used, stats);
 }
 
+// 检查当前状态是否已禁止继续回填。
 bool OSDService::check_backfill_full(DoutPrefixProvider *dpp) const
 {
   return _check_full(dpp, BACKFILLFULL);
 }
 
+// 以最低告警级别检查是否已接近满盘。
 bool OSDService::check_nearfull(DoutPrefixProvider *dpp) const
 {
   return _check_full(dpp, NEARFULL);
 }
 
+// 在锁内精确判断最终保护是否已启用。
 bool OSDService::is_failsafe_full() const
 {
   std::lock_guard l(full_status_lock);
   return cur_state == FAILSAFE;
 }
 
+// 读取已发布状态，最终保护也计作满盘。
 bool OSDService::is_full() const
 {
   std::lock_guard l(full_status_lock);
   return cur_state >= FULL;
 }
 
+// 回填阈值以上的所有级别均视为回填空间不足。
 bool OSDService::is_backfillfull() const
 {
   std::lock_guard l(full_status_lock);
   return cur_state >= BACKFILLFULL;
 }
 
+// 只要达到任一空间告警级别就返回真。
 bool OSDService::is_nearfull() const
 {
   std::lock_guard l(full_status_lock);
@@ -1008,6 +1119,7 @@ void OSDService::set_injectfull(s_names type, int64_t count)
   injectfull = count;
 }
 
+// 将存储层容量和告警交给本机统计，容量字段均以字节计。
 void OSDService::set_statfs(const struct store_statfs_t &stbuf,
 			    osd_alert_list_t& alerts)
 {
@@ -1039,6 +1151,7 @@ void OSDService::set_statfs(const struct store_statfs_t &stbuf,
   logger->set(l_osd_stat_bytes_used, used);
   logger->set(l_osd_stat_bytes_avail, avail);
 
+  // 在统计锁内同步替换文件系统快照和本机告警集合。
   std::lock_guard l(stat_lock);
   osd_stat.statfs = stbuf;
   osd_stat.os_alerts.clear();
@@ -1051,11 +1164,13 @@ void OSDService::set_statfs(const struct store_statfs_t &stbuf,
   }
 }
 
+// 生成包含心跳对端、请求年龄和 PG 数的统计快照。
 osd_stat_t OSDService::set_osd_stat(vector<int>& hb_peers,
 				    int num_pgs)
 {
   utime_t now = ceph_clock_now();
   auto stale_time = g_conf().get_val<int64_t>("osd_mon_heartbeat_stat_stale");
+  // 统计锁覆盖字段替换和返回副本的构造，防止读到部分更新。
   std::lock_guard l(stat_lock);
   osd_stat.hb_peers.swap(hb_peers);
   osd->op_tracker.get_age_ms_histogram(&osd_stat.op_queue_age_hist);
@@ -1063,11 +1178,13 @@ osd_stat_t OSDService::set_osd_stat(vector<int>& hb_peers,
   // Clean entries that aren't updated
   // This is called often enough that we can just remove 1 at a time
   for (auto i: osd_stat.hb_pingtime) {
+    // 未记录更新时间的样本跳过，过期秒数为零表示不按年龄删除。
     if (i.second.last_update == 0)
       continue;
     if (stale_time && now.sec() - i.second.last_update > stale_time) {
       dout(20) << __func__ << " time out heartbeat for osd " << i.first
 	       << " last_update " << i.second.last_update << dendl;
+      // 每次只移除首个过期样本，删除后立即停止遍历。
       osd_stat.hb_pingtime.erase(i.first);
       break;
     }
@@ -1075,24 +1192,28 @@ osd_stat_t OSDService::set_osd_stat(vector<int>& hb_peers,
   return osd_stat;
 }
 
+// 在统计锁内累计已修复的分片数。
 void OSDService::inc_osd_stat_repaired()
 {
   std::lock_guard l(stat_lock);
   osd_stat.num_shards_repaired++;
 }
 
+// 用指定值整体替换修复计数，与增量更新互斥。
 void OSDService::set_osd_stat_repaired(int64_t count)
 {
   std::lock_guard l(stat_lock);
   osd_stat.num_shards_repaired = count;
 }
 
+// 保留调整前的物理比例，另返回计入预期空间变化后的比例。
 float OSDService::compute_adjusted_ratio(osd_stat_t new_stat, float *pratio,
 				         uint64_t adjust_used)
 {
   *pratio =
    ((float)new_stat.statfs.get_used_raw()) / ((float)new_stat.statfs.total);
 
+  // 只在统计副本中扣减预计新增字节，可用空间最低为零。
   if (adjust_used) {
     dout(20) << __func__ << " Before kb_used() " << new_stat.statfs.kb_used()  << dendl;
     if (new_stat.statfs.available > adjust_used)
@@ -1105,6 +1226,7 @@ float OSDService::compute_adjusted_ratio(osd_stat_t new_stat, float *pratio,
   // Check all pgs and adjust kb_used to include all pending backfill data
   int backfill_adjusted = 0;
   vector<PGRef> pgs;
+  // 收集 PG 引用后逐个修正回填占用，最终按修正后的原始用量计算。
   osd->_get_pgs(&pgs);
   for (auto p : pgs) {
     backfill_adjusted += p->pg_stat_adjust(&new_stat);
@@ -1115,6 +1237,7 @@ float OSDService::compute_adjusted_ratio(osd_stat_t new_stat, float *pratio,
   return ((float)new_stat.statfs.get_used_raw()) / ((float)new_stat.statfs.total);
 }
 
+// 使用预发布地图校验目标实例，并让地图预留覆盖整次发送移交。
 void OSDService::send_message_osd_cluster(int peer, Message *m, epoch_t from_epoch)
 {
   dout(20) << __func__ << " " << m->get_type_name() << " to osd." << peer
@@ -1123,6 +1246,7 @@ void OSDService::send_message_osd_cluster(int peer, Message *m, epoch_t from_epo
   // service map is always newer/newest
   ceph_assert(from_epoch <= next_map->get_epoch());
 
+  // 对端已离线或在消息依据的版本之后重启时，释放消息并归还预留。
   if (next_map->is_down(peer) ||
       next_map->get_info(peer).up_from > from_epoch) {
     m->put();
@@ -1130,17 +1254,20 @@ void OSDService::send_message_osd_cluster(int peer, Message *m, epoch_t from_epo
     return;
   }
   ConnectionRef peer_con;
+  // 发给自己使用回环连接，其他目标按预留图的集群地址连接。
   if (peer == whoami) {
     peer_con = osd->cluster_messenger->get_loopback_connection();
   } else {
     peer_con = osd->cluster_messenger->connect_to_osd(
 	next_map->get_cluster_addrs(peer), false, true);
   }
+  // 先尝试补图再移交消息，随后归还预留，无需等待网络应答。
   maybe_share_map(peer_con.get(), next_map);
   peer_con->send_message(m);
   release_map(next_map);
 }
 
+// 整批共用一次地图预留，各目标仍分别检查实例有效性。
 void OSDService::send_message_osd_cluster(std::vector<std::pair<int, Message*>>& messages, epoch_t from_epoch)
 {
   dout(20) << __func__ << " from_epoch " << from_epoch << dendl;
@@ -1149,23 +1276,27 @@ void OSDService::send_message_osd_cluster(std::vector<std::pair<int, Message*>>&
   ceph_assert(from_epoch <= next_map->get_epoch());
 
   for (auto& iter : messages) {
+    // 失效目标只丢弃本条消息，其余消息继续使用同一视图。
     if (next_map->is_down(iter.first) ||
 	next_map->get_info(iter.first).up_from > from_epoch) {
       iter.second->put();
       continue;
     }
     ConnectionRef peer_con;
+    // 自发消息绕过网络建连，远端消息使用该版公布的地址。
     if (iter.first == whoami) {
       peer_con = osd->cluster_messenger->get_loopback_connection();
     } else {
       peer_con = osd->cluster_messenger->connect_to_osd(
 	  next_map->get_cluster_addrs(iter.first), false, true);
     }
+    // 每条消息发送前按连接进度补图，批次结束才归还地图。
     maybe_share_map(peer_con.get(), next_map);
     peer_con->send_message(iter.second);
   }
   release_map(next_map);
 }
+// 在预留期间取得目标连接，返回的连接引用不延长地图预留。
 ConnectionRef OSDService::get_con_osd_cluster(int peer, epoch_t from_epoch)
 {
   dout(20) << __func__ << " to osd." << peer
@@ -1174,12 +1305,14 @@ ConnectionRef OSDService::get_con_osd_cluster(int peer, epoch_t from_epoch)
   // service map is always newer/newest
   ceph_assert(from_epoch <= next_map->get_epoch());
 
+  // 离线或已换实例时先归还预留，再返回空连接。
   if (next_map->is_down(peer) ||
       next_map->get_info(peer).up_from > from_epoch) {
     release_map(next_map);
     return NULL;
   }
   ConnectionRef con;
+  // 本机走集群回环，远端按当前集群地址建立连接。
   if (peer == whoami) {
     con = osd->cluster_messenger->get_loopback_connection();
   } else {
@@ -1190,6 +1323,7 @@ ConnectionRef OSDService::get_con_osd_cluster(int peer, epoch_t from_epoch)
   return con;
 }
 
+// 从同一版地图建立后端和前端两条心跳连接。
 pair<ConnectionRef,ConnectionRef> OSDService::get_con_osd_hb(int peer, epoch_t from_epoch)
 {
   dout(20) << __func__ << " to osd." << peer
@@ -1199,11 +1333,13 @@ pair<ConnectionRef,ConnectionRef> OSDService::get_con_osd_hb(int peer, epoch_t f
   ceph_assert(from_epoch <= next_map->get_epoch());
 
   pair<ConnectionRef,ConnectionRef> ret;
+  // 目标失效时归还预留并返回两个空引用。
   if (next_map->is_down(peer) ||
       next_map->get_info(peer).up_from > from_epoch) {
     release_map(next_map);
     return ret;
   }
+  // 返回对的第一项对应后端，第二项对应前端。
   ret.first = osd->hb_back_client_messenger->connect_to_osd(
     next_map->get_hb_back_addrs(peer));
   ret.second = osd->hb_front_client_messenger->connect_to_osd(
@@ -1212,17 +1348,20 @@ pair<ConnectionRef,ConnectionRef> OSDService::get_con_osd_hb(int peer, epoch_t f
   return ret;
 }
 
+// 取副本通信信使使用的本地实体名。
 entity_name_t OSDService::get_cluster_msgr_name() const
 {
   return cluster_messenger->get_myname();
 }
 
+// 在临时布局锁内按 PG 合并待发送的实际副本列表。
 void OSDService::queue_want_pg_temp(pg_t pgid,
 				    const vector<int>& want,
 				    bool forced)
 {
   std::lock_guard l(pg_temp_lock);
   auto p = pg_temp_pending.find(pgid);
+  // 与已发请求相同的普通请求可以省略，强制请求仍要登记。
   if (p == pg_temp_pending.end() ||
       p->second.acting != want ||
       forced) {
@@ -1230,6 +1369,7 @@ void OSDService::queue_want_pg_temp(pg_t pgid,
   }
 }
 
+// 同时撤销尚未发送和等待重发的临时布局记录。
 void OSDService::remove_want_pg_temp(pg_t pgid)
 {
   std::lock_guard l(pg_temp_lock);
@@ -1237,6 +1377,7 @@ void OSDService::remove_want_pg_temp(pg_t pgid)
   pg_temp_pending.erase(pgid);
 }
 
+// 将待发集合并入已发集合，同键已有记录不会被插入操作覆盖。
 void OSDService::_sent_pg_temp()
 {
 #ifdef HAVE_STDLIB_MAP_SPLICING
@@ -1248,6 +1389,7 @@ void OSDService::_sent_pg_temp()
   pg_temp_wanted.clear();
 }
 
+// 监视器会话重建时将两批记录合并后移回待发集合。
 void OSDService::requeue_pg_temp()
 {
   std::lock_guard l(pg_temp_lock);
@@ -1255,6 +1397,7 @@ void OSDService::requeue_pg_temp()
   // clears the item out of both.
   unsigned old_wanted = pg_temp_wanted.size();
   unsigned old_pending = pg_temp_pending.size();
+  // 复用发送后的合并步骤，交换后已发集合为空。
   _sent_pg_temp();
   pg_temp_wanted.swap(pg_temp_pending);
   dout(10) << __func__ << " " << old_wanted << " + " << old_pending << " -> "
@@ -1271,14 +1414,17 @@ std::ostream& operator<<(std::ostream& out,
   return out;
 }
 
+// 在临时布局锁内按是否强制拆成至多两条监视器消息。
 void OSDService::send_pg_temp()
 {
   std::lock_guard l(pg_temp_lock);
+  // 没有新增布局时不重发已发集合。
   if (pg_temp_wanted.empty())
     return;
   dout(10) << "send_pg_temp " << pg_temp_wanted << dendl;
   MOSDPGTemp *ms[2] = {nullptr, nullptr};
   for (auto& [pgid, pg_temp] : pg_temp_wanted) {
+    // 强制位属于整条消息，同类请求共用一个版本和消息头。
     auto& m = ms[pg_temp.forced];
     if (!m) {
       m = new MOSDPGTemp(osdmap->get_epoch());
@@ -1286,6 +1432,7 @@ void OSDService::send_pg_temp()
     }
     m->pg_temp.emplace(pgid, pg_temp.acting);
   }
+  // 仅发送实际填入条目的批次，再将本轮请求转入待确认集合。
   for (auto m : ms) {
     if (m) {
       monc->send_mon_message(m);
@@ -1294,18 +1441,21 @@ void OSDService::send_pg_temp()
   _sent_pg_temp();
 }
 
+// 在支持创建通知的集群中记住 PG 并向监视器报告。
 void OSDService::send_pg_created(pg_t pgid)
 {
   std::lock_guard l(pg_created_lock);
   dout(20) << __func__ << dendl;
   auto o = get_osdmap();
   if (o->require_osd_release >= ceph_release_t::luminous) {
+    // 先保存重发依据，发送本身不能证明池已结束创建。
     pg_created.insert(pgid);
     dout(20) << __func__ << " reply to mon " << pgid << " created." << dendl;
     monc->send_mon_message(new MOSDPGCreated(pgid));
   }
 }
 
+// 监视器重连后重发仍保留的 PG 创建通知。
 void OSDService::send_pg_created()
 {
   std::lock_guard l(pg_created_lock);
@@ -1319,6 +1469,7 @@ void OSDService::send_pg_created()
   }
 }
 
+// 按新图缩减创建通知集合，与发送和重发共用同一把锁。
 void OSDService::prune_pg_created()
 {
   std::lock_guard l(pg_created_lock);
@@ -1327,6 +1478,7 @@ void OSDService::prune_pg_created()
   auto i = pg_created.begin();
   while (i != pg_created.end()) {
     auto p = o->get_pg_pool(i->pool());
+    // 池消失或创建标志撤销后无需再报告该 PG。
     if (!p || !p->has_flag(pg_pool_t::FLAG_CREATING)) {
       dout(20) << __func__ << " pruning " << *i << dendl;
       i = pg_created.erase(i);
@@ -1341,6 +1493,7 @@ void OSDService::prune_pg_created()
 // --------------------------------------
 // dispatch
 
+// 在版本锁内一次读取调用者选定的启动、上线及绑定版本。
 void OSDService::retrieve_epochs(epoch_t *_boot_epoch, epoch_t *_up_epoch,
                                  epoch_t *_bind_epoch) const
 {
@@ -1353,6 +1506,7 @@ void OSDService::retrieve_epochs(epoch_t *_boot_epoch, epoch_t *_up_epoch,
     *_bind_epoch = bind_epoch;
 }
 
+// 同一临界区内只更新非空指针对应的版本，允许显式写入零。
 void OSDService::set_epochs(const epoch_t *_boot_epoch, const epoch_t *_up_epoch,
                             const epoch_t *_bind_epoch)
 {
@@ -1371,15 +1525,19 @@ void OSDService::set_epochs(const epoch_t *_boot_epoch, const epoch_t *_up_epoch
   }
 }
 
+// 由首个停机请求发起下线协商，重复请求直接返回假。
 bool OSDService::prepare_to_stop()
 {
   std::unique_lock l(is_stopping_lock);
+  // 锁内检查状态，防止两个线程重复向监视器请求下线。
   if (get_state() != NOT_STOPPING)
     return false;
 
   OSDMapRef osdmap = get_osdmap();
+  // 仅在当前图仍显示本机在线时请求下线确认。
   if (osdmap && osdmap->is_up(whoami)) {
     dout(0) << __func__ << " telling mon we are shutting down and dead " << dendl;
+    // 发送前先进入准备状态，快速返回的确认才能匹配本轮等待。
     set_state(PREPARING_TO_STOP);
     monc->send_mon_message(
       new MOSDMarkMeDown(
@@ -1391,15 +1549,18 @@ bool OSDService::prepare_to_stop()
 	true   // mark as down and dead
 	));
     const auto timeout = ceph::make_timespan(cct->_conf->osd_mon_shutdown_timeout);
+    // 等待时释放状态锁，确认或配置的超时时间到达都继续退出。
     is_stopping_cond.wait_for(l, timeout,
       [this] { return get_state() == STOPPING; });
   }
 
   dout(0) << __func__ << " starting shutdown" << dendl;
+  // 即使没有收到确认也关闭新请求入口。
   set_state(STOPPING);
   return true;
 }
 
+// 只在准备阶段接受确认并唤醒停机线程，迟到的确认不改变状态。
 void OSDService::got_stop_ack()
 {
   std::scoped_lock l(is_stopping_lock);
@@ -1412,6 +1573,7 @@ void OSDService::got_stop_ack()
   }
 }
 
+// 从指定首版开始组装补图消息，受版本数量和编码字节预算共同限制。
 MOSDMap *OSDService::build_incremental_map_msg(epoch_t since, epoch_t to,
                                                OSDSuperblock& sblock)
 {
@@ -1420,6 +1582,7 @@ MOSDMap *OSDService::build_incremental_map_msg(epoch_t since, epoch_t to,
     int& max,
     ssize_t& max_bytes,
     std::function<bool()> map_getter) {
+      // 读取失败不消耗预算，成功后按实际长度扣减，末张图可超出剩余字节。
       if (!map_getter()) {
         return false;
       }
@@ -1430,12 +1593,14 @@ MOSDMap *OSDService::build_incremental_map_msg(epoch_t since, epoch_t to,
 
   MOSDMap *m = new MOSDMap(monc->get_fsid(),
 			   osdmap->get_encoding_features());
+  // 携带集群裁剪下界和本地最新版本，便于对端识别缺口。
   m->cluster_osdmap_trim_lower_bound = sblock.cluster_osdmap_trim_lower_bound;
   m->newest_map = sblock.get_newest_map();
 
   int max = cct->_conf->osd_map_message_max;
   ssize_t max_bytes = cct->_conf->osd_map_message_max_bytes;
 
+  // 请求起点已被裁剪时从保留边界提供完整基底。
   if (since < m->cluster_osdmap_trim_lower_bound) {
     // we don't have the next map the target wants, so start with a
     // full map.
@@ -1447,6 +1612,7 @@ MOSDMap *OSDService::build_incremental_map_msg(epoch_t since, epoch_t to,
     if (bufferlist bl;
         get_map_and_adjust_counters(bl, max, max_bytes, [&] { return get_map_bl(since, bl);})) {
       m->maps[since] = std::move(bl);
+      // 基底已随消息携带，增量从其后一版开始。
       ++since;
     } else {
       derr << __func__ << " missing full map after map gap " << since << dendl;
@@ -1454,12 +1620,14 @@ MOSDMap *OSDService::build_incremental_map_msg(epoch_t since, epoch_t to,
     }
   }
 
+  // 只要两项预算都还有余量就按版本递增收集。
   for (epoch_t e = since; e <= to && max > 0 && max_bytes > 0; ++e) {
     if (bufferlist bl;
         get_map_and_adjust_counters(bl, max, max_bytes, [&] { return get_inc_map_bl(e, bl);})) {
         m->incremental_maps[e] = std::move(bl);
     } else {
       dout(10) << __func__ << " missing incremental map " << e << dendl;
+      // 增量不可读时退回同版完整图，两者都没有则停止拼接。
       if (bufferlist bl;
           get_map_and_adjust_counters(bl, max, max_bytes, [&] { return get_map_bl(e, bl);})) {
         m->maps[e] = std::move(bl);
@@ -1472,6 +1640,7 @@ MOSDMap *OSDService::build_incremental_map_msg(epoch_t since, epoch_t to,
   return m;
 
  panic:
+  // 已取得连续前缀就先返回，交给对端继续追图。
   if (!m->maps.empty() ||
       !m->incremental_maps.empty()) {
     // send what we have so far
@@ -1479,6 +1648,7 @@ MOSDMap *OSDService::build_incremental_map_msg(epoch_t since, epoch_t to,
   }
   // send something if we can
   bufferlist bl;
+  // 没有可发前缀时尝试附上最新增量或完整图，均不可读则返回空消息。
   if (get_inc_map_bl(m->newest_map, bl)) {
     m->incremental_maps[m->newest_map] = std::move(bl);
   } else if (get_map_bl(m->newest_map, bl)) {
@@ -1492,6 +1662,7 @@ MOSDMap *OSDService::build_incremental_map_msg(epoch_t since, epoch_t to,
   return m;
 }
 
+// 根据对端特性和共享跨度约束一次连接补图。
 void OSDService::send_incremental_map(epoch_t since, Connection *con,
                                       const OSDMapRef& osdmap)
 {
@@ -1503,6 +1674,7 @@ void OSDService::send_incremental_map(epoch_t since, Connection *con,
 
   // an OSD of an earlier release would judge the intervals of these maps
   // by its rules and keep them on disk
+  // 跨区域布局下不向缺少对应特性的 OSD 发送该地图。
   if (osdmap->stretch_zones() &&
       con->get_peer_type() == CEPH_ENTITY_TYPE_OSD &&
       !con->has_features(CEPH_FEATUREMASK_OSD_STRETCH_ZONES)) {
@@ -1511,6 +1683,7 @@ void OSDService::send_incremental_map(epoch_t since, Connection *con,
     return;
   }
   OSDSuperblock sblock(get_superblock());
+  // 跨度过大时前移起点，实际条数仍受消息构造预算限制。
   if (to > since && (int64_t)(to - since) > cct->_conf->osd_map_share_max_epochs) {
     dout(10) << "  " << (to - since) << " > max "
              << cct->_conf->osd_map_share_max_epochs
@@ -1520,6 +1693,7 @@ void OSDService::send_incremental_map(epoch_t since, Connection *con,
   con->send_message(build_incremental_map_msg(since, to, sblock));
 }
 
+// 优先复用完整图编码，未命中时从元数据对象读取。
 bool OSDService::_get_map_bl(epoch_t e, bufferlist& bl)
 {
   bool found = map_bl_cache.lookup(e, &bl);
@@ -1531,6 +1705,7 @@ bool OSDService::_get_map_bl(epoch_t e, bufferlist& bl)
   found = store->read(meta_ch,
 		      OSD::get_osdmap_pobject_name(e), 0, 0, bl,
 		      CEPH_OSD_OP_FLAG_FADVISE_WILLNEED) >= 0;
+  // 只有读成功才整理页对齐并回填完整图缓存。
   if (found) {
     if (!bl.is_page_aligned()) {
       bl.rebuild_page_aligned();
@@ -1540,6 +1715,7 @@ bool OSDService::_get_map_bl(epoch_t e, bufferlist& bl)
   return found;
 }
 
+// 在地图缓存锁内查找增量编码，缺失时读取独立的增量对象。
 bool OSDService::get_inc_map_bl(epoch_t e, bufferlist& bl)
 {
   std::lock_guard l(map_cache_lock);
@@ -1552,6 +1728,7 @@ bool OSDService::get_inc_map_bl(epoch_t e, bufferlist& bl)
   found = store->read(meta_ch,
 		      OSD::get_inc_osdmap_pobject_name(e), 0, 0, bl,
 		      CEPH_OSD_OP_FLAG_FADVISE_WILLNEED) >= 0;
+  // 读取失败保留未命中结果，调用者可退回同版完整图。
   if (found) {
     if (!bl.is_page_aligned()) {
       bl.rebuild_page_aligned();
@@ -1561,6 +1738,7 @@ bool OSDService::get_inc_map_bl(epoch_t e, bufferlist& bl)
   return found;
 }
 
+// 缓存完整图前合并分散缓冲区并尝试归入地图内存池。
 void OSDService::_add_map_bl(epoch_t e, bufferlist& bl)
 {
   dout(10) << "add_map_bl " << e << " " << bl.length() << " bytes" << dendl;
@@ -1572,6 +1750,7 @@ void OSDService::_add_map_bl(epoch_t e, bufferlist& bl)
   map_bl_cache.add(e, bl);
 }
 
+// 增量编码单独按版本缓存，避免与同版完整编码混用。
 void OSDService::_add_map_inc_bl(epoch_t e, bufferlist& bl)
 {
   dout(10) << "add_map_inc_bl " << e << " " << bl.length() << " bytes" << dendl;
@@ -1583,10 +1762,12 @@ void OSDService::_add_map_inc_bl(epoch_t e, bufferlist& bl)
   map_bl_inc_cache.add(e, bl);
 }
 
+// 将解码后的地图交给版本缓存，返回缓存最终持有的实例。
 OSDMapRef OSDService::_add_map(OSDMap *o)
 {
   epoch_t e = o->get_epoch();
 
+  // 启用去重时选取缓存中的候选图以共享相同内容。
   if (cct->_conf->osd_map_dedup) {
     // Dedup against an existing map at a nearby epoch
     OSDMapRef for_dedup = map_cache.lower_bound(e);
@@ -1596,16 +1777,19 @@ OSDMapRef OSDService::_add_map(OSDMap *o)
   }
   bool existed;
   OSDMapRef l = map_cache.add(e, o, &existed);
+  // 同版已存在时销毁本次传入的冗余对象。
   if (existed) {
     delete o;
   }
   return l;
 }
 
+// 在缓存锁内查找指定地图，允许调用者处理历史版本缺失。
 OSDMapRef OSDService::try_get_map(epoch_t epoch)
 {
   std::lock_guard l(map_cache_lock);
   OSDMapRef retval = map_cache.lookup(epoch);
+  // 命中时直接返回共享引用，避免再次读盘解码。
   if (retval) {
     dout(30) << "get_map " << epoch << " -cached" << dendl;
     logger->inc(l_osd_map_cache_hit);
@@ -1622,9 +1806,11 @@ OSDMapRef OSDService::try_get_map(epoch_t epoch)
   }
 
   OSDMap *map = new OSDMap;
+  // 零版使用空图，正版本必须取得非空的完整编码。
   if (epoch > 0) {
     dout(20) << "get_map " << epoch << " - loading and decoding " << map << dendl;
     bufferlist bl;
+    // 读取失败或空对象均释放临时实例并返回空引用。
     if (!_get_map_bl(epoch, bl) || bl.length() == 0) {
       derr << "failed to load OSD map for epoch " << epoch << ", got " << bl.length() << " bytes" << dendl;
       delete map;
@@ -1634,17 +1820,20 @@ OSDMapRef OSDService::try_get_map(epoch_t epoch)
   } else {
     dout(20) << "get_map " << epoch << " - return initial " << map << dendl;
   }
+  // 将新图纳入去重和缓存流程，后续读者可直接复用。
   return _add_map(map);
 }
 
 // ops
 
 
+// 未提供版本和子操作结果时使用空值构造错误回复。
 void OSDService::reply_op_error(OpRequestRef op, int err)
 {
   reply_op_error(op, err, eversion_t(), 0, {});
 }
 
+// 按原客户端请求的应答选项携带错误、版本和子操作结果。
 void OSDService::reply_op_error(OpRequestRef op, int err, eversion_t v,
                                 version_t uv,
 				vector<pg_log_op_return_item_t> op_returns)
@@ -1652,12 +1841,14 @@ void OSDService::reply_op_error(OpRequestRef op, int err, eversion_t v,
   auto m = op->get_req<MOSDOp>();
   ceph_assert(m->get_type() == CEPH_MSG_OSD_OP);
   int flags;
+  // 仅继承确认与落盘应答位，回复中的地图版本取服务当前图。
   flags = m->get_flags() & (CEPH_OSD_FLAG_ACK|CEPH_OSD_FLAG_ONDISK);
 
   MOSDOpReply *reply = new MOSDOpReply(m, err, osdmap->get_epoch(), flags,
 				       !m->has_flag(CEPH_OSD_FLAG_RETURNVEC));
   reply->set_reply_versions(v, uv);
   reply->set_op_returns(op_returns);
+  // 通过原连接移交回复，发送调用不等待客户端确认。
   m->get_connection()->send_message(reply);
 }
 
@@ -1716,21 +1907,25 @@ void OSDService::handle_misdirected_op(PG *pg, OpRequestRef op)
 	       << " in e" << m->get_map_epoch() << "/" << osdmap->get_epoch();
 }
 
+// 将新后台工作按正常顺序移交宿主分片队列。
 void OSDService::enqueue_back(OpSchedulerItem&& qi)
 {
   osd->op_shardedwq.queue(std::move(qi));
 }
 
+// 让 PG 重试项进入前插路径，必要时还会调整槽内已出队工作。
 void OSDService::enqueue_front(OpSchedulerItem&& qi)
 {
   osd->op_shardedwq.queue_front(std::move(qi));
 }
 
+// 从工作队列取得调度器采用的单次输入输出成本。
 double OSDService::get_cost_per_io() const
 {
   return osd->op_shardedwq.get_cost_per_io();
 }
 
+// 把带线程池句柄的恢复回调包装成按 PG 调度的工作。
 void OSDService::queue_recovery_context(
   PG *pg,
   GenContext<ThreadPool::TPHandle&> *c,
@@ -1740,6 +1935,7 @@ void OSDService::queue_recovery_context(
   epoch_t e = get_osdmap_epoch();
 
   uint64_t cost_for_queue = [this, cost] {
+    // 时钟调度器使用调用者估算的成本，旧加权队列采用配置常量。
     if (op_queue_type_t::mClockScheduler == osd->osd_op_queue_type()) {
       return cost;
     } else {
@@ -1752,6 +1948,7 @@ void OSDService::queue_recovery_context(
     }
   }();
 
+  // 回调保留传入优先级，外层队列使用统一的恢复优先级。
   enqueue_back(
     OpSchedulerItem(
       unique_ptr<OpSchedulerItem::OpQueueable>(
@@ -1763,10 +1960,12 @@ void OSDService::queue_recovery_context(
       e));
 }
 
+// 将快照裁剪作为绑定当前 PG 版本的后台工作排队。
 void OSDService::queue_for_snap_trim(PG *pg, uint64_t cost_per_object)
 {
   dout(10) << "queueing " << *pg << " for snaptrim" << dendl;
   uint64_t cost_for_queue = [this, cost_per_object] {
+    // 时钟调度按单对象成本和并行上限估算一轮，其他队列按固定成本。
     if (cct->_conf->osd_op_queue == "mclock_scheduler") {
       /* The cost calculation is valid for most snap trim iterations except
        * for the following cases:
@@ -1781,6 +1980,7 @@ void OSDService::queue_for_snap_trim(PG *pg, uint64_t cost_per_object)
     }
   }();
 
+  // 同一 PG 版本同时写入裁剪工作和外层调度项。
   enqueue_back(
     OpSchedulerItem(
       unique_ptr<OpSchedulerItem::OpQueueable>(
@@ -1792,6 +1992,7 @@ void OSDService::queue_for_snap_trim(PG *pg, uint64_t cost_per_object)
       pg->get_osdmap_epoch()));
 }
 
+// 携带本次清理活动标识和原优先级，按 PG 版本创建具体清理事件。
 template <class MSG_TYPE>
 void OSDService::queue_scrub_event_msg(PG* pg,
 				       Scrub::scrub_prio_t with_priority,
@@ -1803,11 +2004,13 @@ void OSDService::queue_scrub_event_msg(PG* pg,
   auto msg = new MSG_TYPE(pg->get_pgid(), epoch, act_token);
   dout(15) << "queue a scrub event (" << *msg << ") for " << *pg
            << ". Epoch: " << epoch << " token: " << act_token << dendl;
+  // 由 PG 选择重排优先级，工作项接管事件对象。
   enqueue_back(OpSchedulerItem(
     unique_ptr<OpSchedulerItem::OpQueueable>(msg), cost,
     pg->scrub_requeue_priority(with_priority, qu_priority), ceph_clock_now(), 0, epoch));
 }
 
+// 不需要活动标识的清理事件只绑定目标 PG 和版本。
 template <class MSG_TYPE>
 void OSDService::queue_scrub_event_msg(PG* pg,
                                        Scrub::scrub_prio_t with_priority,
@@ -1816,11 +2019,13 @@ void OSDService::queue_scrub_event_msg(PG* pg,
   const auto epoch = pg->get_osdmap_epoch();
   auto msg = new MSG_TYPE(pg->get_pgid(), epoch);
   dout(15) << "queue a scrub event (" << *msg << ") for " << *pg << ". Epoch: " << epoch << dendl;
+  // 将调用方提供的成本与 PG 计算的优先级一起提交。
   enqueue_back(OpSchedulerItem(
     unique_ptr<OpSchedulerItem::OpQueueable>(msg), cost,
     pg->scrub_requeue_priority(with_priority), ceph_clock_now(), 0, epoch));
 }
 
+// 副本清理重排沿用活动标识，成本取统一事件配置。
 template <class MSG_TYPE>
 void OSDService::queue_scrub_event_msg_default_cost(PG* pg,
 		                                     Scrub::scrub_prio_t with_priority,
@@ -1831,6 +2036,7 @@ void OSDService::queue_scrub_event_msg_default_cost(PG* pg,
   queue_scrub_event_msg<MSG_TYPE>(pg, with_priority, qu_priority, act_token, cost);
 }
 
+// 为无需单独估算成本的清理事件补上默认成本。
 template <class MSG_TYPE>
 void OSDService::queue_scrub_event_msg_default_cost(PG* pg,
 		                                     Scrub::scrub_prio_t with_priority)
@@ -1839,11 +2045,13 @@ void OSDService::queue_scrub_event_msg_default_cost(PG* pg,
   queue_scrub_event_msg<MSG_TYPE>(pg, with_priority, cost);
 }
 
+// 将启动清理的请求按 PG 选择的优先级排队。
 void OSDService::queue_for_scrub(PG* pg, Scrub::scrub_prio_t with_priority)
 {
   queue_scrub_event_msg_default_cost<PGScrub>(pg, with_priority);
 }
 
+// 副本清理使用传入的工作量估计并携带活动标识。
 void OSDService::queue_for_rep_scrub(PG* pg,
 				     Scrub::scrub_prio_t with_priority,
 				     unsigned int qu_priority,
@@ -1853,6 +2061,7 @@ void OSDService::queue_for_rep_scrub(PG* pg,
   queue_scrub_event_msg<PGRepScrub>(pg, with_priority, qu_priority, act_token, cost);
 }
 
+// 重新调度副本清理时保留原队列优先级和活动标识。
 void OSDService::queue_for_rep_scrub_resched(PG* pg,
 					     Scrub::scrub_prio_t with_priority,
 					     unsigned int qu_priority,
@@ -1863,75 +2072,88 @@ void OSDService::queue_for_rep_scrub_resched(PG* pg,
 					                act_token);
 }
 
+// 用默认事件成本重新唤起清理流程。
 void OSDService::queue_for_scrub_resched(PG* pg, Scrub::scrub_prio_t with_priority)
 {
   // Resulting scrub event: 'InternalSchedScrub'
   queue_scrub_event_msg_default_cost<PGScrubResched>(pg, with_priority);
 }
 
+// 将推送进度变化交给清理状态机重新判断。
 void OSDService::queue_scrub_pushes_update(PG* pg, Scrub::scrub_prio_t with_priority)
 {
   // Resulting scrub event: 'ActivePushesUpd'
   queue_scrub_event_msg_default_cost<PGScrubPushesUpdate>(pg, with_priority);
 }
 
+// 区块可用时把预计清理成本随事件交给调度器。
 void OSDService::queue_scrub_chunk_free(PG* pg, Scrub::scrub_prio_t with_priority, uint64_t cost)
 {
   // Resulting scrub event: 'SelectedChunkFree'
   queue_scrub_event_msg<PGScrubChunkIsFree>(pg, with_priority, cost);
 }
 
+// 区块忙时只排入状态通知，使用默认事件成本。
 void OSDService::queue_scrub_chunk_busy(PG* pg, Scrub::scrub_prio_t with_priority)
 {
   // Resulting scrub event: 'ChunkIsBusy'
   queue_scrub_event_msg_default_cost<PGScrubChunkIsBusy>(pg, with_priority);
 }
 
+// 写入应用进度变化后排队重查清理条件。
 void OSDService::queue_scrub_applied_update(PG* pg, Scrub::scrub_prio_t with_priority)
 {
   queue_scrub_event_msg_default_cost<PGScrubAppliedUpdate>(pg, with_priority);
 }
 
+// 通过分片工作队列通知清理流程阻塞已解除。
 void OSDService::queue_scrub_unblocking(PG* pg, Scrub::scrub_prio_t with_priority)
 {
   // Resulting scrub event: 'Unblocked'
   queue_scrub_event_msg_default_cost<PGScrubUnblocked>(pg, with_priority);
 }
 
+// 摘要更新后让清理状态机在 PG 执行路径继续推进。
 void OSDService::queue_scrub_digest_update(PG* pg, Scrub::scrub_prio_t with_priority)
 {
   // Resulting scrub event: 'DigestUpdate'
   queue_scrub_event_msg_default_cost<PGScrubDigestUpdate>(pg, with_priority);
 }
 
+// 收到副本清理图后排队通知主侧继续比较。
 void OSDService::queue_scrub_got_repl_maps(PG* pg, Scrub::scrub_prio_t with_priority)
 {
   // Resulting scrub event: 'GotReplicas'
   queue_scrub_event_msg_default_cost<PGScrubGotReplMaps>(pg, with_priority);
 }
 
+// 将副本推送相关事件交回所属 PG 串行执行。
 void OSDService::queue_scrub_replica_pushes(PG *pg, Scrub::scrub_prio_t with_priority)
 {
   // Resulting scrub event: 'ReplicaPushesUpd'
   queue_scrub_event_msg_default_cost<PGScrubReplicaPushes>(pg, with_priority);
 }
 
+// 清理结束通知固定使用高优先级，以便及时执行收尾。
 void OSDService::queue_scrub_is_finished(PG *pg)
 {
   // Resulting scrub event: 'ScrubFinished'
   queue_scrub_event_msg_default_cost<PGScrubScrubFinished>(pg, Scrub::scrub_prio_t::high_priority);
 }
 
+// 将下一块的选择延后到调度器再次授予执行机会。
 void OSDService::queue_scrub_next_chunk(PG *pg, Scrub::scrub_prio_t with_priority)
 {
   // Resulting scrub event: 'NextChunk'
   queue_scrub_event_msg_default_cost<PGScrubGetNextChunk>(pg, with_priority);
 }
 
+// 将一批 PG 删除工作绑定到指定版本并按删除优先级调度。
 void OSDService::queue_for_pg_delete(spg_t pgid, epoch_t e, int64_t num_objects)
 {
   dout(10) << __func__ << " on " << pgid << " e " << e  << dendl;
   uint64_t cost_for_queue = [this, num_objects] {
+    // 时钟调度按对象数计费，其他策略每批只计一次配置成本。
     if (op_queue_type_t::mClockScheduler == osd->osd_op_queue_type()) {
       return num_objects * cct->_conf->osd_pg_delete_cost;
     } else {
@@ -1949,6 +2171,7 @@ void OSDService::queue_for_pg_delete(spg_t pgid, epoch_t e, int64_t num_objects)
       e));
 }
 
+// 由宿主核对合并依赖并撤销旧布局下的分裂占位。
 bool OSDService::try_finish_pg_delete(PG *pg, unsigned old_pg_num)
 {
   return osd->try_finish_pg_delete(pg, old_pg_num);
@@ -1956,6 +2179,7 @@ bool OSDService::try_finish_pg_delete(PG *pg, unsigned old_pg_num)
 
 // ---
 
+// 在合并锁内更新来源版本，随即尝试与目标配对上报。
 void OSDService::set_ready_to_merge_source(PG *pg, eversion_t version)
 {
   std::lock_guard l(merge_lock);
@@ -1965,6 +2189,7 @@ void OSDService::set_ready_to_merge_source(PG *pg, eversion_t version)
   _send_ready_to_merge();
 }
 
+// 保存目标版本及最近启动和清洁版本，供合并就绪消息携带。
 void OSDService::set_ready_to_merge_target(PG *pg,
 					   eversion_t version,
 					   epoch_t last_epoch_started,
@@ -1980,6 +2205,7 @@ void OSDService::set_ready_to_merge_target(PG *pg,
   _send_ready_to_merge();
 }
 
+// 标记来源尚未就绪并立即尝试发送否定报告。
 void OSDService::set_not_ready_to_merge_source(pg_t source)
 {
   std::lock_guard l(merge_lock);
@@ -1989,6 +2215,7 @@ void OSDService::set_not_ready_to_merge_source(pg_t source)
   _send_ready_to_merge();
 }
 
+// 记录未就绪目标对应的来源，监视器按来源识别本轮合并。
 void OSDService::set_not_ready_to_merge_target(pg_t target, pg_t source)
 {
   std::lock_guard l(merge_lock);
@@ -1998,12 +2225,14 @@ void OSDService::set_not_ready_to_merge_target(pg_t target, pg_t source)
   _send_ready_to_merge();
 }
 
+// 在共同的合并锁下重新评估尚未发送的报告。
 void OSDService::send_ready_to_merge()
 {
   std::lock_guard l(merge_lock);
   _send_ready_to_merge();
 }
 
+// 优先上报未就绪状态，双方都就绪才发送带版本的肯定报告。
 void OSDService::_send_ready_to_merge()
 {
   dout(20) << __func__
@@ -2014,6 +2243,7 @@ void OSDService::_send_ready_to_merge()
 	   << " sent_ready_to_merge_source " << sent_ready_to_merge_source
 	   << dendl;
   for (auto src : not_ready_to_merge_source) {
+    // 按来源去重，发送否定报告后也要登记防止重复发送。
     if (sent_ready_to_merge_source.count(src) == 0) {
       monc->send_mon_message(new MOSDPGReadyToMerge(
 			       src,
@@ -2023,6 +2253,7 @@ void OSDService::_send_ready_to_merge()
       sent_ready_to_merge_source.insert(src);
     }
   }
+  // 目标未就绪也转换为对应来源的否定报告。
   for (auto p : not_ready_to_merge_target) {
     if (sent_ready_to_merge_source.count(p.second) == 0) {
       monc->send_mon_message(new MOSDPGReadyToMerge(
@@ -2034,10 +2265,12 @@ void OSDService::_send_ready_to_merge()
     }
   }
   for (auto src : ready_to_merge_source) {
+    // 任一侧有否定记录时禁止再报就绪。
     if (not_ready_to_merge_source.count(src.first) ||
 	not_ready_to_merge_target.count(src.first.get_parent())) {
       continue;
     }
+    // 按来源的父项寻找目标，双方记录齐全且尚未发送才上报。
     auto p = ready_to_merge_target.find(src.first.get_parent());
     if (p != ready_to_merge_target.end() &&
 	sent_ready_to_merge_source.count(src.first) == 0) {
@@ -2054,6 +2287,7 @@ void OSDService::_send_ready_to_merge()
   }
 }
 
+// 同时清除该 PG 的正反状态及以它为来源的去重记录。
 void OSDService::clear_ready_to_merge(PG *pg)
 {
   std::lock_guard l(merge_lock);
@@ -2065,12 +2299,14 @@ void OSDService::clear_ready_to_merge(PG *pg)
   sent_ready_to_merge_source.erase(pg->pg_id.pgid);
 }
 
+// 仅清空发送历史，保留双方状态供监视器重连后重报。
 void OSDService::clear_sent_ready_to_merge()
 {
   std::lock_guard l(merge_lock);
   sent_ready_to_merge_source.clear();
 }
 
+// 新图已移除的来源不再需要保留发送记录。
 void OSDService::prune_sent_ready_to_merge(const OSDMapRef& osdmap)
 {
   std::lock_guard l(merge_lock);
@@ -2088,6 +2324,7 @@ void OSDService::prune_sent_ready_to_merge(const OSDMapRef& osdmap)
 
 // ---
 
+// 迁移目标必须已知，按 PG 保存目标后发送迁移完成通知。
 void OSDService::send_pg_migrated_pool(std::optional<int64_t> migration_target, pg_t pgid)
 {
   ceph_assert(migration_target.has_value());
@@ -2101,6 +2338,7 @@ void OSDService::send_pg_migrated_pool(std::optional<int64_t> migration_target, 
 						pgid));
 }
 
+// 用当前地图版本重发仍在跟踪的迁移通知。
 void OSDService::send_pg_migrated_pool()
 {
   std::lock_guard l(pg_migrated_pool_lock);
@@ -2113,6 +2351,7 @@ void OSDService::send_pg_migrated_pool()
   }
 }
 
+// 在迁移锁内按新图检查每个待重发目标。
 void OSDService::prune_pg_migrated_pool()
 {
   std::lock_guard l(pg_migrated_pool_lock);
@@ -2120,6 +2359,7 @@ void OSDService::prune_pg_migrated_pool()
   auto i = pg_migrated_pool.begin();
   while (i != pg_migrated_pool.end()) {
     auto p = o->get_pg_pool(i->first.pool());
+    // 池消失、迁移结束或目标改变时撤销旧通知。
     if (!p || !p->is_pg_migrating(i->first) ||
 	p->migration_target != i->second) {
       dout(20) << __func__ << " pruning " << i->first << dendl;
@@ -2132,6 +2372,7 @@ void OSDService::prune_pg_migrated_pool()
 
 // ---
 
+// 将限流队首和分配到的推送名额一起封装为恢复工作。
 void OSDService::_queue_for_recovery(
   pg_awaiting_throttle_t p,
   uint64_t reserved_pushes)
@@ -2140,6 +2381,7 @@ void OSDService::_queue_for_recovery(
 
   uint64_t cost_for_queue = [this, &reserved_pushes, &p] {
     if (op_queue_type_t::mClockScheduler == osd->osd_op_queue_type()) {
+      // 时钟调度按单对象成本乘预留数量计费，旧队列使用固定恢复成本。
       return p.cost_per_object * reserved_pushes;
     } else {
       /* We retain this legacy behavior for WeightedPriorityQueue. It seems to
@@ -2151,6 +2393,7 @@ void OSDService::_queue_for_recovery(
     }
   }();
 
+  // 工作项保留原排队版本及恢复优先级，供执行时检查重置并在延时后重排。
   enqueue_back(
     OpSchedulerItem(
       unique_ptr<OpSchedulerItem::OpQueueable>(
@@ -2182,16 +2425,19 @@ int heap(CephContext& cct,
 
 } // namespace ceph::osd_cmds
 
+// 将超级块的两份编码更新并入调用者事务，由调用方决定何时提交。
 void OSD::write_superblock(CephContext* cct, OSDSuperblock& sb, ObjectStore::Transaction& t)
 {
   dout(10) << "write_superblock " << sb << dendl;
 
   //hack: at minimum it's using the baseline feature set
+  // 写回前补足基础格式标志，使已有记录具备最低兼容声明。
   if (!sb.compat_features.incompat.contains(CEPH_OSD_FEATURE_INCOMPAT_BASE))
     sb.compat_features.incompat.insert(CEPH_OSD_FEATURE_INCOMPAT_BASE);
 
   bufferlist bl;
   encode(sb, bl);
+  // 先截断旧对象以免短编码留下尾部，再用同一编码更新键值副本。
   t.truncate(coll_t::meta(), OSD_SUPERBLOCK_GOBJECT, 0);
   t.write(coll_t::meta(), OSD_SUPERBLOCK_GOBJECT, 0, bl.length(), bl);
   std::map<std::string, ceph::buffer::list> attrs;
@@ -2199,6 +2445,7 @@ void OSD::write_superblock(CephContext* cct, OSDSuperblock& sb, ObjectStore::Tra
   t.omap_setkeys(coll_t::meta(), OSD_SUPERBLOCK_GOBJECT, attrs);
 }
 
+// 初始化对象存储并核对已有身份，成功挂载后所有返回路径都要卸载。
 int OSD::mkfs(CephContext *cct,
 	      std::unique_ptr<ObjectStore> store,
 	      uuid_d fsid,
@@ -2210,9 +2457,11 @@ int OSD::mkfs(CephContext *cct,
   OSDSuperblock sb;
   bufferlist sbbl;
   // if we are fed a uuid for this osd, use it.
+  // 先指定本地存储标识，集群标识另存于超级块。
   store->set_fsid(cct->_conf->osd_uuid);
 
   ret = store->mkfs();
+  // 后端初始化失败直接返回，尚未进入挂载阶段。
   if (ret) {
     derr << "OSD::mkfs: ObjectStore::mkfs failed with error "
          << cpp_strerror(ret) << dendl;
@@ -2221,6 +2470,7 @@ int OSD::mkfs(CephContext *cct,
 
   store->set_cache_shards(1);  // doesn't matter for mkfs!
 
+  // 挂载后才能判断元数据集合是否已经存在。
   ret = store->mount();
   if (ret) {
     derr << "OSD::mkfs: couldn't mount ObjectStore: error "
@@ -2228,12 +2478,14 @@ int OSD::mkfs(CephContext *cct,
     return ret;
   }
 
+  // 作用域退出时统一卸载，覆盖身份不符和写入失败等早退路径。
   auto umount_store = make_scope_guard([&] {
     store->umount();
   });
 
   ObjectStore::CollectionHandle ch =
     store->open_collection(coll_t::meta());
+  // 已存在的集合必须读出原超级块，不能按新盘覆盖。
   if (ch) {
     ret = store->read(ch, OSD_SUPERBLOCK_GOBJECT, 0, 0, sbbl);
     if (ret < 0) {
@@ -2244,6 +2496,7 @@ int OSD::mkfs(CephContext *cct,
     dout(0) << " have superblock" << dendl;
     auto p = sbbl.cbegin();
     decode(sb, p);
+    // 逐项核对本机编号与集群标识，任一不符均拒绝复用。
     if (whoami != sb.whoami) {
       derr << "provided osd id " << whoami << " != superblock's " << sb.whoami
 	   << dendl;
@@ -2256,6 +2509,7 @@ int OSD::mkfs(CephContext *cct,
     }
   } else {
     // create superblock
+    // 首次创建时将集群、本地存储及节点编号绑定到初始格式。
     sb.cluster_fsid = fsid;
     sb.osd_fsid = store->get_fsid();
     sb.whoami = whoami;
@@ -2263,9 +2517,11 @@ int OSD::mkfs(CephContext *cct,
     ObjectStore::CollectionHandle ch = store->create_new_collection(
       coll_t::meta());
     ObjectStore::Transaction t;
+    // 将元数据集合与首份超级块放入同一事务。
     t.create_collection(coll_t::meta(), 0);
     write_superblock(cct, sb, t);
     ret = store->queue_transaction(ch, std::move(t));
+    // 排队失败直接返回存储错误，成功才刷新集合。
     if (ret) {
       derr << "OSD::mkfs: error while writing OSD_SUPERBLOCK_GOBJECT: "
 	   << "queue_transaction returned " << cpp_strerror(ret) << dendl;
@@ -2274,6 +2530,7 @@ int OSD::mkfs(CephContext *cct,
     ch->flush();
   }
 
+  // 最后写入启动时可单独读取的身份元数据。
   ret = write_meta(cct, store.get(), sb.cluster_fsid, sb.osd_fsid, whoami, osdspec_affinity);
   if (ret) {
     derr << "OSD::mkfs: failed to write fsid file: error "
@@ -2330,11 +2587,13 @@ OSD::run_osd_bench(CephContext *cct,
   return result;
 }
 
+// 依次写入存储身份与创建信息，任一步失败都不继续写就绪标志。
 int OSD::write_meta(CephContext *cct, ObjectStore *store, uuid_d& cluster_fsid, uuid_d& osd_fsid, int whoami, string& osdspec_affinity)
 {
   char val[80];
   int r;
 
+  // 先记录磁盘格式标识和节点编号，便于挂载前识别。
   snprintf(val, sizeof(val), "%s", CEPH_OSD_ONDISK_MAGIC);
   r = store->write_meta("magic", val);
   if (r < 0)
@@ -2345,12 +2604,14 @@ int OSD::write_meta(CephContext *cct, ObjectStore *store, uuid_d& cluster_fsid, 
   if (r < 0)
     return r;
 
+  // 集群标识按文本保存，与后端自身的存储标识区分。
   cluster_fsid.print(val);
   r = store->write_meta("ceph_fsid", val);
   if (r < 0)
     return r;
 
   string key = cct->_conf.get_val<string>("key");
+  // 优先使用直接提供的配置值，未设置时再考虑文件来源。
   if (key.size()) {
     r = store->write_meta("osd_key", key);
     if (r < 0)
@@ -2360,6 +2621,7 @@ int OSD::write_meta(CephContext *cct, ObjectStore *store, uuid_d& cluster_fsid, 
     if (!keyfile.empty()) {
       bufferlist keybl;
       string err;
+      // 文件读取失败原样返回错误，避免写入不完整内容。
       r = keybl.read_file(keyfile.c_str(), &err);
       if (r < 0) {
 	derr << __func__ << " failed to read keyfile " << keyfile << ": "
@@ -2371,12 +2633,14 @@ int OSD::write_meta(CephContext *cct, ObjectStore *store, uuid_d& cluster_fsid, 
 	return r;
     }
   }
+  // 仅在指定了归属时保存对应元数据。
   if (!osdspec_affinity.empty()) {
     r = store->write_meta("osdspec_affinity", osdspec_affinity.c_str());
     if (r < 0)
       return r;
   }
 
+  // 保存创建时版本和协调世界时，最后才标记就绪。
   r = store->write_meta("ceph_version_when_created", pretty_version_to_str());
   if (r < 0)
     return r;
@@ -2395,6 +2659,7 @@ int OSD::write_meta(CephContext *cct, ObjectStore *store, uuid_d& cluster_fsid, 
   return 0;
 }
 
+// 读取启动所需的轻量元数据，区分必需的集群身份和可缺省的旧字段。
 int OSD::peek_meta(ObjectStore *store,
 		   std::string *magic,
 		   uuid_d *cluster_fsid,
@@ -2404,6 +2669,7 @@ int OSD::peek_meta(ObjectStore *store,
 {
   string val;
 
+  // 格式、节点编号和集群标识读取失败都向上传递。
   int r = store->read_meta("magic", &val);
   if (r < 0)
     return r;
@@ -2417,11 +2683,13 @@ int OSD::peek_meta(ObjectStore *store,
   r = store->read_meta("ceph_fsid", &val);
   if (r < 0)
     return r;
+  // 读到文本但无法解析成集群标识时返回参数错误。
   r = cluster_fsid->parse(val.c_str());
   if (!r)
     return -EINVAL;
 
   r = store->read_meta("fsid", &val);
+  // 本地标识读取失败时用空标识兼容旧记录，存在但格式错误仍拒绝。
   if (r < 0) {
     *osd_fsid = uuid_d();
   } else {
@@ -2431,6 +2699,7 @@ int OSD::peek_meta(ObjectStore *store,
   }
 
   r = store->read_meta("require_osd_release", &val);
+  // 只在读到发行版记录时更新调用者输出。
   if (r >= 0) {
     *require_osd_release = ceph_release_from_name(val);
   }
@@ -2444,6 +2713,7 @@ int OSD::peek_meta(ObjectStore *store,
 
 // cons/des
 
+// 建立通信入口、分片线程池与服务对象，实际接收消息要等初始化注册。
 OSD::OSD(CephContext *cct_,
 	 std::unique_ptr<ObjectStore> store_,
 	 int id,
@@ -2458,9 +2728,11 @@ OSD::OSD(CephContext *cct_,
 	 const std::string &dev, const std::string &jdev,
 	 ceph::async::io_context_pool& poolctx) :
   Dispatcher(cct_),
+  // 两组周期任务分别依赖全局锁和独立定时器锁。
   tick_timer(cct, osd_lock),
   tick_timer_without_osd_lock(cct, tick_timer_lock),
   gss_ktfile_client(cct->_conf.get_val<std::string>("gss_ktab_client_file")),
+  // 副本通信、客户端请求和内部对象客户端各自绑定信使。
   cluster_messenger(internal_messenger),
   client_messenger(external_messenger),
   objecter_messenger(osdc_messenger),
@@ -2468,6 +2740,7 @@ OSD::OSD(CephContext *cct_,
   mgrc(cct_, client_messenger, &mc->monmap),
   logger(create_logger()),
   recoverystate_perf(create_recoverystate_perf()),
+  // 接管存储所有权，后续按介质类型选择分片和并发默认值。
   store(std::move(store_)),
   log_client(cct, client_messenger, &mc->monmap, LogClient::NO_FLAGS),
   clog(log_client.create_channel()),
@@ -2476,11 +2749,14 @@ OSD::OSD(CephContext *cct_,
   store_is_rotational(store->is_rotational()),
   trace_endpoint("0.0.0.0", 0, "osd"),
   asok_hook(nullptr),
+  // 缓存允许落后的倍数，用于收图时限制最慢 PG 与当前图的距离。
   m_osd_pg_epoch_max_lag_factor(cct->_conf.get_val<double>(
 				  "osd_pg_epoch_max_lag_factor")),
   osd_compat(get_osd_compat_set()),
+  // 线程池同时接收总线程数和分片数，一个分片可以有多个工作线程。
   osd_op_tp(cct, "OSD::osd_op_tp", "tp_osd_tp",
 	    get_num_op_threads(), get_num_op_shards()),
+  // 首轮心跳需建立对端列表，前后网络各有收发信使。
   heartbeat_stop(false),
   heartbeat_need_update(true),
   hb_front_client_messenger(hb_client_front),
@@ -2493,16 +2769,19 @@ OSD::OSD(CephContext *cct_,
   op_tracker(cct, cct->_conf->osd_enable_op_tracker,
                   cct->_conf->osd_num_op_tracker_shard),
   test_ops_hook(nullptr),
+  // 工作队列绑定分片线程池，分别设置处理超时和强制退出超时。
   op_shardedwq(
     this,
     ceph::make_timespan(cct->_conf->osd_op_thread_timeout),
     ceph::make_timespan(cct->_conf->osd_op_thread_suicide_timeout),
     &osd_op_tp),
+  // 尚未记录创建进度、存活上界或缺失的完整图区间。
   last_pg_create_epoch(0),
   boot_finisher(cct),
   up_thru_wanted(0),
   requested_full_first(0),
   requested_full_last(0),
+  // 宿主资源就绪后再构造供 PG 共享的服务。
   service(this, poolctx)
 {
 
@@ -2522,6 +2801,7 @@ OSD::OSD(CephContext *cct_,
     ceph_assert(set_result == 0);
   }
 
+  // 监视器客户端通过外部信使接入，普通请求另由跟踪器管理。
   monc->set_messenger(client_messenger);
   op_tracker.set_complaint_and_threshold(cct->_conf->osd_op_complaint_time,
                                          cct->_conf->osd_op_log_threshold);
@@ -2537,10 +2817,12 @@ OSD::OSD(CephContext *cct_,
 #endif
 
   // Determine scheduler type for this OSD
+  // 先决定全机共用的队列类型，避免分片间采用不同的调度成本规则。
   auto get_op_queue_type = [this, &conf = cct->_conf]() {
     op_queue_type_t queue_type;
     if (auto type = conf.get_val<std::string>("osd_op_queue");
         type != "debug_random") {
+      // 显式配置无法解析时终止构造，不能默默切换到其他策略。
       if (auto qt = get_op_queue_type_by_name(type); qt.has_value()) {
         queue_type = *qt;
       } else {
@@ -2562,6 +2844,7 @@ OSD::OSD(CephContext *cct_,
   op_queue_type_t op_queue = get_op_queue_type();
 
   // Determine op queue cutoff
+  // 选择调度器使用的优先级分界，所有分片沿用同一结果。
   auto get_op_queue_cut_off = [&conf = cct->_conf]() {
     if (conf.get_val<std::string>("osd_op_queue_cut_off") == "debug_random") {
       std::random_device rd;
@@ -2578,6 +2861,7 @@ OSD::OSD(CephContext *cct_,
 
   // initialize shards
   num_shards = get_num_op_shards();
+  // 为每个哈希目标创建独立槽位表、调度器和回调队列。
   for (uint32_t i = 0; i < num_shards; i++) {
     OSDShard *one_shard = new OSDShard(
       i,
@@ -2589,6 +2873,7 @@ OSD::OSD(CephContext *cct_,
   }
 }
 
+// 释放逐个分配的分片，并在销毁计数器前撤销注册。
 OSD::~OSD()
 {
   while (!shards.empty()) {
@@ -2601,6 +2886,7 @@ OSD::~OSD()
   delete logger;
 }
 
+// 对基准周期加入上下百分之五的随机扰动，分散各节点的周期工作。
 double OSD::get_tick_interval() const
 {
   // vary +/- 5% to avoid scrub scheduling livelocks
@@ -2609,6 +2895,7 @@ double OSD::get_tick_interval() const
 	  ceph::util::generate_random_number(1.0 - delta, 1.0 + delta));
 }
 
+// 将退出信号转交统一停机入口。
 void OSD::handle_signal(int signum)
 {
   ceph_assert(signum == SIGINT || signum == SIGTERM);
@@ -2616,12 +2903,14 @@ void OSD::handle_signal(int signum)
   shutdown();
 }
 
+// 在全局锁内排除已开始关停或存储被占用的情况。
 int OSD::pre_init()
 {
   std::lock_guard lock(osd_lock);
   if (is_stopping())
     return 0;
 
+  // 已有挂载使用者时返回忙，成功通过后才订阅配置变化。
   if (store->test_mount_in_use()) {
     derr << "OSD::pre_init: object store '" << dev_path << "' is "
          << "currently in use. (Is ceph-osd already running?)" << dendl;
@@ -2632,6 +2921,7 @@ int OSD::pre_init()
   return 0;
 }
 
+// 结合存储和两条网络所在节点决定线程的处理器亲和性。
 int OSD::set_numa_affinity()
 {
   // storage numa node
@@ -2643,6 +2933,7 @@ int OSD::set_numa_affinity()
 
   // check network numa node(s)
   int front_node = -1, back_node = -1;
+  // 根据客户端地址与集群地址分别找出前后端网卡。
   string front_iface = pick_iface(
     cct,
     client_messenger->get_myaddrs().front().get_sockaddr_storage());
@@ -2657,6 +2948,7 @@ int OSD::set_numa_affinity()
     if (r >= 0 && back_node >= 0) {
       dout(1) << __func__ << " cluster network " << back_iface << " numa node "
 	      << back_node << dendl;
+      // 自动选择要求两张网卡和存储处于同一节点且配置已启用。
       if (front_node == back_node &&
 	  front_node == store_node) {
 	dout(1) << " objectstore and network numa nodes all match" << dendl;
@@ -2684,11 +2976,13 @@ int OSD::set_numa_affinity()
     derr << __func__ << " unable to identify public interface '" << front_iface
 	 << "' numa node: " << cpp_strerror(r) << dendl;
   }
+  // 显式指定的非负节点覆盖自动推断结果。
   if (int node = g_conf().get_val<int64_t>("osd_numa_node"); node >= 0) {
     // this takes precedence over the automagic logic above
     numa_node = node;
   }
   if (numa_node >= 0) {
+    // 获取处理器集合失败时撤销选择，仍允许启动继续。
     int r = get_numa_node_cpu_set(numa_node, &numa_cpu_set_size, &numa_cpu_set);
     if (r < 0) {
       dout(1) << __func__ << " unable to determine numa node " << numa_node
@@ -2699,6 +2993,7 @@ int OSD::set_numa_affinity()
 	      << " cpus "
 	      << cpu_set_to_str_list(numa_cpu_set_size, &numa_cpu_set)
 	      << dendl;
+      // 尝试为所有线程应用亲和性，失败时将节点恢复为未选定。
       r = set_cpu_affinity_all_threads(numa_cpu_set_size, &numa_cpu_set);
       if (r < 0) {
 	r = -errno;
@@ -3651,11 +3946,13 @@ int OSD::enable_disable_fuse(bool stop)
   return 0;
 }
 
+// 读取存储缓存的分片数，操作调度另行选择分片数。
 size_t OSD::get_num_cache_shards()
 {
   return cct->_conf.get_val<Option::size_t>("osd_num_cache_shards");
 }
 
+// 操作分片数优先使用显式值，零表示按存储介质选默认值。
 int OSD::get_num_op_shards()
 {
   if (cct->_conf->osd_op_num_shards)
@@ -3666,6 +3963,7 @@ int OSD::get_num_op_shards()
     return cct->_conf->osd_op_num_shards_ssd;
 }
 
+// 总工作线程数等于分片数乘每片线程数，后者可按介质分别配置。
 int OSD::get_num_op_threads()
 {
   if (cct->_conf->osd_op_num_threads_per_shard)
@@ -3676,18 +3974,21 @@ int OSD::get_num_op_threads()
     return get_num_op_shards() * cct->_conf->osd_op_num_threads_per_shard_ssd;
 }
 
+// 选择普通恢复批次间隔秒数，统一值为零时再区分数据盘和日志盘。
 float OSD::get_osd_recovery_sleep()
 {
   if (cct->_conf->osd_recovery_sleep)
     return cct->_conf->osd_recovery_sleep;
   if (!store_is_rotational && !journal_is_rotational)
     return cct->_conf->osd_recovery_sleep_ssd;
+  // 旋转数据盘搭配非旋转日志盘采用混合介质间隔。
   else if (store_is_rotational && !journal_is_rotational)
     return cct->_conf.get_val<double>("osd_recovery_sleep_hybrid");
   else
     return cct->_conf->osd_recovery_sleep_hdd;
 }
 
+// 降级恢复独立选择间隔秒数，正的统一配置优先于介质默认值。
 float OSD::get_osd_recovery_sleep_degraded() {
   float osd_recovery_sleep_degraded =
     cct->_conf.get_val<double>("osd_recovery_sleep_degraded");
@@ -3703,6 +4004,7 @@ float OSD::get_osd_recovery_sleep_degraded() {
   }
 }
 
+// 删除批次的统一间隔未设为正时按两种介质组合选择秒数。
 float OSD::get_osd_delete_sleep()
 {
   float osd_delete_sleep = cct->_conf.get_val<double>("osd_delete_sleep");
@@ -3715,6 +4017,7 @@ float OSD::get_osd_delete_sleep()
   return cct->_conf.get_val<double>("osd_delete_sleep_hdd");
 }
 
+// 返回全机恢复并发预算，零配置回退到对应介质的上限。
 int OSD::get_recovery_max_active()
 {
   if (cct->_conf->osd_recovery_max_active)
@@ -3725,6 +4028,7 @@ int OSD::get_recovery_max_active()
     return cct->_conf->osd_recovery_max_active_ssd;
 }
 
+// 为快照裁剪选择秒级休眠时长，允许单独设置混合介质。
 float OSD::get_osd_snap_trim_sleep()
 {
   float osd_snap_trim_sleep = cct->_conf.get_val<double>("osd_snap_trim_sleep");
@@ -3737,14 +4041,17 @@ float OSD::get_osd_snap_trim_sleep()
   return cct->_conf.get_val<double>("osd_snap_trim_sleep_hdd");
 }
 
+// 从本地持久状态恢复 PG 和调度分片，接通消息入口后发起上线协商。
 int OSD::init()
 {
   OSDMapRef osdmap;
   CompatSet initial, diff;
+  // 与停机及普通消息分发串行，停机已经开始时不再初始化。
   std::lock_guard lock(osd_lock);
   if (is_stopping())
     return 0;
   tracing::osd::tracer.init(cct, "osd");
+  // 先启动两组周期计时器和恢复相关计时器，再启动后台完成线程。
   tick_timer.init();
   tick_timer_without_osd_lock.init();
   service.recovery_request_timer.init();
@@ -3755,6 +4062,7 @@ int OSD::init()
 
   {
     string val;
+    // 从存储恢复上次记录的最低发行版，后续切图时只更新变化值。
     store->read_meta("require_osd_release", &val);
     last_require_osd_release = ceph_release_from_name(val);
   }
@@ -3766,6 +4074,7 @@ int OSD::init()
   dout(2) << "journal " << journal_path << dendl;
   ceph_assert(store);  // call pre_init() first!
 
+  // 挂载前配置后端缓存分片，挂载完成后再查询日志介质。
   store->set_cache_shards(get_num_cache_shards());
 
  int rotating_auth_attempts = 0;
@@ -3773,6 +4082,7 @@ int OSD::init()
    g_conf().get_val<int64_t>("rotating_keys_bootstrap_timeout");
 
   int r = store->mount();
+  // 挂载本身失败时直接交回错误，无需执行已挂载路径的卸载。
   if (r < 0) {
     derr << "OSD:init: unable to mount object store" << dendl;
     return r;
@@ -3785,6 +4095,7 @@ int OSD::init()
 
   dout(2) << "boot" << dendl;
 
+  // 后续超级块和地图都依赖元数据集合，缺失时进入统一清理。
   service.meta_ch = store->open_collection(coll_t::meta());
   if (!service.meta_ch) {
     derr << "OSD:init: unable to open meta collection"
@@ -3804,6 +4115,7 @@ int OSD::init()
   // sanity check long object name handling
   {
     hobject_t l;
+    // 用配置允许的最大名称、键和命名空间验证后端可接受的对象标识。
     l.oid.name = string(cct->_conf->osd_max_object_name_len, 'n');
     l.set_key(string(cct->_conf->osd_max_object_name_len, 'k'));
     l.nspace = string(cct->_conf->osd_max_object_namespace_len, 's');
@@ -3816,6 +4128,7 @@ int OSD::init()
       derr << "   osd max object namespace len = "
 	   << cct->_conf->osd_max_object_namespace_len << dendl;
       derr << cpp_strerror(r) << dendl;
+      // 严格检查启用时因长度不兼容退出，否则允许继续。
       if (cct->_conf->osd_check_max_object_name_len_on_startup) {
 	goto out;
       }
@@ -3827,6 +4140,7 @@ int OSD::init()
   }
 
   // read superblock
+  // 恢复超级块失败统一转为无效存储状态。
   r = read_superblock();
   if (r < 0) {
     derr << "OSD::init() : unable to read osd superblock" << dendl;
@@ -3834,6 +4148,7 @@ int OSD::init()
     goto out;
   }
 
+  // 对照程序支持集合检查磁盘格式，不支持的组合以不支持操作退出。
   if (osd_compat.compare(superblock.compat_features) < 0) {
     derr << "The disk uses features unsupported by the executable." << dendl;
     derr << " ondisk features " << superblock.compat_features << dendl;
@@ -3854,6 +4169,7 @@ int OSD::init()
   }
 
   assert_warn(whoami == superblock.whoami);
+  // 编号与本机配置不一致时拒绝加载这份存储。
   if (whoami != superblock.whoami) {
     derr << "OSD::init: superblock says osd"
 	 << superblock.whoami << " but I am osd." << whoami << dendl;
@@ -3861,15 +4177,18 @@ int OSD::init()
     goto out;
   }
 
+  // 记录单调时间起点，供心跳交换相对时间。
   startup_time = ceph::mono_clock::now();
 
   // load up "current" osdmap
   assert_warn(!get_osdmap());
+  // 已有当前图说明启动前提不成立，避免重复安装地图。
   if (get_osdmap()) {
     derr << "OSD::init: unable to read current osdmap" << dendl;
     r = -EINVAL;
     goto out;
   }
+  // 从超级块所指版本恢复当前图，后续按它核对本地集合。
   osdmap = get_map(superblock.current_epoch);
   set_osdmap(osdmap);
 
@@ -3880,6 +4199,7 @@ int OSD::init()
     ceph_assert(r >= 0);
     for (auto c : ls) {
       spg_t pgid;
+      // 已删池留下的 PG 必须还能找到最终池配置，否则无法按旧布局恢复。
       if (c.is_pg(&pgid) &&
 	  !osdmap->have_pg_pool(pgid.pool())) {
 	ghobject_t oid = make_final_pool_info_oid(pgid.pool());
@@ -3894,10 +4214,12 @@ int OSD::init()
     }
   }
 
+  // 检查旧存储缺少的初始特性，再将当前基线并入超级块。
   initial = get_osd_initial_compat_set();
   diff = superblock.compat_features.unsupported(initial);
   if (superblock.compat_features.merge(initial)) {
     // Are we adding SNAPMAPPER2?
+    // 缺少新版快照映射格式时不能仅补特性位继续启动。
     if (diff.incompat.contains(CEPH_OSD_FEATURE_INCOMPAT_SNAPMAPPER2)) {
       derr << __func__ << " snap_mapper upgrade from pre-octopus"
 	   << " is no longer supported" << dendl;
@@ -3907,11 +4229,13 @@ int OSD::init()
     // do anything else
     dout(5) << "Upgrading superblock adding: " << diff << dendl;
 
+    // 旧超级块没有集群裁剪下界时以本地最早版本初始化。
     if (!superblock.cluster_osdmap_trim_lower_bound) {
       superblock.cluster_osdmap_trim_lower_bound = superblock.get_oldest_map();
     }
 
     ObjectStore::Transaction t;
+    // 将兼容信息写回元数据事务，排队失败转入卸载路径。
     write_superblock(cct, superblock, t);
     r = store->queue_transaction(service.meta_ch, std::move(t));
     if (r < 0)
@@ -3919,6 +4243,7 @@ int OSD::init()
   }
 
   // make sure snap mapper object exists
+  // 分别补建缺失的快照映射对象和已清除快照记录对象。
   if (!store->exists(service.meta_ch, OSD::make_snapmapper_oid())) {
     dout(10) << "init creating/touching snapmapper object" << dendl;
     ObjectStore::Transaction t;
@@ -3936,12 +4261,14 @@ int OSD::init()
       goto out;
   }
 
+  // 允许启动时预先装载对象类，失败在此只记录。
   if (cct->_conf->osd_open_classes_on_start) {
     int r = ClassHandler::get_instance().open_all_classes();
     if (r)
       dout(1) << "warning: got an error loading one or more classes: " << cpp_strerror(r) << dendl;
   }
 
+  // 按恢复出的图调整通信特性，记住本次绑定所依据的版本。
   check_osdmap_features();
 
   {
@@ -3949,15 +4276,18 @@ int OSD::init()
     service.set_epochs(NULL, NULL, &bind_epoch);
   }
 
+  // 加载正常 PG 前先清除中断操作遗留的临时对象。
   clear_temp_objects();
 
   // initialize osdmap references in sharded wq
+  // 在各自地图锁内设置分片起始视图，使槽位注册有可用布局。
   for (auto& shard : shards) {
     std::lock_guard l(shard->osdmap_lock);
     shard->shard_osdmap = osdmap;
   }
 
   // load up pgs (as they previously existed)
+  // 从磁盘恢复 PG，并把集合提交回调连到对应分片。
   load_pgs();
 
   dout(2) << "superblock: I am osd." << superblock.whoami << dendl;
@@ -3966,12 +4296,14 @@ int OSD::init()
   {
     struct store_statfs_t stbuf;
     osd_alert_list_t alerts;
+    // 首次采集空间数据供启动期间的满盘判断使用。
     int r = store->statfs(&stbuf, &alerts);
     ceph_assert(r == 0);
     service.set_statfs(stbuf, alerts);
   }
 
   // client_messenger's auth_client will be set up by monc->init() later.
+  // 发起连接的信使通过监视器客户端取得认证支持。
   for (auto m : { cluster_messenger,
 	objecter_messenger,
 	hb_front_client_messenger,
@@ -3980,20 +4312,24 @@ int OSD::init()
 	hb_back_server_messenger } ) {
     m->set_auth_client(monc);
   }
+  // 接收入站连接的信使也要设置认证服务端。
   for (auto m : { client_messenger,
 	cluster_messenger,
 	hb_front_server_messenger,
 	hb_back_server_messenger }) {
     m->set_auth_server(monc);
   }
+  // 将认证结果交给 OSD 建立会话，再请求各通信角色的密钥。
   monc->set_handle_authentication_dispatcher(this);
 
   monc->set_want_keys(CEPH_ENTITY_TYPE_MON | CEPH_ENTITY_TYPE_OSD
                       | CEPH_ENTITY_TYPE_MGR);
+  // 监视器客户端初始化失败时走统一卸载路径。
   r = monc->init();
   if (r < 0)
     goto out;
 
+  // 管理器按需拉取 PG 统计，回调同时更新信标所需的清洁版本。
   mgrc.set_pgstats_cb([this]() { return collect_pg_stats(); });
   mgrc.set_perf_metric_query_cb(
     [this](const ConfigPayload &config_payload) {
@@ -4009,21 +4345,26 @@ int OSD::init()
   update_log_config();
 
   // i'm ready!
+  // 客户端信使先注册管理器，集群信使将 OSD 放在分发链首。
   client_messenger->add_dispatcher_tail(&mgrc);
   client_messenger->add_dispatcher_tail(this);
   cluster_messenger->add_dispatcher_head(this);
 
+  // 前后端心跳连接都走独立分发器，避免混入普通请求路径。
   hb_front_client_messenger->add_dispatcher_head(&heartbeat_dispatcher);
   hb_back_client_messenger->add_dispatcher_head(&heartbeat_dispatcher);
   hb_front_server_messenger->add_dispatcher_head(&heartbeat_dispatcher);
   hb_back_server_messenger->add_dispatcher_head(&heartbeat_dispatcher);
 
+  // 内部对象请求的回包由内部客户端自行分发。
   objecter_messenger->add_dispatcher_head(service.objecter.get());
 
+  // 启动后台服务后发布起始地图和超级块。
   service.init();
   service.publish_map(osdmap);
   service.publish_superblock(superblock);
 
+  // 工作线程启动前收集已加载的 PG，避免准备槽位时改变正在遍历的集合。
   for (auto& shard : shards) {
     // put PGs in a temporary set because we may modify pg_slots
     // unordered_map below.
@@ -4036,17 +4377,20 @@ int OSD::init()
       pgs.insert(pg);
     }
     for (auto pg : pgs) {
+      // 持单个 PG 锁比较磁盘版本和当前图，找出停机期间遗漏的布局变化。
       std::scoped_lock l{*pg};
       set<pair<spg_t,epoch_t>> new_children;
       set<pair<spg_t,epoch_t>> merge_pgs;
       service.identify_splits_and_merges(pg->get_osdmap(), osdmap, pg->pg_id,
 					 &new_children, &merge_pgs);
+      // 分裂子项可能散落在多个分片，逐片消费待登记集合。
       if (!new_children.empty()) {
 	for (auto shard : shards) {
 	  shard->prime_splits(osdmap, &new_children);
 	}
 	ceph_assert(new_children.empty());
       }
+      // 合并参与者同样需要在工作线程取项前准备齐全。
       if (!merge_pgs.empty()) {
 	for (auto shard : shards) {
 	  shard->prime_merges(osdmap, &merge_pgs);
@@ -4056,6 +4400,7 @@ int OSD::init()
     }
   }
 
+  // 槽位及等待依赖就绪后启动操作线程池，再启用心跳和周期回调。
   osd_op_tp.start();
 
   // start the heartbeat
@@ -4065,20 +4410,24 @@ int OSD::init()
   tick_timer.add_event_after(get_tick_interval(),
 			     new C_Tick(this));
   {
+    // 不依赖全局锁的周期任务通过自身计时器锁注册。
     std::lock_guard l(tick_timer_lock);
     tick_timer_without_osd_lock.add_event_after(get_tick_interval(),
 						new C_Tick_WithoutOSDLock(this));
   }
 
+  // 放开全局锁后再阻塞等待认证和监视器命令，允许连接回调进入。
   osd_lock.unlock();
 
   r = monc->authenticate();
+  // 认证失败直接退出，区别于前面挂载阶段的错误返回。
   if (r < 0) {
     derr << __func__ << " authentication failed: " << cpp_strerror(r)
          << dendl;
     exit(1);
   }
 
+  // 轮换密钥等待超时可以重试，超过配置次数才退出。
   while (monc->wait_auth_rotating(rotating_auth_timeout) < 0) {
     derr << "unable to obtain rotating service keys; retrying" << dendl;
     ++rotating_auth_attempts;
@@ -4089,6 +4438,7 @@ int OSD::init()
     }
   }
 
+  // 依次更新设备类别和放置位置，任一步失败都会中断上线。
   r = update_crush_device_class();
   if (r < 0) {
     derr << __func__ << " unable to update_crush_device_class: "
@@ -4103,6 +4453,7 @@ int OSD::init()
     exit(1);
   }
 
+  // 重获全局锁后复查停机，防止等待期间已开始关闭。
   osd_lock.lock();
   if (is_stopping())
     return 0;
@@ -4114,6 +4465,7 @@ int OSD::init()
 
   // start objecter *after* we have authenticated, so that we don't ignore
   // the OSDMaps it requests.
+  // 用初始地图启动内部对象客户端，随后检查配置并触发首轮地图消费。
   service.final_init();
 
   check_config();
@@ -4124,6 +4476,7 @@ int OSD::init()
   dout(0) << "done with init, starting boot process" << dendl;
 
   // subscribe to any pg creations
+  // 从已知创建进度订阅 PG 创建通知，并订阅管理器地图。
   monc->sub_want("osd_pg_creates", last_pg_create_epoch, 0);
 
   // MgrClient needs this (it doesn't have MonClient reference itself)
@@ -4132,17 +4485,20 @@ int OSD::init()
   // we don't need to ask for an osdmap here; objecter will
   //monc->sub_want("osdmap", osdmap->get_epoch(), CEPH_SUBSCRIBE_ONETIME);
 
+  // 合并刷新订阅后发起异步启动，返回成功时未必已被地图标为在线。
   monc->renew_subs();
 
   start_boot();
 
   // Override a few options if mclock scheduler is enabled.
+  // 按实际调度策略调整后台休眠和恢复并发设置。
   maybe_override_sleep_options_for_qos();
   maybe_override_options_for_qos();
   maybe_override_max_osd_capacity_for_qos();
 
   return 0;
 
+// 已挂载阶段的失败在这里卸载并释放存储，向调用方返回错误。
 out:
   enable_disable_fuse(true);
   store->umount();
@@ -4665,17 +5021,21 @@ PerfCounters* OSD::create_recoverystate_perf()
  * there with what it holds, and a FlushState, for one, holds its PG.
  * Returns false when nothing was in flight.
  */
+// 关停期间等待集合提交回调被释放，兼容工作线程只销毁回调的路径。
 static bool wait_for_commit(ObjectStore::CollectionHandle& ch)
 {
+  // 等待线程和回调共享完成标志，互斥锁保护标志与条件等待的衔接。
   struct released_t {
     ceph::mutex lock = ceph::make_mutex("OSD::wait_for_commit");
     ceph::condition_variable cond;
     bool done = false;
   };
+  // 把通知放在回调析构阶段，使正常完成和停机丢弃都能唤醒等待者。
   class C_Released : public Context {
     std::shared_ptr<released_t> r;
   public:
     explicit C_Released(std::shared_ptr<released_t> r) : r(std::move(r)) {}
+    // 最后释放回调时先在锁内置位再通知，提前到达的通知也不会丢失。
     ~C_Released() override {
       std::lock_guard l(r->lock);
       r->done = true;
@@ -4685,16 +5045,19 @@ static bool wait_for_commit(ObjectStore::CollectionHandle& ch)
   };
   auto r = std::make_shared<released_t>();
   Context *c = new C_Released(r);
+  // 返回真表示没有在途提交且存储未接管回调，调用方自行删除。
   if (ch->flush_commit(c)) {
     // nothing in flight, and the store did not take c
     delete c;
     return false;
   }
+  // 存储已接管回调时按谓词等待，睡眠期间释放锁供析构路径置位。
   std::unique_lock l(r->lock);
   r->cond.wait(l, [&r] { return r->done; });
   return true;
 }
 
+// 先协商下线，再按退出模式停止接入、回收在途工作并卸载存储。
 int OSD::shutdown()
 {
   // vstart overwrites osd_fast_shutdown value in the conf file -> force the value here!
@@ -4708,10 +5071,12 @@ int OSD::shutdown()
 
   if (cct->_conf->osd_fast_shutdown) {
     derr << "*** Immediate shutdown (osd_fast_shutdown=true) ***" << dendl;
+    // 快速退出可选通知监视器，常规退出则通过准备状态排除重复执行。
     if (cct->_conf->osd_fast_shutdown_notify_mon)
       service.prepare_to_stop();
 
     // There is no state we need to keep wehn running in NULL-FM moode
+    // 只有 has_null_manager 返回假时才在这里刷新日志并直接退出进程。
     if (!store->has_null_manager()) {
       cct->_log->flush();
       _exit(0);
@@ -4720,6 +5085,7 @@ int OSD::shutdown()
     return 0; // already shutting down
   }
 
+  // 取得全局锁后再次检查，另一个停机线程可能已经开始清理。
   osd_lock.lock();
   if (is_stopping()) {
     osd_lock.unlock();
@@ -4731,10 +5097,12 @@ int OSD::shutdown()
   }
 
   // don't accept new task for this OSD
+  // 先切到停止状态，阻止工作线程把新任务交给 PG。
   set_state(STATE_STOPPING);
 
   // the purged_snaps scrub reads the store and requeues snaps in the PGs:
   // it must be done before those are shut down
+  // 清除快照扫描仍会读取存储并向 PG 投递工作，必须先让它退出。
   stop_purged_snaps_scrub();
 
   // Disabled debugging during fast-shutdown
@@ -4751,14 +5119,17 @@ int OSD::shutdown()
   // 
   // should occur before unmounting the database in fast-shutdown to avoid
   // a race condition (see https://tracker.ceph.com/issues/56101)
+  // 停止管理器客户端，避免继续拉取正在拆除的 PG 状态。
   mgrc.shutdown();
 
   if (cct->_conf->osd_fast_shutdown) {
     // first, stop new task from being taken from op_shardedwq
     // and clear all pending tasks
+    // 快速清理分支关闭工作入口并丢弃调度器里的积压项。
     op_shardedwq.stop_for_fast_shutdown();
 
     utime_t  start_time_timer = ceph_clock_now();
+    // 分别在各自锁的保护下关闭两组周期任务。
     tick_timer.shutdown();
     {
       std::lock_guard l(tick_timer_lock);
@@ -4774,10 +5145,12 @@ int OSD::shutdown()
     delete test_ops_hook;
     test_ops_hook = nullptr;
 
+    // 释放全局锁后再等操作线程退出，避免阻塞需要此锁的工作。
     osd_lock.unlock();
     utime_t  start_time_osd_drain = ceph_clock_now();
 
     // then, wait on osd_op_tp to drain (TBD: should probably add a timeout)
+    // 等线程池排空后停止线程，再结束层级代理。
     osd_op_tp.drain();
     osd_op_tp.stop();
 
@@ -4785,6 +5158,7 @@ int OSD::shutdown()
     service.agent_stop();
 
     utime_t  start_time_umount = ceph_clock_now();
+    // 通知后端进入快速退出流程，并在卸载前停止剩余计时活动。
     store->prepare_for_fast_shutdown();
     service.fast_shutdown();
     std::lock_guard lock(osd_lock);
@@ -4807,16 +5181,19 @@ int OSD::shutdown()
     _exit(0);
   }
 
+  // 常规退出先关闭能够再次投递后台工作的服务计时器。
   service.start_shutdown();
 
   // stop sending work to pgs.  this just prevents any new work in _process
   // from racing with on_shutdown and potentially entering the pg after.
+  // 第一轮排空防止工作线程在 PG 关闭过程中再次进入 PG。
   op_shardedwq.drain();
 
   // Shutdown PGs
   {
     vector<PGRef> pgs;
     _get_pgs(&pgs);
+    // 逐个关闭 PG，此阶段保证事务已提交给存储队列，尚未等到提交回调。
     for (auto pg : pgs) {
       pg->shutdown();
     }
@@ -4827,6 +5204,7 @@ int OSD::shutdown()
     // shard's context queue after the op threads stopped, it would keep
     // the PG, and through it the PG's collection, past the PG's detach
     // and the store's umount
+    // 在线程池仍能消费提交回调时逐集合等待最后一批事务提交。
     for (auto pg : pgs) {
       if (wait_for_commit(pg->ch)) {
 	dout(10) << "waited for the last commits of " << pg->pg_id << dendl;
@@ -4835,6 +5213,7 @@ int OSD::shutdown()
   }
 
   // drain op queue again (in case PGs requeued something)
+  // PG 关闭期间可能重新入队，第二轮排空后才继续拆除线程。
   op_shardedwq.drain();
 
   // unregister commands
@@ -4846,14 +5225,17 @@ int OSD::shutdown()
   delete test_ops_hook;
   test_ops_hook = nullptr;
 
+  // 放开全局锁再唤醒并等待心跳线程退出。
   osd_lock.unlock();
 
   {
+    // 心跳锁内同时设置退出标志、通知睡眠线程并清空对端。
     std::lock_guard l{heartbeat_lock};
     heartbeat_stop = true;
     heartbeat_cond.notify_all();
     heartbeat_peers.clear();
   }
+  // 离开心跳锁再等待线程结束，随后断开前后端连接。
   heartbeat_thread.join();
 
   hb_back_server_messenger->mark_down_all();
@@ -4861,6 +5243,7 @@ int OSD::shutdown()
   hb_front_client_messenger->mark_down_all();
   hb_back_client_messenger->mark_down_all();
 
+  // 清空线程池并停止消费者，随后停止代理并等启动回调排空。
   osd_op_tp.drain();
   osd_op_tp.stop();
   dout(10) << "op sharded tp stopped" << dendl;
@@ -4868,6 +5251,7 @@ int OSD::shutdown()
   dout(10) << "stopping agent" << dendl;
   service.agent_stop();
 
+  // 启动回调也要取得全局锁，因此在重新加锁之前等待。
   boot_finisher.wait_for_empty();
 
   osd_lock.lock();
@@ -4876,6 +5260,7 @@ int OSD::shutdown()
   purged_snaps_scrub_finisher.stop();
   reset_heartbeat_peers(true);
 
+  // 两组定时器分别停用，避免继续订阅地图和调度恢复。
   tick_timer.shutdown();
 
   {
@@ -4885,17 +5270,20 @@ int OSD::shutdown()
 
   // note unmount epoch
   dout(10) << "noting clean unmount in epoch " << get_osdmap_epoch() << dendl;
+  // 将本轮挂载版本和清洁进度写入最后的超级块事务。
   superblock.mounted = service.get_boot_epoch();
   superblock.clean_thru = get_osdmap_epoch();
   ObjectStore::Transaction t;
   write_superblock(cct, superblock, t);
   int r = store->queue_transaction(service.meta_ch, std::move(t));
+  // 保留排队错误作为最终返回值，仍继续后续资源清理。
   if (r) {
     derr << "OSD::shutdown: error writing superblock: "
 	 << cpp_strerror(r) << dendl;
   }
 
 
+  // 先排空名额回调，减少解除 PG 绑定后仍被引用的机会。
   service.shutdown_reserver();
 
   // Remove PGs
@@ -4904,6 +5292,7 @@ int OSD::shutdown()
 #endif
   while (true) {
     vector<PGRef> pgs;
+    // 批量持有强引用并从槽位摘除，直到没有待清理的 PG。
     _get_pgs(&pgs, true);
     if (pgs.empty()) {
       break;
@@ -4913,6 +5302,7 @@ int OSD::shutdown()
 	continue;
       }
       dout(20) << " kicking pg " << pg << dendl;
+      // 在 PG 锁内核对剩余引用，并在卸载前释放集合句柄。
       pg->lock();
       if (pg->get_num_ref() != 1) {
 	derr << "pgid " << pg->get_pgid() << " has ref count of "
@@ -4932,10 +5322,12 @@ int OSD::shutdown()
   service.dump_live_pgids();
 #endif
 
+  // 撤销配置观察者时暂放全局锁，避免与正在进入的配置回调互等。
   osd_lock.unlock();
   cct->_conf.remove_observer(this);
   osd_lock.lock();
 
+  // 释放元数据集合，按配置决定是否再刷新日志。
   service.meta_ch.reset();
 
   dout(10) << "syncing store" << dendl;
@@ -4946,6 +5338,7 @@ int OSD::shutdown()
     store->flush_journal();
   }
 
+  // 停止监视器通信后在各自锁内撤销全局和分片地图。
   monc->shutdown();
   osd_lock.unlock();
   {
@@ -4956,6 +5349,7 @@ int OSD::shutdown()
     std::lock_guard l(s->osdmap_lock);
     s->shard_osdmap = OSDMapRef();
   }
+  // 关闭内部客户端及回调线程，再卸载并释放存储。
   service.shutdown();
 
   std::lock_guard lock(osd_lock);
@@ -4963,6 +5357,7 @@ int OSD::shutdown()
   store.reset();
   dout(10) << "Store synced" << dendl;
 
+  // 最后停止跟踪器、对象类和各条消息通道。
   op_tracker.on_shutdown();
 
   ClassHandler::get_instance().shutdown();
@@ -4981,6 +5376,7 @@ int OSD::shutdown()
   return r;
 }
 
+// 同步等待监视器命令，首次找不到节点时尝试补建后再进循环。
 int OSD::mon_cmd_maybe_osd_create(string &&cmd)
 {
   bool created = false;
@@ -4991,6 +5387,7 @@ int OSD::mon_cmd_maybe_osd_create(string &&cmd)
     monc->start_mon_command({std::move(cmd)}, {}, NULL, &outs, &w);
     int r = w.wait();
     if (r < 0) {
+      // 只对首次对象不存在的错误发起创建，其他错误直接上交。
       if (r == -ENOENT && !created) {
 	string newcmd = "{\"prefix\": \"osd create\", \"id\": " + stringify(whoami)
 	  + ", \"uuid\": \"" + stringify(superblock.osd_fsid) + "\"}";
@@ -4998,6 +5395,7 @@ int OSD::mon_cmd_maybe_osd_create(string &&cmd)
 	string outs;
 	monc->start_mon_command({std::move(newcmd)}, {}, NULL, &outs, &w);
 	int r = w.wait();
+	// 补建失败不再重试，成功后设置标志避免反复创建。
 	if (r < 0) {
 	  derr << __func__ << " fail: osd does not exist and created failed: "
 	       << cpp_strerror(r) << dendl;
@@ -5015,6 +5413,7 @@ int OSD::mon_cmd_maybe_osd_create(string &&cmd)
   return 0;
 }
 
+// 启动时按开关将本机权重和位置交给监视器更新。
 int OSD::update_crush_location()
 {
   if (!cct->_conf->osd_crush_update_on_start) {
@@ -5023,12 +5422,14 @@ int OSD::update_crush_location()
   }
 
   char weight[32];
+  // 显式非负权重优先，否则读取存储总字节数并按二的四十次方折算。
   if (cct->_conf->osd_crush_initial_weight >= 0) {
     snprintf(weight, sizeof(weight), "%.4lf", cct->_conf->osd_crush_initial_weight);
   } else {
     struct store_statfs_t st;
     osd_alert_list_t alerts;
     int r = store->statfs(&st, &alerts);
+    // 无法取得容量时返回错误，不提交推算出的权重。
     if (r < 0) {
       derr << "statfs: " << cpp_strerror(r) << dendl;
       return r;
@@ -5049,6 +5450,7 @@ int OSD::update_crush_location()
   return mon_cmd_maybe_osd_create(std::move(cmd));
 }
 
+// 按启动策略设置设备类别，优先采用存储中显式记录的类别。
 int OSD::update_crush_device_class()
 {
   if (!cct->_conf->osd_class_update_on_start) {
@@ -5058,6 +5460,7 @@ int OSD::update_crush_device_class()
 
   string device_class;
   int r = store->read_meta("crush_device_class", &device_class);
+  // 元数据缺失或为空时回退到后端默认值，两者都空则跳过。
   if (r < 0 || device_class.empty()) {
     device_class = store->get_default_device_class();
   }
@@ -5073,6 +5476,7 @@ int OSD::update_crush_device_class()
     string("\"ids\": [\"") + stringify(whoami) + string("\"]}");
 
   r = mon_cmd_maybe_osd_create(std::move(cmd));
+  // 监视器返回忙时允许启动继续，其余结果传给调用方。
   if (r == -EBUSY) {
     // good, already bound to a device-class
     return 0;
@@ -5082,6 +5486,7 @@ int OSD::update_crush_device_class()
 }
 
 
+// 独立解码键值副本和对象正文，再按可读性与地图版本选择超级块。
 int OSD::read_superblock()
 {
   // Read superblock from both object data and omap metadata
@@ -5095,6 +5500,7 @@ int OSD::read_superblock()
   map<string, bufferlist> vals;
   OSDSuperblock super_omap;
   OSDSuperblock super_disk;
+  // 先单独读取超级块键，把缺失值和解码异常标记为不可用。
   int r_omap = store->omap_get_values(
     service.meta_ch, OSD_SUPERBLOCK_GOBJECT, keys, &vals);
   if (r_omap >= 0 && vals.size() > 0) {
@@ -5111,6 +5517,7 @@ int OSD::read_superblock()
          << dendl;
     r_omap = -ENOENT;
   }
+  // 无论键值副本是否成功，都再读取正文以便比较版本。
   int r_disk = store->read(service.meta_ch, OSD_SUPERBLOCK_GOBJECT, 0, 0, bl);
   if (r_disk >= 0) {
     try {
@@ -5127,6 +5534,7 @@ int OSD::read_superblock()
     r_disk = -ENOENT;
   }
 
+  // 只有一份可读时采用该份，两份都失败时统一报告不存在。
   if (r_omap >= 0 && r_disk < 0) {
     std::swap(superblock, super_omap);
     dout(1) << __func__ << " got omap replica but failed to get disk one."
@@ -5139,6 +5547,7 @@ int OSD::read_superblock()
     // error to be logged by the caller
     return -ENOENT;
   } else {
+    // 两份都可读时先选键值副本，仅当正文版本更高才替换。
     std::swap(superblock, super_omap); // let omap be the primary source
     if (superblock.current_epoch != super_disk.current_epoch) {
       derr << __func__ << " got mismatching superblocks, omap:"
@@ -5159,6 +5568,7 @@ int OSD::read_superblock()
   return 0;
 }
 
+// 启动时按集合扫描排序靠前的临时对象并分批排队删除。
 void OSD::clear_temp_objects()
 {
   dout(10) << __func__ << dendl;
@@ -5166,6 +5576,7 @@ void OSD::clear_temp_objects()
   store->list_collections(ls);
   for (vector<coll_t>::iterator p = ls.begin(); p != ls.end(); ++p) {
     spg_t pgid;
+    // 只处理 PG 集合，跳过元数据等其他集合。
     if (!p->is_pg(&pgid))
       continue;
 
@@ -5178,6 +5589,7 @@ void OSD::clear_temp_objects()
       vector<ghobject_t> objects;
       auto ch = store->open_collection(*p);
       ceph_assert(ch);
+      // 从上批返回的游标继续，单次枚举量取后端建议值。
       store->collection_list(ch, next, ghobject_t::get_max(),
 			     store->get_ideal_list_max(),
 			     &objects, &next);
@@ -5186,6 +5598,7 @@ void OSD::clear_temp_objects()
       vector<ghobject_t>::iterator q;
       for (q = objects.begin(); q != objects.end(); ++q) {
 	// Hammer set pool for temps to -1, so check for clean-up
+	// 收集临时标记及特殊池编号的对象，遇到普通对象就结束前缀扫描。
 	if (q->hobj.is_temp() || (q->hobj.pool == -1)) {
 	  temps.push_back(*q);
 	} else {
@@ -5194,6 +5607,7 @@ void OSD::clear_temp_objects()
       }
       // If we saw a non-temp object and hit the break above we can
       // break out of the while loop too.
+      // 本批遇到普通对象时后续页也无需再枚举。
       if (q != objects.end())
 	break;
     }
@@ -5203,12 +5617,14 @@ void OSD::clear_temp_objects()
       for (vector<ghobject_t>::iterator q = temps.begin(); q != temps.end(); ++q) {
 	dout(20) << "  removing " << *p << " object " << *q << dendl;
 	t.remove(*p, *q);
+        // 超过目标数量即移交这一批并重置事务与计数。
         if (++removed > cct->_conf->osd_target_transaction_size) {
           store->queue_transaction(service.meta_ch, std::move(t));
           t = ObjectStore::Transaction();
           removed = 0;
         }
       }
+      // 遍历结束后仍有余项时补交最后一批。
       if (removed) {
         store->queue_transaction(service.meta_ch, std::move(t));
       }
@@ -5216,6 +5632,7 @@ void OSD::clear_temp_objects()
   }
 }
 
+// 分批移除遗留集合中的快照索引和对象，最后等待集合删除提交。
 void OSD::recursive_remove_collection(CephContext* cct,
 				      ObjectStore *store, spg_t pgid,
 				      coll_t tmp)
@@ -5233,6 +5650,7 @@ void OSD::recursive_remove_collection(CephContext* cct,
   int max = cct->_conf->osd_target_transaction_size;
   vector<ghobject_t> objects;
   objects.reserve(max);
+  // 沿存储返回的游标继续枚举，每轮最多取配置的目标对象数。
   while (true) {
     objects.clear();
     store->collection_list(ch, next, ghobject_t::get_max(),
@@ -5241,21 +5659,26 @@ void OSD::recursive_remove_collection(CephContext* cct,
     if (objects.empty())
       break;
     for (auto& p: objects) {
+      // 在同一事务中撤销对象的快照映射并删除对象。
       OSDriver::OSTransaction _t(driver.get_transaction(&t));
       int r = mapper.remove_oid(p.hobj, &_t);
+      // 缺少映射可继续清理，其他错误不能忽略。
       if (r != 0 && r != -ENOENT)
         ceph_abort();
       t.remove(tmp, p);
     }
+    // 每批移交后重新构造事务，避免所有对象常驻一批。
     int r = store->queue_transaction(ch, std::move(t));
     ceph_assert(r == 0);
     t = ObjectStore::Transaction();
   }
+  // 对象清空后才将删除集合排入同一集合的事务序列。
   t.remove_collection(tmp);
   int r = store->queue_transaction(ch, std::move(t));
   ceph_assert(r == 0);
 
   C_SaferCond waiter;
+  // 若尚未全部提交则等待回调，已完成时无需再等。
   if (!ch->flush_commit(&waiter)) {
     waiter.wait();
   }
@@ -5265,6 +5688,7 @@ void OSD::recursive_remove_collection(CephContext* cct,
 // ======================================================
 // PG's
 
+// 根据创建时布局构造 PG 实例，集合打开与槽位注册由调用方负责。
 PG* OSD::_make_pg(
   OSDMapRef createmap,
   spg_t pgid)
@@ -5273,6 +5697,7 @@ PG* OSD::_make_pg(
   pg_pool_t pi;
   map<string,string> ec_profile;
   string name;
+  // 优先读取创建图中的池名、配置及纠删码参数。
   if (createmap->have_pg_pool(pgid.pool())) {
     pi = *createmap->get_pg_pool(pgid.pool());
     name = createmap->get_pool_name(pgid.pool());
@@ -5281,9 +5706,11 @@ PG* OSD::_make_pg(
     }
   } else {
     // pool was deleted; grab final pg_pool_t off disk.
+    // 已删池的遗留 PG 依赖删池时写入的最终配置。
     ghobject_t oid = make_final_pool_info_oid(pgid.pool());
     bufferlist bl;
     int r = store->read(service.meta_ch, oid, 0, 0, bl);
+    // 取不到最后的池定义就无法重建该 PG。
     if (r < 0) {
       derr << __func__ << " missing pool " << pgid.pool() << " tombstone"
 	   << dendl;
@@ -5293,6 +5720,7 @@ PG* OSD::_make_pg(
     auto p = bl.cbegin();
     decode(pi, p);
     decode(name, p);
+    // 旧记录缺少编码配置字段时也返回空，避免按错误布局加载。
     if (p.end()) { // dev release v13.0.2 did not include ec_profile
       derr << __func__ << " missing ec_profile from pool " << pgid.pool()
 	   << " tombstone" << dendl;
@@ -5302,6 +5730,7 @@ PG* OSD::_make_pg(
   }
   PGPool pool(createmap, pgid.pool(), pi, name);
   PG *pg;
+  // 副本池和纠删码池共用日志型 PG 实现，缓存按调度分片选择。
   if (pi.type == pg_pool_t::TYPE_REPLICATED ||
       pi.type == pg_pool_t::TYPE_ERASURE)
     pg = new PrimaryLogPG(&service, createmap, pool, ec_profile, pgid, lookup_ec_extent_cache_lru(pgid));
@@ -5310,13 +5739,16 @@ PG* OSD::_make_pg(
   return pg;
 }
 
+// 逐分片收集仍存在的 PG 强引用，可选地同时解除槽位绑定。
 void OSD::_get_pgs(vector<PGRef> *v, bool clear_too)
 {
   v->clear();
   v->reserve(get_num_pgs());
   for (auto& s : shards) {
+    // 一次只锁一个分片，所得列表并非所有分片同一时刻的快照。
     std::lock_guard l(s->shard_lock);
     for (auto& j : s->pg_slots) {
+      // 跳过空占位和已删除实例，确保先持有引用再按需摘除。
       if (j.second->pg &&
 	  !j.second->pg->is_deleted()) {
 	v->push_back(j.second->pg);
@@ -5328,11 +5760,13 @@ void OSD::_get_pgs(vector<PGRef> *v, bool clear_too)
   }
 }
 
+// 只收集可用 PG 的标识，供换图后逐个投递推进事件。
 void OSD::_get_pgids(vector<spg_t> *v)
 {
   v->clear();
   v->reserve(get_num_pgs());
   for (auto& s : shards) {
+    // 在分片锁内同步检查绑定和删除状态，不携带 PG 锁跨越分片。
     std::lock_guard l(s->shard_lock);
     for (auto& j : s->pg_slots) {
       if (j.second->pg &&
@@ -5343,11 +5777,13 @@ void OSD::_get_pgids(vector<spg_t> *v)
   }
 }
 
+// 把启动时从磁盘载入的 PG 注册到其工作项将要访问的槽位。
 void OSD::register_pg(PGRef pg)
 {
   spg_t pgid = pg->get_pgid();
   uint32_t shard_index = pgid.hash_to_shard(num_shards);
   auto sdata = shards[shard_index];
+  // 在分片锁内创建唯一槽位并建立双向关联和版本索引。
   std::lock_guard l(sdata->shard_lock);
   auto r = sdata->pg_slots.emplace(pgid, make_unique<OSDShardPGSlot>());
   ceph_assert(r.second);
@@ -5356,11 +5792,13 @@ void OSD::register_pg(PGRef pg)
   sdata->_attach_pg(slot, pg.get());
 }
 
+// 仅当 PG 仍在且没有合并依赖时完成删除路径的解绑。
 bool OSD::try_finish_pg_delete(PG *pg, unsigned old_pg_num)
 {
   auto sdata = pg->osd_shard;
   ceph_assert(sdata);
   {
+    // 在同一分片锁内核对槽位并摘除，避免与合并准备交错。
     std::lock_guard l(sdata->shard_lock);
     auto p = sdata->pg_slots.find(pg->pg_id);
     if (p == sdata->pg_slots.end() ||
@@ -5368,6 +5806,7 @@ bool OSD::try_finish_pg_delete(PG *pg, unsigned old_pg_num)
       dout(20) << __func__ << " " << pg->pg_id << " not found" << dendl;
       return false;
     }
+    // 已被合并流程预留时不能提前移走来源或目标。
     if (p->second->waiting_for_merge_epoch) {
       dout(20) << __func__ << " " << pg->pg_id << " waiting for merge" << dendl;
       return false;
@@ -5376,11 +5815,13 @@ bool OSD::try_finish_pg_delete(PG *pg, unsigned old_pg_num)
     sdata->_detach_pg(p->second.get());
   }
 
+  // 退出本分片锁后逐个撤销各分片中该父项的分裂占位。
   for (auto shard : shards) {
     shard->unprime_split_children(pg->pg_id, old_pg_num);
   }
 
   // update pg count now since we might not get an osdmap any time soon.
+  // 解绑成功后才按原角色扣减计数。
   if (pg->is_primary())
     service.logger->dec(l_osd_pg_primary);
   else if (pg->is_nonprimary())
@@ -5391,6 +5832,7 @@ bool OSD::try_finish_pg_delete(PG *pg, unsigned old_pg_num)
   return true;
 }
 
+// 用与请求调度相同的哈希选择纠删码范围缓存。
 ECExtentCache::LRU &OSD::lookup_ec_extent_cache_lru(spg_t pgid) const
 {
   uint32_t shard_index = pgid.hash_to_shard(num_shards);
@@ -5398,18 +5840,21 @@ ECExtentCache::LRU &OSD::lookup_ec_extent_cache_lru(spg_t pgid) const
   return sdata->ec_extent_cache_lru;
 }
 
+// 仅在分片锁内取得 PG 引用，返回时尚未锁定 PG。
 PGRef OSD::_lookup_pg(spg_t pgid)
 {
   uint32_t shard_index = pgid.hash_to_shard(num_shards);
   auto sdata = shards[shard_index];
   std::lock_guard l(sdata->shard_lock);
   auto p = sdata->pg_slots.find(pgid);
+  // 槽不存在和仅有等待占位两种情况都可能返回空。
   if (p == sdata->pg_slots.end()) {
     return nullptr;
   }
   return p->second->pg;
 }
 
+// 先取强引用再等 PG 锁，避免持分片锁阻塞在 PG 上。
 PGRef OSD::_lookup_lock_pg(spg_t pgid)
 {
   PGRef pg = _lookup_pg(pgid);
@@ -5417,6 +5862,7 @@ PGRef OSD::_lookup_lock_pg(spg_t pgid)
     return nullptr;
   }
   pg->lock();
+  // 等锁期间可能已经删除，失败时必须释放刚取得的锁。
   if (!pg->is_deleted()) {
     return pg;
   }
@@ -5424,11 +5870,13 @@ PGRef OSD::_lookup_lock_pg(spg_t pgid)
   return nullptr;
 }
 
+// 向调用方交付已锁定的存活 PG，查找失败不留下锁。
 PGRef OSD::lookup_lock_pg(spg_t pgid)
 {
   return _lookup_lock_pg(pgid);
 }
 
+// 从元数据和集合重建本机 PG，并连接到各自的提交回调队列。
 void OSD::load_pgs()
 {
   ceph_assert(ceph_mutex_is_locked(osd_lock));
@@ -5438,6 +5886,7 @@ void OSD::load_pgs()
     auto pghist = make_pg_num_history_oid();
     bufferlist bl;
     int r = store->read(service.meta_ch, pghist, 0, 0, bl, 0);
+    // 读到非空历史才恢复各池的 PG 数变化，后续追图依赖这些记录。
     if (r >= 0 && bl.length() > 0) {
       auto p = bl.cbegin();
       decode(pg_num_history, p);
@@ -5452,10 +5901,12 @@ void OSD::load_pgs()
   }
 
   int num = 0;
+  // 逐集合区分待清理残留、非 PG 元数据和正常 PG。
   for (vector<coll_t>::iterator it = ls.begin();
        it != ls.end();
        ++it) {
     spg_t pgid;
+    // 临时集合或已有移除标志的 PG 继续执行中断的清理。
     if (it->is_temp(&pgid) ||
        (it->is_pg(&pgid) && PG::_has_removal_flag(store.get(), pgid))) {
       dout(10) << "load_pgs " << *it
@@ -5471,7 +5922,9 @@ void OSD::load_pgs()
 
     dout(10) << "pgid " << pgid << " coll " << coll_t(pgid) << dendl;
     epoch_t map_epoch = 0;
+    // 先窥读磁盘记录的地图版本，以便按原布局解释 PG 状态。
     int r = PG::peek_map_epoch(store.get(), pgid, &map_epoch);
+    // 无法取得版本时跳过该集合，不能据此假设它属于当前版本。
     if (r < 0) {
       derr << __func__ << " unable to peek at " << pgid << " metadata, skipping"
 	   << dendl;
@@ -5481,6 +5934,7 @@ void OSD::load_pgs()
     PGRef pg;
     if (map_epoch > 0) {
       OSDMapRef pgosdmap = service.try_get_map(map_epoch);
+      // 缺图且池已删除时跳过，仍在使用的池缺图则中止加载。
       if (!pgosdmap) {
 	if (!get_osdmap()->have_pg_pool(pgid.pool())) {
 	  derr << __func__ << ": could not find map for epoch " << map_epoch
@@ -5498,8 +5952,10 @@ void OSD::load_pgs()
       }
       pg = _make_pg(pgosdmap, pgid);
     } else {
+      // 版本为零的旧记录以当前图构造实例。
       pg = _make_pg(get_osdmap(), pgid);
     }
+    // 无法重建池配置时沿集合删除路径清理遗留数据。
     if (!pg) {
       recursive_remove_collection(cct, store.get(), pgid, *it);
       continue;
@@ -5507,12 +5963,14 @@ void OSD::load_pgs()
 
     // there can be no waiters here, so we don't call _wake_pg_slot
 
+    // 持 PG 锁打开集合并恢复状态，此时尚未向调度器公开。
     pg->lock();
     pg->ch = store->open_collection(pg->coll);
 
     // read pg state, log
     pg->read_state(store.get());
 
+    // 磁盘状态表明 PG 不存在时先释放句柄和锁，再清空集合。
     if (pg->dne())  {
       dout(10) << "load_pgs " << *it << " deleting dne" << dendl;
       pg->ch = nullptr;
@@ -5523,12 +5981,14 @@ void OSD::load_pgs()
     {
       uint32_t shard_index = pgid.hash_to_shard(shards.size());
       ceph_assert(NULL != shards[shard_index]);
+      // 将存储提交回调交给同一分片的指定工作线程。
       store->set_collection_commit_queue(pg->coll, &(shards[shard_index]->context_queue));
     }
 
     dout(10) << __func__ << " loaded " << *pg << dendl;
     pg->unlock();
 
+    // 状态加载完成并释放 PG 锁后再注册槽位。
     register_pg(pg);
     ++num;
   }
@@ -5536,25 +5996,30 @@ void OSD::load_pgs()
 }
 
 
+// 从创建事件构造带锁的 PG，拒绝或延期时返回空引用。
 PGRef OSD::handle_pg_create_info(const OSDMapRef& osdmap,
 				 const PGCreateInfo *info)
 {
   spg_t pgid = info->pgid;
 
+  // 达到本机数量限制时只记录延期需求，暂不分配集合。
   if (maybe_wait_for_max_pg(osdmap, pgid, info->by_mon)) {
     dout(10) << __func__ << " hit max pg, dropping" << dendl;
     return nullptr;
   }
 
+  // 创建身份按事件版本计算，是否仍允许监视器创建则看当前图。
   OSDMapRef startmap = get_map(info->epoch);
 
   if (info->by_mon) {
     int64_t pool_id = pgid.pgid.pool();
     const pg_pool_t *pool = osdmap->get_pg_pool(pool_id);
+    // 事件排队期间池已删除时放弃创建。
     if (!pool) {
       dout(10) << __func__ << " ignoring " << pgid << ", pool dne" << dendl;
       return nullptr;
     }
+    // 支持创建标志的集群还要排除已经结束创建阶段的旧请求。
     if (osdmap->require_osd_release >= ceph_release_t::nautilus &&
 	!pool->has_flag(pg_pool_t::FLAG_CREATING)) {
       // this ensures we do not process old creating messages after the
@@ -5568,6 +6033,7 @@ PGRef OSD::handle_pg_create_info(const OSDMapRef& osdmap,
 
   int up_primary, acting_primary;
   vector<int> up, acting;
+  // 从起始图还原期望布局、实际布局及各自的主副本。
   startmap->pg_to_up_acting_osds(
     pgid.pgid, &up, &up_primary, &acting, &acting_primary);
 
@@ -5580,10 +6046,12 @@ PGRef OSD::handle_pg_create_info(const OSDMapRef& osdmap,
 		 << "bluestore, so deep scrubbing will not detect bitrot";
   }
   PeeringCtx rctx;
+  // 在同一事务内建立集合和磁盘元数据，分裂位数由起始布局决定。
   create_pg_collection(
     rctx.transaction, pgid, pgid.get_split_bits(pp->get_pg_num()));
   init_pg_ondisk(rctx.transaction, pgid, pp);
 
+  // 结合本机编号和分片号求实际角色，区分同一 PG 的不同分片。
   int role = startmap->calc_pg_role(pg_shard_t(whoami, pgid.shard), acting);
 
   PGRef pg = _make_pg(startmap, pgid);
@@ -5592,9 +6060,11 @@ PGRef OSD::handle_pg_create_info(const OSDMapRef& osdmap,
   {
     uint32_t shard_index = pgid.hash_to_shard(shards.size());
     ceph_assert(NULL != shards[shard_index]);
+    // 新集合也将提交回调投向目标分片的工作线程。
     store->set_collection_commit_queue(pg->coll, &(shards[shard_index]->context_queue));
   }
 
+  // 首次加锁后初始化角色、历史和过去区间，锁一直交给调用者。
   pg->lock(true);
 
   // we are holding the shard lock
@@ -5617,15 +6087,18 @@ PGRef OSD::handle_pg_create_info(const OSDMapRef& osdmap,
     pg->set_dynamic_perf_stats_queries(m_perf_queries);
   }
 
+  // 驱动初始化和首版激活，让状态机把消息和写入放进同一上下文。
   pg->handle_initialize(rctx);
   pg->handle_activate_map(rctx, startmap->get_epoch());
 
+  // 移交创建事务后即可返回带锁引用，提交回调可能尚未执行。
   dispatch_context(rctx, pg.get(), osdmap, nullptr);
 
   dout(10) << __func__ << " new pg " << *pg << dendl;
   return pg;
 }
 
+// 达到硬上限时按创建来源登记不同的重试线索。
 bool OSD::maybe_wait_for_max_pg(const OSDMapRef& osdmap,
 				spg_t pgid,
 				bool is_mon_create)
@@ -5634,14 +6107,18 @@ bool OSD::maybe_wait_for_max_pg(const OSDMapRef& osdmap,
     (cct->_conf.get_val<uint64_t>("mon_max_pg_per_osd") *
      cct->_conf.get_val<double>("osd_max_pg_per_osd_hard_ratio"));
 
+  // 数量严格小于阈值才立即放行。
   if (num_pgs < max_pgs_per_osd) {
     return false;
   }
 
+  // 与恢复创建及切图清理共同保护延期记录。
   std::lock_guard l(pending_creates_lock);
+  // 监视器来源只累计次数，后续靠重新订阅取得创建消息。
   if (is_mon_create) {
     pending_creates_from_mon++;
   } else {
+    // 对端来源按分片标识去重，同时记下当时本机是否为主。
     bool is_primary = osdmap->get_pg_acting_role(pgid, whoami) == 0;
     pending_creates_from_osd.emplace(pgid, is_primary);
   }
@@ -5653,8 +6130,10 @@ bool OSD::maybe_wait_for_max_pg(const OSDMapRef& osdmap,
 // to re-trigger a peering, we have to twiddle the pg mapping a little bit,
 // see PG::should_restart_peering(). OSDMap::pg_to_up_acting_osds() will turn
 // to up set if pg_temp is empty. so an empty pg_temp won't work.
+// 构造变化后的临时副本列表，用于重新触发延期 PG 的对等协商。
 static vector<int32_t> twiddle(const vector<int>& acting, const OSDMapRef& osdmap, pg_t pgid) {
   vector<int32_t> twiddled;
+  // 多副本只保留首项，否则添加占位使列表区别于原布局。
   if (acting.size() > 1) {
     twiddled = {acting[0]};
   } else {
@@ -5665,6 +6144,7 @@ static vector<int32_t> twiddle(const vector<int>& acting, const OSDMapRef& osdma
   // Optimized EC does not cope with pg temp with a mismatched size.
   // Only resize for EC pools with optimizations enabled.
   const pg_pool_t *pool = osdmap->get_pg_pool(pgid.pool());
+  // 开启优化的纠删码池需将位置补齐到池宽度。
   if (pool && pool->is_erasure() && pool->allows_ecoptimizations()) {
     unsigned pool_size = pool->get_size();
     if (twiddled.size() < pool_size) {
@@ -5675,6 +6155,7 @@ static vector<int32_t> twiddle(const vector<int>& acting, const OSDMapRef& osdma
   return twiddled;
 }
 
+// 有空位后重新订阅创建请求，并为延期的对端请求申请临时布局。
 void OSD::resume_creating_pg()
 {
   bool do_sub_pg_creates = false;
@@ -5683,16 +6164,19 @@ void OSD::resume_creating_pg()
     const auto max_pgs_per_osd =
       (cct->_conf.get_val<uint64_t>("mon_max_pg_per_osd") *
        cct->_conf.get_val<double>("osd_max_pg_per_osd_hard_ratio"));
+    // 仍处于硬上限时保留全部延期记录。
     if (max_pgs_per_osd <= num_pgs) {
       // this could happen if admin decreases this setting before a PG is removed
       return;
     }
     unsigned spare_pgs = max_pgs_per_osd - num_pgs;
+    // 在延期锁内优先用空位抵扣监视器来源，再处理对端来源。
     std::lock_guard l(pending_creates_lock);
     if (pending_creates_from_mon > 0) {
       dout(20) << __func__ << " pending_creates_from_mon "
 	       << pending_creates_from_mon << dendl;
       do_sub_pg_creates = true;
+      // 待补数量覆盖全部空位时本轮不再触发对端创建。
       if (pending_creates_from_mon >= spare_pgs) {
 	spare_pgs = pending_creates_from_mon = 0;
       } else {
@@ -5701,6 +6185,7 @@ void OSD::resume_creating_pg()
       }
     }
     auto pg = pending_creates_from_osd.cbegin();
+    // 每消费一个空位就按最新实际布局构造一次强制临时映射请求。
     while (spare_pgs > 0 && pg != pending_creates_from_osd.cend()) {
       dout(20) << __func__ << " pg " << pg->first << dendl;
       vector<int> acting;
@@ -5716,6 +6201,7 @@ void OSD::resume_creating_pg()
 
   bool do_renew_subs = false;
   if (do_sub_pg_creates) {
+    // 从最后记录的创建版本重新订阅，交给监视器重发。
     if (monc->sub_want("osd_pg_creates", last_pg_create_epoch, 0)) {
       dout(4) << __func__ << ": resolicit pg creates from mon since "
 	      << last_pg_create_epoch << dendl;
@@ -5723,6 +6209,7 @@ void OSD::resume_creating_pg()
     }
   }
   version_t start = get_osdmap_epoch() + 1;
+  // 仍有积压时持续订阅地图，以便根据布局变化清理延期项。
   if (have_pending_creates) {
     // don't miss any new osdmap deleting PGs
     if (monc->sub_want("osdmap", start, 0)) {
@@ -5730,6 +6217,7 @@ void OSD::resume_creating_pg()
 	      << start << dendl;
       do_renew_subs = true;
     }
+  // 积压已消化时只需从下一版开始一次性订阅。
   } else if (do_sub_pg_creates) {
     // no need to subscribe the osdmap continuously anymore
     // once the pgtemp and/or mon_subscribe(pg_creates) is sent
@@ -5740,6 +6228,7 @@ void OSD::resume_creating_pg()
     }
   }
 
+  // 合并刷新有变化的订阅，随后发送积攒的临时布局请求。
   if (do_renew_subs) {
     monc->renew_subs();
   }
@@ -5747,14 +6236,17 @@ void OSD::resume_creating_pg()
   service.send_pg_temp();
 }
 
+// 为新心跳对端建立双通道会话，已有对端只刷新选中版本。
 void OSD::_add_heartbeat_peer(int p)
 {
+  // 不向本机发送对端探测。
   if (p == whoami)
     return;
   HeartbeatInfo *hi;
 
   map<int,HeartbeatInfo>::iterator i = heartbeat_peers.find(p);
   if (i == heartbeat_peers.end()) {
+    // 按当前版本取得两条连接，目标失效时不创建半初始化记录。
     pair<ConnectionRef,ConnectionRef> cons = service.get_con_osd_hb(p, get_osdmap_epoch());
     if (!cons.first)
       return;
@@ -5763,6 +6255,7 @@ void OSD::_add_heartbeat_peer(int p)
     hi = &heartbeat_peers[p];
     hi->peer = p;
 
+    // 同一对端的两个会话共享时钟差记录，但各自绑定连接。
     auto stamps = service.get_hb_stamps(p);
 
     auto sb = ceph::make_ref<Session>(cct, cons.first.get());
@@ -5772,6 +6265,7 @@ void OSD::_add_heartbeat_peer(int p)
     hi->con_back = cons.first.get();
     hi->con_back->set_priv(sb);
 
+    // 前端独立记录连接身份，回包时据此区分接收时间。
     auto sf = ceph::make_ref<Session>(cct, cons.second.get());
     sf->peer = p;
     sf->stamps = stamps;
@@ -5785,9 +6279,11 @@ void OSD::_add_heartbeat_peer(int p)
   } else {
     hi = &i->second;
   }
+  // 用当前地图版本标记本轮仍需要这个对端。
   hi->epoch = get_osdmap_epoch();
 }
 
+// 断开该对端的心跳连接后再移除跟踪记录。
 void OSD::_remove_heartbeat_peer(int n)
 {
   map<int,HeartbeatInfo>::iterator q = heartbeat_peers.find(n);
@@ -5800,6 +6296,7 @@ void OSD::_remove_heartbeat_peer(int n)
   heartbeat_peers.erase(q);
 }
 
+// 只在仍可调度时请求下轮刷新心跳集合。
 void OSD::need_heartbeat_peer_update()
 {
   if (is_stopping())
@@ -5808,12 +6305,14 @@ void OSD::need_heartbeat_peer_update()
   heartbeat_set_peers_need_update();
 }
 
+// 综合 PG 对等关系、相邻在线节点和故障域要求选择心跳伙伴。
 void OSD::maybe_update_heartbeat_peers()
 {
   ceph_assert(ceph_mutex_is_locked(osd_lock));
 
   if (is_waiting_for_healthy() || is_active()) {
     utime_t now = ceph_clock_now();
+    // 首次采样立即标记更新，之后即使没有显式请求也按宽限期重采样。
     if (last_heartbeat_resample == utime_t()) {
       last_heartbeat_resample = now;
       heartbeat_set_peers_need_update();
@@ -5825,21 +6324,25 @@ void OSD::maybe_update_heartbeat_peers()
 	last_heartbeat_resample = now;
 	// automatically clean up any stale heartbeat peers
 	// if we are unhealthy, then clean all
+	// 等待健康时全部重建，活动状态下只清除陈旧对端。
 	reset_heartbeat_peers(is_waiting_for_healthy());
       }
     }
   }
 
+  // 没有更新请求就跳过扫描，开始扫描前消费本次标志。
   if (!heartbeat_peers_need_update())
     return;
   heartbeat_clear_peers_need_update();
 
+  // 心跳锁与回包、连接重置和故障队列维护互斥。
   std::lock_guard l(heartbeat_lock);
 
   dout(10) << "maybe_update_heartbeat_peers updating" << dendl;
 
 
   // build heartbeat from set
+  // 活动态优先纳入每个 PG 需要且地图仍标记在线的对端。
   if (is_active()) {
     vector<PGRef> pgs;
     _get_pgs(&pgs);
@@ -5854,6 +6357,7 @@ void OSD::maybe_update_heartbeat_peers()
 
   // include next and previous up osds to ensure we have a fully-connected set
   set<int> want, extras;
+  // 额外选择编号相邻的在线节点，前后相同只加入一次。
   const int next = get_osdmap()->get_next_up_osd_after(whoami);
   if (next >= 0)
     want.insert(next);
@@ -5865,10 +6369,12 @@ void OSD::maybe_update_heartbeat_peers()
   // subtree level (e.g., hosts) for fast failure detection.
   auto min_down = cct->_conf.get_val<uint64_t>("mon_osd_min_down_reporters");
   auto subtree = cct->_conf.get_val<string>("mon_osd_reporter_subtree_level");
+  // 取故障报告人数要求与心跳最少对端数的较大者，再按子树补选。
   auto limit = std::max(min_down, (uint64_t)cct->_conf->osd_heartbeat_min_peers);
   get_osdmap()->get_random_up_osds_by_subtree(
     whoami, subtree, limit, want, &want);
 
+  // 将额外要求的对端加入心跳集合，后续裁剪时保留这些目标。
   for (set<int>::iterator p = want.begin(); p != want.end(); ++p) {
     dout(10) << " adding neighbor peer osd." << *p << dendl;
     extras.insert(*p);
@@ -5878,12 +6384,14 @@ void OSD::maybe_update_heartbeat_peers()
   // remove down peers; enumerate extras
   map<int,HeartbeatInfo>::iterator p = heartbeat_peers.begin();
   while (p != heartbeat_peers.end()) {
+    // 已经离线的对端立即移除，先移动迭代器再删除当前项。
     if (!get_osdmap()->is_up(p->first)) {
       int o = p->first;
       ++p;
       _remove_heartbeat_peer(o);
       continue;
     }
+    // 旧版选中但本轮未刷新的节点列为可裁剪候选。
     if (p->second.epoch < get_osdmap_epoch()) {
       extras.insert(p->first);
     }
@@ -5891,6 +6399,7 @@ void OSD::maybe_update_heartbeat_peers()
   }
 
   // too few?
+  // 数量不足时沿在线节点环补齐，回到起点就停止以免无限循环。
   for (int n = next; n >= 0; ) {
     if ((int)heartbeat_peers.size() >= cct->_conf->osd_heartbeat_min_peers)
       break;
@@ -5905,6 +6414,7 @@ void OSD::maybe_update_heartbeat_peers()
   }
 
   // too many?
+  // 只在超过最少数量时裁剪额外项，显式要求的目标不参与删除。
   for (set<int>::iterator p = extras.begin();
        (int)heartbeat_peers.size() > cct->_conf->osd_heartbeat_min_peers && p != extras.end();
        ++p) {
@@ -5916,6 +6426,7 @@ void OSD::maybe_update_heartbeat_peers()
   dout(10) << "maybe_update_heartbeat_peers " << heartbeat_peers.size() << " peers, extras " << extras << dendl;
 
   // clean up stale failure pending
+  // 已不再监控的对端无法继续确认故障，撤回已发送的报告。
   for (auto it = failure_pending.begin(); it != failure_pending.end();) {
     if (heartbeat_peers.count(it->first) == 0) {
       send_still_alive(get_osdmap_epoch(), it->first, it->second.second);
@@ -5926,6 +6437,7 @@ void OSD::maybe_update_heartbeat_peers()
   }
 }
 
+// 在心跳锁内重置全部或超过失效时间的伙伴。
 void OSD::reset_heartbeat_peers(bool all)
 {
   ceph_assert(ceph_mutex_is_locked(osd_lock));
@@ -5935,6 +6447,7 @@ void OSD::reset_heartbeat_peers(bool all)
   std::lock_guard l(heartbeat_lock);
   for (auto it = heartbeat_peers.begin(); it != heartbeat_peers.end();) {
     auto& [peer, hi] = *it;
+    // 断开连接时一并移除待报和待确认的故障，避免旧状态污染新会话。
     if (all || hi.is_stale(stale)) {
       hi.clear_mark_down();
       // stop sending failure_report to mon too
@@ -5947,8 +6460,10 @@ void OSD::reset_heartbeat_peers(bool all)
   }
 }
 
+// 接收心跳探测、答复和离线提示，按连接更新对端存活信息。
 void OSD::handle_osd_ping(MOSDPing *m)
 {
+  // 先过滤其他集群的探测，避免更新本集群的时间记录。
   if (superblock.cluster_fsid != m->fsid) {
     dout(20) << "handle_osd_ping from " << m->get_source_inst()
 	     << " bad fsid " << m->fsid << " != " << superblock.cluster_fsid
@@ -5959,6 +6474,7 @@ void OSD::handle_osd_ping(MOSDPing *m)
 
   int from = m->get_source().num();
 
+  // 持心跳锁检查停机，拒绝分支均先解锁再释放消息。
   heartbeat_lock.lock();
   if (is_stopping()) {
     heartbeat_lock.unlock();
@@ -5970,6 +6486,7 @@ void OSD::handle_osd_ping(MOSDPing *m)
   auto mnow = service.get_mnow();
   ConnectionRef con(m->get_connection());
   OSDMapRef curmap = service.get_osdmap();
+  // 服务尚无可用地图时不能判断发送者是否仍在线。
   if (!curmap) {
     heartbeat_lock.unlock();
     m->put();
@@ -5978,11 +6495,13 @@ void OSD::handle_osd_ping(MOSDPing *m)
 
   auto sref = con->get_priv();
   Session *s = static_cast<Session*>(sref.get());
+  // 连接已解绑会话时不再使用其时间记录。
   if (!s) {
     heartbeat_lock.unlock();
     m->put();
     return;
   }
+  // 入站会话首次收到探测时才按发送方编号关联共享时间记录。
   if (!s->stamps) {
     s->peer = from;
     s->stamps = service.get_hb_stamps(from);
@@ -6017,6 +6536,7 @@ void OSD::handle_osd_ping(MOSDPing *m)
       }
 
       ceph::signedspan sender_delta_ub{};
+      // 结合对端上线版本及单调时间更新时钟差上界，并准备回传本端估计。
       s->stamps->got_ping(
 	m->up_from,
 	mnow,
@@ -6025,12 +6545,14 @@ void OSD::handle_osd_ping(MOSDPing *m)
 	&sender_delta_ub);
       dout(20) << __func__ << " new stamps " << *s->stamps << dendl;
 
+      // 本地线程健康检查失败时不回正常心跳，避免掩盖本机停滞。
       if (!cct->get_heartbeat_map()->is_healthy()) {
 	dout(10) << "internal heartbeat not healthy, dropping ping request"
 		 << dendl;
 	break;
       }
 
+      // 答复回显原探测时间戳，使发送者能对应到同一轮双通道探测。
       Message *r = new MOSDPing(monc->get_fsid(),
 				curmap->get_epoch(),
 				MOSDPing::PING_REPLY,
@@ -6042,6 +6564,7 @@ void OSD::handle_osd_ping(MOSDPing *m)
 				sender_delta_ub);
       con->send_message(r);
 
+      // 对端在线且本机活动时，另经集群连接尝试补图。
       if (curmap->is_up(from)) {
 	if (is_active()) {
 	  ConnectionRef cluster_con = service.get_con_osd_cluster(
@@ -6050,6 +6573,7 @@ void OSD::handle_osd_ping(MOSDPing *m)
 	    service.maybe_share_map(cluster_con.get(), curmap, m->map_epoch);
 	  }
 	}
+      // 对端已不存在或持有早于下线记录的图时，额外提示它重新取图。
       } else if (!curmap->exists(from) ||
 		 curmap->get_down_at(from) > m->map_epoch) {
 	// tell them they have died
@@ -6068,11 +6592,14 @@ void OSD::handle_osd_ping(MOSDPing *m)
 
   case MOSDPing::PING_REPLY:
     {
+      // 先找仍在跟踪的对端，再按发送时间匹配未完成探测。
       map<int,HeartbeatInfo>::iterator i = heartbeat_peers.find(from);
       if (i != heartbeat_peers.end()) {
         auto acked = i->second.ping_history.find(m->ping_stamp);
+        // 历史中已被更新回复覆盖的旧时间戳不再扣减待确认数。
         if (acked != i->second.ping_history.end()) {
           int &unacknowledged = acked->second.second;
+          // 根据实际回包连接分别记录后端和前端最近接收时间。
           if (con == i->second.con_back) {
             dout(25) << "handle_osd_ping got reply from osd." << from
                      << " first_tx " << i->second.first_tx
@@ -6085,6 +6612,7 @@ void OSD::handle_osd_ping(MOSDPing *m)
             ceph_assert(unacknowledged > 0);
             --unacknowledged;
             // if there is no front con, set both stamps.
+            // 没有前端连接时后端应答同时满足两个位置的确认要求。
             if (i->second.con_front == NULL) {
               i->second.last_rx_front = now;
               ceph_assert(unacknowledged > 0);
@@ -6103,6 +6631,7 @@ void OSD::handle_osd_ping(MOSDPing *m)
             --unacknowledged;
           }
 
+          // 本轮所需确认全部到齐后才统计往返时间并淘汰历史探测。
           if (unacknowledged == 0) {
             // succeeded in getting all replies
             dout(25) << "handle_osd_ping got all replies from osd." << from
@@ -6234,15 +6763,18 @@ void OSD::handle_osd_ping(MOSDPing *m)
                 if (i->second.con_front != NULL)
 		  service.osd_stat.hb_pingtime[from].front_last = front_pingtime;
 	    }
+            // 连同本轮一起删除更早的未完成探测，它们已被更新的成功回复覆盖。
             i->second.ping_history.erase(i->second.ping_history.begin(), ++acked);
           }
 
+          // 重新确认健康后撤销故障状态，区分尚未发送和已经上报两种情况。
           if (i->second.is_healthy(now)) {
             // Cancel false reports
             auto failure_queue_entry = failure_queue.find(from);
             if (failure_queue_entry != failure_queue.end()) {
               dout(10) << "handle_osd_ping canceling queued "
                        << "failure report for osd." << from << dendl;
+              // 本地待发报告直接移除即可。
               failure_queue.erase(failure_queue_entry);
             }
 
@@ -6250,6 +6782,7 @@ void OSD::handle_osd_ping(MOSDPing *m)
             if (failure_pending_entry != failure_pending.end()) {
               dout(10) << "handle_osd_ping canceling in-flight "
                        << "failure report for osd." << from << dendl;
+              // 已发报告需用当时记录的地址向监视器撤回，再删除本地记录。
               send_still_alive(curmap->get_epoch(),
                                from,
                                failure_pending_entry->second.second);
@@ -6265,6 +6798,7 @@ void OSD::handle_osd_ping(MOSDPing *m)
         }
       }
 
+      // 即使旧答复未匹配探测记录，也可按携带的非零版本判断是否补图。
       if (m->map_epoch &&
 	  curmap->is_up(from)) {
 	if (is_active()) {
@@ -6276,6 +6810,7 @@ void OSD::handle_osd_ping(MOSDPing *m)
 	}
       }
 
+      // 用本地单调接收时间和对端发送时间更新共享时钟差记录。
       s->stamps->got_ping_reply(
 	mnow,
 	m->mono_send_stamp,
@@ -6284,6 +6819,7 @@ void OSD::handle_osd_ping(MOSDPing *m)
     }
     break;
 
+  // 收到离线提示后订阅下一版地图，由地图确认本机状态。
   case MOSDPing::YOU_DIED:
     dout(10) << "handle_osd_ping " << m->get_source_inst()
 	     << " says i am down in " << m->map_epoch << dendl;
@@ -6291,10 +6827,12 @@ void OSD::handle_osd_ping(MOSDPing *m)
     break;
   }
 
+  // 所有正常处理分支在这里统一解锁并归还消息。
   heartbeat_lock.unlock();
   m->put();
 }
 
+// 心跳线程在持锁发送和释放锁等待之间循环。
 void OSD::heartbeat_entry()
 {
   std::unique_lock l(heartbeat_lock);
@@ -6311,6 +6849,7 @@ void OSD::heartbeat_entry()
     }
     auto w = ceph::make_timespan(wait);
     dout(30) << "heartbeat_entry sleeping for " << wait << dendl;
+    // 等待期间允许回包更新记录，停机通知也能提前结束等待。
     heartbeat_cond.wait_for(l, w);
     if (is_stopping())
       return;
@@ -6318,6 +6857,7 @@ void OSD::heartbeat_entry()
   }
 }
 
+// 从未完成探测判断对端是否超时，只登记故障起点供稍后上报。
 void OSD::heartbeat_check()
 {
   ceph_assert(ceph_mutex_is_locked(heartbeat_lock));
@@ -6328,6 +6868,7 @@ void OSD::heartbeat_check()
        p != heartbeat_peers.end();
        ++p) {
 
+    // 从未发出探测时没有有效超时基准。
     if (p->second.first_tx == utime_t()) {
       dout(25) << "heartbeat_check we haven't sent ping to osd." << p->first
                << " yet, skipping" << dendl;
@@ -6340,8 +6881,10 @@ void OSD::heartbeat_check()
 	     << " last_rx_back " << p->second.last_rx_back
 	     << " last_rx_front " << p->second.last_rx_front
 	     << dendl;
+    // 只有超过探测期限的对端才进入待报故障队列。
     if (p->second.is_unhealthy(now)) {
       utime_t oldest_deadline = p->second.ping_history.begin()->second.first;
+      // 任一通道尚无回复时用首次发送时间作为故障起点。
       if (p->second.last_rx_back == utime_t() ||
 	  p->second.last_rx_front == utime_t()) {
         derr << "heartbeat_check: no reply from "
@@ -6361,12 +6904,14 @@ void OSD::heartbeat_check()
 	     << " (oldest deadline " << oldest_deadline << ")"
              << dendl;
 	// fail
+	// 两条通道都有历史回复时取较早者，反映较久未响应的一侧。
 	failure_queue[p->first] = std::min(p->second.last_rx_back, p->second.last_rx_front);
       }
     }
   }
 }
 
+// 在心跳锁内刷新空间状态，并给本轮各对端发送带相同时间基准的探测。
 void OSD::heartbeat()
 {
   ceph_assert(ceph_mutex_is_locked_by_me(heartbeat_lock));
@@ -6382,17 +6927,20 @@ void OSD::heartbeat()
        ++p)
     hb_peers.push_back(p->first);
 
+  // 将本轮对端集合和本机 PG 数合并到统计快照。
   auto new_stat = service.set_osd_stat(hb_peers, get_num_pgs());
   dout(5) << __func__ << " " << new_stat << dendl;
   ceph_assert(new_stat.statfs.total);
 
   float pratio;
+  // 计算物理与回填调整后的占用，再更新空间保护状态。
   float ratio = service.compute_adjusted_ratio(new_stat, &pratio);
 
   service.check_full_status(ratio, pratio);
 
   utime_t now = ceph_clock_now();
   auto mnow = service.get_mnow();
+  // 以发送时间加配置的宽限秒数得到本轮截止时刻。
   utime_t deadline = now;
   deadline += cct->_conf->osd_heartbeat_grace;
 
@@ -6402,6 +6950,7 @@ void OSD::heartbeat()
        ++i) {
     int peer = i->first;
     Session *s = static_cast<Session*>(i->second.con_back->get_priv().get());
+    // 后端连接失去会话时跳过该对端，避免留下未发送的探测记录。
     if (!s) {
       dout(30) << "heartbeat osd." << peer << " has no open con" << dendl;
       continue;
@@ -6409,14 +6958,17 @@ void OSD::heartbeat()
     dout(30) << "heartbeat sending ping to osd." << peer << dendl;
 
     i->second.last_tx = now;
+    // 首次发送时间只初始化一次，供从未收到应答的故障判断使用。
     if (i->second.first_tx == utime_t())
       i->second.first_tx = now;
+    // 发送前按时间戳登记截止时间和应收确认数。
     i->second.ping_history[now] = make_pair(deadline,
       HeartbeatInfo::HEARTBEAT_MAX_CONN);
     if (i->second.hb_interval_start == utime_t())
       i->second.hb_interval_start = now;
 
     std::optional<ceph::signedspan> delta_ub;
+    // 取得可选的时钟差上界，随同一轮前后端探测一起发送。
     s->stamps->sent_ping(&delta_ub);
 
     i->second.con_back->send_message(
@@ -6430,6 +6982,7 @@ void OSD::heartbeat()
 		   cct->_conf->osd_heartbeat_min_size,
 		   delta_ub));
 
+    // 前端存在时复用后端探测的发送时间，便于联合确认。
     if (i->second.con_front)
       i->second.con_front->send_message(
 	new MOSDPing(monc->get_fsid(),
@@ -6447,6 +7000,7 @@ void OSD::heartbeat()
 
   // hmm.. am i all alone?
   dout(30) << "heartbeat lonely?" << dendl;
+  // 没有对端可交换版本时，活动节点按间隔主动向监视器订阅新图。
   if (heartbeat_peers.empty()) {
     if (now - last_mon_heartbeat > cct->_conf->osd_mon_heartbeat_interval && is_active()) {
       last_mon_heartbeat = now;
@@ -6458,11 +7012,13 @@ void OSD::heartbeat()
   dout(30) << "heartbeat done" << dendl;
 }
 
+// 在心跳锁内处理连接重置，防止过期连接的通知覆盖新连接。
 bool OSD::heartbeat_reset(Connection *con)
 {
   std::lock_guard l(heartbeat_lock);
   auto s = con->get_priv();
   dout(20) << __func__ << " con " << con << " s " << s.get() << dendl;
+  // 先从失效连接摘下会话，局部引用供后续重绑使用。
   con->set_priv(nullptr);
   if (s) {
     if (is_stopping()) {
@@ -6470,12 +7026,14 @@ bool OSD::heartbeat_reset(Connection *con)
     }
     auto session = static_cast<Session*>(s.get());
     auto p = heartbeat_peers.find(session->peer);
+    // 只有当前记录仍指向这条前端或后端连接时才重建。
     if (p != heartbeat_peers.end() &&
 	(p->second.con_back == con ||
 	 p->second.con_front == con)) {
       dout(10) << "heartbeat_reset failed hb con " << con << " for osd." << p->second.peer
 	       << ", reopening" << dendl;
       p->second.clear_mark_down(con);
+      // 用选中对端时的版本复核实例，避免重连到已换代的节点。
       pair<ConnectionRef,ConnectionRef> newcon = service.get_con_osd_hb(p->second.peer, p->second.epoch);
       if (newcon.first) {
 	p->second.con_back = newcon.first.get();
@@ -6484,10 +7042,12 @@ bool OSD::heartbeat_reset(Connection *con)
 	  p->second.con_front = newcon.second.get();
 	  p->second.con_front->set_priv(s);
 	}
+        // 重建成功后清空旧探测，不能让旧连接的截止时间触发新故障。
         p->second.ping_history.clear();
       } else {
 	dout(10) << "heartbeat_reset failed hb con " << con << " for osd." << p->second.peer
 		 << ", raced with osdmap update, closing out peer" << dendl;
+	// 无法重建时移除伙伴，交给后续心跳选择重新评估。
 	heartbeat_peers.erase(p);
       }
     } else {
@@ -6501,6 +7061,7 @@ bool OSD::heartbeat_reset(Connection *con)
 
 // =========================================
 
+// 在全局锁保护的周期任务中重查启动条件和快照清理计划。
 void OSD::tick()
 {
   ceph_assert(ceph_mutex_is_locked(osd_lock));
@@ -6509,10 +7070,12 @@ void OSD::tick()
   utime_t now = ceph_clock_now();
   // throw out any obsolete markdown log
   utime_t grace = utime_t(cct->_conf->osd_max_markdown_period, 0);
+  // 按秒数窗口淘汰旧下线记录，限制反复重启的判断只看近期。
   while (!osd_markdown_log.empty() &&
           osd_markdown_log.front() + grace < now)
     osd_markdown_log.pop_front();
 
+  // 活动或等待健康时刷新心跳对端，等待中的实例还要重新尝试启动。
   if (is_active() || is_waiting_for_healthy()) {
     maybe_update_heartbeat_peers();
   }
@@ -6521,6 +7084,7 @@ void OSD::tick()
     start_boot();
   }
 
+  // 未完成上线时在心跳锁内限制主动向监视器要图的频率。
   if (is_waiting_for_healthy() || is_booting()) {
     std::lock_guard l(heartbeat_lock);
     if (now - last_mon_heartbeat > cct->_conf->osd_mon_heartbeat_interval) {
@@ -6535,6 +7099,7 @@ void OSD::tick()
   // delay, counted from the end of the previous scrub. The scrub runs on
   // its own thread: it may take hours, and tick() must keep running (e.g.
   // to re-boot the OSD if it is marked down meanwhile).
+  // 仅活动且没有同类任务在运行时计算下一次已清除快照扫描时间。
   if (is_active() && !purged_snaps_scrub_running) {
     const utime_t last = superblock.last_purged_snaps_scrub;
     utime_t next = last;
@@ -6542,11 +7107,13 @@ void OSD::tick()
     std::mt19937 rng;
     // use a seed that is stable for each scrub interval, but varies
     // by OSD to avoid any herds.
+    // 用节点编号和上次扫描时间生成本周期稳定的随机偏移。
     rng.seed(whoami + superblock.last_purged_snaps_scrub.sec());
     double r = (rng() % 1024) / 1024.0;
     next +=
       cct->_conf->osd_scrub_min_interval *
       cct->_conf->osd_scrub_interval_randomize_ratio * r;
+    // 到期后只向后台队列提交任务，扫描本身不在周期回调中执行。
     if (next < ceph_clock_now()) {
       dout(20) << __func__ << " last_purged_snaps_scrub " << last
 	       << " next " << next << " ... now" << dendl;
@@ -6557,9 +7124,11 @@ void OSD::tick()
     }
   }
 
+  // 为持全局锁的下一轮周期检查重新计时。
   tick_timer.add_event_after(get_tick_interval(), new C_Tick(this));
 }
 
+// 在独立定时器上更新存储容量、监视器报告及各类后台队列。
 void OSD::tick_without_osd_lock()
 {
   ceph_assert(ceph_mutex_is_locked(tick_timer_lock));
@@ -6572,6 +7141,7 @@ void OSD::tick_without_osd_lock()
   // refresh osd stats
   struct store_statfs_t stbuf;
   osd_alert_list_t alerts;
+  // 先向存储层读取最新容量和告警，再交给服务快照保存。
   int r = store->statfs(&stbuf, &alerts);
   ceph_assert(r == 0);
   service.set_statfs(stbuf, alerts);
@@ -6580,14 +7150,17 @@ void OSD::tick_without_osd_lock()
   // might change when doing the monitor report
   if (is_active() || is_waiting_for_healthy()) {
     {
+      // 在心跳锁内判断超时，退出该作用域后才取得地图读锁。
       std::lock_guard l{heartbeat_lock};
       heartbeat_check();
     }
+    // 按地图读锁、报告锁的顺序串行本轮上报与重连重发。
     map_lock.lock_shared();
     std::lock_guard l(mon_report_lock);
 
     // mon report?
     utime_t now = ceph_clock_now();
+    // 空间级别有变化时可提前报告，否则等到周期届满再发送故障。
     if (service.need_fullness_update() ||
 	now - last_mon_report > cct->_conf->osd_mon_report_interval) {
       last_mon_report = now;
@@ -6597,10 +7170,12 @@ void OSD::tick_without_osd_lock()
     map_lock.unlock_shared();
 
     epoch_t max_waiting_epoch = 0;
+    // 汇总各分片等待中的最高对等事件版本，检查是否缺少推进所需的图。
     for (auto s : shards) {
       max_waiting_epoch = std::max(max_waiting_epoch,
 				   s->get_max_waiting_epoch());
     }
+    // 目标超过当前图时从超级块已记录的下一版续订，避免跳过中间版本。
     if (max_waiting_epoch > get_osdmap()->get_epoch()) {
       dout(20) << __func__ << " max_waiting_epoch " << max_waiting_epoch
 	       << ", requesting new map" << dendl;
@@ -6609,12 +7184,14 @@ void OSD::tick_without_osd_lock()
   }
 
   if (is_active()) {
+    // 每五轮更新一次快照裁剪积压量，减少逐 PG 扫描。
     constexpr uint_fast16_t snap_trim_scan_interval = 5;
     if (++trim_queue_length_countdown >= snap_trim_scan_interval) {
       trim_queue_length_countdown = 0;
       service.snap_trim_queue_total =
 	service.calc_snap_trim_queue_total();
     }
+    // 让清理调度考虑恢复活动，再校准提升限速并尝试恢复延期创建。
     service.get_scrub_services().initiate_scrub(service.is_recovery_active());
     service.promote_throttle_recalibrate();
     resume_creating_pg();
@@ -6623,6 +7200,7 @@ void OSD::tick_without_osd_lock()
 
   cct->check_debug_level_guard();
   mgrc.update_daemon_health(get_health_metrics());
+  // 重查延迟或限流中的恢复工作，然后为下一轮注册计时。
   service.kick_recovery_queue();
   tick_timer_without_osd_lock.add_event_after(get_tick_interval(),
 					      new C_Tick_WithoutOSDLock(this));
@@ -6875,20 +7453,24 @@ void TestOpsSocketHook::test_ops(OSDService *service, ObjectStore *store,
 
 // =========================================
 
+// 监视器连接恢复后按启动阶段重试上线或重发尚待确认的状态。
 void OSD::ms_handle_connect(Connection *con)
 {
   dout(10) << __func__ << " con " << con << dendl;
   if (con->get_peer_type() == CEPH_ENTITY_TYPE_MON) {
+    // 在全局锁内核对停机与启动阶段，避免重连把已停止的实例重新拉起。
     std::lock_guard l(osd_lock);
     if (is_stopping())
       return;
     dout(10) << __func__ << " on mon" << dendl;
 
+    // 预启动重新查询地图边界，已发送过上线请求则直接重发。
     if (is_preboot()) {
       start_boot();
     } else if (is_booting()) {
       _send_boot();       // resend boot message
     } else {
+      // 先取地图读锁再取报告锁，和周期上报保持同一加锁次序。
       map_lock.lock_shared();
       std::lock_guard l2(mon_report_lock);
 
@@ -6896,34 +7478,41 @@ void OSD::ms_handle_connect(Connection *con)
       last_mon_report = now;
 
       // resend everything, it's a new session
+      // 重新报告空间和存活需求，再恢复临时布局及合并的重发资格。
       send_full_update();
       send_alive();
       service.requeue_pg_temp();
       service.clear_sent_ready_to_merge();
+      // 按保存的本地状态重发临时布局、合并、创建和迁移通知。
       service.send_pg_temp();
       service.send_ready_to_merge();
       service.send_pg_created();
       service.send_pg_migrated_pool();
+      // 先把未确认的故障移回待发集合，再按当前地图重新报告。
       requeue_failures();
       send_failures();
 
       map_lock.unlock_shared();
+      // 已活动实例额外发送信标，补齐监视器会话重建期间的进度。
       if (is_active()) {
 	send_beacon(ceph::coarse_mono_clock::now());
       }
     }
 
     // full map requests may happen while active or pre-boot
+    // 曾因校验等原因请求完整图时，重连后继续索取剩余区间。
     if (requested_full_first) {
       rerequest_full_maps();
     }
   }
 }
 
+// 给主动建立的 OSD 连接补建会话，监视器和管理器另有连接管理。
 void OSD::ms_handle_fast_connect(Connection *con)
 {
   if (con->get_peer_type() != CEPH_ENTITY_TYPE_MON &&
       con->get_peer_type() != CEPH_ENTITY_TYPE_MGR) {
+    // 已有会话时保留原有的等图队列和预计版本。
     if (auto s = ceph::ref_cast<Session>(con->get_priv()); !s) {
       s = ceph::make_ref<Session>(cct, con);
       con->set_priv(s);
@@ -6936,10 +7525,12 @@ void OSD::ms_handle_fast_connect(Connection *con)
   }
 }
 
+// 被动接入与主动连接交错时，为尚未绑定会话的对端补建 OSD 会话。
 void OSD::ms_handle_fast_accept(Connection *con)
 {
   if (con->get_peer_type() != CEPH_ENTITY_TYPE_MON &&
       con->get_peer_type() != CEPH_ENTITY_TYPE_MGR) {
+    // 只有连接仍无私有状态才绑定，避免覆盖认证阶段建立的会话。
     if (auto s = ceph::ref_cast<Session>(con->get_priv()); !s) {
       s = ceph::make_ref<Session>(cct, con);
       con->set_priv(s);
@@ -6952,22 +7543,27 @@ void OSD::ms_handle_fast_accept(Connection *con)
   }
 }
 
+// 连接重置时断开双向引用并清理会话级等待工作。
 bool OSD::ms_handle_reset(Connection *con)
 {
   auto session = ceph::ref_cast<Session>(con->get_priv());
   dout(2) << "ms_handle_reset con " << con << " session " << session.get() << dendl;
+  // 没有关联会话时返回未处理，交由其他分发器判断。
   if (!session)
     return false;
+  // 先重置观察者连接状态，再解除连接与会话之间的强引用环。
   session->wstate.reset(con);
   session->con->set_priv(nullptr);
   session->con.reset();  // break con <-> session ref cycle
   // note that we break session->con *before* the session_handle_reset
   // cleanup below.  this avoids a race between us and
   // PG::add_backoff, Session::check_backoff, etc.
+  // 在会话分发锁内撤销等图登记、清除退避并逐项归还等待引用。
   session_handle_reset(session);
   return true;
 }
 
+// 按快速失败开关决定是否将连接被拒转换成即时故障报告。
 bool OSD::ms_handle_refused(Connection *con)
 {
   if (!cct->_conf->osd_fast_fail_on_connection_refused)
@@ -6975,6 +7571,7 @@ bool OSD::ms_handle_refused(Connection *con)
 
   auto session = ceph::ref_cast<Session>(con->get_priv());
   dout(2) << "ms_handle_refused con " << con << " session " << session.get() << dendl;
+  // 缺少会话时无法沿此路径认领拒绝事件。
   if (!session)
     return false;
   int type = con->get_peer_type();
@@ -6982,10 +7579,12 @@ bool OSD::ms_handle_refused(Connection *con)
   if (monc && (type == CEPH_ENTITY_TYPE_OSD)) {
     OSDMapRef osdmap = get_osdmap();
     if (osdmap) {
+      // 从各通信地址反查节点，只上报当前地图仍认为在线的 OSD。
       int id = osdmap->identify_osd_on_all_channels(con->get_peer_addr());
       if (id >= 0 && osdmap->is_up(id)) {
 	// I'm cheating mon heartbeat grace logic, because we know it's not going
 	// to respawn alone. +1 so we won't hit any boundary case.
+	// 将失败时长设为宽限秒数加一，并携带立即失败标志。
 	monc->send_mon_message(
 	  new MOSDFailure(
 	    monc->get_fsid(),
@@ -7001,18 +7600,22 @@ bool OSD::ms_handle_refused(Connection *con)
   return true;
 }
 
+// 监视器版本查询回调把最新、最旧两个参数换成预启动需要的顺序。
 struct CB_OSD_GetVersion {
   OSD *osd;
   explicit CB_OSD_GetVersion(OSD *o) : osd(o) {}
   void operator ()(boost::system::error_code ec, version_t newest,
 		   version_t oldest) {
+    // 只有查询成功才把区间交回 OSD，失败不使用回调中的版本值。
     if (!ec)
       osd->_got_mon_epochs(oldest, newest);
   }
 };
 
+// 先通过健康门槛，再异步查询监视器保留的地图区间。
 void OSD::start_boot()
 {
+  // 不健康时进入等待状态并催促心跳采样，本轮不发送上线请求。
   if (!_is_healthy()) {
     // if we are not healthy, do not mark ourselves up (yet)
     dout(1) << "not healthy; waiting to boot" << dendl;
@@ -7023,11 +7626,13 @@ void OSD::start_boot()
     return;
   }
   dout(1) << __func__ << dendl;
+  // 先登记预启动态，让版本回调能够识别结果是否仍然适用。
   set_state(STATE_PREBOOT);
   dout(10) << "start_boot - have maps " << superblock.get_maps() << dendl;
   monc->get_version("osdmap", CB_OSD_GetVersion(this));
 }
 
+// 在全局锁内复查启动阶段，忽略关停或已离开预启动后的迟到结果。
 void OSD::_got_mon_epochs(epoch_t oldest, epoch_t newest)
 {
   std::lock_guard l(osd_lock);
@@ -7036,6 +7641,7 @@ void OSD::_got_mon_epochs(epoch_t oldest, epoch_t newest)
   }
 }
 
+// 综合地图新旧、空间状态和快照记录决定能否发送上线请求。
 void OSD::_preboot(epoch_t oldest, epoch_t newest)
 {
   ceph_assert(is_preboot());
@@ -7044,6 +7650,7 @@ void OSD::_preboot(epoch_t oldest, epoch_t newest)
 
   // ensure our local fullness awareness is accurate
   {
+    // 在心跳锁下刷新容量判断，避免依据过期的满盘状态启动。
     std::lock_guard l(heartbeat_lock);
     heartbeat();
   }
@@ -7051,8 +7658,10 @@ void OSD::_preboot(epoch_t oldest, epoch_t newest)
   const auto& monmap = monc->monmap;
   const auto osdmap = get_osdmap();
   // if our map within recent history, try to add ourselves to the osdmap.
+  // 零版地图尚无有效集群布局，继续走末尾订阅路径。
   if (osdmap->get_epoch() == 0) {
     derr << "waiting for initial osdmap" << dendl;
+  // 若本机已标为销毁，只有地图追到监视器最新版本才退出，否则继续取图核实。
   } else if (osdmap->is_destroyed(whoami)) {
     derr << "osdmap says I am destroyed" << dendl;
     // provide a small margin so we don't livelock seeing if we
@@ -7060,25 +7669,30 @@ void OSD::_preboot(epoch_t oldest, epoch_t newest)
     if (osdmap->get_epoch() > newest - 1) {
       exit(0);
     }
+  // 禁止上线或缺少所需排序特性时暂缓发送启动消息。
   } else if (osdmap->is_noup(whoami)) {
     derr << "osdmap NOUP flag is set, waiting for it to clear" << dendl;
   } else if (!osdmap->test_flag(CEPH_OSDMAP_SORTBITWISE)) {
     derr << "osdmap SORTBITWISE OSDMap flag is NOT set; please set it"
 	 << dendl;
+  // 本机空间标志与地图不符时先上报，等待后续地图反映变更。
   } else if (service.need_fullness_update()) {
     derr << "osdmap fullness state needs update" << dendl;
     send_full_update();
+  // 支持清除历史补取的集群在上线前先补齐缺失的快照区间。
   } else if (monmap.min_mon_release >= ceph_release_t::octopus &&
 	     superblock.purged_snaps_last < superblock.current_epoch) {
     dout(10) << __func__ << " purged_snaps_last " << superblock.purged_snaps_last
 	     << " < newest_map " << superblock.current_epoch << dendl;
     _get_purged_snaps();
+  // 本地图可接上保留区间且剩余差距小于一批消息容量时才安排上线。
   } else if (osdmap->get_epoch() >= oldest - 1 &&
 	     osdmap->get_epoch() + cct->_conf->osd_map_message_max > newest) {
 
     // wait for pgs to fully catch up in a different thread, since
     // this thread might be required for splitting and merging PGs to
     // make progress.
+    // 由启动完成线程等待 PG 追图，避免阻塞消息分发线程。
     boot_finisher.queue(
       new LambdaContext(
 	[this](int r) {
@@ -7086,12 +7700,14 @@ void OSD::_preboot(epoch_t oldest, epoch_t newest)
 	  if (is_preboot()) {
 	    dout(10) << __func__ << " waiting for peering work to drain"
 		     << dendl;
+	    // 放开全局锁逐分片等待最慢的 PG，允许并发切图继续推进。
 	    l.unlock();
 	    for (auto shard : shards) {
 	      shard->wait_min_pg_epoch(get_osdmap_epoch());
 	    }
 	    l.lock();
 	  }
+	  // 等待结束重获锁后仍在预启动态才真正发出上线请求。
 	  if (is_preboot()) {
 	    _send_boot();
 	  }
@@ -7100,12 +7716,14 @@ void OSD::_preboot(epoch_t oldest, epoch_t newest)
   }
 
   // get all the latest maps
+  // 能接续时从下一版订阅，已落到裁剪边界之外则强制重订。
   if (osdmap->get_epoch() + 1 >= oldest)
     osdmap_subscribe(osdmap->get_epoch() + 1, false);
   else
     osdmap_subscribe(oldest - 1, true);
 }
 
+// 从超级块记录的清除进度开始，向监视器索取缺失的快照历史。
 void OSD::_get_purged_snaps()
 {
   // NOTE: this is a naive, stateless implementaiton.  it may send multiple
@@ -7118,22 +7736,27 @@ void OSD::_get_purged_snaps()
   // (see handle_osd_map()).
   const epoch_t start = superblock.purged_snaps_last;
   const epoch_t last = superblock.current_epoch;
+  // 同一起点的重试不扩大原请求末版，避免追逐不断前移的地图。
   if (purged_snaps_request && purged_snaps_request->start == start) {
     // a reply may match either request: assume the narrower range
     purged_snaps_request->last = std::min(purged_snaps_request->last, last);
   } else {
     purged_snaps_request = purged_snaps_request_t{start, last};
   }
+  // 将本次固定的起止边界随消息交给监视器。
   MMonGetPurgedSnaps *m =
     new MMonGetPurgedSnaps(start, purged_snaps_request->last);
   monc->send_mon_message(m);
 }
 
+// 按请求边界接收已清除快照区间，分段持久化后继续启动。
 void OSD::handle_get_purged_snaps_reply(MMonGetPurgedSnapsReply *m)
 {
   dout(10) << __func__ << " " << *m << dendl;
+  // 用作用域清理覆盖正常处理和所有过期回复分支。
   auto put_msg = make_scope_guard([m] { m->put(); });
 
+  // 只接受仍在预启动且起点同时匹配请求与本地水位的回复。
   if (!is_preboot() || !purged_snaps_request ||
       m->start != purged_snaps_request->start ||
       m->start != superblock.purged_snaps_last) {
@@ -7143,10 +7766,12 @@ void OSD::handle_get_purged_snaps_reply(MMonGetPurgedSnapsReply *m)
   // The reply covers the epochs (start, last] - but its 'last' may be
   // beyond the requested range: the monitor may report the first epoch
   // it did not return, or (if it found nothing) the requested 'last'.
+  // 回复覆盖范围不得超出已请求末版，也不得使本地进度倒退。
   const epoch_t covered = std::min(m->last, purged_snaps_request->last);
   if (covered < superblock.purged_snaps_last) {
     return;
   }
+  // 有效回复消费本轮请求，超出覆盖范围的快照记录不参与写入。
   purged_snaps_request.reset();
   // the rows of the epochs beyond 'covered' are fetched again later
   m->purged_snaps.erase(
@@ -7155,6 +7780,7 @@ void OSD::handle_get_purged_snaps_reply(MMonGetPurgedSnapsReply *m)
   ObjectStore::Transaction t;
   {
     OSDriver osdriver{store.get(), service.meta_ch, make_purged_snaps_oid()};
+    // 将快照清除区间和对应超级块水位放进同一个事务。
     SnapMapper::record_purged_snaps(
       cct,
       osdriver,
@@ -7166,6 +7792,7 @@ void OSD::handle_get_purged_snaps_reply(MMonGetPurgedSnapsReply *m)
   store->queue_transaction(
     service.meta_ch,
     std::move(t));
+  // 排队后先发布内存进度，仍落后则继续请求，否则重新核对启动条件。
   service.publish_superblock(superblock);
   if (covered < superblock.current_epoch) {
     _get_purged_snaps();
@@ -7174,11 +7801,13 @@ void OSD::handle_get_purged_snaps_reply(MMonGetPurgedSnapsReply *m)
   }
 }
 
+// 只在地图标志与本地容量级别不一致时报告最高压力级别。
 void OSD::send_full_update()
 {
   if (!service.need_fullness_update())
     return;
   unsigned state = 0;
+  // 由重到轻选择一个标志，全部解除时发送零以清除原状态。
   if (service.is_full()) {
     state = CEPH_OSD_FULL;
   } else if (service.is_backfillfull()) {
@@ -7192,6 +7821,7 @@ void OSD::send_full_update()
   monc->send_mon_message(new MOSDFull(get_osdmap_epoch(), state));
 }
 
+// 重置健康采样起点并订阅下一版，等待本机可再次尝试上线。
 void OSD::start_waiting_for_healthy()
 {
   dout(1) << "start_waiting_for_healthy" << dendl;
@@ -7202,6 +7832,7 @@ void OSD::start_waiting_for_healthy()
   osdmap_subscribe(get_osdmap_epoch() + 1, false);
 }
 
+// 同时检查本地工作线程健康和重新上线所需的心跳覆盖率。
 bool OSD::_is_healthy()
 {
   if (!cct->get_heartbeat_map()->is_healthy()) {
@@ -7209,14 +7840,17 @@ bool OSD::_is_healthy()
     return false;
   }
 
+  // 只有等待恢复健康时才进一步检查对端响应比例。
   if (is_waiting_for_healthy()) {
      utime_t now = ceph_clock_now();
+     // 最近下线记录已过期时直接通过额外的对端检查。
      if (osd_markdown_log.empty()) {
        dout(5) << __func__ << " force returning true since last markdown"
                << " was " << cct->_conf->osd_max_markdown_period
                << "s ago" << dendl;
        return true;
     }
+    // 心跳锁内对同一批对端计算健康数与总数。
     std::lock_guard l(heartbeat_lock);
     int num = 0, up = 0;
     for (map<int,HeartbeatInfo>::iterator p = heartbeat_peers.begin();
@@ -7226,6 +7860,7 @@ bool OSD::_is_healthy()
 	++up;
       ++num;
     }
+    // 健康数低于配置比例才拒绝，空集合不会因这一条件被拒绝。
     if ((float)up < (float)num * cct->_conf->osd_heartbeat_min_healthy_ratio) {
       dout(1) << "is_healthy false -- only " << up << "/" << num << " up peers (less than "
 	      << int(cct->_conf->osd_heartbeat_min_healthy_ratio * 100.0) << "%)" << dendl;
@@ -7236,6 +7871,7 @@ bool OSD::_is_healthy()
   return true;
 }
 
+// 补齐通信地址和回环会话后，将本机身份及启动版本交给监视器。
 void OSD::_send_boot()
 {
   dout(10) << "_send_boot" << dendl;
@@ -7249,15 +7885,18 @@ void OSD::_send_boot()
 	   << ", hb_back_addrs " << hb_back_server_messenger->get_myaddrs()
 	   << ", hb_front_addrs " << hb_front_server_messenger->get_myaddrs()
 	   << dendl;
+  // 借客户端地址补全未知的集群地址，变更后重新读取。
   if (cluster_messenger->set_addr_unknowns(client_addrs)) {
     dout(10) << " assuming cluster_addrs match client_addrs "
 	     << client_addrs << dendl;
     cluster_addrs = cluster_messenger->get_myaddrs();
   }
+  // 回环连接还没有会话时补发快速连接通知。
   if (auto session = local_connection->get_priv(); !session) {
     cluster_messenger->ms_deliver_handle_fast_connect(local_connection);
   }
 
+  // 后端心跳跟随集群地址，前端心跳跟随客户端地址。
   local_connection = hb_back_server_messenger->get_loopback_connection().get();
   if (hb_back_server_messenger->set_addr_unknowns(cluster_addrs)) {
     dout(10) << " assuming hb_back_addrs match cluster_addrs "
@@ -7281,6 +7920,7 @@ void OSD::_send_boot()
   // are, so now is a good time!
   set_numa_affinity();
 
+  // 发送前重新读取各地址，纳入初始化期间发生的后台更新。
   cluster_addrs = cluster_messenger->get_myaddrs(); // honor background updates
   entity_addrvec_t hb_back_addrs = hb_back_server_messenger->get_myaddrs();
   entity_addrvec_t hb_front_addrs = hb_front_server_messenger->get_myaddrs();
@@ -7294,6 +7934,7 @@ void OSD::_send_boot()
 	   << ", hb_front_addrs " << hb_front_addrs
 	   << dendl;
   _collect_metadata(&mboot->metadata);
+  // 消息交给监视器后只进入启动中，正式活动要等地图确认本轮上线。
   monc->send_mon_message(mboot);
   set_state(STATE_BOOTING);
 }
@@ -7393,8 +8034,10 @@ void OSD::_collect_metadata(map<string,string> *pm)
   dout(10) << __func__ << " " << *pm << dendl;
 }
 
+// 合并各 PG 要求的存活版本上界，只为更大的目标发起报告。
 void OSD::queue_want_up_thru(epoch_t want)
 {
+  // 先固定地图读视图，再用报告锁保护多个 PG 共享的目标值。
   std::shared_lock map_locker{map_lock};
   epoch_t cur = get_osdmap()->get_up_thru(whoami);
   std::lock_guard report_locker(mon_report_lock);
@@ -7411,6 +8054,7 @@ void OSD::queue_want_up_thru(epoch_t want)
   }
 }
 
+// 本机仍在图中且目标超过已确认的存活版本时向监视器发送存活报告。
 void OSD::send_alive()
 {
   ceph_assert(ceph_mutex_is_locked(mon_report_lock));
@@ -7425,6 +8069,7 @@ void OSD::send_alive()
   }
 }
 
+// 合并尚未满足的完整图请求，只发送新增的尾部版本区间。
 void OSD::request_full_map(epoch_t first, epoch_t last)
 {
   dout(10) << __func__ << " " << first << ".." << last
@@ -7434,15 +8079,18 @@ void OSD::request_full_map(epoch_t first, epoch_t last)
   ceph_assert(first > 0 && last > 0);
   ceph_assert(first <= last);
   ceph_assert(first >= requested_full_first);  // we shouldn't ever ask for older maps
+  // 零起点表示没有在途区间，首次请求同时记录两端。
   if (requested_full_first == 0) {
     // first request
     requested_full_first = first;
     requested_full_last = last;
+  // 已有末版覆盖本次需求时不重复申请。
   } else if (last <= requested_full_last) {
     // dup
     return;
   } else {
     // additional request
+    // 扩展时从旧末版的下一版开始，保持请求区间连续。
     first = requested_full_last + 1;
     requested_full_last = last;
   }
@@ -7451,6 +8099,7 @@ void OSD::request_full_map(epoch_t first, epoch_t last)
   monc->send_mon_message(req);
 }
 
+// 收到或成功还原完整图后推进待补区间的起点。
 void OSD::got_full_map(epoch_t e)
 {
   ceph_assert(requested_full_first <= requested_full_last);
@@ -7459,12 +8108,14 @@ void OSD::got_full_map(epoch_t e)
     dout(20) << __func__ << " " << e << ", nothing requested" << dendl;
     return;
   }
+  // 更早的版本不能推进当前请求，直接忽略。
   if (e < requested_full_first) {
     dout(10) << __func__ << " " << e << ", requested " << requested_full_first
 	     << ".." << requested_full_last
 	     << ", ignoring" << dendl;
     return;
   }
+  // 已到达请求末版就清空两端，否则从当前版之后继续补取。
   if (e >= requested_full_last) {
     dout(10) << __func__ << " " << e << ", requested " << requested_full_first
 	     << ".." << requested_full_last << ", resetting" << dendl;
@@ -7479,6 +8130,7 @@ void OSD::got_full_map(epoch_t e)
            << ", still need more" << dendl;
 }
 
+// 监视器重连后把未确认的故障连同原始起始时间移回待报队列。
 void OSD::requeue_failures()
 {
   std::lock_guard l(heartbeat_lock);
@@ -7492,6 +8144,7 @@ void OSD::requeue_failures()
 	   << failure_queue.size() << dendl;
 }
 
+// 在心跳锁内发送新增故障，并保存撤回报告所需的实例地址。
 void OSD::send_failures()
 {
   ceph_assert(ceph_mutex_is_locked(map_lock));
@@ -7501,7 +8154,9 @@ void OSD::send_failures()
   const auto osdmap = get_osdmap();
   while (!failure_queue.empty()) {
     int osd = failure_queue.begin()->first;
+    // 已在等待监视器处理的故障不重复发送。
     if (!failure_pending.count(osd)) {
+      // 将故障起点到当前的时长折为整数秒随报告发送。
       int failed_for = (int)(double)(now - failure_queue.begin()->second);
       monc->send_mon_message(
 	new MOSDFailure(
@@ -7510,6 +8165,7 @@ void OSD::send_failures()
 	  osdmap->get_addrs(osd),
 	  failed_for,
 	  osdmap->get_epoch()));
+      // 保留原起点和本次报告所用地址，随后移除待发项。
       failure_pending[osd] = make_pair(failure_queue.begin()->second,
 				       osdmap->get_addrs(osd));
     }
@@ -7517,6 +8173,7 @@ void OSD::send_failures()
   }
 }
 
+// 用存活标志和原实例地址撤回针对该对端的失败判断。
 void OSD::send_still_alive(epoch_t epoch, int osd, const entity_addrvec_t &addrs)
 {
   MOSDFailure *m = new MOSDFailure(monc->get_fsid(), osd, addrs, 0, epoch,
@@ -7524,6 +8181,7 @@ void OSD::send_still_alive(epoch_t epoch, int osd, const entity_addrvec_t &addrs
   monc->send_mon_message(m);
 }
 
+// 在心跳锁内逐条撤销已发报告，避免沿用旧实例的故障判断。
 void OSD::cancel_pending_failures()
 {
   std::lock_guard l(heartbeat_lock);
@@ -7536,6 +8194,7 @@ void OSD::cancel_pending_failures()
   }
 }
 
+// 向支持信标的监视器报告本机版本、清洁进度和快照扫描时间。
 void OSD::send_beacon(const ceph::coarse_mono_clock::time_point& now)
 {
   const auto& monmap = monc->monmap;
@@ -7547,6 +8206,7 @@ void OSD::send_beacon(const ceph::coarse_mono_clock::time_point& now)
     dout(20) << __func__ << " sending" << dendl;
     MOSDBeacon* beacon = nullptr;
     {
+      // 锁内同时复制最低清洁版本及对应统计中的 PG 列表，并记录发送时刻。
       std::lock_guard l{min_last_epoch_clean_lock};
       beacon = new MOSDBeacon(get_osdmap_epoch(),
 			      min_last_epoch_clean,
@@ -7555,12 +8215,14 @@ void OSD::send_beacon(const ceph::coarse_mono_clock::time_point& now)
       beacon->pgs = min_last_epoch_clean_pgs;
       last_sent_beacon = now;
     }
+    // 退出统计锁后再把信标交给监视器客户端。
     monc->send_mon_message(beacon);
   } else {
     dout(20) << __func__ << " not sending" << dendl;
   }
 }
 
+// 用单调时钟检查距上次信标是否已超过配置秒数。
 void OSD::maybe_send_beacon()
 {
   bool need_send_beacon = false;
@@ -7574,6 +8236,7 @@ void OSD::maybe_send_beacon()
       need_send_beacon = true;
     }
   }
+  // 在锁外调用发送函数，避免重复取得清洁进度锁。
   if (need_send_beacon) {
     send_beacon(now);
   } else {
@@ -7600,6 +8263,7 @@ void OSD::handle_command(MCommand *m)
 }
 
 namespace {
+  // 在等待 PG 版本期间暂时释放调用者持有的互斥锁，离开作用域时恢复。
   class unlock_guard {
     ceph::mutex& m;
   public:
@@ -7608,6 +8272,7 @@ namespace {
     {
       m.unlock();
     }
+    // 禁止复制，避免多个析构函数对同一把锁重复加锁。
     unlock_guard(unlock_guard&) = delete;
     ~unlock_guard() {
       m.lock();
@@ -7615,19 +8280,23 @@ namespace {
   };
 }
 
+// 在全局锁内认领一次已清除快照扫描，并将实际遍历交给后台线程。
 bool OSD::queue_purged_snaps_scrub(Context *on_finish)
 {
   ceph_assert(ceph_mutex_is_locked(osd_lock));
+  // 已有扫描或正在停机时返回假，此分支不会调用完成通知。
   if (purged_snaps_scrub_running || is_stopping()) {
     dout(10) << __func__ << " not queued: "
 	     << (is_stopping() ? "stopping" : "already running") << dendl;
     return false;
   }
   dout(10) << __func__ << dendl;
+  // 先设置运行标志再排队，避免并发入口重复提交。
   purged_snaps_scrub_running = true;
   purged_snaps_scrub_finisher.queue(new LambdaContext(
     [this, on_finish](int) {
       const int r = scrub_purged_snaps();
+      // 有完成回调时传回扫描结果，排队成功本身不代表扫描完成。
       if (on_finish) {
         on_finish->complete(r);
       }
@@ -7635,6 +8304,7 @@ bool OSD::queue_purged_snaps_scrub(Context *on_finish)
   return true;
 }
 
+// 请求后台扫描中止，并在关闭存储之前等待扫描队列排空。
 void OSD::stop_purged_snaps_scrub()
 {
   ceph_assert(ceph_mutex_is_locked(osd_lock));
@@ -7642,24 +8312,29 @@ void OSD::stop_purged_snaps_scrub()
   dout(10) << __func__ << dendl;
   purged_snaps_scrub_abort = true;
   // the scrub takes osd_lock to finish
+  // 扫描退出时也要持有全局锁，因此等待期间暂时释放。
   osd_lock.unlock();
   purged_snaps_scrub_finisher.wait_for_empty();
   osd_lock.lock();
   dout(10) << __func__ << " done" << dendl;
 }
 
+// 比对快照映射与清除记录，为残留条目重新安排 PG 裁剪。
 int OSD::scrub_purged_snaps()
 {
   dout(10) << __func__ << dendl;
   std::unique_lock l{osd_lock};
   // destroyed before 'l': osd_lock is held
+  // 用作用域清理在所有返回路径撤销运行标志。
   auto clear_running = make_scope_guard([this] {
     ceph_assert(ceph_mutex_is_locked_by_me(osd_lock));
     purged_snaps_scrub_running = false;
   });
+  // 任务排队后若已停机，直接将关闭错误返回给完成回调。
   if (is_stopping()) {
     return -ESHUTDOWN;
   }
+  // 将中止标志交给扫描器，后台遍历期间无需持有全局锁。
   SnapMapper::Scrubber s(cct, store.get(), service.meta_ch,
 			 make_snapmapper_oid(),
 			 make_purged_snaps_oid(),
@@ -7678,6 +8353,7 @@ int OSD::scrub_purged_snaps()
   }
 
   s.run();
+  // 扫描被中止时重获全局锁再返回，避免无锁清除运行标志。
   if (s.aborted) {
     // stray results are incomplete, and the PGs are about to be shut down
     dout(10) << __func__ << " aborted" << dendl;
@@ -7690,7 +8366,9 @@ int OSD::scrub_purged_snaps()
     clog->debug() << "purged_snaps scrub ok";
   }
   set<pair<spg_t,snapid_t>> queued;
+  // 逐个把残留对象的池、哈希和分片号换算成当前 PG。
   for (auto& [pool, snap, hash, shard] : s.stray) {
+    // 停机也可能发生在扫描结束后的重排阶段，此时停止继续投递。
     if (purged_snaps_scrub_abort) {
       // shutting down: do not hold it up by waiting for the PGs' locks.
       // last_purged_snaps_scrub is not updated, so the scrub is due again
@@ -7699,6 +8377,7 @@ int OSD::scrub_purged_snaps()
       break;
     }
     const pg_pool_t *pi = get_osdmap()->get_pg_pool(pool);
+    // 池已经消失时无法再映射到有效 PG。
     if (!pi) {
       dout(20) << __func__ << " pool " << pool << " dne" << dendl;
       continue;
@@ -7706,11 +8385,13 @@ int OSD::scrub_purged_snaps()
     pg_t pgid(pi->raw_hash_to_pg(hash), pool);
     spg_t spgid(pgid, shard);
     pair<spg_t,snapid_t> p(spgid, snap);
+    // 同一 PG 中同一快照只安排一次重裁剪。
     if (queued.count(p)) {
       dout(20) << __func__ << " pg " << spgid << " snap " << snap
 	       << " already queued" << dendl;
       continue;
     }
+    // 重新查找并锁定 PG，扫描后已经移除的实例直接跳过。
     PGRef pg = lookup_lock_pg(spgid);
     if (!pg) {
       dout(20) << __func__ << " pg " << spgid << " not found" << dendl;
@@ -7719,19 +8400,23 @@ int OSD::scrub_purged_snaps()
     queued.insert(p);
     dout(10) << __func__ << " requeue pg " << spgid << " " << pg << " snap "
 	     << snap << dendl;
+    // 只在 PG 锁内登记重裁剪请求，提交后立即放锁。
     pg->queue_snap_retrim(snap);
     pg->unlock();
   }
+  // 恢复全局锁并复查停机，避免关停期间继续更新超级块。
   l.lock();
   if (is_stopping()) {
     return -ESHUTDOWN;
   }
   dout(10) << __func__ << " done queueing pgs, updating superblock" << dendl;
   ObjectStore::Transaction t;
+  // 持久化的是本轮扫描时间，重新排队的裁剪仍可能尚未完成。
   superblock.last_purged_snaps_scrub = ceph_clock_now();
   write_superblock(cct, superblock, t);
   int tr = store->queue_transaction(service.meta_ch, std::move(t), nullptr);
   ceph_assert(tr == 0);
+  // 活动态下按信标间隔向监视器报告最新进度。
   if (is_active()) {
     maybe_send_beacon();
   }
@@ -7777,6 +8462,7 @@ void OSD::probe_smart(const string& only_devid, ostream& ss)
   json_spirit::write(json_map, ss, json_spirit::pretty_print);
 }
 
+// 专用心跳分发器只将 OSD 探测消息交给心跳状态处理。
 bool OSD::heartbeat_dispatch(Message *m)
 {
   dout(30) << "heartbeat_dispatch " << m << dendl;
@@ -7787,6 +8473,7 @@ bool OSD::heartbeat_dispatch(Message *m)
     m->put();
     break;
 
+  // 处理函数接管消息引用，普通探测及未知类型由此处直接释放。
   case MSG_OSD_PING:
     handle_osd_ping(static_cast<MOSDPing*>(m));
     break;
@@ -7799,9 +8486,11 @@ bool OSD::heartbeat_dispatch(Message *m)
   return true;
 }
 
+// 普通分发串行修改 OSD 状态，停机确认另走唤醒路径。
 bool OSD::ms_dispatch(Message *m)
 {
   dout(20) << "OSD::ms_dispatch: " << *m << dendl;
+  // 停机线程可能正持有 osd_lock 等确认，先通知它再释放消息。
   if (m->get_type() == MSG_OSD_MARK_ME_DOWN) {
     service.got_stop_ack();
     m->put();
@@ -7810,13 +8499,16 @@ bool OSD::ms_dispatch(Message *m)
 
   // lock!
 
+  // 与切图和停机串行，拿到锁后再判断这条消息能否执行。
   osd_lock.lock();
   if (is_stopping()) {
+    // 停机时退出临界区并归还消息引用。
     osd_lock.unlock();
     m->put();
     return true;
   }
 
+  // 由具体处理函数接管消息，地图还可能被提交回调持有。
   _dispatch(m);
 
   osd_lock.unlock();
@@ -7824,6 +8516,7 @@ bool OSD::ms_dispatch(Message *m)
   return true;
 }
 
+// 按连接记录预计已发送到的版本，减少同一会话重复补图。
 void OSDService::maybe_share_map(
   Connection *con,
   const OSDMapRef& osdmap,
@@ -7832,6 +8525,7 @@ void OSDService::maybe_share_map(
   // NOTE: we assume caller hold something that keeps the Connection itself
   // pinned (e.g., an OpRequest's MessageRef).
   auto session = ceph::ref_cast<Session>(con->get_priv());
+  // 连接已失去会话时没有可更新的发送进度。
   if (!session) {
     return;
   }
@@ -7840,8 +8534,10 @@ void OSDService::maybe_share_map(
   // we think we sent them.
   epoch_t send_from = 0;
   {
+    // 把提升版本下界和认领发送区间放在同一把锁内。
     std::lock_guard l(session->projected_epoch_lock);
 
+    // 对端自行取得的新图也能缩短本次补发区间。
     if (peer_epoch_lb > session->projected_epoch) {
       dout(10) << __func__ << ": con " << con->get_peer_addr()
                << " updating session's projected_epoch from "
@@ -7851,6 +8547,7 @@ void OSDService::maybe_share_map(
       session->projected_epoch = peer_epoch_lb;
     }
 
+    // 本地图没有越过预计进度时无需重复发送。
     if (osdmap->get_epoch() <= session->projected_epoch) {
       dout(10) << __func__ << ": con " << con->get_peer_addr()
                << " our osdmap epoch of " << osdmap->get_epoch()
@@ -7860,40 +8557,53 @@ void OSDService::maybe_share_map(
     }
     // send incremental maps in the range of:
     // (projected_epoch, osdmap]
+    // 从预计进度之后第一版开始补齐。
     send_from = session->projected_epoch + 1;
     dout(10) << __func__ << ": con " << con->get_peer_addr()
              << " map epoch " << session->projected_epoch
              << " -> " << osdmap->get_epoch()
              << " (shared)" << dendl;
+    // 先登记目标版本供并发调用去重，这里还没收到对端确认。
     session->projected_epoch = osdmap->get_epoch();
   }
+  // 放开进度锁后再读取地图并交给连接发送。
   send_incremental_map(send_from, con, osdmap);
 }
 
+// 在会话锁内按到达顺序重新判断等待请求能否定位 PG。
 void OSD::dispatch_session_waiting(const ceph::ref_t<Session>& session, OSDMapRef osdmap)
 {
+  // 调用者必须持会话分发锁，同一连接的新消息、换图重试和重置清理共用它。
   ceph_assert(ceph_mutex_is_locked(session->session_dispatch_lock));
 
+  // 从链首而非刚加入的请求开始，较早的请求决定本轮可释放的前缀。
   auto i = session->waiting_on_map.begin();
   while (i != session->waiting_on_map.end()) {
+    // 先持有局部强引用，摘链后仍要读取消息并可能转交调度器。
     OpRequestRef op = &(*i);
     ceph_assert(ms_can_fast_dispatch(op->get_req()));
     auto m = op->get_req<MOSDFastDispatchOp>();
+    // 队首所需最低版本尚未到达时保留整个后缀，后来的请求不能越过它。
     if (m->get_min_epoch() > osdmap->get_epoch()) {
       break;
     }
+    // 先保存下一位置再归还入链时额外取得的引用。
     session->waiting_on_map.erase(i++);
     op->put();
 
     spg_t pgid;
+    // 不支持分裂重发的客户端只给出原始 PG，需要按当前池布局重新定位。
     if (m->get_type() == CEPH_MSG_OSD_OP &&
 	!m->get_connection()->has_features(CEPH_FEATUREMASK_RESEND_ON_SPLIT)) {
+      // 用当前池的 PG 数折算原始编号，以覆盖消息在途时发生的分裂。
       pg_t actual_pgid = osdmap->raw_pg_to_pg(
 	static_cast<const MOSDOp*>(m)->get_pg());
+      // 无法确定主分片时跳过已摘链的请求，继续检查下一项。
       if (!osdmap->get_primary_shard(actual_pgid, &pgid)) {
 	continue;
       }
     } else {
+      // 已带目标分片的消息仍可能使用旧的纠删码分片编号。
       pgid = m->get_spg();
       //Pre-tentacle clients encode the shard_id_t incorrectly for optimized EC
       //pools with pg_temp set, and later ones without OSD_STRETCH_ZONES for
@@ -7902,10 +8612,12 @@ void OSD::dispatch_session_waiting(const ceph::ref_t<Session>& session, OSDMapRe
       //way once the map carries the current pool format; one it sent before
       //that epoch predates the pools' last_force_op_resend and the PG drops it.
       const auto& con = m->get_connection();
+      // 同时核对连接能力和地图编码，兼容提前支持跨区域布局的对端。
       const bool current_format =
         con->has_features(CEPH_FEATUREMASK_SERVER_TENTACLE) ||
         (con->has_features(CEPH_FEATUREMASK_OSD_STRETCH_ZONES) &&
          HAVE_FEATURE(osdmap->get_encoding_features(), OSD_STRETCH_ZONES));
+      // 按对端格式撤销旧主分片排序，转换失败时不能投给错误的分片。
       if (!current_format
           ? !osdmap->undo_pre_tentacle_primaryfirst(&pgid)
           : (con->get_peer_type() == CEPH_ENTITY_TYPE_CLIENT &&
@@ -7913,28 +8625,37 @@ void OSD::dispatch_session_waiting(const ceph::ref_t<Session>& session, OSDMapRe
              !osdmap->undo_pre_stretch_zones_primaryfirst(&pgid))) {
         dout(10) << __func__ << " dropping " << *m << ": shard " << pgid.shard
                  << " is not in e" << osdmap->get_epoch() << dendl;
+        // 此时链表引用已归还，跳过后由局部强引用负责释放。
         continue;
       }
     }
+    // 保留发送时的版本用于后续判断，当前图只用于本次定位。
     enqueue_op(pgid, std::move(op), m->get_map_epoch());
   }
 
+  // 队列排空就解除登记，否则下次消化地图时再检查队首。
   if (session->waiting_on_map.empty()) {
+    // 不再保留全局等待集合对空会话的引用。
     clear_session_waiting_on_map(session);
   } else {
+    // 重新登记尚有积压的会话，下一次换图仍从原队首开始。
     register_session_waiting_on_map(session);
   }
 }
 
+// 在消息线程按类型分流，只有需要按会话重新定位的请求先进入等图链表。
 void OSD::ms_fast_dispatch(Message *m)
 {
   FUNCTRACE(cct);
+  // 停机后直接归还消息引用，避免继续增加待处理工作。
   if (service.is_stopping()) {
     m->put();
     return;
   }
   // peering event?
+  // 控制消息各自校验来源并分发，提前返回的分支不创建普通请求。
   switch (m->get_type()) {
+  // 普通探测无需目标 PG，直接消费消息。
   case CEPH_MSG_PING:
     dout(10) << "ping from " << m->get_source() << dendl;
     m->put();
@@ -7945,6 +8666,7 @@ void OSD::ms_fast_dispatch(Message *m)
   case MSG_OSD_SCRUB2:
     handle_fast_scrub(static_cast<MOSDScrub2*>(m));
     return;
+  // 批量创建、通知、信息和删除各自拆成按目标分片排序的事件。
   case MSG_OSD_PG_CREATE2:
     return handle_fast_pg_create(static_cast<MOSDPGCreate2*>(m));
   case MSG_OSD_PG_NOTIFY:
@@ -7954,6 +8676,7 @@ void OSD::ms_fast_dispatch(Message *m)
   case MSG_OSD_PG_REMOVE:
     return handle_fast_pg_remove(static_cast<MOSDPGRemove*>(m));
     // these are single-pg messages that handle themselves
+  // 已携带单个对等事件的消息共用下方来源校验与入队路径。
   case MSG_OSD_PG_LOG:
   case MSG_OSD_PG_TRIM:
   case MSG_OSD_PG_NOTIFY2:
@@ -7965,17 +8688,21 @@ void OSD::ms_fast_dispatch(Message *m)
   case MSG_OSD_PG_LEASE:
   case MSG_OSD_PG_LEASE_ACK:
     {
+      // 这些对等消息已能自行构造状态机事件。
       MOSDPeeringOp *pm = static_cast<MOSDPeeringOp*>(m);
+      // 只允许来自 OSD 的消息驱动这些对等状态转换。
       if (require_osd_peer(pm)) {
 	enqueue_peering_evt(
 	  pm->get_spg(),
 	  PGPeeringEventRef(pm->get_event()));
       }
+      // 无论事件是否入队都归还原消息引用。
       pm->put();
       return;
     }
   }
 
+  // 用可跟踪的请求持有消息，后续等待与调度均传递请求引用。
   OpRequestRef op = op_tracker.create_request<OpRequest, Message*>(m);
   {
 #ifdef WITH_LTTNG
@@ -7995,8 +8722,10 @@ void OSD::ms_fast_dispatch(Message *m)
     op->osd_trace.init("osd op", &trace_endpoint, &m->trace);
 
   // note sender epoch, min req's epoch
+  // 发送版本用于调度和补图，最低版本决定请求何时具备处理条件。
   op->sent_epoch = static_cast<MOSDFastDispatchOp*>(m)->get_map_epoch();
   op->min_epoch = static_cast<MOSDFastDispatchOp*>(m)->get_min_epoch();
+  // 最低可处理版本不能晚于发送者据以构造请求的版本。
   ceph_assert(op->min_epoch <= op->sent_epoch); // sanity check!
 
   service.maybe_inject_dispatch_delay();
@@ -8006,21 +8735,26 @@ void OSD::ms_fast_dispatch(Message *m)
   // shard incorrectly because of how pg_temp encodes primary shards first. These requests need to be routed through
   // dispatch_session_waiting which uses the OSDMap to correct the shard.
   const auto& con = m->get_connection();
+  // 根据对端能力初判是否需要借助地图修正旧分片编号。
   bool legacy = !con->has_features(CEPH_FEATUREMASK_SERVER_TENTACLE) ||
     (con->get_peer_type() == CEPH_ENTITY_TYPE_CLIENT &&
      !con->has_features(CEPH_FEATUREMASK_OSD_STRETCH_ZONES));
+  // 先读取消息自带的目标，兼容路径可能在获得足够新的地图后改写它。
   spg_t spg = static_cast<MOSDFastDispatchOp*>(m)->get_spg();
   if (legacy) {
     // Optimization - replica pools and EC shard 0 are never remapped
+    // 无分片或编号为零时免做旧编号转换，仍需检查分裂重发能力。
     if ((spg.shard == shard_id_t::NO_SHARD) ||
 	(spg.shard == shard_id_t(0))) {
       legacy = false;
     }
   }
+  // 目标分片可信且无需代客户端处理分裂时可直接排队，PG 仍会检查最低版本。
   if (!legacy &&
       (m->get_connection()->has_features(CEPH_FEATUREMASK_RESEND_ON_SPLIT) ||
        m->get_type() != CEPH_MSG_OSD_OP)) {
     // queue it directly
+    // 直接移动请求引用，调度项携带发送版本而非最低可处理版本。
     enqueue_op(
       spg,
       std::move(op),
@@ -8029,22 +8763,31 @@ void OSD::ms_fast_dispatch(Message *m)
     // legacy client, and this is an MOSDOp (the *only* fast dispatch
     // message that didn't have an explicit spg_t); we need to map
     // them to an spg_t while preserving delivery order.
+    // 兼容路径依赖连接会话，取不到会话时局部请求随作用域释放。
     auto priv = m->get_connection()->get_priv();
     if (auto session = static_cast<Session*>(priv.get()); session) {
+      // 与切图重试、连接清理串行，避免并发摘取同一条请求。
       std::lock_guard l{session->session_dispatch_lock};
+      // 侵入式链表自身不增引用，额外持有到摘链或会话清理。
       op->get();
+      // 即使当前地图已经足够也先追加到队尾，避免绕过同会话的旧请求。
       session->waiting_on_map.push_back(*op);
+      // 预留即将使用的地图，让切图方能等本轮定位和等待登记结束。
       OSDMapRef nextmap = service.get_nextmap_reserved();
+      // 新请求到达也从旧队首开始尝试，地图足够时无需等下一次更新。
       dispatch_session_waiting(session, nextmap);
+      // 归还本轮版本预留，尚未就绪的请求由会话继续持有。
       service.release_map(nextmap);
     }
   }
   OID_EVENT_TRACE_WITH_MSG(m, "MS_FAST_DISPATCH_END", false);
 }
 
+// 为连接建立或复用会话，并把对端授权信息解析为后续访问检查的依据。
 bool OSD::ms_handle_fast_authentication(Connection *con)
 {
   auto s = ceph::ref_cast<Session>(con->get_priv());
+  // 仅在首次建立时绑定连接和对端身份，复用时保留会话状态。
   if (!s) {
     s = ceph::make_ref<Session>(cct, con);
     con->set_priv(s);
@@ -8059,20 +8802,24 @@ bool OSD::ms_handle_fast_authentication(Connection *con)
   }
 
   auto& caps_info = con->get_peer_caps_info();
+  // 显式全权授权无需再解析权限串。
   if (caps_info.allow_all) {
     s->caps.set_allow_all();
     return true;
+  // 普通授权必须先从二进制载荷解出字符串。
   } else if (caps_info.caps.length() > 0) {
     bufferlist::const_iterator p = caps_info.caps.cbegin();
     string str;
     try {
       decode(str, p);
     }
+    // 编码损坏直接拒绝认证，不能沿用不完整的权限。
     catch (ceph::buffer::error& e) {
       dout(10) << __func__ << " session " << s << " " << s->entity_name
 	       << " failed to decode caps string" << dendl;
       return false;
     }
+    // 权限语法也必须合法，空载荷走末尾拒绝分支。
     bool success = s->caps.parse(str);
     if (success) {
       dout(10) << __func__ << " session " << s
@@ -8089,11 +8836,13 @@ bool OSD::ms_handle_fast_authentication(Connection *con)
   }
 }
 
+// 普通消息在全局锁内交给对应的控制面入口。
 void OSD::_dispatch(Message *m)
 {
   ceph_assert(ceph_mutex_is_locked(osd_lock));
   dout(20) << "_dispatch " << m << " " << *m << dendl;
 
+  // 地图消息经普通分发进入持久化流程，快速请求不会在消息线程同步推进 PG。
   switch (m->get_type()) {
     // -- don't need OSDMap --
 
@@ -8102,6 +8851,7 @@ void OSD::_dispatch(Message *m)
     handle_osd_map(static_cast<MOSDMap*>(m));
     break;
   case MSG_MON_GET_PURGED_SNAPS_REPLY:
+    // 补取历史的回复由处理函数核对预启动阶段和本地清除水位。
     handle_get_purged_snaps_reply(static_cast<MMonGetPurgedSnapsReply*>(m));
     break;
 
@@ -8112,19 +8862,23 @@ void OSD::_dispatch(Message *m)
   }
 }
 
+// 把集群下发的清理请求拆成独立的 PG 事件。
 void OSD::handle_fast_scrub(MOSDScrub2 *m)
 {
   dout(10) << __func__ <<  " " << *m << dendl;
+  // 仅接受监视器或管理器发来的指令。
   if (!require_mon_or_mgr_peer(m)) {
     m->put();
     return;
   }
+  // 即使角色正确也要拒绝其他集群的指令并释放消息。
   if (m->fsid != monc->get_fsid()) {
     dout(0) << __func__ << " fsid " << m->fsid << " != " << monc->get_fsid()
 	    << dendl;
     m->put();
     return;
   }
+  // 每个目标沿自己的调度顺序接收深度检查和修复选项。
   for (auto pgid : m->scrub_pgs) {
     enqueue_peering_evt(
       pgid,
@@ -8137,6 +8891,7 @@ void OSD::handle_fast_scrub(MOSDScrub2 *m)
   m->put();
 }
 
+// 将已加锁的 PG 交给作用域包装器，查找失败返回空值。
 std::optional<PGLockWrapper> OSDService::get_locked_pg(spg_t pgid)
 {
   auto pg = osd->lookup_lock_pg(pgid);
@@ -8148,12 +8903,14 @@ std::optional<PGLockWrapper> OSDService::get_locked_pg(spg_t pgid)
 }
 
 
+// 逐个锁定仍存在的主 PG，汇总快照裁剪排队长度。
 uint64_t OSDService::calc_snap_trim_queue_total()
 {
   std::vector<spg_t> pgids;
   osd->_get_pgids(&pgids);
   uint64_t total = 0;
   for (auto& pgid : pgids) {
+    // 标识收集后 PG 可能已被移除，重新查找成功才能访问。
     if (auto locked_pg = get_locked_pg(pgid)) {
       const auto& pg = locked_pg->pg();
       if (pg->is_primary()) {
@@ -8164,6 +8921,7 @@ uint64_t OSDService::calc_snap_trim_queue_total()
   return total;
 }
 
+// 构造管理器所需的 PG 统计，同时刷新信标使用的清洁版本下界。
 MPGStats* OSD::collect_pg_stats()
 {
   dout(15) << __func__ << dendl;
@@ -8171,6 +8929,7 @@ MPGStats* OSD::collect_pg_stats()
   // stats every time we're called.  This has equivalent cost to the
   // previous implementation's worst case where all PGs are busy and
   // their stats are always enqueued for sending.
+  // 地图读锁使本次上报使用的版本与清洁进度的初始值一致。
   std::shared_lock l{map_lock};
 
   osd_stat_t cur_stat = service.get_osd_stat();
@@ -8179,6 +8938,7 @@ MPGStats* OSD::collect_pg_stats()
   auto m = new MPGStats(monc->get_fsid(), get_osdmap_epoch());
   m->osd_stat = cur_stat;
 
+  // 清洁版本及 PG 列表在同一锁内重建，避免信标读到半份结果。
   std::lock_guard lec{min_last_epoch_clean_lock};
   min_last_epoch_clean = get_osdmap_epoch();
   min_last_epoch_clean_pgs.clear();
@@ -8190,10 +8950,12 @@ MPGStats* OSD::collect_pg_stats()
   _get_pgs(&pgs);
   for (auto& pg : pgs) {
     auto pool = pg->pg_id.pgid.pool();
+    // 所有本地池都要收集容量，但每个 PG 只由主副本报告统计。
     pool_set.emplace((int64_t)pool);
     if (!pg->is_primary()) {
       continue;
     }
+    // 在统计回调内更新跨 PG 的最低清洁版本并记录本轮上报成员。
     pg->with_pg_stats(now_is, [&](const pg_stat_t& s, epoch_t lec) {
 	m->pg_stat[pg->pg_id.pgid] = s;
 	min_last_epoch_clean = std::min(min_last_epoch_clean, lec);
@@ -8205,6 +8967,7 @@ MPGStats* OSD::collect_pg_stats()
   bool per_pool_omap_stats = false;
   for (auto p : pool_set) {
     int r = store->pool_statfs(p, &st, &per_pool_omap_stats);
+    // 后端不支持按池统计时停止枚举，并在报告中标记能力缺失。
     if (r == -ENOTSUP) {
       per_pool_stats = false;
       break;
@@ -8335,11 +9098,13 @@ vector<DaemonHealthMetric> OSD::get_health_metrics()
  * assimilate new OSDMap(s).  scan pgs, etc.
  */
 
+// 对端从在线转为离线时断开旧地址并撤销针对旧实例的故障状态。
 void OSD::note_down_osd(int peer)
 {
   ceph_assert(ceph_mutex_is_locked(osd_lock));
   cluster_messenger->mark_down_addrs(get_osdmap()->get_cluster_addrs(peer));
 
+  // 在心跳锁内同步清除待发报告、已发报告和心跳连接。
   std::lock_guard l{heartbeat_lock};
   failure_queue.erase(peer);
   failure_pending.erase(peer);
@@ -8350,48 +9115,60 @@ void OSD::note_down_osd(int peer)
   }
 }
 
+// 对端上线后标记需要重选心跳伙伴。
 void OSD::note_up_osd(int peer)
 {
   heartbeat_set_peers_need_update();
 }
 
+// 提交回调携带实际接受的地图区间及原消息，供切图和后续订阅使用。
 struct C_OnMapCommit : public Context {
+  // 回调借用宿主，保存本批实际起止版本并负责归还原始消息。
   OSD *osd;
   epoch_t first, last;
   MOSDMap *msg;
   C_OnMapCommit(OSD *o, epoch_t f, epoch_t l, MOSDMap *m)
     : osd(o), first(f), last(l), msg(m) {}
+  // 回调进入切图路径后才归还消息，即使停机导致切图提前返回。
   void finish(int r) override {
+    // 不另按回调参数分支，直接把登记的闭区间交给提交后处理。
     osd->_committed_osd_maps(first, last, msg);
     msg->put();
   }
 };
 
+// 在订阅锁内合并并发要图请求，强制请求允许重发。
 void OSD::osdmap_subscribe(version_t epoch, bool force_request)
 {
   std::lock_guard l(osdmap_subscribe_lock);
+  // 普通请求未越过历史最高订阅版本时不重复通知监视器。
   if (latest_subscribed_epoch >= epoch && !force_request)
     return;
 
+  // 强制回补较早版本也不降低本地记录的上界。
   latest_subscribed_epoch = std::max<uint64_t>(epoch, latest_subscribed_epoch);
 
+  // 一次性订阅有变动或明确要求重发时才刷新订阅。
   if (monc->sub_want_increment("osdmap", epoch, CEPH_SUBSCRIBE_ONETIME) ||
       force_request) {
     monc->renew_subs();
   }
 }
 
+// 按集群裁剪边界和缓存仍需保留的版本共同限制删除范围。
 void OSD::trim_maps(epoch_t oldest)
 {
   epoch_t min = std::min(oldest, service.map_cache.cached_key_lower_bound());
   dout(20) <<  __func__ << ": min=" << min << " oldest_map="
            << superblock.get_oldest_map() << dendl;
+  // 删除上界没有前移时无需提交空事务。
   if (min <= superblock.get_oldest_map())
     return;
 
   // Trim from the superblock's oldest_map up to `min`.
   // Break if we have exceeded the txn target size.
   ObjectStore::Transaction t;
+  // 按事务操作数限制本轮工作，每版同时移除完整图和增量图。
   while (superblock.get_oldest_map() < min &&
          t.get_num_ops() < cct->_conf->osd_target_transaction_size) {
     dout(20) << " removing old osdmap epoch " << superblock.get_oldest_map() << dendl;
@@ -8400,6 +9177,7 @@ void OSD::trim_maps(epoch_t oldest)
     superblock.erase_oldest_maps();
   }
 
+  // 将更新后的保留区间发布到内存，并与删除操作一起写入事务。
   service.publish_superblock(superblock);
   write_superblock(cct, superblock, t);
   int tr = store->queue_transaction(service.meta_ch, std::move(t), nullptr);
@@ -8410,6 +9188,7 @@ void OSD::trim_maps(epoch_t oldest)
   ceph_assert(min <= service.map_cache.cached_key_lower_bound());
 }
 
+// 从地图对象名中的版本前缀后提取编号，其他名字返回空值。
 std::optional<epoch_t> OSD::get_epoch_from_osdmap_object(const ghobject_t& osdmap) {
   const auto& name = osdmap.hobj.oid.name;
   string osdmap_prefix = "osdmap.";
@@ -8421,6 +9200,7 @@ std::optional<epoch_t> OSD::get_epoch_from_osdmap_object(const ghobject_t& osdma
   return stoul(osdmap_string);
 }
 
+// 扫描元数据集合，清除早于超级块保留范围的遗留地图。
 int OSD::trim_stale_maps()
 {
   int num_removed = 0;
@@ -8432,6 +9212,7 @@ int OSD::trim_stale_maps()
       INT_MAX,
       &objects,
       NULL);
+  // 枚举失败直接向调用方返回存储错误。
   if (r != 0) {
     derr << __func__ << " list collection " << service.meta_ch
          << " got: " << cpp_strerror(r) << dendl;
@@ -8439,12 +9220,14 @@ int OSD::trim_stale_maps()
   }
   ObjectStore::Transaction t;
   for (const auto& osdmap_obj : objects) {
+    // 只删除能识别出版本且低于最早保留版本的对象。
     if (auto epoch = get_epoch_from_osdmap_object(osdmap_obj);
         epoch.has_value() && epoch < superblock.get_oldest_map()) {
       dout(20) << __func__ << " removing stale osdmap epoch "
                << epoch << dendl;
       t.remove(coll_t::meta(), osdmap_obj);
     }
+    // 超过目标操作数就移交当前批次并重置事务。
     if (t.get_num_ops() > cct->_conf->osd_target_transaction_size) {
       num_removed += t.get_num_ops();
       int tr = store->queue_transaction(service.meta_ch, t.claim_and_reset(), nullptr);
@@ -8452,6 +9235,7 @@ int OSD::trim_stale_maps()
     }
   }
 
+  // 不足一批的尾部也要提交，返回的是排入删除事务的对象数。
   if (t.get_num_ops() > 0) {
     num_removed += t.get_num_ops();
     int tr = store->queue_transaction(service.meta_ch, t.claim_and_reset(), nullptr);
@@ -8461,6 +9245,7 @@ int OSD::trim_stale_maps()
   return num_removed;
 }
 
+// 在普通分发路径接收地图，校验并提交元数据事务，实际切图由回调推进。
 void OSD::handle_osd_map(MOSDMap *m)
 {
   // wait for pgs to catch up
@@ -8469,23 +9254,28 @@ void OSD::handle_osd_map(MOSDMap *m)
     // for some period, until we hit the max_lag_factor bound, at which point
     // we block here to stop injesting more maps than they are able to keep
     // up with.
+    // 将缓存容量乘以滞后系数，得到允许 PG 落后的版本数。
     epoch_t max_lag = cct->_conf->osd_map_cache_size *
       m_osd_pg_epoch_max_lag_factor;
     ceph_assert(max_lag > 0);
     epoch_t osd_min = 0;
+    // 从分片的有序索引读取最慢进度，空分片返回零。
     for (auto shard : shards) {
       epoch_t min = shard->get_min_pg_epoch();
+      // 零同时用作初值和空分片的返回值，遇到零后下一分片可重新设定结果。
       if (osd_min == 0 || min < osd_min) {
 	osd_min = min;
       }
     }
     epoch_t osdmap_epoch = get_osdmap_epoch();
+    // 只有取得非零进度且差距超过上限才施加背压。
     if (osd_min > 0 &&
 	osdmap_epoch > max_lag &&
 	osdmap_epoch - max_lag > osd_min) {
       epoch_t need = osdmap_epoch - max_lag;
       dout(10) << __func__ << " waiting for pgs to catch up (need " << need
 	       << " max_lag " << max_lag << ")" << dendl;
+      // 逐分片重读最小版本，只等待尚未追到目标的分片。
       for (auto shard : shards) {
 	epoch_t min = shard->get_min_pg_epoch();
 	if (need > min) {
@@ -8494,6 +9284,7 @@ void OSD::handle_osd_map(MOSDMap *m)
 		   << ", map cache is " << cct->_conf->osd_map_cache_size
 		   << ", max_lag_factor " << m_osd_pg_epoch_max_lag_factor
 		   << ")" << dendl;
+	  // 等待期间暂放全局锁，允许推进 PG 的路径取得它，离开作用域时重新加锁。
 	  unlock_guard unlock{osd_lock};
 	  shard->wait_min_pg_epoch(need);
 	}
@@ -8502,13 +9293,16 @@ void OSD::handle_osd_map(MOSDMap *m)
   }
 
   ceph_assert(ceph_mutex_is_locked(osd_lock));
+  // 暂存本批已还原的强引用，供增量重建和布局变更比较复用。
   map<epoch_t,OSDMapRef> added_maps;
+  // 集群标识不匹配时归还消息，不让外来地图进入本地缓存。
   if (m->fsid != monc->get_fsid()) {
     dout(0) << "handle_osd_map fsid " << m->fsid << " != "
 	    << monc->get_fsid() << dendl;
     m->put();
     return;
   }
+  // 初始化尚未结束时不能在此应用收到的地图。
   if (is_initializing()) {
     dout(0) << "ignoring osdmap until we have initialized" << dendl;
     m->put();
@@ -8516,6 +9310,7 @@ void OSD::handle_osd_map(MOSDMap *m)
   }
 
   auto session = ceph::ref_cast<Session>(m->get_connection()->get_priv());
+  // 有会话时要求身份为监视器或 OSD，非法来源直接丢弃。
   if (session && !(session->entity_name.is_mon() ||
 		   session->entity_name.is_osd())) {
     //not enough perms!
@@ -8526,6 +9321,7 @@ void OSD::handle_osd_map(MOSDMap *m)
   }
 
   // share with the objecter
+  // 预启动阶段跳过内部对象客户端，其他阶段先让它接收地图。
   if (!is_preboot())
     service.objecter->handle_osd_map(m);
 
@@ -8554,6 +9350,7 @@ void OSD::handle_osd_map(MOSDMap *m)
   if (first <= superblock.get_newest_map())
     logger->inc(l_osd_mape_dup, superblock.get_newest_map() - first + 1);
 
+  // 集群裁剪下界只前移，即使整批版本重复也先吸收这个信息。
   if (superblock.cluster_osdmap_trim_lower_bound <
       m->cluster_osdmap_trim_lower_bound) {
     superblock.cluster_osdmap_trim_lower_bound =
@@ -8566,15 +9363,18 @@ void OSD::handle_osd_map(MOSDMap *m)
 
   // make sure there is something new, here, before we bother flushing
   // the queues and such
+  // 本地已记录到消息末版时不再写盘。
   if (last <= superblock.get_newest_map()) {
     dout(10) << " no new maps here, dropping" << dendl;
     m->put();
     return;
   }
 
+  // 首版越过本地下一版时先查缺口是否仍可从集群补齐。
   if (first > superblock.get_newest_map() + 1) {
     dout(10) << "handle_osd_map message skips epochs "
 	     << superblock.get_newest_map() + 1 << ".." << (first-1) << dendl;
+    // 缺失起点仍被保留就从本地下一版订阅并放弃本批。
     if (m->cluster_osdmap_trim_lower_bound <= superblock.get_newest_map() + 1) {
       osdmap_subscribe(superblock.get_newest_map() + 1, false);
       m->put();
@@ -8584,6 +9384,7 @@ void OSD::handle_osd_map(MOSDMap *m)
     //  1- is good to have
     //  2- is at present the only way to ensure that we get a *full* map as
     //     the first map!
+    // 起点已被裁剪但还有更早可取的图时，强制刷新订阅以缩小缺口。
     if (m->cluster_osdmap_trim_lower_bound < first) {
       osdmap_subscribe(m->cluster_osdmap_trim_lower_bound - 1, true);
       m->put();
@@ -8597,8 +9398,10 @@ void OSD::handle_osd_map(MOSDMap *m)
   map<epoch_t,mempool::osdmap::map<int64_t,snap_interval_set_t>> purged_snaps;
 
   // store new maps: queue for disk and put in the osdmap cache
+  // 跳过与本地重叠的前缀，只为新版本构造事务。
   epoch_t start = std::max(superblock.get_newest_map() + 1, first);
   for (epoch_t e = start; e <= last; e++) {
+    // 用上次记录的事务字节数检查本轮读数是否严格增加，初始比较值为零。
     if (txn_size >= t.get_num_bytes()) {
       derr << __func__ << " transaction size overflowed" << dendl;
       ceph_assert(txn_size < t.get_num_bytes());
@@ -8606,11 +9409,13 @@ void OSD::handle_osd_map(MOSDMap *m)
     txn_size = t.get_num_bytes();
     map<epoch_t,bufferlist>::iterator p;
     p = m->maps.find(e);
+    // 同版优先直接采用完整图，无需再应用增量。
     if (p != m->maps.end()) {
       dout(10) << "handle_osd_map  got full map for epoch " << e << dendl;
       OSDMap *o = new OSDMap;
       bufferlist& bl = p->second;
 
+      // 解码前按页整理缓冲区，随后保存该版新清除的快照区间。
       if (!bl.is_page_aligned()) {
         bl.rebuild_page_aligned();
       }
@@ -8619,29 +9424,36 @@ void OSD::handle_osd_map(MOSDMap *m)
       purged_snaps[e] = o->get_new_purged_snaps();
 
       ghobject_t fulloid = get_osdmap_pobject_name(e);
+      // 完整编码加入元数据事务，解码结果同时留给本批后续版本使用。
       t.write(coll_t::meta(), fulloid, 0, bl.length(), bl);
       added_maps[e] = add_map(o);
+      // 更新尚待补取的完整图区间。
       got_full_map(e);
       continue;
     }
 
     p = m->incremental_maps.find(e);
+    // 缺少完整图时先将原始增量加入事务，再重建对应完整图。
     if (p != m->incremental_maps.end()) {
       dout(10) << "handle_osd_map  got inc map for epoch " << e << dendl;
       bufferlist& bl = p->second;
       ghobject_t oid = get_inc_osdmap_pobject_name(e);
+      // 先把增量编码写入待提交事务，完整图的校验在后面进行。
       t.write(coll_t::meta(), oid, 0, bl.length(), bl);
 
       OSDMap *o = new OSDMap;
+      // 第一版可从空图开始，其余版本必须以紧邻的上一版为基底。
       if (e > 1) {
         OSDMapRef prev;
         auto p = added_maps.find(e - 1);
+        // 优先复用本批已经还原的地图，跨批时再从缓存或存储读取。
         if (p != added_maps.end()) {
           prev = p->second;
         } else {
           prev = get_map(e - 1);
         }
 
+        // 复制基底后应用变化，避免改写其他读者持有的上一版。
         o->deepish_copy_from(*prev);
       }
 
@@ -8652,12 +9464,14 @@ void OSD::handle_osd_map(MOSDMap *m)
       auto p = bl.cbegin();
       inc.decode(p);
 
+      // 应用增量失败被视为集群标识异常，不能继续沿错误基底推算。
       if (o->apply_incremental(inc) < 0) {
 	derr << "ERROR: bad fsid?  i have " << get_osdmap()->get_fsid() << " and inc has " << inc.fsid << dendl;
 	ceph_abort_msg("bad fsid");
       }
 
       bufferlist fbl;
+      // 按增量声明的特性重新编码，才能和发送方的完整图校验值比较。
       o->encode(fbl, inc.encode_features | CEPH_FEATURE_RESERVED);
 
       bool injected_failure = false;
@@ -8675,11 +9489,14 @@ void OSD::handle_osd_map(MOSDMap *m)
 	dout(20) << "my encoded map was:\n";
 	fbl.hexdump(*_dout);
 	*_dout << dendl;
+	// 放弃校验失败的重建图，从出错版本到原批尾改求完整图。
 	delete o;
 	request_full_map(e, last);
+	// 将可推进的末版截到错误之前，已加入事务的增量并未在这里撤回。
 	last = e - 1;
 
 	// don't continue committing if we failed to enc the first inc map
+	// 连首版也无法还原时直接释放消息，不提交本批事务。
 	if (last < start) {
 	  dout(10) << __func__ << " bailing because last < start (" << last << "<" << start << ")" << dendl;
 	  m->put();
@@ -8687,6 +9504,7 @@ void OSD::handle_osd_map(MOSDMap *m)
 	}
 	break;
       }
+      // 校验通过的重建图也满足对该版完整图的需求。
       got_full_map(e);
       purged_snaps[e] = o->get_new_purged_snaps();
 
@@ -8696,24 +9514,30 @@ void OSD::handle_osd_map(MOSDMap *m)
       continue;
     }
 
+    // 声明的连续区间内两种编码都没有时无法继续，视为内部约定被破坏。
     ceph_abort_msg("MOSDMap lied about what maps it had?");
   }
 
   // even if this map isn't from a mon, we may have satisfied our subscription
+  // 只向订阅端确认处理到实际接受的末版。
   monc->sub_got("osdmap", last);
 
+  // 收到完整图后仍有缺口就继续请求余下区间。
   if (!m->maps.empty() && requested_full_first) {
     dout(10) << __func__ << " still missing full maps " << requested_full_first
 	     << ".." << requested_full_last << dendl;
     rerequest_full_maps();
   }
 
+  // 在更改超级块版本范围之前比较池布局，保留分裂合并所需历史。
   track_pools_and_pg_num_changes(added_maps, t);
 
+  // 已有地图时按集群下界裁剪旧图，再按实际保留边界清理历史。
   if (!superblock.is_maps_empty()) {
     trim_maps(m->cluster_osdmap_trim_lower_bound);
     pg_num_history.prune(superblock.get_oldest_map());
   }
+  // 把本批区间并入超级块，允许裁剪导致的非连续区间。
   superblock.insert_osdmap_epochs(first, last);
   if (superblock.get_maps_num_intervals() > 1) {
     // we had a map gap and not yet trimmed all the way up to
@@ -8721,10 +9545,12 @@ void OSD::handle_osd_map(MOSDMap *m)
     dout(10) << __func__ << " osd maps are not contiguous"
              << superblock.get_maps() << dendl;
   }
+  // 当前版本只推进到本批最后一张可用图，错误后缀留待补取。
   superblock.current_epoch = last;
 
   // note in the superblock that we were clean thru the prior epoch
   epoch_t boot_epoch = service.get_boot_epoch();
+  // 已知本次启动版本且不早于原挂载记录时同步推进清洁边界。
   if (boot_epoch && boot_epoch >= superblock.mounted) {
     superblock.mounted = boot_epoch;
     superblock.clean_thru = last;
@@ -8734,6 +9560,7 @@ void OSD::handle_osd_map(MOSDMap *m)
     bufferlist bl;
     ::encode(pg_num_history, bl);
     auto oid = make_pg_num_history_oid();
+    // 重写变长历史前先截短旧对象，防止尾部残留。
     t.truncate(coll_t::meta(), oid, 0); // we don't need bytes left if new data
                                         // block is shorter than the previous
                                         // one. And better to trim them, e.g.
@@ -8750,6 +9577,7 @@ void OSD::handle_osd_map(MOSDMap *m)
   }
 
   // record new purged_snaps
+  // 只有紧接已有快照清除记录时才推进连续水位，缺口另行补齐。
   if (superblock.purged_snaps_last == start - 1) {
     OSDriver osdriver{store.get(), service.meta_ch, make_purged_snaps_oid()};
     SnapMapper::record_purged_snaps(
@@ -8765,11 +9593,15 @@ void OSD::handle_osd_map(MOSDMap *m)
   }
 
   // superblock and commit
+  // 将超级块与地图写入同一事务，避免重启后两者版本脱节。
   write_superblock(cct, superblock, t);
+  // 原消息留给提交回调，回调负责推进地图并释放消息。
   t.register_on_commit(new C_OnMapCommit(this, start, last, m));
+  // 在元数据集合上移交事务，返回后原事务的内容已转给存储层。
   store->queue_transaction(
     service.meta_ch,
     std::move(t));
+  // 这里发布的是超级块内存视图，分片地图仍由提交后的 consume_map 更新。
   service.publish_superblock(superblock);
 }
 
@@ -8778,6 +9610,7 @@ void OSD::handle_osd_map(MOSDMap *m)
  *  each one of the added_maps.
  *  Track all of the changes relevant in pg_num_history.
  */
+// 按新增地图的版本顺序逐对比较布局，记录整批历史覆盖到的末版。
 void OSD::track_pools_and_pg_num_changes(
   const map<epoch_t,OSDMapRef>& added_maps,
   ObjectStore::Transaction& t)
@@ -8789,6 +9622,7 @@ void OSD::track_pools_and_pg_num_changes(
   // lastmap should be the newest_map we have.
   OSDMapRef lastmap;
 
+  // 首次收图没有前驱，用批首自身作为比较基线。
   if (superblock.is_maps_empty()) {
     dout(10) << __func__ << " no maps stored, this is probably "
              << "the first start of this osd" << dendl;
@@ -8800,6 +9634,7 @@ void OSD::track_pools_and_pg_num_changes(
                << superblock.get_newest_map()
                << " first start of this osd after a map gap" << dendl;
     }
+    // 已有记录时必须能取回本地末图，否则无法判断变化来源。
     if (!(lastmap =
           service.try_get_map(superblock.get_newest_map()))) {
       // This is unexpected
@@ -8809,6 +9644,7 @@ void OSD::track_pools_and_pg_num_changes(
 
   // For each added map, record any changes into pg_num_history
   // and update lastmap afterwards.
+  // 每轮用当前图替换比较基底，避免只比较首尾漏掉中间变化。
   for (auto& [current_added_map_epoch, current_added_map] : added_maps) {
     _track_pools_and_pg_num_changes(t, lastmap,
                                     current_added_map,
@@ -8818,6 +9654,7 @@ void OSD::track_pools_and_pg_num_changes(
   pg_num_history.epoch = last;
 }
 
+// 比较相邻布局中的删池、改 PG 数和建池三类变化。
 void OSD::_track_pools_and_pg_num_changes(
   ObjectStore::Transaction& t,
   const OSDMapRef& lastmap,
@@ -8826,6 +9663,7 @@ void OSD::_track_pools_and_pg_num_changes(
 {
   // 1) Check if a pool was deleted
   for (auto& [pool_id, pg_pool] : lastmap->get_pools()) {
+    // 先记删除版本，再保留池最后的配置供遗留 PG 加载。
     if (!current_added_map->have_pg_pool(pool_id)) {
       pg_num_history.log_pool_delete(current_added_map_epoch, pool_id);
       dout(10) << __func__ << " recording final pg_pool_t for pool "
@@ -8838,6 +9676,7 @@ void OSD::_track_pools_and_pg_num_changes(
       string name = lastmap->get_pool_name(pool_id);
       encode(name, bl);
       map<string,string> profile;
+      // 纠删码池还需保存对应编码配置，删池后不能依赖新图查找。
       if (lastmap->get_pg_pool(pool_id)->is_erasure()) {
         profile = lastmap->get_erasure_code_profile(
         lastmap->get_pg_pool(pool_id)->erasure_code_profile);
@@ -8846,6 +9685,7 @@ void OSD::_track_pools_and_pg_num_changes(
       t.write(coll_t::meta(), obj, 0, bl.length(), bl);
 
     // 2) For existing pools, check if pg_num was changed
+    // 仍存在的池只在 PG 数发生改变时追加历史。
     } else if (unsigned new_pg_num = current_added_map->get_pg_num(pool_id);
                new_pg_num != pg_pool.get_pg_num()) {
       dout(10) << __func__ << " recording pool " << pool_id << " pg_num "
@@ -8857,6 +9697,7 @@ void OSD::_track_pools_and_pg_num_changes(
   }
 
   // 3) Check if a pool was created
+  // 反向遍历新图，为旧图中没有的池登记初始 PG 数。
   for (auto& [pool_id, pg_pool] : current_added_map->get_pools()) {
     if (!lastmap->have_pg_pool(pool_id)) {
         dout(10) << __func__ << " recording new pool " <<pool_id << " pg_num "
@@ -8868,18 +9709,22 @@ void OSD::_track_pools_and_pg_num_changes(
   }
 }
 
+// 地图事务提交后按版本推进 OSD 状态，再把本批最终布局交给各分片。
 void OSD::_committed_osd_maps(epoch_t first, epoch_t last, MOSDMap *m)
 {
   dout(10) << __func__ << " " << first << ".." << last << dendl;
+  // 停机中的回调不再发布新图，原消息仍由回调外层归还。
   if (is_stopping()) {
     dout(10) << __func__ << " bailing, we are shutting down" << dendl;
     return;
   }
+  // 等全局锁期间可能开始停机，取得锁后必须复查。
   std::lock_guard l(osd_lock);
   if (is_stopping()) {
     dout(10) << __func__ << " bailing, we are shutting down" << dendl;
     return;
   }
+  // 地图写锁覆盖逐版更新，后续通知分片前会释放。
   map_lock.lock();
 
   ceph_assert(first <= last);
@@ -8891,16 +9736,19 @@ void OSD::_committed_osd_maps(epoch_t first, epoch_t last, MOSDMap *m)
   OSDMapRef osdmap = get_osdmap();
 
   // advance through the new maps
+  // 即使最终状态相同也逐版检查，避免漏掉中途下线和重新上线。
   for (epoch_t cur = first; cur <= last; cur++) {
     dout(10) << " advance to epoch " << cur
 	     << " (<= last " << last
 	     << " <= newest_map " << superblock.get_newest_map()
 	     << ")" << dendl;
 
+    // 按提交区间逐个取得先前已加入缓存的地图。
     OSDMapRef newmap = get_map(cur);
     ceph_assert(newmap);  // we just cached it above!
 
     // start blocklisting messages sent to peers that go down.
+    // 先切换新预留的来源，后续发送不再借到上一版地图。
     service.pre_publish_map(newmap);
 
     // kill connections to newly down osds
@@ -8912,6 +9760,7 @@ void OSD::_committed_osd_maps(epoch_t first, epoch_t last, MOSDMap *m)
       if (*p != whoami &&
 	  osdmap->is_up(*p) && // in old map
 	  newmap->is_down(*p)) {    // but not the new one
+        // 本版首次发现对端下线时等旧预留退出，再断开旧实例连接。
         if (!waited_for_reservations) {
           service.await_reserved_maps();
           waited_for_reservations = true;
@@ -8920,10 +9769,12 @@ void OSD::_committed_osd_maps(epoch_t first, epoch_t last, MOSDMap *m)
       } else if (*p != whoami &&
                 osdmap->is_down(*p) &&
                 newmap->is_up(*p)) {
+        // 重新上线的对端需要重新评估心跳关系。
         note_up_osd(*p);
       }
     }
 
+    // 启动中禁止上线标志发生变化时安排重新走启动判断。
     if (osdmap->is_noup(whoami) != newmap->is_noup(whoami)) {
       dout(10) << __func__ << " NOUP flag changed in " << newmap->get_epoch()
 	       << dendl;
@@ -8939,15 +9790,18 @@ void OSD::_committed_osd_maps(epoch_t first, epoch_t last, MOSDMap *m)
     }
 
     osdmap = std::move(newmap);
+    // 更新 OSD 当前图，服务和各分片的发布另有步骤。
     set_osdmap(osdmap);
     epoch_t up_epoch;
     epoch_t boot_epoch;
     service.retrieve_epochs(&boot_epoch, &up_epoch, NULL);
+    // 本机已上线且客户端地址匹配时登记本轮上线版本。
     if (!up_epoch &&
 	osdmap->is_up(whoami) &&
 	osdmap->get_addrs(whoami) == client_messenger->get_myaddrs()) {
       up_epoch = osdmap->get_epoch();
       dout(10) << "up_epoch is " << up_epoch << dendl;
+      // 首次上线还要留下进程启动版本，重新绑定时保留它。
       if (!boot_epoch) {
 	boot_epoch = osdmap->get_epoch();
 	dout(10) << "boot_epoch is " << boot_epoch << dendl;
@@ -8957,6 +9811,7 @@ void OSD::_committed_osd_maps(epoch_t first, epoch_t last, MOSDMap *m)
   }
 
   epoch_t _bind_epoch = service.get_bind_epoch();
+  // 上线记录必须晚于绑定版本，防止把旧实例当成本轮启动成功。
   if (osdmap->is_up(whoami) &&
       osdmap->get_addrs(whoami).legacy_equals(
 	client_messenger->get_myaddrs()) &&
@@ -8964,18 +9819,21 @@ void OSD::_committed_osd_maps(epoch_t first, epoch_t last, MOSDMap *m)
 
     if (is_booting()) {
       dout(1) << "state: booting -> active" << dendl;
+      // 进入活动态后取消重启计划，并用当前版本区分内部客户端实例。
       set_state(STATE_ACTIVE);
       do_restart = false;
 
       // set incarnation so that osd_reqid_t's we generate for our
       // objecter requests are unique across restarts.
       service.objecter->set_client_incarnation(osdmap->get_epoch());
+      // 清除旧实例遗留的故障报告。
       cancel_pending_failures();
     }
   }
 
   if (osdmap->get_epoch() > 0 &&
       is_active()) {
+    // 本机被移除或要求停止时先记下退出决定，避免持地图锁关停。
     if (!osdmap->exists(whoami)) {
       derr << "map says i do not exist.  shutting down." << dendl;
       do_shutdown = true;   // don't call shutdown() while we have
@@ -8983,6 +9841,7 @@ void OSD::_committed_osd_maps(epoch_t first, epoch_t last, MOSDMap *m)
     } else if (osdmap->is_stop(whoami)) {
       derr << "map says i am stopped by admin. shutting down." << dendl;
       do_shutdown = true;
+    // 下线或任一通信地址与本机不符时，当前实例需重新确认身份。
     } else if (!osdmap->is_up(whoami) ||
 	       !osdmap->get_addrs(whoami).legacy_equals(
 		 client_messenger->get_myaddrs()) ||
@@ -8993,6 +9852,7 @@ void OSD::_committed_osd_maps(epoch_t first, epoch_t last, MOSDMap *m)
 	       !osdmap->get_hb_front_addrs(whoami).legacy_equals(
 		 hb_front_server_messenger->get_myaddrs())) {
       if (!osdmap->is_up(whoami)) {
+	// 正在准备退出时，地图中的下线也可充当停机确认。
 	if (service.is_preparing_to_stop() || service.is_stopping()) {
 	  service.got_stop_ack();
 	} else {
@@ -9002,6 +9862,7 @@ void OSD::_committed_osd_maps(epoch_t first, epoch_t last, MOSDMap *m)
                         << " wrongly marked me down at e"
                         << osdmap->get_down_at(whoami);
 	}
+	// 支持死亡标记的监视器可接收本机对意外下线的补充报告。
 	if (monc->monmap.min_mon_release >= ceph_release_t::octopus) {
 	  // note that this is best-effort...
 	  monc->send_mon_message(
@@ -9037,6 +9898,7 @@ void OSD::_committed_osd_maps(epoch_t first, epoch_t last, MOSDMap *m)
 		      << ")";
       }
 
+      // 非停机路径清零上线版本，以当前图作为重新绑定的版本门槛。
       if (!service.is_stopping()) {
         epoch_t up_epoch = 0;
         epoch_t bind_epoch = osdmap->get_epoch();
@@ -9047,6 +9909,7 @@ void OSD::_committed_osd_maps(epoch_t first, epoch_t last, MOSDMap *m)
 	utime_t now = ceph_clock_now();
 	utime_t grace = utime_t(cct->_conf->osd_max_markdown_period, 0);
 	osd_markdown_log.push_back(now);
+	// 被标记下线次数超过配置上限时改为关闭，避免反复尝试上线。
 	if ((int)osd_markdown_log.size() > cct->_conf->osd_max_markdown_count) {
 	  derr << __func__ << " marked down "
 	       << osd_markdown_log.size()
@@ -9058,6 +9921,7 @@ void OSD::_committed_osd_maps(epoch_t first, epoch_t last, MOSDMap *m)
 	  do_shutdown = true;
 	}
 
+	// 转入等待健康状态，重建通信前断开原有心跳连接。
 	start_waiting_for_healthy();
 
 	need_rebind = true;
@@ -9075,11 +9939,13 @@ void OSD::_committed_osd_maps(epoch_t first, epoch_t last, MOSDMap *m)
     do_shutdown = true;
   }
 
+  // 结束逐版修改后释放地图锁，再更新协议要求并通知分片。
   map_lock.unlock();
 
   check_osdmap_features();
 
   // yay!
+  // 本批只在这里把最终图交给分片，PG 各自按历史推进。
   consume_map();
 
   if (need_rebind) {
@@ -9095,6 +9961,7 @@ void OSD::_committed_osd_maps(epoch_t first, epoch_t last, MOSDMap *m)
 #endif
     cluster_messenger->get_myaddrs().get_ports(&avoid_ports);
 
+    // 重新绑定集群通信失败时标记网络错误并安排退出。
     int r = cluster_messenger->rebind(avoid_ports);
     if (r != 0) {
       do_shutdown = true;  // FIXME: do_restart?
@@ -9104,27 +9971,33 @@ void OSD::_committed_osd_maps(epoch_t first, epoch_t last, MOSDMap *m)
     }
   }
 
+  // 活动中或等待健康检查时都需要重新选择心跳对端。
   if (is_active() || is_waiting_for_healthy())
     maybe_update_heartbeat_peers();
 
+  // 只有活动态才按新图启停恢复及层级代理。
   if (is_active()) {
     activate_map();
   }
 
   if (do_shutdown) {
+    // 网络故障退出前撤销尚未确认的失败报告。
     if (network_error) {
       cancel_pending_failures();
     }
     // trigger shutdown in a different thread
     dout(0) << __func__ << " shutdown OSD via async signal" << dendl;
+    // 异步发出停机信号，避免在提交回调中直接执行关闭流程。
     queue_async_signal(SIGINT);
   }
+  // 对端还有更新版本时优先续订，追平后再继续预启动或重启。
   else if (m->newest_map && m->newest_map > last) {
     dout(10) << " msg say newest map is " << m->newest_map
 	     << ", requesting more" << dendl;
     osdmap_subscribe(osdmap->get_epoch()+1, false);
   }
   else if (is_preboot()) {
+    // 来自监视器的边界可直接用于预启动，其他来源需重新查询。
     if (m->get_source().is_mon())
       _preboot(m->cluster_osdmap_trim_lower_bound, m->newest_map);
     else
@@ -9135,6 +10008,7 @@ void OSD::_committed_osd_maps(epoch_t first, epoch_t last, MOSDMap *m)
 
 }
 
+// 按最新地图调整各通信角色的特性要求和本地兼容记录。
 void OSD::check_osdmap_features()
 {
   // adjust required feature bits?
@@ -9151,14 +10025,17 @@ void OSD::check_osdmap_features()
     Messenger::Policy p = client_messenger->get_default_policy();
     uint64_t mask;
     uint64_t features = osdmap->get_features(entity_name_t::TYPE_CLIENT, &mask);
+    // 只替换受地图掩码控制的客户端特性，保留其他策略位。
     if ((p.features_required & mask) != features) {
       dout(0) << "crush map has features " << features
 	      << ", adjusting msgr requires for clients" << dendl;
+      // 清除掩码覆盖的旧要求后再合入新值，允许已撤销的要求真正消失。
       p.features_required = (p.features_required & ~mask) | features;
       client_messenger->set_default_policy(p);
     }
   }
   {
+    // 监视器使用独立的角色策略，不能直接复用客户端要求。
     Messenger::Policy p = client_messenger->get_policy(entity_name_t::TYPE_MON);
     uint64_t mask;
     uint64_t features = osdmap->get_features(entity_name_t::TYPE_MON, &mask);
@@ -9171,6 +10048,7 @@ void OSD::check_osdmap_features()
     }
   }
   {
+    // 副本间连接在集群信使上单独更新所需特性。
     Messenger::Policy p = cluster_messenger->get_policy(entity_name_t::TYPE_OSD);
     uint64_t mask;
     uint64_t features = osdmap->get_features(entity_name_t::TYPE_OSD, &mask);
@@ -9182,6 +10060,7 @@ void OSD::check_osdmap_features()
       cluster_messenger->set_policy(entity_name_t::TYPE_OSD, p);
     }
 
+    // 若磁盘尚未声明分片格式，在超级块中补记并排队写入。
     if (!superblock.compat_features.incompat.contains(CEPH_OSD_FEATURE_INCOMPAT_SHARDS)) {
       dout(0) << __func__ << " enabling on-disk ERASURE CODES compat feature" << dendl;
       superblock.compat_features.incompat.insert(CEPH_OSD_FEATURE_INCOMPAT_SHARDS);
@@ -9192,6 +10071,7 @@ void OSD::check_osdmap_features()
     }
   }
 
+  // 旧集群允许心跳不带认证凭据，新集群对前后端同时要求认证。
   if (osdmap->require_osd_release < ceph_release_t::nautilus) {
     hb_front_server_messenger->set_require_authorizer(false);
     hb_back_server_messenger->set_require_authorizer(false);
@@ -9200,6 +10080,7 @@ void OSD::check_osdmap_features()
     hb_back_server_messenger->set_require_authorizer(true);
   }
 
+  // 最低发行版变化时同步更新本地存储元数据。
   if (osdmap->require_osd_release != last_require_osd_release) {
     dout(1) << __func__ << " require_osd_release " << last_require_osd_release
 	    << " -> " << to_string(osdmap->require_osd_release) << dendl;
@@ -9209,8 +10090,10 @@ void OSD::check_osdmap_features()
   }
 }
 
+// 分裂回调持有新子项的强引用，等事务应用后再交给调度分片。
 struct C_FinishSplits : public Context {
   OSD *osd;
+  // 回调复制整组强引用，父项清空本地集合后子项仍然存活。
   set<PGRef> pgs;
   C_FinishSplits(OSD *osd, const set<PGRef> &in)
     : osd(osd), pgs(in) {}
@@ -9219,9 +10102,11 @@ struct C_FinishSplits : public Context {
   }
 };
 
+// 将已应用分裂事务的子 PG 初始化并挂入先前预留的槽位。
 void OSD::_finish_splits(set<PGRef>& pgs)
 {
   dout(10) << __func__ << " " << pgs << dendl;
+  // 停机期间不再向工作队列引入新子项。
   if (is_stopping())
     return;
   for (set<PGRef>::iterator i = pgs.begin();
@@ -9230,22 +10115,27 @@ void OSD::_finish_splits(set<PGRef>& pgs)
     PG *pg = i->get();
 
     PeeringCtx rctx;
+    // 逐个持有子 PG 锁进行初始化，并安排空事件继续推进。
     pg->lock();
     dout(10) << __func__ << " " << *pg << dendl;
     epoch_t e = pg->get_osdmap_epoch();
     pg->handle_initialize(rctx);
     pg->queue_null(e, e);
+    // 先移交初始化上下文再释放 PG 锁，随后才进入分片注册路径。
     dispatch_context(rctx, pg, service.get_osdmap());
     pg->unlock();
 
     unsigned shard_index = pg->pg_id.hash_to_shard(num_shards);
+    // 按子项自己的哈希定位，父子可能由不同工作线程负责。
     shards[shard_index]->register_and_wake_split_child(pg);
   }
 };
 
+// 以合并版本和目标分组保存来源引用，返回来源数量是否已齐。
 bool OSD::add_merge_waiter(OSDMapRef nextmap, spg_t target, PGRef src,
 			   unsigned need)
 {
+  // 在合并锁内按源标识覆盖登记，重复来源不会额外增加计数。
   std::lock_guard l(merge_lock);
   auto& p = merge_waiters[nextmap->get_epoch()][target];
   p[src->pg_id] = src;
@@ -9255,12 +10145,14 @@ bool OSD::add_merge_waiter(OSDMapRef nextmap, spg_t target, PGRef src,
   return p.size() == need;
 }
 
+// 持 PG 锁逐版推进布局，返回假表示本轮已解锁且调用方应停止投递原事件。
 bool OSD::advance_pg(
   epoch_t osd_epoch,
   PG *pg,
   ThreadPool::TPHandle &handle,
   PeeringCtx &rctx)
 {
+  // 已达到或超过目标版本时可直接处理事件。
   if (osd_epoch <= pg->get_osdmap_epoch()) {
     return true;
   }
@@ -9272,10 +10164,12 @@ bool OSD::advance_pg(
 
   unsigned old_pg_num = lastmap->have_pg_pool(pg->pg_id.pool()) ?
     lastmap->get_pg_num(pg->pg_id.pool()) : 0;
+  // 从 PG 自身版本的下一版开始推进，保留上一张可用图作为比较基准。
   for (epoch_t next_epoch = first_new_epoch;
        next_epoch <= osd_epoch;
        ++next_epoch) {
     OSDMapRef nextmap = service.try_get_map(next_epoch);
+    // 中间版本取不到时跳过，下一张可用图仍与上次成功版本比较。
     if (!nextmap) {
       dout(20) << __func__ << " missing map " << next_epoch << dendl;
       continue;
@@ -9284,35 +10178,42 @@ bool OSD::advance_pg(
     unsigned new_pg_num =
       (old_pg_num && nextmap->have_pg_pool(pg->pg_id.pool())) ?
       nextmap->get_pg_num(pg->pg_id.pool()) : 0;
+    // 只有前后布局都存在且数量改变时才判断合并角色。
     if (old_pg_num && new_pg_num && old_pg_num != new_pg_num) {
       // check for merge
       if (nextmap->have_pg_pool(pg->pg_id.pool())) {
 	spg_t parent;
+	// 收缩时先判断本项是否要并入另一个 PG，以决定后续锁和引用的归属。
 	if (pg->pg_id.is_merge_source(
 	      old_pg_num,
 	      new_pg_num,
 	      &parent)) {
 	  // we are merge source
+	  // 额外持有来源引用，防止从槽位摘除时对象被释放。
 	  PGRef spg = pg; // carry a ref
 	  dout(1) << __func__ << " " << pg->pg_id
 		  << " is merge source, target is " << parent
 		   << dendl;
+	  // 合并前写出已有变更，先前分出的子项仍需在事务应用后完成注册。
 	  pg->write_if_dirty(rctx);
 	  if (!new_pgs.empty()) {
 	    rctx.transaction.register_on_applied(new C_FinishSplits(this,
 								    new_pgs));
 	    new_pgs.clear();
 	  }
+	  // 移交上下文并刷新集合，随后才能关闭来源 PG。
 	  dispatch_context(rctx, pg, pg->get_osdmap(), &handle);
 	  pg->ch->flush();
 	  // release backoffs explicitly, since the on_shutdown path
 	  // aggressively tears down backoff state.
+	  // 主副本先解除对客户端施加的退避，再执行 PG 关闭流程。
 	  if (pg->is_primary()) {
 	    pg->release_pg_backoffs();
 	  }
 	  pg->on_shutdown();
 	  OSDShard *sdata = pg->osd_shard;
 	  {
+	    // 在所属分片锁内解除绑定，后续请求不能再取得这个来源实例。
 	    std::lock_guard l(sdata->shard_lock);
 	    if (pg->pg_slot) {
 	      sdata->_detach_pg(pg->pg_slot);
@@ -9326,10 +10227,13 @@ bool OSD::advance_pg(
 		logger->dec(l_osd_pg_stray);
 	    }
 	  }
+	  // 放开来源 PG 锁后才登记到目标的合并等待表。
 	  pg->unlock();
 
 	  set<spg_t> children;
+	  // 按收缩前的布局反推需要到齐的所有来源。
 	  parent.is_split(new_pg_num, old_pg_num, &children);
+	  // 最后一个来源就绪时向目标投递空事件，重新驱动合并。
 	  if (add_merge_waiter(nextmap, parent, pg, children.size())) {
 	    enqueue_peering_evt(
 	      parent,
@@ -9339,22 +10243,26 @@ bool OSD::advance_pg(
 		  nextmap->get_epoch(),
 		  NullEvt())));
 	  }
+	  // 来源已解绑并解锁，调用方不能继续在它上面处理原事件。
 	  ret = false;
 	  goto out;
 	} else if (pg->pg_id.is_merge_target(old_pg_num, new_pg_num)) {
 	  // we are merge target
 	  set<spg_t> children;
+	  // 目标也按相同的逆向分裂规则计算所需来源数。
 	  pg->pg_id.is_split(new_pg_num, old_pg_num, &children);
 	  dout(20) << __func__ << " " << pg->pg_id
 		   << " is merge target, sources are " << children
 		   << dendl;
 	  map<spg_t,PGRef> sources;
 	  {
+	    // 与来源登记互斥，凑齐时一次取走整组引用并清除空桶。
 	    std::lock_guard l(merge_lock);
 	    auto& s = merge_waiters[nextmap->get_epoch()][pg->pg_id];
 	    unsigned need = children.size();
 	    dout(20) << __func__ << " have " << s.size() << "/"
 		     << need << dendl;
+	    // 未凑齐时保留原等待表，不能只合入一部分来源。
 	    if (s.size() == need) {
 	      sources.swap(s);
 	      merge_waiters[nextmap->get_epoch()].erase(pg->pg_id);
@@ -9363,6 +10271,7 @@ bool OSD::advance_pg(
 	      }
 	    }
 	  }
+	  // 集齐后在合并锁外按新布局位数合入来源数据。
 	  if (!sources.empty()) {
 	    unsigned new_pg_num = nextmap->get_pg_num(pg->pg_id.pool());
 	    unsigned split_bits = pg->pg_id.get_split_bits(new_pg_num);
@@ -9371,9 +10280,11 @@ bool OSD::advance_pg(
 	      sources, rctx, split_bits,
 	      nextmap->get_pg_pool(
 		pg->pg_id.pool())->last_pg_merge_meta);
+	    // 解除槽位的合并依赖，使后续删除不再被它阻塞。
 	    pg->pg_slot->waiting_for_merge_epoch = 0;
 	  } else {
 	    dout(20) << __func__ << " not ready to merge yet" << dendl;
+	    // 来源未齐时先保存本轮进度，已产生的分裂子项仍交给应用回调。
 	    pg->write_if_dirty(rctx);
 	    if (!new_pgs.empty()) {
 	      rctx.transaction.register_on_applied(new C_FinishSplits(this,
@@ -9381,8 +10292,10 @@ bool OSD::advance_pg(
 	      new_pgs.clear();
 	    }
 	    dispatch_context(rctx, pg, pg->get_osdmap(), &handle);
+	    // 投递催促事件前放开目标锁，避免一直占锁等来源推进。
 	    pg->unlock();
 	    // kick source(s) to get them ready
+	    // 逐个唤起来源，最后到达者将反过来唤醒目标。
 	    for (auto& i : children) {
 	      dout(20) << __func__ << " kicking source " << i << dendl;
 	      enqueue_peering_evt(
@@ -9402,6 +10315,7 @@ bool OSD::advance_pg(
 
     vector<int> newup, newacting;
     int up_primary, acting_primary;
+    // 计算新图的期望和实际放置，把前后两版连同主副本身份交给 PG。
     nextmap->pg_to_up_acting_osds(
       pg->pg_id.pgid,
       &newup, &up_primary,
@@ -9412,6 +10326,7 @@ bool OSD::advance_pg(
 
     auto oldpool = lastmap->get_pools().find(pg->pg_id.pool());
     auto newpool = nextmap->get_pools().find(pg->pg_id.pool());
+    // 只有两版都含该池时才读取前后的清理周期选项。
     if (oldpool != lastmap->get_pools().end()
         && newpool != nextmap->get_pools().end()) {
       dout(20) << __func__
@@ -9428,6 +10343,7 @@ bool OSD::advance_pg(
       newpool->second.opts.get(pool_opts_t::SCRUB_MAX_INTERVAL, &new_max_interval);
     }
 
+    // 数量变化还可能产生子项，只有当前 PG 是分裂父项时才拆集合。
     if (new_pg_num && old_pg_num != new_pg_num) {
       // check for split
       set<spg_t> children;
@@ -9441,20 +10357,24 @@ bool OSD::advance_pg(
       }
     }
 
+    // 更新比较基底，每推进一版刷新工作线程超时。
     lastmap = nextmap;
     old_pg_num = new_pg_num;
     handle.reset_tp_timeout();
   }
+  // 激活时 PG 按来源检查等图队首，满足最低版本就逆序前插该来源整队，再由请求入口逐项复查。
   pg->handle_activate_map(rctx, first_new_epoch);
 
   ret = true;
  out:
   if (!new_pgs.empty()) {
+    // 将子项发布挂在事务应用回调上，不能在构造事务时就对外暴露。
     rctx.transaction.register_on_applied(new C_FinishSplits(this, new_pgs));
   }
   return ret;
 }
 
+// 将本批地图发布给服务和调度分片，再分别唤起等图会话及已有 PG。
 void OSD::consume_map()
 {
   ceph_assert(ceph_mutex_is_locked(osd_lock));
@@ -9465,10 +10385,12 @@ void OSD::consume_map()
    *  speak the older sorting version any more. Be careful not to force
    *  a shutdown if we are merely processing old maps, though.
    */
+  // 仅在活动态强制要求位序排序，允许启动时经过更老的地图。
   if (!osdmap->test_flag(CEPH_OSDMAP_SORTBITWISE) && is_active()) {
     derr << __func__ << " SORTBITWISE flag is not set" << dendl;
     ceph_abort();
   }
+  // 先让新借用者看到新图，再等旧预留退出，最后替换服务公开视图。
   service.pre_publish_map(osdmap);
   service.await_reserved_maps();
   service.publish_map(osdmap);
@@ -9476,9 +10398,11 @@ void OSD::consume_map()
   // prime splits and merges
   set<pair<spg_t,epoch_t>> newly_split;  // splits, and when
   set<pair<spg_t,epoch_t>> merge_pgs;    // merge participants, and when
+  // 在改变分片地图之前从各自旧图收集全部布局变化。
   for (auto& shard : shards) {
     shard->identify_splits_and_merges(osdmap, &newly_split, &merge_pgs);
   }
+  // 先为子项建立等待槽，防止后续任务在分裂完成前自行创建。
   if (!newly_split.empty()) {
     for (auto& shard : shards) {
       shard->prime_splits(osdmap, &newly_split);
@@ -9487,6 +10411,7 @@ void OSD::consume_map()
   }
 
   // prune sent_ready_to_merge
+  // 清除已不再适用的合并就绪报告。
   service.prune_sent_ready_to_merge(osdmap);
 
   // FIXME, maybe: We could race against an incoming peering message
@@ -9497,6 +10422,7 @@ void OSD::consume_map()
   // clean, so it'd have to be an imported PG to an OSD with a
   // slightly stale OSDMap...), so I'm ignoring it for now.  We plan to
   // replace all of this with a seastar-based code soon anyway.
+  // 在各分片消费新图之前补齐合并参与者和等待版本。
   if (!merge_pgs.empty()) {
     // mark the pgs we already have, or create new and empty merge
     // participants for those we are missing.  do this all under the
@@ -9508,15 +10434,19 @@ void OSD::consume_map()
     ceph_assert(merge_pgs.empty());
   }
 
+  // 按已发布地图清理无需继续重发的创建与迁移通知。
   service.prune_pg_created();
   service.prune_pg_migrated_pool();
 
   unsigned pushes_to_free = 0;
+  // 每个分片独立换图并累计丢弃工作携带的预留推送数。
   for (auto& shard : shards) {
+    // 槽位的等图事件由分片重排，尚未绑定目标的会话另有等待集合。
     shard->consume_map(osdmap, &pushes_to_free);
   }
 
   vector<spg_t> pgids;
+  // 复制 PG 标识供稍后投递事件，避免持有分片锁重新入队。
   _get_pgids(&pgids);
 
   // count (FIXME, probably during seastar rewrite)
@@ -9536,6 +10466,7 @@ void OSD::consume_map()
 
   {
     // FIXME (as part of seastar rewrite): move to OSDShard
+    // 与创建限流路径互斥，移除本机已不在实际副本集的延期项。
     std::lock_guard l(pending_creates_lock);
     for (auto pg = pending_creates_from_osd.begin();
 	 pg != pending_creates_from_osd.end();) {
@@ -9551,14 +10482,18 @@ void OSD::consume_map()
 
   service.maybe_inject_dispatch_delay();
 
+  // 取出已登记的会话逐个重试，仍缺图的会话会自行重新登记。
   dispatch_sessions_waiting_on_map();
 
   service.maybe_inject_dispatch_delay();
 
+  // 所有分片锁已释放，此时归还配额可以安全触发新恢复项入队。
   service.release_reserved_pushes(pushes_to_free);
 
   // queue null events to push maps down to individual PGs
+  // 逐 PG 投递空事件触发追图，服务发布完成不等于每个 PG 已追平。
   for (auto pgid : pgids) {
+    // 空事件使用新图版本，经过对等工作项才会在 PG 锁下执行推进。
     enqueue_peering_evt(
       pgid,
       PGPeeringEventRef(
@@ -9573,6 +10508,7 @@ void OSD::consume_map()
   logger->set(l_osd_pg_stray, num_pg_stray);
 }
 
+// 将活动地图的全局标志落实到后台恢复和层级代理。
 void OSD::activate_map()
 {
   ceph_assert(ceph_mutex_is_locked(osd_lock));
@@ -9581,21 +10517,25 @@ void OSD::activate_map()
   dout(7) << "activate_map version " << osdmap->get_epoch() << dendl;
 
   // norecover?
+  // 禁止恢复时只在尚未暂停的情况下改变状态。
   if (osdmap->test_flag(CEPH_OSDMAP_NORECOVER)) {
     if (!service.recovery_is_paused()) {
       dout(1) << "pausing recovery (NORECOVER flag set)" << dendl;
       service.pause_recovery();
     }
   } else {
+    // 标志撤销后恢复先前暂停的调度。
     if (service.recovery_is_paused()) {
       dout(1) << "unpausing recovery (NORECOVER flag unset)" << dendl;
       service.unpause_recovery();
     }
   }
 
+  // 重新计算层级代理是否可以执行。
   service.activate_map();
 }
 
+// 只接受连接身份为监视器的控制消息。
 bool OSD::require_mon_peer(const Message *m)
 {
   if (!m->get_connection()->peer_is_mon()) {
@@ -9607,6 +10547,7 @@ bool OSD::require_mon_peer(const Message *m)
   return true;
 }
 
+// 允许监视器或管理器下发集群控制指令。
 bool OSD::require_mon_or_mgr_peer(const Message *m)
 {
   if (!m->get_connection()->peer_is_mon() &&
@@ -9619,6 +10560,7 @@ bool OSD::require_mon_or_mgr_peer(const Message *m)
   return true;
 }
 
+// 对等事件必须来自 OSD 连接，失败由调用者释放消息。
 bool OSD::require_osd_peer(const Message *m)
 {
   if (!m->get_connection()->peer_is_osd()) {
@@ -9633,6 +10575,7 @@ bool OSD::require_osd_peer(const Message *m)
 // ----------------------------------------
 // pg creation
 
+// 在父项的对等事务中拆分集合和内存状态，子项暂留给应用回调。
 void OSD::split_pgs(
   PG *parent,
   const set<spg_t> &childpgids, set<PGRef> *out_pgs,
@@ -9641,9 +10584,11 @@ void OSD::split_pgs(
   PeeringCtx &rctx)
 {
   unsigned pg_num = nextmap->get_pg_num(parent->pg_id.pool());
+  // 先按新布局修正父项快照映射的分裂位数。
   parent->update_snap_mapper_bits(parent->get_pgid().get_split_bits(pg_num));
 
   vector<object_stat_sum_t> updated_stats;
+  // 预先分配统计结果，按子项遍历次序取值，最后一份留给父项。
   parent->start_split_stats(childpgids, &updated_stats);
 
   vector<object_stat_sum_t>::iterator stat_iter = updated_stats.begin();
@@ -9652,6 +10597,7 @@ void OSD::split_pgs(
        ++i, ++stat_iter) {
     ceph_assert(stat_iter != updated_stats.end());
     dout(10) << __func__ << " splitting " << *parent << " into " << *i << dendl;
+    // 用新图创建并锁住子项，输出集合持有其引用直到异步注册。
     PG* child = _make_pg(nextmap, *i);
     child->lock(true);
     out_pgs->insert(child);
@@ -9660,6 +10606,7 @@ void OSD::split_pgs(
     {
       uint32_t shard_index = i->hash_to_shard(shards.size());
       ceph_assert(NULL != shards[shard_index]);
+      // 新集合的提交回调由子项所属分片处理。
       store->set_collection_commit_queue(child->coll, &(shards[shard_index]->context_queue));
     }
 
@@ -9667,6 +10614,7 @@ void OSD::split_pgs(
     dout(10) << " pg_num is " << pg_num
 	     << ", m_seed " << i->ps()
 	     << ", split_bits is " << split_bits << dendl;
+    // 将集合分裂写入父项事务，再按相同位数切分内存状态。
     parent->split_colls(
       *i,
       split_bits,
@@ -9680,29 +10628,35 @@ void OSD::split_pgs(
 
     child->init_collection_pool_opts();
 
+    // 在解锁前将该子项统计写入同一事务。
     child->finish_split_stats(*stat_iter, rctx.transaction);
     child->unlock();
   }
   ceph_assert(stat_iter != updated_stats.end());
+  // 子项处理完毕后更新保留在父项上的统计。
   parent->finish_split_stats(*stat_iter, rctx.transaction);
 }
 
 // ----------------------------------------
 // peering and recovery
 
+// 分别移交状态机产生的对端消息和本地事务，两者的执行条件不同。
 void OSD::dispatch_context(PeeringCtx &ctx, PG *pg, OSDMapRef curmap,
                            ThreadPool::TPHandle *handle)
 {
+  // 本机未上线或尚未活动时跳过对外发送，仍可提交本地事务。
   if (!service.get_osdmap()->is_up(whoami)) {
     dout(20) << __func__ << " not up in osdmap" << dendl;
   } else if (!is_active()) {
     dout(20) << __func__ << " not active" << dendl;
   } else {
+    // 按目标 OSD 批量发送，先排除在本轮地图中已离线的目标。
     for (auto& [osd, ls] : ctx.message_map) {
       if (!curmap->is_up(osd)) {
 	dout(20) << __func__ << " skipping down osd." << osd << dendl;
 	continue;
       }
+      // 取连接时用当前事件依据的版本排除已经重启的对端。
       ConnectionRef con = service.get_con_osd_cluster(
 	osd, curmap->get_epoch());
       if (!con) {
@@ -9710,13 +10664,16 @@ void OSD::dispatch_context(PeeringCtx &ctx, PG *pg, OSDMapRef curmap,
 		 << dendl;
 	continue;
       }
+      // 先按连接进度补图，再依次转交发给该对端的消息。
       service.maybe_share_map(con.get(), curmap);
+      // 共用一条有效连接依次发送该目标的消息，发送后清空对应列表。
       for (auto m : ls) {
 	con->send_message2(m);
       }
       ls.clear();
     }
   }
+  // 即使没有写操作，只要注册了回调也要把事务交给 PG 集合。
   if ((!ctx.transaction.empty() || ctx.transaction.has_contexts()) && pg) {
     int tr = store->queue_transaction(
       pg->ch,
@@ -9726,9 +10683,11 @@ void OSD::dispatch_context(PeeringCtx &ctx, PG *pg, OSDMapRef curmap,
   }
 }
 
+// 校验监视器批量创建请求，将每个有效条目转换为可建 PG 的对等事件。
 void OSD::handle_fast_pg_create(MOSDPGCreate2 *m)
 {
   dout(7) << __func__ << " " << *m << " from " << m->get_source() << dendl;
+  // 来源不符时释放整条消息，不接受其中任何创建信息。
   if (!require_mon_peer(m)) {
     m->put();
     return;
@@ -9738,6 +10697,7 @@ void OSD::handle_fast_pg_create(MOSDPGCreate2 *m)
     epoch_t created = p.second.first;
     utime_t created_stamp = p.second.second;
     auto q = m->pg_extra.find(pgid);
+    // 缺少历史和区间信息时只跳过对应条目。
     if (q == m->pg_extra.end()) {
       clog->error() << __func__ << " " << pgid << " e" << created
                     << "@" << created_stamp << " with no history or past_intervals"
@@ -9747,12 +10707,14 @@ void OSD::handle_fast_pg_create(MOSDPGCreate2 *m)
 	       << "@" << created_stamp
 	       << " history " << q->second.first
 	       << " pi " << q->second.second << dendl;
+      // 事件版本不能早于所带历史区间的结束边界。
       if (!q->second.second.empty() &&
 	  m->epoch < q->second.second.get_bounds().second) {
 	clog->error() << "got pg_create on " << pgid << " epoch " << m->epoch
 		      << " and unmatched past_intervals " << q->second.second
 		      << " (history " << q->second.first << ")";
       } else {
+	// 以消息版本排队并标明来自监视器，出队时仍要复查主副本身份。
 	enqueue_peering_evt(
 	  pgid,
 	  PGPeeringEventRef(
@@ -9773,6 +10735,7 @@ void OSD::handle_fast_pg_create(MOSDPGCreate2 *m)
   }
 
   {
+    // 只有没有延期的监视器请求时才推进重新订阅的起点。
     std::lock_guard l(pending_creates_lock);
     if (pending_creates_from_mon == 0) {
       last_pg_create_epoch = m->epoch;
@@ -9782,15 +10745,18 @@ void OSD::handle_fast_pg_create(MOSDPGCreate2 *m)
   m->put();
 }
 
+// 将对端通知按接收分片拆开，附带可用于补建 PG 的历史信息。
 void OSD::handle_fast_pg_notify(MOSDPGNotify* m)
 {
   dout(7) << __func__ << " " << *m << " from " << m->get_source() << dendl;
+  // 非 OSD 来源不能借通知创建 PG。
   if (!require_osd_peer(m)) {
     m->put();
     return;
   }
   int from = m->get_source().num();
   for (auto& p : m->get_pg_list()) {
+    // 使用接收分片定位目标，发送分片和连接特性随事件保留。
     spg_t pgid(p.info.pgid.pgid, p.to);
     enqueue_peering_evt(
       pgid,
@@ -9803,6 +10769,7 @@ void OSD::handle_fast_pg_notify(MOSDPGNotify* m)
 	    p,
 	    m->get_connection()->get_features()),
 	  true,
+	  // 创建基线使用查询版本，事件调度仍按发送版本判断。
 	  new PGCreateInfo(
 	    pgid,
 	    p.query_epoch,
@@ -9814,6 +10781,7 @@ void OSD::handle_fast_pg_notify(MOSDPGNotify* m)
   m->put();
 }
 
+// 按目标分片投递对端信息，事件自身没有附带创建参数。
 void OSD::handle_fast_pg_info(MOSDPGInfo* m)
 {
   dout(7) << __func__ << " " << *m << " from " << m->get_source() << dendl;
@@ -9822,6 +10790,7 @@ void OSD::handle_fast_pg_info(MOSDPGInfo* m)
     return;
   }
   int from = m->get_source().num();
+  // 保留发送和查询两个版本，让状态机判断回复是否仍适用。
   for (auto& p : m->pg_list) {
     enqueue_peering_evt(
       spg_t(p.info.pgid.pgid, p.to),
@@ -9837,6 +10806,7 @@ void OSD::handle_fast_pg_info(MOSDPGInfo* m)
   m->put();
 }
 
+// 将合法对端的移除请求转为逐 PG 的删除起始事件。
 void OSD::handle_fast_pg_remove(MOSDPGRemove *m)
 {
   dout(7) << __func__ << " " << *m << " from " << m->get_source() << dendl;
@@ -9844,6 +10814,7 @@ void OSD::handle_fast_pg_remove(MOSDPGRemove *m)
     m->put();
     return;
   }
+  // 各 PG 按消息版本自行推进删除，接收线程不直接删除集合。
   for (auto& pgid : m->pg_list) {
     enqueue_peering_evt(
       pgid,
@@ -9855,15 +10826,18 @@ void OSD::handle_fast_pg_remove(MOSDPGRemove *m)
   m->put();
 }
 
+// 将强制恢复或回填指令转换为各 PG 的状态变更。
 void OSD::handle_fast_force_recovery(MOSDForceRecovery *m)
 {
   dout(10) << __func__ << " " << *m << dendl;
+  // 来源必须是监视器或管理器，拒绝时归还消息。
   if (!require_mon_or_mgr_peer(m)) {
     m->put();
     return;
   }
   epoch_t epoch = get_osdmap_epoch();
   for (auto pgid : m->forced_pgs) {
+    // 回填分支优先，取消位决定撤销还是设置强制状态。
     if (m->options & OFR_BACKFILL) {
       if (m->options & OFR_CANCEL) {
 	enqueue_peering_evt(
@@ -9880,6 +10854,7 @@ void OSD::handle_fast_force_recovery(MOSDForceRecovery *m)
 	      epoch, epoch,
 	      PeeringState::SetForceBackfill())));
       }
+    // 未选回填时再判断恢复选项，同样区分设置与撤销。
     } else if (m->options & OFR_RECOVERY) {
       if (m->options & OFR_CANCEL) {
 	enqueue_peering_evt(
@@ -9901,20 +10876,24 @@ void OSD::handle_fast_force_recovery(MOSDForceRecovery *m)
   m->put();
 }
 
+// 对本地不存在的 PG 查询按请求类型构造空状态答复。
 void OSD::handle_pg_query_nopg(const MQuery& q)
 {
   spg_t pgid = q.pgid;
   dout(10) << __func__ << " " << pgid << dendl;
 
   OSDMapRef osdmap = get_osdmap();
+  // 池已不存在时不再回复旧查询。
   if (!osdmap->have_pg_pool(pgid.pool()))
     return;
 
   dout(10) << " pg " << pgid << " dne" << dendl;
   pg_info_t empty(spg_t(pgid.pgid, q.query.to));
+  // 只有仍可连接到发起查询的实例时才构造回信。
   ConnectionRef con = service.get_con_osd_cluster(q.from.osd, osdmap->get_epoch());
   if (con) {
     Message *m;
+    // 日志查询返回空日志，其余查询用空历史的通知回答。
     if (q.query.type == pg_query_t::LOG ||
 	q.query.type == pg_query_t::FULLLOG) {
       m = new MOSDPGLog(
@@ -9931,15 +10910,18 @@ void OSD::handle_pg_query_nopg(const MQuery& q)
       m = new MOSDPGNotify2(spg_t{pgid.pgid, q.query.from},
 			    std::move(notify));
     }
+    // 发出答复前按会话进度补齐地图。
     service.maybe_share_map(con.get(), osdmap);
     con->send_message(m);
   }
 }
 
+// 在指定延迟后重新检查 PG 可读性，事件保留原重置版本。
 void OSDService::queue_check_readable(spg_t spgid,
 				      epoch_t lpr,
 				      ceph::signedspan delay)
 {
+  // 零延迟直接入队，避免无谓地经过定时器。
   if (delay == ceph::signedspan::zero()) {
     osd->enqueue_peering_evt(
       spgid,
@@ -9948,6 +10930,7 @@ void OSDService::queue_check_readable(spg_t spgid,
 	  lpr, lpr,
 	  PeeringState::CheckReadable())));
   } else {
+    // 延迟路径只捕获标识和版本，到期后回到立即入队分支。
     mono_timer.add_event(
       delay,
       [this, spgid, lpr]() {
@@ -9960,39 +10943,49 @@ void OSDService::queue_check_readable(spg_t spgid,
 // =========================================================
 // RECOVERY
 
+// 持恢复锁按等待次序分配推送名额，每发出一项就重新核算剩余额度。
 void OSDService::_maybe_queue_recovery() {
+  // 调用者持续持锁，出队方即使立即运行也要等本轮登记完预留数才能归还。
   ceph_assert(ceph_mutex_is_locked_by_me(recovery_lock));
   uint64_t available_pushes;
   while (!awaiting_throttle.empty() &&
 	 _recover_now(&available_pushes)) {
+    // 单轮启动数量同时受全局余量和单次启动上限约束。
     uint64_t to_start = std::min(
       available_pushes,
       cct->_conf->osd_recovery_max_single_start);
+    // 将队首连同名额交给调度器，再从限流等待队列移除。
     _queue_for_recovery(awaiting_throttle.front(), to_start);
     awaiting_throttle.pop_front();
     dout(10) << __func__ << " starting " << to_start
 	     << ", recovery_ops_reserved " << recovery_ops_reserved
 	     << " -> " << (recovery_ops_reserved + to_start) << dendl;
+    // 已排队的名额也占用并发预算，防止下一轮重复分配。
     recovery_ops_reserved += to_start;
   }
 }
 
+// 判断当前是否允许恢复，可选地返回尚可预留的推送数量。
 bool OSDService::_recover_now(uint64_t *available_pushes)
 {
+  // 预先将输出置零，使所有拒绝分支都不会留下旧额度。
   if (available_pushes)
       *available_pushes = 0;
 
+  // 启动延迟尚未结束时即使有空位也不能恢复。
   if (ceph_clock_now() < defer_recovery_until) {
     dout(15) << __func__ << " defer until " << defer_recovery_until << dendl;
     return false;
   }
 
+  // 地图或管理路径暂停恢复时保留等待队列。
   if (recovery_paused) {
     dout(15) << __func__ << " paused" << dendl;
     return false;
   }
 
   uint64_t max = osd->get_recovery_max_active();
+  // 同时扣除在途工作和队列中已预留的名额，避免无符号减法下溢。
   if (max <= recovery_ops_active + recovery_ops_reserved) {
     dout(15) << __func__ << " active " << recovery_ops_active
 	     << " + reserved " << recovery_ops_reserved
@@ -10000,16 +10993,19 @@ bool OSDService::_recover_now(uint64_t *available_pushes)
     return false;
   }
 
+  // 查询者只关心能否启动时可省略输出指针。
   if (available_pushes)
     *available_pushes = max - recovery_ops_active - recovery_ops_reserved;
 
   return true;
 }
 
+// 按本机 PG 数均分日志条目预算，再用每个 PG 的上下限约束。
 unsigned OSDService::get_target_pg_log_entries() const
 {
   auto num_pgs = osd->get_num_pgs();
   auto target = cct->_conf->osd_target_pg_log_entries_per_osd;
+  // 未启用总预算或尚无 PG 时直接采用最小条目数。
   if (num_pgs > 0 && target > 0) {
     // target an even spread of our budgeted log entries across all
     // PGs.  note that while we only get to control the entry count
@@ -10026,6 +11022,7 @@ unsigned OSDService::get_target_pg_log_entries() const
   }
 }
 
+// 执行一批已预留的恢复工作，延时重排时连同配额一起移交。
 void OSD::do_recovery(
   PG *pg, epoch_t queued, uint64_t reserved_pushes, int priority,
   ThreadPool::TPHandle &handle)
@@ -10040,18 +11037,22 @@ void OSD::do_recovery(
    * queue_recovery_after_sleep. (osd_recovery_sleep_degraded will be
    * used instead of osd_recovery_sleep when pg is degraded)
    */
+  // 降级 PG 使用单独的秒数配置，其他情况用常规恢复间隔。
   float recovery_sleep = pg->is_degraded() 
                         ? get_osd_recovery_sleep_degraded() 
                         : get_osd_recovery_sleep();
   {
+    // 休眠锁串行保护共享调度时刻及下一次是否需要延时的标志。
     std::lock_guard l(service.sleep_lock);
     if (recovery_sleep > 0 && service.recovery_needs_sleep) {
+      // 回调持有 PG 引用、原版本和预留数，等待期间不归还这批名额。
       PGRef pgref(pg);
       auto recovery_requeue_callback = new LambdaContext(
 	[this, pgref, queued, reserved_pushes, priority](int r) {
         dout(20) << "do_recovery wake up at "
                  << ceph_clock_now()
 	         << ", re-queuing recovery" << dendl;
+	// 计时到期后重新持锁，清除休眠标志并按原优先级重排。
 	std::lock_guard l(service.sleep_lock);
         service.recovery_needs_sleep = false;
         service.queue_recovery_after_sleep(pgref.get(), queued, reserved_pushes, priority);
@@ -10061,11 +11062,13 @@ void OSD::do_recovery(
       // has been scheduled in the past. The next recovery op is scheduled after
       // completing the sleep from now.
 
+      // 从当前时刻与上次计划时刻中较晚者起算，避免多批同时到期。
       if (auto now = ceph::real_clock::now();
 	  service.recovery_schedule_time < now) {
         service.recovery_schedule_time = now;
       }
       service.recovery_schedule_time += ceph::make_timespan(recovery_sleep);
+      // 将重排交给定时器，提前返回绕过本次配额释放。
       service.sleep_timer.add_event_at(service.recovery_schedule_time,
 				       recovery_requeue_callback);
       dout(20) << "Recovery event scheduled at "
@@ -10076,10 +11079,12 @@ void OSD::do_recovery(
 
   {
     {
+      // 本轮准备实际执行，让后续恢复再次遵守间隔。
       std::lock_guard l(service.sleep_lock);
       service.recovery_needs_sleep = true;
     }
 
+    // 排队后 PG 已重置时跳过旧任务，仍走统一归还路径。
     if (pg->pg_has_reset_since(queued)) {
       goto out;
     }
@@ -10089,10 +11094,12 @@ void OSD::do_recovery(
     dout(20) << "  active was " << service.recovery_oids[pg->pg_id] << dendl;
 #endif
 
+    // 让 PG 在预留上限内启动恢复，实际启动数另行统计。
     bool do_unfound = pg->start_recovery_ops(reserved_pushes, handle, &started);
     dout(10) << "do_recovery started " << started << "/" << reserved_pushes
 	     << " on " << *pg << dendl;
 
+    // 若需寻找缺失对象的来源，收集查询并移交状态机上下文。
     if (do_unfound) {
       PeeringCtx rctx;
       rctx.handle = &handle;
@@ -10103,9 +11110,11 @@ void OSD::do_recovery(
 
  out:
   ceph_assert(started <= reserved_pushes);
+  // 已启动的操作另计在途数，本批全部预留都可归还。
   service.release_reserved_pushes(reserved_pushes);
 }
 
+// 在恢复锁内登记实际启动的对象恢复，与队列预留分开计数。
 void OSDService::start_recovery_op(PG *pg, const hobject_t& soid)
 {
   std::lock_guard l(recovery_lock);
@@ -10122,6 +11131,7 @@ void OSDService::start_recovery_op(PG *pg, const hobject_t& soid)
 #endif
 }
 
+// 对象恢复结束时扣减在途计数，并尝试唤起下一批等待工作。
 void OSDService::finish_recovery_op(PG *pg, const hobject_t& soid, bool dequeue)
 {
   std::lock_guard l(recovery_lock);
@@ -10141,9 +11151,11 @@ void OSDService::finish_recovery_op(PG *pg, const hobject_t& soid, bool dequeue)
   recovery_oids[pg->pg_id].erase(soid);
 #endif
 
+  // 持恢复锁重新分配刚腾出的名额。
   _maybe_queue_recovery();
 }
 
+// 常规路径通过本地或远端是否持有预约判断恢复活动。
 bool OSDService::is_recovery_active()
 {
   if (cct->_conf->osd_debug_pretend_recovery_active) {
@@ -10152,6 +11164,7 @@ bool OSDService::is_recovery_active()
   return local_reserver.has_reservation() || remote_reserver.has_reservation();
 }
 
+// 在恢复锁内归还排队名额并立即重查限流队列。
 void OSDService::release_reserved_pushes(uint64_t pushes)
 {
   std::lock_guard l(recovery_lock);
@@ -10159,6 +11172,7 @@ void OSDService::release_reserved_pushes(uint64_t pushes)
 	   << recovery_ops_reserved << " -> " << (recovery_ops_reserved-pushes)
 	   << dendl;
   ceph_assert(recovery_ops_reserved >= pushes);
+  // 扣减的是预留数，已经启动的对象由完成路径另行扣减。
   recovery_ops_reserved -= pushes;
   _maybe_queue_recovery();
 }
@@ -10166,6 +11180,7 @@ void OSDService::release_reserved_pushes(uint64_t pushes)
 // =========================================================
 // OPS
 
+// 以客户端连接是否仍然存活判断请求能否丢弃。
 bool OSD::op_is_discardable(const MOSDOp *op)
 {
   // drop client request if they are not connected and can't get the
@@ -10176,10 +11191,13 @@ bool OSD::op_is_discardable(const MOSDOp *op)
   return false;
 }
 
+// 将已定位的请求及发送版本封装成分片工作队列接收的调度项。
 void OSD::enqueue_op(spg_t pg, OpRequestRef&& op, epoch_t epoch)
 {
+  // 沿用消息接收时间，使入队前的会话等待也计入延迟。
   const utime_t stamp = op->get_req()->get_recv_stamp();
   const utime_t latency = ceph_clock_now() - stamp;
+  // 优先级和成本取自消息，来源实体编号作为调度所有者。
   const unsigned priority = op->get_req()->get_priority();
   const int cost = op->get_req()->get_cost();
   const uint64_t owner = op->get_req()->get_source().num();
@@ -10203,14 +11221,18 @@ void OSD::enqueue_op(spg_t pg, OpRequestRef&& op, epoch_t epoch)
     {"type", type}
     });
 
+  // 标记开始排队，此时尚未取得目标 PG 锁。
   op->mark_queued_for_pg();
   logger->tinc(l_osd_op_before_queue_op_lat, latency);
+  // 推送、拉取、回填和扫描等恢复消息先分类型统计排队时间，再进入相同的 dequeue_op 路径。
   if (PGRecoveryMsg::is_recovery_msg(op)) {
+    // 恢复网络消息已有请求引用，与携带预留推送数的 PGRecovery 工作分开调度。
     op_shardedwq.queue(
       OpSchedulerItem(
         unique_ptr<OpSchedulerItem::OpQueueable>(new PGRecoveryMsg(pg, std::move(op))),
         cost, priority, stamp, owner, epoch));
   } else {
+    // 普通工作项接管请求引用，出队后由 PGOpItem 调用 dequeue_op。
     op_shardedwq.queue(
       OpSchedulerItem(
         unique_ptr<OpSchedulerItem::OpQueueable>(new PGOpItem(pg, std::move(op))),
@@ -10218,9 +11240,11 @@ void OSD::enqueue_op(spg_t pg, OpRequestRef&& op, epoch_t epoch)
   }
 }
 
+// 对等事件以发送版本参与等图判断，使用独立配置的优先级。
 void OSD::enqueue_peering_evt(spg_t pgid, PGPeeringEventRef evt)
 {
   dout(15) << __func__ << " " << pgid << " " << evt->get_desc() << dendl;
+  // 固定成本为十且所有者为零，目标分片决定与哪些工作串行。
   op_shardedwq.queue(
     OpSchedulerItem(
       unique_ptr<OpSchedulerItem::OpQueueable>(new PGPeeringItem(pgid, evt)),
@@ -10234,6 +11258,7 @@ void OSD::enqueue_peering_evt(spg_t pgid, PGPeeringEventRef evt)
 /*
  * NOTE: dequeue called in worker thread, with pg lock
  */
+// 工作线程持有 PG 锁进入，普通工作项在此函数返回后解锁。
 void OSD::dequeue_op(
   PGRef pg, OpRequestRef op,
   ThreadPool::TPHandle &handle)
@@ -10244,6 +11269,7 @@ void OSD::dequeue_op(
   OID_EVENT_TRACE_WITH_MSG(m, "DEQUEUE_OP_BEGIN", false);
 
   utime_t now = ceph_clock_now();
+  // 记录实际出队时间，下面的延迟从接收消息时起算。
   op->set_dequeued_time(now);
 
   utime_t latency = now - m->get_recv_stamp();
@@ -10256,16 +11282,20 @@ void OSD::dequeue_op(
 
   logger->tinc(l_osd_op_before_dequeue_op_lat, latency);
 
+  // 以发送版本为对端进度下界，按该 PG 已采用的地图尝试补发。
   service.maybe_share_map(m->get_connection().get(),
 			  pg->get_osdmap(),
 			  op->sent_epoch);
 
+  // 删除中的 PG 不再承接请求，提前返回仍由外层工作项解锁。
   if (pg->is_deleting())
     return;
 
+  // 到达 PG 只标记分发进度，不能据此认定操作已完成。
   op->mark_reached_pg();
   op->osd_trace.event("dequeue_op");
 
+  // 已有同来源积压时先保序，否则最低版本不足会挂入 PG 的 waiting_for_map 并请求补图。
   pg->do_request(op, handle);
 
   // finish
@@ -10275,15 +11305,18 @@ void OSD::dequeue_op(
 }
 
 
+// 以分片当前地图为推进目标，再将事件交给 PG 状态机。
 void OSD::dequeue_peering_evt(
   OSDShard *sdata,
   PG *pg,
   PGPeeringEventRef evt,
   ThreadPool::TPHandle& handle)
 {
+  // 在处理时读取分片图快照，可能已经晚于事件最初排队的版本。
   auto curmap = sdata->get_osdmap();
   bool need_up_thru = false;
   epoch_t same_interval_since = 0;
+  // 没有 PG 时只接受能直接构造缺失答复的查询。
   if (!pg) {
     if (const MQuery *q = dynamic_cast<const MQuery*>(evt->evt.get())) {
       handle_pg_query_nopg(*q);
@@ -10292,28 +11325,37 @@ void OSD::dequeue_peering_evt(
       ceph_abort();
     }
   } else {
+    // 收集本轮状态转换产生的消息和事务，并传入工作线程超时句柄。
     PeeringCtx rctx;
     rctx.handle = &handle;
+    // 只有推进成功才投递原事件，合并等路径可能已释放 PG 锁。
     if (advance_pg(curmap->get_epoch(), pg, handle, rctx)) {
+      // 先追图再交给状态机，由状态机根据推进后的区间判断事件是否仍有效。
       pg->do_peering_event(evt, rctx);
+      // 事件已删除 PG 时立即解锁返回，跳过常规上下文分发。
       if (pg->is_deleted()) {
 	pg->unlock();
 	return;
       }
+      // 先移交本轮产生的消息和事务，再在锁内取出上报所需的区间信息。
       dispatch_context(rctx, pg, curmap, &handle);
       need_up_thru = pg->get_need_up_thru();
       same_interval_since = pg->get_same_interval_since();
+      // 上报所需字段已复制到局部变量，后续与监视器通信无需继续持锁。
       pg->unlock();
     }
   }
 
+  // 释放 PG 锁后才向监视器申请延长存活区间。
   if (need_up_thru) {
     queue_want_up_thru(same_interval_since);
   }
 
+  // 一并发送积累的临时放置请求。
   service.send_pg_temp();
 }
 
+// 把一次分批删除调度转为状态机的 DeleteSome 事件。
 void OSD::dequeue_delete(
   OSDShard *sdata,
   PG *pg,
@@ -10334,6 +11376,7 @@ void OSD::dequeue_delete(
 
 // --------------------------------
 
+// 列出 OSD 需要接收动态变更通知的配置键。
 std::vector<std::string> OSD::get_tracked_keys() const noexcept
 {
   return {
@@ -10398,6 +11441,7 @@ std::vector<std::string> OSD::get_tracked_keys() const noexcept
   };
 }
 
+// 在全局锁内将本轮配置变化应用到名额、缓存和消息接入限制。
 void OSD::handle_conf_change(const ConfigProxy& conf,
 			     const std::set <std::string> &changed)
 {
@@ -10407,6 +11451,7 @@ void OSD::handle_conf_change(const ConfigProxy& conf,
       changed.count("osd_recovery_max_active") ||
       changed.count("osd_recovery_max_active_hdd") ||
       changed.count("osd_recovery_max_active_ssd")) {
+    // 先让调度策略接管恢复设置，未接管时才直接调整两端回填名额。
     if (!maybe_override_options_for_qos(&changed) &&
         changed.count("osd_max_backfills")) {
       // Scheduler is not "mclock". Fallback to earlier behavior
@@ -10414,6 +11459,7 @@ void OSD::handle_conf_change(const ConfigProxy& conf,
       service.remote_reserver.set_max(cct->_conf->osd_max_backfills);
     }
   }
+  // 任一后台休眠配置改变都需重查是否由调度器统一限速。
   if (changed.count("osd_delete_sleep") ||
       changed.count("osd_delete_sleep_hdd") ||
       changed.count("osd_delete_sleep_ssd") ||
@@ -10433,10 +11479,12 @@ void OSD::handle_conf_change(const ConfigProxy& conf,
       changed.count("osd_recovery_sleep_degraded_hybrid")) {
     maybe_override_sleep_options_for_qos();
   }
+  // 本地和远端名额同时更新可接受的最低恢复优先级。
   if (changed.count("osd_min_recovery_priority")) {
     service.local_reserver.set_min_priority(cct->_conf->osd_min_recovery_priority);
     service.remote_reserver.set_min_priority(cct->_conf->osd_min_recovery_priority);
   }
+  // 快照裁剪并发按 PG 数限制，清理预约使用另一套上限。
   if (changed.count("osd_max_trimming_pgs")) {
     service.snap_reserver.set_max(cct->_conf->osd_max_trimming_pgs);
   }
@@ -10465,6 +11513,7 @@ void OSD::handle_conf_change(const ConfigProxy& conf,
   if (changed.count("osd_enable_op_tracker")) {
       op_tracker.set_tracking(cct->_conf->osd_enable_op_tracker);
   }
+  // 三种地图缓存一起调整容量，保持版本保留策略一致。
   if (changed.count("osd_map_cache_size")) {
     service.map_cache.set_size(cct->_conf->osd_map_cache_size);
     service.map_bl_cache.set_size(cct->_conf->osd_map_cache_size);
@@ -10481,6 +11530,7 @@ void OSD::handle_conf_change(const ConfigProxy& conf,
       changed.count("fsid")) {
     update_log_config();
   }
+  // 更新收图背压系数，下次检查时与当前缓存容量共同计算上限。
   if (changed.count("osd_pg_epoch_max_lag_factor")) {
     m_osd_pg_epoch_max_lag_factor = conf.get_val<double>(
       "osd_pg_epoch_max_lag_factor");
@@ -10494,11 +11544,13 @@ void OSD::handle_conf_change(const ConfigProxy& conf,
   }
 #endif
 
+  // 重新计算恢复延期后立即唤起队列，缩短等待时无需等下轮周期任务。
   if (changed.count("osd_recovery_delay_start")) {
     service.defer_recovery(cct->_conf->osd_recovery_delay_start);
     service.kick_recovery_queue();
   }
 
+  // 客户端消息条数和总字节数分别限流，只更新策略中已有的限流器。
   if (changed.count("osd_client_message_cap")) {
     uint64_t newval = cct->_conf->osd_client_message_cap;
     Messenger::Policy pol = client_messenger->get_policy(entity_name_t::TYPE_CLIENT);
@@ -10513,10 +11565,12 @@ void OSD::handle_conf_change(const ConfigProxy& conf,
       pol.throttler_bytes->reset_max(newval);
     }
   }
+  // 更新允许跟踪的干净区间数，限制对象恢复元数据规模。
   if (changed.count("osd_object_clean_region_max_num_intervals")) {
     ObjectCleanRegions::set_max_num_intervals(cct->_conf->osd_object_clean_region_max_num_intervals);
   }
 
+  // 清理周期或随机分布变化时通知清理服务重新评估计划。
   if (changed.count("osd_scrub_min_interval") ||
       changed.count("osd_scrub_max_interval") ||
       changed.count("osd_deep_scrub_interval") ||
@@ -10533,10 +11587,12 @@ void OSD::handle_conf_change(const ConfigProxy& conf,
   }
 
   check_config();
+  // 异步线程数变化时先停止原执行池，再按新数量启动。
   if (changed.count("osd_asio_thread_count")) {
     service.poolctx.stop();
     service.poolctx.start(conf.get_val<std::uint64_t>("osd_asio_thread_count"));
   }
+  // 工作超时和强制退出超时独立更新，供工作线程刷新监控使用。
   if (changed.count("osd_op_thread_timeout")) {
     op_shardedwq.set_timeout(g_conf().get_val<int64_t>("osd_op_thread_timeout"));
   }
@@ -10642,6 +11698,7 @@ void OSD::maybe_override_max_osd_capacity_for_qos()
   }
 }
 
+// 判断恢复选项是否由时钟调度器接管，返回值供配置回调避免重复应用。
 bool OSD::maybe_override_options_for_qos(const std::set<std::string> *changed)
 {
   // Override options only if the scheduler enabled is mclock and the
@@ -10655,7 +11712,9 @@ bool OSD::maybe_override_options_for_qos(const std::set<std::string> *changed)
     };
 
     // Check if we were called because of a configuration change
+    // 非空变更集合表示运行时更新，空指针则走启动默认值路径。
     if (changed != nullptr) {
+      // 允许覆盖时把新的回填上限同时交给本地及远端预约器。
       if (cct->_conf.get_val<bool>("osd_mclock_override_recovery_settings")) {
         if (changed->count("osd_max_backfills")) {
           dout(1) << __func__ << " Set local and remote max backfills to "
@@ -10667,6 +11726,7 @@ bool OSD::maybe_override_options_for_qos(const std::set<std::string> *changed)
         // Recovery options change was attempted without setting
         // the 'osd_mclock_override_recovery_settings' option.
         // Find the key to remove from the configuration db.
+        // 未允许覆盖时准备全体 OSD 和当前实例两个配置作用域，后续向这两处请求移除覆盖值。
         static const std::vector<std::string> osds = {
           "osd",
           "osd." + std::to_string(whoami)
@@ -10675,6 +11735,7 @@ bool OSD::maybe_override_options_for_qos(const std::set<std::string> *changed)
           // Remove the current entry from the configuration if
           // different from its default value.
           auto val = recovery_qos_defaults.find(key);
+          // 仅对受控且偏离默认值的键发出移除请求。
           if (val != recovery_qos_defaults.end() &&
             cct->_conf.get_val<uint64_t>(key) != val->second) {
             for (auto osd : osds) {
@@ -10687,6 +11748,7 @@ bool OSD::maybe_override_options_for_qos(const std::set<std::string> *changed)
 
               dout(1) << __func__ << " Removing Key: " << key
                       << " for " << osd << " from Mon db" << dendl;
+              // 异步请求监视器移除覆盖值，此处不等待配置传播完成。
               monc->start_mon_command({std::move(cmd)}, {}, nullptr, nullptr, nullptr);
             }
 
@@ -10709,6 +11771,7 @@ bool OSD::maybe_override_options_for_qos(const std::set<std::string> *changed)
        * config options to either the mClock defaults or retain their respective
        * overridden values before the osd was restarted.
        */
+      // 启动时逐项设置调度默认值，保留更高配置层级已经指定的值。
       for (auto opt : recovery_qos_defaults) {
         /**
          * Note: set_val_default doesn't overwrite an option if it was earlier
@@ -10721,6 +11784,7 @@ bool OSD::maybe_override_options_for_qos(const std::set<std::string> *changed)
         dout(1) << __func__ << " "
                 << opt.first << " set to " << opt_val
                 << dendl;
+        // 预约器采用配置系统最终读回的回填上限。
         if (opt.first == "osd_max_backfills") {
           service.local_reserver.set_max(opt_val);
           service.remote_reserver.set_max(opt_val);
@@ -10732,6 +11796,7 @@ bool OSD::maybe_override_options_for_qos(const std::set<std::string> *changed)
   return false;
 }
 
+// 时钟调度器负责控制后台工作速率，清零各介质额外的休眠间隔。
 void OSD::maybe_override_sleep_options_for_qos()
 {
   // Override options only if the scheduler enabled is mclock and the
@@ -10745,12 +11810,14 @@ void OSD::maybe_override_sleep_options_for_qos()
     cct->_conf.set_val("osd_recovery_sleep_hybrid", std::to_string(0));
 
     // Disable recovery sleep for pg degraded
+    // 降级恢复另有一组回退配置，也需一同清零。
     cct->_conf.set_val("osd_recovery_sleep_degraded", std::to_string(0));
     cct->_conf.set_val("osd_recovery_sleep_degraded_hdd", std::to_string(0));
     cct->_conf.set_val("osd_recovery_sleep_degraded_ssd", std::to_string(0));
     cct->_conf.set_val("osd_recovery_sleep_degraded_hybrid", std::to_string(0));
 
     // Disable delete sleep
+    // 删除、快照裁剪及清理同样不再叠加固定延时。
     cct->_conf.set_val("osd_delete_sleep", std::to_string(0));
     cct->_conf.set_val("osd_delete_sleep_hdd", std::to_string(0));
     cct->_conf.set_val("osd_delete_sleep_ssd", std::to_string(0));
@@ -10807,6 +11874,7 @@ void OSD::mon_cmd_set_config(const std::string &key, const std::string &val)
   monc->start_mon_command({std::move(cmd)}, {}, nullptr, nullptr, on_finish);
 }
 
+// 各分片构造时共用同一策略，因此可从零号分片查询实际队列类型。
 op_queue_type_t OSD::osd_op_queue_type() const
 {
   /**
@@ -10840,12 +11908,14 @@ void OSD::check_config()
 
 // --------------------------------
 
+// 等待内部对象客户端刷新地图，再读出它当前持有的版本。
 epoch_t OSD::get_latest_osdmap()
 {
   dout(10) << fmt::format("{} -- start", __func__) << dendl;
 
   boost::system::error_code ec;
   service.objecter->wait_for_latest_osdmap(ceph::async::use_blocked[ec]);
+  // 等待错误保存在局部错误码中，本函数仍返回可读到的版本。
   const epoch_t epoch =
     service.objecter->with_osdmap(std::mem_fn(&OSDMap::get_epoch));
 
@@ -10915,49 +11985,61 @@ MetricPayload OSD::get_perf_reports() {
 #undef dout_prefix
 #define dout_prefix *_dout << "osd." << osd->get_nodeid() << ":" << shard_id << "." << __func__ << " "
 
+// 将 PG 与槽位双向绑定，同时纳入本分片的版本索引。
 void OSDShard::_attach_pg(OSDShardPGSlot *slot, PG *pg)
 {
   dout(10) << pg->pg_id << " " << pg << dendl;
   slot->pg = pg;
   pg->osd_shard = this;
   pg->pg_slot = slot;
+  // 只在实际挂接 PG 时增加计数，空等待槽不计入。
   osd->inc_num_pgs();
 
+  // 以 PG 自身已推进到的版本排序，供切图方查找最慢的 PG。
   slot->epoch = pg->get_osdmap_epoch();
   pg_slots_by_epoch.insert(*slot);
 }
 
+// 断开双向关联并移除版本索引，槽位本身仍可保留等待项。
 void OSDShard::_detach_pg(OSDShardPGSlot *slot)
 {
   dout(10) << slot->pg->pg_id << " " << slot->pg << dendl;
+  // 先清除反向指针再释放槽位持有的 PG 引用。
   slot->pg->osd_shard = nullptr;
   slot->pg->pg_slot = nullptr;
+  // 清空槽位的强引用后更新本机已挂接总数。
   slot->pg = nullptr;
   osd->dec_num_pgs();
 
+  // 移除索引节点后把零留给空槽，零值不再参与最小版本比较。
   pg_slots_by_epoch.erase(pg_slots_by_epoch.iterator_to(*slot));
   slot->epoch = 0;
+  // 移走最慢的 PG 也可能满足版本屏障，通知等待方重新取最小值。
   if (waiting_for_min_pg_epoch) {
     min_pg_epoch_cond.notify_all();
   }
 }
 
+// 在分片锁内调整有序索引，避免读者看到更新到一半的排序键。
 void OSDShard::update_pg_epoch(OSDShardPGSlot *slot, epoch_t e)
 {
   std::lock_guard l(shard_lock);
   dout(30) << "min was " << pg_slots_by_epoch.begin()->epoch
 	   << " on " << pg_slots_by_epoch.begin()->pg->pg_id << dendl;
+  // 必须先摘除节点再改版本，最后按新键插回。
   pg_slots_by_epoch.erase(pg_slots_by_epoch.iterator_to(*slot));
   dout(20) << slot->pg->pg_id << " " << slot->epoch << " -> " << e << dendl;
   slot->epoch = e;
   pg_slots_by_epoch.insert(*slot);
   dout(30) << "min is now " << pg_slots_by_epoch.begin()->epoch
 	   << " on " << pg_slots_by_epoch.begin()->pg->pg_id << dendl;
+  // 各等待者目标可能不同，统一唤醒后各自重查。
   if (waiting_for_min_pg_epoch) {
     min_pg_epoch_cond.notify_all();
   }
 }
 
+// 在同一把分片锁下读取最小版本，零表示没有挂接的 PG。
 epoch_t OSDShard::get_min_pg_epoch()
 {
   std::lock_guard l(shard_lock);
@@ -10968,13 +12050,19 @@ epoch_t OSDShard::get_min_pg_epoch()
   return p->epoch;
 }
 
+// 等待本分片所有已挂接的 PG 至少推进到指定版本。
 void OSDShard::wait_min_pg_epoch(epoch_t need)
 {
+  // 在分片锁内登记并检查条件，避免检查后睡眠前错过版本变化。
   std::unique_lock l{shard_lock};
+  // 在锁内登记等待者，使更新和摘除路径知道是否需要通知。
   ++waiting_for_min_pg_epoch;
+  // 睡眠时释放分片锁，醒后重新持锁检查最慢的 PG。
   min_pg_epoch_cond.wait(l, [need, this] {
+    // 空分片没有需要继续追图的 PG。
     if (pg_slots_by_epoch.empty()) {
       return true;
+    // 索引首项已达标就意味着其余已挂接 PG 也不落后于目标。
     } else if (pg_slots_by_epoch.begin()->epoch >= need) {
       return true;
     } else {
@@ -10983,13 +12071,16 @@ void OSDShard::wait_min_pg_epoch(epoch_t need)
       return false;
     }
   });
+  // 退出屏障后撤销本线程的等待计数。
   --waiting_for_min_pg_epoch;
 }
 
+// 取所有槽位等待的最高对等事件版本，普通请求不参与这个上界。
 epoch_t OSDShard::get_max_waiting_epoch()
 {
   std::lock_guard l(shard_lock);
   epoch_t r = 0;
+  // 每个槽位的版本桶已有序，只需查看最后一桶。
   for (auto& i : pg_slots) {
     if (!i.second->waiting_peering.empty()) {
       r = std::max(r, i.second->waiting_peering.rbegin()->first);
@@ -10998,14 +12089,18 @@ epoch_t OSDShard::get_max_waiting_epoch()
   return r;
 }
 
+// 发布分片新图，重排可重试的事件并汇总被丢弃工作的恢复配额。
 void OSDShard::consume_map(
   const OSDMapRef& new_osdmap,
   unsigned *pushes_to_free)
 {
+  // 分片锁覆盖换图和槽位扫描，工作线程不能在两者之间取走等待项。
   std::lock_guard l(shard_lock);
   OSDMapRef old_osdmap;
   {
+    // 另用地图锁与只读取分片地图的线程同步引用替换。
     std::lock_guard l(osdmap_lock);
+    // 暂留旧引用，后续对比时可区分首次安装与正常换图。
     old_osdmap = std::move(shard_osdmap);
     shard_osdmap = new_osdmap;
   }
@@ -11016,16 +12111,19 @@ void OSDShard::consume_map(
 
   // check slots
   auto p = pg_slots.begin();
+  // 遍历时可能删除空槽，删除分支用返回的迭代器继续。
   while (p != pg_slots.end()) {
     OSDShardPGSlot *slot = p->second.get();
     const spg_t& pgid = p->first;
     dout(20) << __func__ << " " << pgid << dendl;
+    // 分裂子项由父 PG 完成分裂后登记，此处不能提前清空占位。
     if (!slot->waiting_for_split.empty()) {
       dout(20) << __func__ << "  " << pgid
 	       << " waiting for split " << slot->waiting_for_split << dendl;
       ++p;
       continue;
     }
+    // 合并目标版本尚未到达时也保留槽位。
     if (slot->waiting_for_merge_epoch > new_osdmap->get_epoch()) {
       dout(20) << __func__ << "  " << pgid
 	       << " waiting for merge by epoch " << slot->waiting_for_merge_epoch
@@ -11033,24 +12131,29 @@ void OSDShard::consume_map(
       ++p;
       continue;
     }
+    // 优先检查对等事件，因为它可能负责创建普通请求所等待的 PG。
     if (!slot->waiting_peering.empty()) {
       epoch_t first = slot->waiting_peering.begin()->first;
+      // 最早一桶到期就重排整个槽位，较新的事件出队后可再次等待。
       if (first <= new_osdmap->get_epoch()) {
 	dout(20) << __func__ << "  " << pgid
 		 << " pending_peering first epoch " << first
 		 << " <= " << new_osdmap->get_epoch() << ", requeueing" << dendl;
+	// 唤醒会把同槽普通项和已取出项也送回调度器，实际执行前还需复查。
 	queued += _wake_pg_slot(pgid, slot);
       }
       ++p;
       continue;
     }
     if (!slot->waiting.empty()) {
+      // 新图仍把该分片分给本机时只保留普通等待项，单靠版本推进不会将它们重新入队。
       if (new_osdmap->is_up_acting_osd_shard(pgid, osd->get_nodeid())) {
 	dout(20) << __func__ << "  " << pgid << " maps to us, keeping"
 		 << dendl;
 	++p;
 	continue;
       }
+      // 已不归本机时只丢弃队首起版本不超过新图的连续区间。
       while (!slot->waiting.empty() &&
 	     slot->waiting.front().get_map_epoch() <= new_osdmap->get_epoch()) {
 	auto& qi = slot->waiting.front();
@@ -11062,10 +12165,13 @@ void OSDShard::consume_map(
 		 << (qi.get_map_epoch() < new_osdmap->get_epoch() ? "stale" :
 		     "misdirected")
 		 << ", dropping" << dendl;
+        // 销毁工作项前累计预留推送数，由外层退出分片锁后统一归还。
         *pushes_to_free += qi.get_reserved_pushes();
+	// 配额已经转入外层统计，此时移除队首并释放其中持有的请求。
 	slot->waiting.pop_front();
       }
     }
+    // 没有等待请求、占用线程、待分裂版本及 PG 时才回收该槽。
     if (slot->waiting.empty() &&
 	slot->num_running == 0 &&
 	slot->waiting_for_split.empty() &&
@@ -11077,6 +12183,7 @@ void OSDShard::consume_map(
 
     ++p;
   }
+  // 有重排工作才通知，单项唤醒一个线程，多项允许并发竞争。
   if (queued) {
     std::lock_guard l{sdata_wait_lock};
     if (queued == 1)
@@ -11086,6 +12193,7 @@ void OSDShard::consume_map(
   }
 }
 
+// 将槽内工作移回调度器前端，返回移交数量供调用方决定如何通知。
 int OSDShard::_wake_pg_slot(
   spg_t pgid,
   OSDShardPGSlot *slot)
@@ -11095,13 +12203,16 @@ int OSDShard::_wake_pg_slot(
 	   << " to_process " << slot->to_process
 	   << " waiting " << slot->waiting
 	   << " waiting_peering " << slot->waiting_peering << dendl;
+  // 先逆序前插已出调度器但还没拿到 PG 锁的工作。
   for (auto i = slot->to_process.rbegin();
        i != slot->to_process.rend();
        ++i) {
     scheduler->enqueue_front(std::move(*i));
     count++;
   }
+  // 调度器已接管原待取项，清空留下的已移动元素。
   slot->to_process.clear();
+  // 再逆序前插普通等待项，使它们先于刚取出的同类工作重试。
   for (auto i = slot->waiting.rbegin();
        i != slot->waiting.rend();
        ++i) {
@@ -11109,22 +12220,27 @@ int OSDShard::_wake_pg_slot(
     count++;
   }
   slot->waiting.clear();
+  // 从高版本到低版本逐桶前插对等事件，未到期的桶也会移出，出队时再检查。
   for (auto i = slot->waiting_peering.rbegin();
        i != slot->waiting_peering.rend();
        ++i) {
     // this is overkill; we requeue everything, even if some of these
     // items are waiting for maps we don't have yet.  FIXME, maybe,
     // someday, if we decide this inefficiency matters
+    // 桶内也逆序前插以保留同版本事件原来的次序。
     for (auto j = i->second.rbegin(); j != i->second.rend(); ++j) {
       scheduler->enqueue_front(std::move(*j));
       count++;
     }
   }
+  // 各版本桶都已迁出，后续仍缺图的事件将重新建桶。
   slot->waiting_peering.clear();
+  // 即使槽中又出现新工作，旧线程也能凭序号变化识别这次重排。
   ++slot->requeue_seq;
   return count;
 }
 
+// 对照分片旧图和目标图，为本地槽位收集跨版本的分裂与合并。
 void OSDShard::identify_splits_and_merges(
   const OSDMapRef& as_of_osdmap,
   set<pair<spg_t,epoch_t>> *split_pgs,
@@ -11132,15 +12248,18 @@ void OSDShard::identify_splits_and_merges(
 {
   std::lock_guard l(shard_lock);
   dout(20) << __func__ << " " << pg_slots.size() << " slots" << dendl;
+  // 首次安装地图时还没有可供比较的旧布局。
   if (shard_osdmap) {
     for (auto& i : pg_slots) {
       dout(20) << __func__ << " slot pgid:" << i.first << "slot:" << i.second.get() << dendl;
       const spg_t& pgid = i.first;
       auto *slot = i.second.get();
+      // 已挂接的 PG 既可能分出子项，也可能参与合并。
       if (slot->pg) {
 	osd->service.identify_splits_and_merges(
 	  shard_osdmap, as_of_osdmap, pgid,
 	  split_pgs, merge_pgs);
+      // 尚未创建的分裂子项也可能再次分裂，只追踪其后代。
       } else if (!slot->waiting_for_split.empty()) {
 	osd->service.identify_splits_and_merges(
 	  shard_osdmap, as_of_osdmap, pgid,
@@ -11155,11 +12274,14 @@ void OSDShard::identify_splits_and_merges(
 	   << merge_pgs->size() << " merges" << dendl;
 }
 
+// 在本分片登记分裂依赖，并处理准备期间地图已推进的情况。
 void OSDShard::prime_splits(const OSDMapRef& as_of_osdmap,
 			    set<pair<spg_t,epoch_t>> *pgids)
 {
   std::lock_guard l(shard_lock);
+  // 先从共享集合取走归本分片的条目。
   _prime_splits(pgids);
+  // 本地地图更晚时还要从剩余条目推算后续分裂。
   if (shard_osdmap->get_epoch() > as_of_osdmap->get_epoch()) {
     set<pair<spg_t,epoch_t>> newer_children;
     for (auto i : *pgids) {
@@ -11171,6 +12293,7 @@ void OSDShard::prime_splits(const OSDMapRef& as_of_osdmap,
     dout(10) << "as_of_osdmap " << as_of_osdmap->get_epoch() << " < shard "
 	     << shard_osdmap->get_epoch() << ", new children " << newer_children
 	     << dendl;
+    // 只在当前锁保护的分片内补登记这些子项。
     _prime_splits(&newer_children);
     // note: we don't care what is left over here for other shards.
     // if this shard is ahead of us and one isn't, e.g., one thread is
@@ -11183,6 +12306,7 @@ void OSDShard::prime_splits(const OSDMapRef& as_of_osdmap,
   }
 }
 
+// 从候选集合中消费哈希到本分片的子项，保留其余项给其他分片。
 void OSDShard::_prime_splits(set<pair<spg_t,epoch_t>> *pgids)
 {
   dout(10) << *pgids << dendl;
@@ -11190,6 +12314,7 @@ void OSDShard::_prime_splits(set<pair<spg_t,epoch_t>> *pgids)
   while (p != pgids->end()) {
     unsigned shard_index = p->first.hash_to_shard(osd->num_shards);
     if (shard_index == shard_id) {
+      // 首次遇到子项时创建空槽，已有槽则保留原来的等待工作。
       auto r = pg_slots.emplace(p->first, nullptr);
       if (r.second) {
 	dout(10) << "priming slot " << p->first << " e" << p->second << dendl;
@@ -11200,6 +12325,7 @@ void OSDShard::_prime_splits(set<pair<spg_t,epoch_t>> *pgids)
 	ceph_assert(q != pg_slots.end());
 	dout(10) << "priming (existing) slot " << p->first << " e" << p->second
 		 << dendl;
+	// 同一标识可能对应多次分裂，用版本集合分别跟踪。
 	q->second->waiting_for_split.insert(p->second);
       }
       p = pgids->erase(p);
@@ -11209,6 +12335,7 @@ void OSDShard::_prime_splits(set<pair<spg_t,epoch_t>> *pgids)
   }
 }
 
+// 在合并发生前准备参与的槽位，必要时补建缺失的 PG。
 void OSDShard::prime_merges(const OSDMapRef& as_of_osdmap,
 			    set<pair<spg_t,epoch_t>> *merge_pgs)
 {
@@ -11220,6 +12347,7 @@ void OSDShard::prime_merges(const OSDMapRef& as_of_osdmap,
     spg_t pgid = p->first;
     epoch_t epoch = p->second;
     unsigned shard_index = pgid.hash_to_shard(osd->num_shards);
+    // 其他分片负责的条目留在集合中继续传递。
     if (shard_index != shard_id) {
       ++p;
       continue;
@@ -11230,10 +12358,12 @@ void OSDShard::prime_merges(const OSDMapRef& as_of_osdmap,
       r.first->second = make_unique<OSDShardPGSlot>();
     }
     slot = r.first->second.get();
+    // 已挂接的 PG 可直接参与，较早的分裂也可能负责创建它。
     if (slot->pg) {
       // already have pg
       dout(20) << __func__ << "  have merge participant pg " << pgid
 	       << " " << slot->pg << dendl;
+    // 若分裂先于合并发生，则等父项建立真实子项，避免重复创建。
     } else if (!slot->waiting_for_split.empty() &&
 	       *slot->waiting_for_split.begin() < epoch) {
       dout(20) << __func__ << "  pending split on merge participant pg " << pgid
@@ -11242,21 +12372,25 @@ void OSDShard::prime_merges(const OSDMapRef& as_of_osdmap,
       dout(20) << __func__ << "  creating empty merge participant " << pgid
 	       << " for merge in " << epoch << dendl;
       // leave history zeroed; PG::merge_from() will fill it in.
+      // 两种来源都没有时以合并前一版构造占位 PG。
       pg_history_t history;
       PGCreateInfo cinfo(pgid, epoch - 1,
 			 history, PastIntervals(), false);
       PGRef pg = osd->handle_pg_create_info(shard_osdmap, &cinfo);
+      // 挂接后先重排旧工作，再释放创建路径交付的 PG 锁。
       _attach_pg(r.first->second.get(), pg.get());
       _wake_pg_slot(pgid, slot);
       pg->unlock();
     }
     // mark slot for merge
     dout(20) << __func__ << "  marking merge participant " << pgid << dendl;
+    // 记录合并版本，避免此前的地图扫描过早回收槽位。
     slot->waiting_for_merge_epoch = epoch;
     p = merge_pgs->erase(p);
   }
 }
 
+// 将分裂产生的子 PG 交给预留槽位，并触发它继续追图。
 void OSDShard::register_and_wake_split_child(PG *pg)
 {
   dout(15) <<  __func__ << ": " << pg << " #:" << pg_slots.size() << dendl;
@@ -11264,6 +12398,7 @@ void OSDShard::register_and_wake_split_child(PG *pg)
   {
     std::lock_guard l(shard_lock);
     dout(10) << __func__ << ": " << pg->pg_id << " " << pg << dendl;
+    // 父 PG 完成分裂前必须已经为这个子项建好空槽。
     auto p = pg_slots.find(pg->pg_id);
     ceph_assert(p != pg_slots.end());
     auto *slot = p->second.get();
@@ -11273,9 +12408,11 @@ void OSDShard::register_and_wake_split_child(PG *pg)
     ceph_assert(!slot->waiting_for_split.empty());
     _attach_pg(slot, pg);
 
+    // 只消去本次创建对应的版本，其他分裂依赖仍然有效。
     epoch = pg->get_osdmap_epoch();
     ceph_assert(slot->waiting_for_split.count(epoch));
     slot->waiting_for_split.erase(epoch);
+    // 所有待分裂版本都已处理才重排槽内请求。
     if (slot->waiting_for_split.empty()) {
       _wake_pg_slot(pg->pg_id, slot);
     } else {
@@ -11285,6 +12422,7 @@ void OSDShard::register_and_wake_split_child(PG *pg)
   }
 
   // kick child to ensure it pulls up to the latest osdmap
+  // 退出分片锁后投递空事件，即使没有客户端请求也会推进子 PG。
   osd->enqueue_peering_evt(
     pg->pg_id,
     PGPeeringEventRef(
@@ -11293,33 +12431,40 @@ void OSDShard::register_and_wake_split_child(PG *pg)
 	epoch,
 	NullEvt())));
 
+  // 通知等待该分片工作的线程重新取项。
   std::lock_guard l{sdata_wait_lock};
   sdata_cond.notify_one();
 }
 
+// 父项取消分裂时，撤销旧布局下属于它的子槽。
 void OSDShard::unprime_split_children(spg_t parent, unsigned old_pg_num)
 {
   std::lock_guard l(shard_lock);
   vector<spg_t> to_delete;
   for (auto& i : pg_slots) {
+    // 按旧 PG 数回溯祖先并排除父项自身。
     if (i.first != parent &&
 	i.first.get_ancestor(old_pg_num) == parent) {
       dout(10) << __func__ << " parent " << parent << " clearing " << i.first
 	       << dendl;
+      // 先移出槽内工作供重新判断归属，再记录待删键。
       _wake_pg_slot(i.first, i.second.get());
       to_delete.push_back(i.first);
     }
   }
+  // 扫描结束后统一删槽，避免遍历期间破坏迭代器。
   for (auto pgid : to_delete) {
     pg_slots.erase(pgid);
   }
 }
 
+// 返回这个分片实际创建的调度策略。
 op_queue_type_t OSDShard::get_op_queue_type() const
 {
   return scheduler->get_type();
 }
 
+// 每个分片独立维护调度器、地图、等待条件和纠删码缓存。
 OSDShard::OSDShard(
   int id,
   CephContext *cct,
@@ -11331,13 +12476,16 @@ OSDShard::OSDShard(
     osd(osd),
     shard_name(string("OSDShard.") + stringify(id)),
     sdata_wait_lock_name(shard_name + "::sdata_wait_lock"),
+    // 休眠通知与地图引用分别加锁，槽位和调度器共用分片锁。
     sdata_wait_lock{make_mutex(sdata_wait_lock_name)},
     osdmap_lock{make_mutex(shard_name + "::osdmap_lock")},
     shard_lock_name(shard_name + "::shard_lock"),
     shard_lock{make_mutex(shard_lock_name)},
+    // 将介质类型、分片总数及优先级分界交给调度器工厂。
     scheduler(ceph::osd::scheduler::make_scheduler(
       cct, osd->whoami, osd->num_shards, id, osd->store->is_rotational(),
       osd->store->get_type(), osd_op_queue, osd_op_queue_cut_off)),
+    // 提交回调和新工作共用唤醒条件，空闲线程也能及时处理回调。
     context_queue(sdata_wait_lock, sdata_cond),
     ec_extent_cache_lru(cct->_conf.get_val<uint64_t>(
       "ec_extent_cache_size"))
@@ -11353,22 +12501,26 @@ OSDShard::OSDShard(
 #undef dout_prefix
 #define dout_prefix *_dout << "osd." << osd->whoami << " op_wq "
 
+// 转移暂时无法执行的工作，等待期间不占用工作线程。
 void OSD::ShardedOpWQ::_add_slot_waiter(
   spg_t pgid,
   OSDShardPGSlot *slot,
   OpSchedulerItem&& qi)
 {
+  // 对等事件按发送版本分桶，使换图时能单独检查最低版本。
   if (qi.is_peering()) {
     dout(20) << __func__ << " " << pgid
 	     << " peering, item epoch is "
 	     << qi.get_map_epoch()
 	     << ", will wait on " << qi << dendl;
+    // 同版事件按到达次序追加，换图时只需读最小版本桶判断能否唤醒。
     slot->waiting_peering[qi.get_map_epoch()].push_back(std::move(qi));
   } else {
     dout(20) << __func__ << " " << pgid
 	     << " item epoch is "
 	     << qi.get_map_epoch()
 	     << ", will wait on " << qi << dendl;
+    // 普通项按进入等待队列的顺序保存，清理时从队首判断。
     slot->waiting.push_back(std::move(qi));
   }
 }
@@ -11376,6 +12528,7 @@ void OSD::ShardedOpWQ::_add_slot_waiter(
 #undef dout_prefix
 #define dout_prefix *_dout << "osd." << osd->whoami << " op_wq(" << shard_index << ") "
 
+// 从分片调度器领取工作，按槽位顺序取得 PG 后再执行。
 void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, heartbeat_handle_d *hb)
 {
   auto& sdata = osd->shards[shard_index];
@@ -11385,33 +12538,42 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
   // problem.  So we choose the thread which has the smallest
   // thread_index(thread_index < num_shards) of shard to do oncommit
   // callback.
+  // 每个分片只让编号最小的工作线程处理提交回调，避免多个线程交错执行同一分片的回调。
   bool is_smallest_thread_index = thread_index < osd->num_shards;
 
   // peek at spg_t
+  // 分片锁保护调度器和槽位，睡眠前还要与通知方同步。
   sdata->shard_lock.lock();
   if (sdata->scheduler->empty() &&
       (!is_smallest_thread_index || sdata->context_queue.empty())) {
     std::unique_lock wait_lock{sdata->sdata_wait_lock};
+    // 拿到等待锁后复查回调队列，覆盖首次判空以来的提交。
     if (is_smallest_thread_index && !sdata->context_queue.empty()) {
       // we raced with a context_queue addition, don't wait
       wait_lock.unlock();
+    // 只有尚未要求工作线程退出等待时，才允许在空队列上睡眠。
     } else if (!sdata->stop_waiting) {
       dout(20) << __func__ << " empty q, waiting" << dendl;
+      // 空闲睡眠不计入执行超时，放开分片锁让生产者入队。
       osd->cct->get_heartbeat_map()->clear_timeout(hb);
       sdata->shard_lock.unlock();
+      // 条件等待原子释放等待锁，醒后先放开它再重新取得分片锁。
       sdata->sdata_cond.wait(wait_lock);
       wait_lock.unlock();
       sdata->shard_lock.lock();
+      // 其他线程可能先取走工作，醒来仍为空就结束本轮。
       if (sdata->scheduler->empty() &&
          !(is_smallest_thread_index && !sdata->context_queue.empty())) {
 	sdata->shard_lock.unlock();
 	return;
       }
       // found a work item; reapply default wq timeouts
+      // 真正开始处理前恢复工作线程的超时监控。
       osd->cct->get_heartbeat_map()->reset_timeout(hb,
         timeout_interval.load(), suicide_interval.load());
     } else {
       dout(20) << __func__ << " need return immediately" << dendl;
+      // 排空流程已要求线程返回，依次放开等待锁和分片锁。
       wait_lock.unlock();
       sdata->shard_lock.unlock();
       return;
@@ -11419,13 +12581,16 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
   }
 
   list<Context *> oncommits;
+  // 指定线程将当前一批回调移入局部列表，随后在分片锁外完成。
   if (is_smallest_thread_index) {
     sdata->context_queue.move_to(oncommits);
   }
 
   WorkItem work_item;
+  // 调度器也可返回下次可执行时间，因此要循环到取得实际工作。
   while (!std::get_if<OpSchedulerItem>(&work_item)) {
     if (sdata->scheduler->empty()) {
+      // 停机时销毁尚未执行的回调，避免将丢弃误报为成功。
       if (osd->is_stopping()) {
         sdata->shard_lock.unlock();
         for (auto c : oncommits) {
@@ -11434,12 +12599,16 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
         }
         return;    // OSD shutdown, discard.
       }
+      // 没有调度项也要在锁外完成已取出的回调。
       sdata->shard_lock.unlock();
+      // 这些回调由指定线程以成功状态完成，回调执行期间允许再次排队。
       handle_oncommits(oncommits);
       return;
     }
 
+    // 分片锁内取出一个调度结果，可能是工作项，也可能是下一次可运行的时刻。
     work_item = sdata->scheduler->dequeue();
+    // 取项期间若进入停机，释放锁并放弃本批工作和回调。
     if (osd->is_stopping()) {
       sdata->shard_lock.unlock();
       for (auto c : oncommits) {
@@ -11451,21 +12620,28 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
 
     // If the work item is scheduled in the future, wait until
     // the time returned in the dequeue response before retrying.
+    // 返回浮点数表示绝对就绪时间，此轮尚未获得可执行项。
     if (auto when_ready = std::get_if<double>(&work_item)) {
+      // 指定线程先在锁外完成手中已有的回调，避免它们跟着限速工作睡眠。
       if (is_smallest_thread_index) {
         sdata->shard_lock.unlock();
         handle_oncommits(oncommits);
         sdata->shard_lock.lock();
       }
       std::unique_lock wait_lock{sdata->sdata_wait_lock};
+      // 把秒表示的绝对时刻转为实时时钟的等待截止点。
       auto future_time = ceph::real_clock::from_double(*when_ready);
       dout(10) << __func__ << " dequeue future request at " << future_time << dendl;
       // Disable heartbeat timeout until we find a non-future work item to process.
+      // 限速等待期间暂停执行超时计时，避免把主动休眠判成线程卡死。
       osd->cct->get_heartbeat_map()->clear_timeout(hb);
       sdata->shard_lock.unlock();
+      // 在等待锁内登记定时等待者，使新入队工作可以提前唤醒它。
       ++sdata->waiting_threads;
+      // 截止时刻到达或新工作发来通知都可结束等待，醒后重新参与调度。
       sdata->sdata_cond.wait_until(wait_lock, future_time);
       --sdata->waiting_threads;
+      // 唤醒后按原顺序重新加锁，再交由调度器判断能否出队。
       wait_lock.unlock();
       sdata->shard_lock.lock();
       // Reapply default wq timeouts
@@ -11473,6 +12649,7 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
         timeout_interval.load(), suicide_interval.load());
       // Populate the oncommits list if there were any additions
       // to the context_queue while we were waiting
+      // 补取定时等待期间到达的回调。
       if (is_smallest_thread_index) {
         sdata->context_queue.move_to(oncommits);
       }
@@ -11481,6 +12658,7 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
 
   // Access the stored item
   auto item = std::move(std::get<OpSchedulerItem>(work_item));
+  // 进入槽位前最后检查停机状态，避免留下无人执行的槽内工作。
   if (osd->is_stopping()) {
     sdata->shard_lock.unlock();
     for (auto c : oncommits) {
@@ -11490,8 +12668,10 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
     return;    // OSD shutdown, discard.
   }
 
+  // 用工作项的排序键找槽，同一目标的多个线程在这里汇合。
   const auto token = item.get_ordering_token();
   auto r = sdata->pg_slots.emplace(token, nullptr);
+  // 槽位可以早于实际 PG 出现，首次收到工作只创建空槽。
   if (r.second) {
     r.first->second = make_unique<OSDShardPGSlot>();
   }
@@ -11502,37 +12682,48 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
 	   << " waiting " << slot->waiting
 	   << " waiting_peering " << slot->waiting_peering
 	   << dendl;
+  // 先按出队次序排入槽尾，随后竞争 PG 锁的线程不再独占该项。
   slot->to_process.push_back(std::move(item));
   dout(20) << __func__ << " " << slot->to_process.back()
 	   << " queued" << dendl;
 
  retry_pg:
+  // 持有 PG 强引用跨越解锁窗口，重试时重新读取当前绑定。
   PGRef pg = slot->pg;
 
   // lock pg (if we have it)
+  // 只有绑定了 PG 才需要跨越取锁窗口，空槽直接进入归属判断。
   if (pg) {
     // note the requeue seq now...
+    // 记住重排代次并计入正在取锁的线程，防止常规清理误删槽位。
     uint64_t requeue_seq = slot->requeue_seq;
     ++slot->num_running;
 
+    // 放开分片锁再阻塞于 PG 锁，让持有 PG 锁的线程也能更新分片。
     sdata->shard_lock.unlock();
     osd->service.maybe_inject_dispatch_delay();
+    // 当前线程已不持有分片锁，其他线程可继续出队或重排该槽。
     pg->lock();
     osd->service.maybe_inject_dispatch_delay();
+    // 取得 PG 锁后重新锁住分片，之前的槽位和排队状态都需复查。
     sdata->shard_lock.lock();
 
+    // 槽可能在解锁期间被撤销，必须按键重新查找。
     auto q = sdata->pg_slots.find(token);
     if (q == sdata->pg_slots.end()) {
       // this can happen if we race with pg removal.
       dout(20) << __func__ << " slot " << token << " no longer there" << dendl;
+      // 找不到槽就放掉两把锁，仍要完成本线程带出的提交回调。
       pg->unlock();
       sdata->shard_lock.unlock();
       handle_oncommits(oncommits);
       return;
     }
     slot = q->second.get();
+    // 结束取锁窗口，后续检查都在分片锁内完成。
     --slot->num_running;
 
+    // 取锁期间槽内工作可能已被整体移回调度器，此时放锁并处理回调。
     if (slot->to_process.empty()) {
       // raced with _wake_pg_slot or consume_map
       dout(20) << __func__ << " " << token
@@ -11542,6 +12733,7 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
       handle_oncommits(oncommits);
       return;
     }
+    // 重排后即使队列非空也属于新一轮，旧线程不得取走新队首。
     if (requeue_seq != slot->requeue_seq) {
       dout(20) << __func__ << " " << token
 	       << " requeue_seq " << slot->requeue_seq << " > our "
@@ -11552,10 +12744,12 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
       handle_oncommits(oncommits);
       return;
     }
+    // 若槽已改绑则只释放旧 PG 锁，在分片锁内重新选择 PG。
     if (slot->pg != pg) {
       // this can happen if we race with pg removal.
       dout(20) << __func__ << " slot " << token << " no longer attached to "
 	       << pg << dendl;
+      // 已锁住的是旧实例，先释放它再回到槽位重新取引用。
       pg->unlock();
       goto retry_pg;
     }
@@ -11570,32 +12764,42 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
 				 suicide_interval.load(), &osd->osd_op_tp);
 
   // take next item
+  // 取当前队首而非本线程最初领到的项，避免取锁次序颠倒请求。
   auto qi = std::move(slot->to_process.front());
+  // 队首已由局部工作项接管，后续挂起时再移动到对应的等待队列。
   slot->to_process.pop_front();
   dout(20) << __func__ << " " << qi << " pg " << pg << dendl;
   set<pair<spg_t,epoch_t>> new_children;
   OSDMapRef osdmap;
 
+  // 缺少 PG 时按分片地图决定等待、创建、直接答复或丢弃。
   while (!pg) {
     // should this pg shard exist on this osd in this (or a later) epoch?
     osdmap = sdata->shard_osdmap;
+    // 只有工作项明确携带创建信息时才有机会补建缺失的 PG。
     const PGCreateInfo *create_info = qi.creates_pg();
+    // 分裂占位优先于普通创建，必须等父 PG 交付子项。
     if (!slot->waiting_for_split.empty()) {
       dout(20) << __func__ << " " << token
 	       << " splitting " << slot->waiting_for_split << dendl;
       _add_slot_waiter(token, slot, std::move(qi));
+    // 地图比工作项旧时还不能据此否定本机归属。
     } else if (qi.get_map_epoch() > osdmap->get_epoch()) {
       dout(20) << __func__ << " " << token
 	       << " map " << qi.get_map_epoch() << " > "
 	       << osdmap->get_epoch() << dendl;
       _add_slot_waiter(token, slot, std::move(qi));
     } else if (qi.is_peering()) {
+      // 无需 PG 的查询在分片锁内运行，由槽位顺序代替 PG 锁。
       if (!qi.peering_requires_pg()) {
 	// for pg-less events, we run them under the ordering lock, since
 	// we don't have the pg lock to keep them ordered.
 	qi.run(osd, sdata, pg, tp_handle);
+      // 需要 PG 的事件仅在本机属于该分片的 up 或 acting 集合时考虑创建。
       } else if (osdmap->is_up_acting_osd_shard(token, osd->whoami)) {
+	// 没有创建信息的对等事件在此丢弃，不能靠普通通知臆造 PG 历史。
 	if (create_info) {
+	  // 监视器发来的创建要求本机仍是实际主副本。
 	  if (create_info->by_mon &&
 	      osdmap->get_pg_acting_primary(token.pgid) != osd->whoami) {
 	    dout(20) << __func__ << " " << token
@@ -11604,17 +12808,23 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
 	  } else {
 	    dout(20) << __func__ << " " << token
 		     << " no pg, should create on " << qi << dendl;
+	    // 创建可能因池变化或数量限制返回空，成功则带回已锁定的 PG。
 	    pg = osd->handle_pg_create_info(osdmap, create_info);
+	    // 创建返回空时本次工作结束，有效实例才进入绑定与重排。
 	    if (pg) {
 	      // we created the pg! drop out and continue "normally"!
+	      // 先绑定新 PG 再重排旧等待项，使下一位线程能找到它。
 	      sdata->_attach_pg(slot, pg.get());
 	      sdata->_wake_pg_slot(token, slot);
 
 	      // identify split children between create epoch and shard epoch.
+	      // 从创建版本追到分片当前图，先在已有锁内登记本分片子项。
 	      osd->service.identify_splits_and_merges(
 		pg->get_osdmap(), osdmap, pg->pg_id, &new_children, nullptr);
+	      // 先消费属于本分片的子项，剩余集合留给放锁后的跨分片登记。
 	      sdata->_prime_splits(&new_children);
 	      // distribute remaining split children to other shards below!
+	      // 保留当前创建事件继续执行，其他等待项已由调度器接管。
 	      break;
 	    }
 	    dout(20) << __func__ << " ignored create on " << qi << dendl;
@@ -11629,6 +12839,7 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
 		 << ", discarding " << qi
 		 << dendl;
       }
+    // 普通工作不能自行创建 PG，归属正确时挂起等待创建事件。
     } else if (osdmap->is_up_acting_osd_shard(token, osd->whoami)) {
       dout(20) << __func__ << " " << token
 	       << " no pg, should exist e" << osdmap->get_epoch()
@@ -11639,12 +12850,15 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
 	       << " no pg, shouldn't exist e" << osdmap->get_epoch()
 	       << ", dropping " << qi << dendl;
       // share map with client?
+      // 已不归本机的请求可向发送者补图，随后放弃本次工作。
       if (std::optional<OpRequestRef> _op = qi.maybe_get_op()) {
 	osd->service.maybe_share_map((*_op)->get_req()->get_connection().get(),
 				     sdata->shard_osdmap,
 				     (*_op)->sent_epoch);
       }
+      // 丢弃恢复项前取出预留数量，解开分片锁后再归还以免重入调度。
       unsigned pushes_to_free = qi.get_reserved_pushes();
+      // 没有配额的丢弃项直接走下方公共收尾，有配额的先解锁再触发恢复调度。
       if (pushes_to_free > 0) {
 	sdata->shard_lock.unlock();
 	osd->service.release_reserved_pushes(pushes_to_free);
@@ -11652,26 +12866,33 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
 	return;
       }
     }
+    // 未创建 PG 的其他分支到此结束，锁外完成已接收的回调。
     sdata->shard_lock.unlock();
     handle_oncommits(oncommits);
     return;
   }
+  // 已有 PG 时这里仅对对等事件检查发送版本，普通请求由 PG 检查最低版本。
   if (qi.is_peering()) {
     OSDMapRef osdmap = sdata->shard_osdmap;
     if (qi.get_map_epoch() > osdmap->get_epoch()) {
+      // 事件需要未来地图时移入版本桶，释放两把锁后等待换图重排。
       _add_slot_waiter(token, slot, std::move(qi));
       sdata->shard_lock.unlock();
       pg->unlock();
+      // 已把事件交给槽位保存，处理本轮提交回调后即可让出线程。
       handle_oncommits(oncommits);
       return;
     }
   }
+  // 运行工作前放开分片锁，PG 锁交给具体工作项处理。
   sdata->shard_lock.unlock();
 
+  // 跨分片登记子项时逐个取锁，避免同时持有两个分片锁。
   if (!new_children.empty()) {
     for (auto shard : osd->shards) {
       shard->prime_splits(osdmap, &new_children);
     }
+    // 全部分片各自取走归属条目后，不能再剩下无人负责的子项。
     ceph_assert(new_children.empty());
   }
 
@@ -11697,6 +12918,7 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
   delete f;
   *_dout << dendl;
 
+  // 普通项转入 dequeue_op 并在返回后解锁，对等项由事件处理路径负责解锁。
   qi.run(osd, sdata, pg, tp_handle);
 
   {
@@ -11710,15 +12932,19 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
         reqid.name._num, reqid.tid, reqid.inc);
   }
 
+  // 完成本线程取出的提交回调，它们未必属于刚运行的工作项。
   handle_oncommits(oncommits);
 }
 
+// 将新工作交给目标分片的调度器，并按之前是否为空决定通知范围。
 void OSD::ShardedOpWQ::_enqueue(OpSchedulerItem&& item) {
+  // 快速停机后拒收新工作，避免重新填充正在排空的调度器。
   if (unlikely(m_fast_shutdown) ) {
     // stop enqueing when we are in the middle of a fast shutdown
     return;
   }
 
+  // 与前插和分裂占位使用同一哈希规则，保持同一目标落在同一分片。
   uint32_t shard_index =
     item.get_ordering_token().hash_to_shard(osd->shards.size());
 
@@ -11729,13 +12955,16 @@ void OSD::ShardedOpWQ::_enqueue(OpSchedulerItem&& item) {
 
   bool empty = true;
   {
+    // 在分片锁内同时观察原队列状态并移交工作项。
     std::lock_guard l{sdata->shard_lock};
     empty = sdata->scheduler->empty();
     sdata->scheduler->enqueue(std::move(item));
   }
 
   {
+    // 放开分片锁后再同步等待者，避免通知与进入睡眠交错丢失。
     std::lock_guard l{sdata->sdata_wait_lock};
+    // 从空转为非空时唤醒所有线程，已有工作时只需打断一个定时等待。
     if (empty) {
       sdata->sdata_cond.notify_all();
     } else if (sdata->waiting_threads) {
@@ -11744,8 +12973,10 @@ void OSD::ShardedOpWQ::_enqueue(OpSchedulerItem&& item) {
   }
 }
 
+// 将重试项放到同一目标尚未执行的工作之前。
 void OSD::ShardedOpWQ::_enqueue_front(OpSchedulerItem&& item)
 {
+  // 快速退出时也要拒绝重试项，防止前插路径重新填充队列。
   if (unlikely(m_fast_shutdown) ) {
     // stop enqueing when we are in the middle of a fast shutdown
     return;
@@ -11754,16 +12985,21 @@ void OSD::ShardedOpWQ::_enqueue_front(OpSchedulerItem&& item)
   auto shard_index = item.get_ordering_token().hash_to_shard(osd->shards.size());
   auto& sdata = osd->shards[shard_index];
   ceph_assert(sdata);
+  // 分片锁同时保护已出队的槽内工作和仍在调度器中的工作。
   sdata->shard_lock.lock();
+  // 查找的是同一个排序键下已被线程取出但尚未执行的工作。
   auto p = sdata->pg_slots.find(item.get_ordering_token());
+  // 若有线程已经领走同槽工作，只向调度器前插会被这些工作越过。
   if (p != sdata->pg_slots.end() &&
       !p->second->to_process.empty()) {
     // we may be racing with _process, which has dequeued a new item
     // from scheduler, put it on to_process, and is now busy taking the
     // pg lock.  ensure this old requeued item is ordered before any
     // such newer item in to_process.
+    // 把重试项插到槽首并换出槽尾，使已领到工作的线程数与这一轮待取的项数保持原有关系。
     p->second->to_process.push_front(std::move(item));
     item = std::move(p->second->to_process.back());
+    // 移出的尾项只保留在局部变量中，稍后交回调度器前端。
     p->second->to_process.pop_back();
     dout(20) << __func__
 	     << " " << p->second->to_process.front()
@@ -11771,12 +13007,15 @@ void OSD::ShardedOpWQ::_enqueue_front(OpSchedulerItem&& item)
   } else {
     dout(20) << __func__ << " " << item << dendl;
   }
+  // 有交换时送回原槽尾，否则直接前插重试项。
   sdata->scheduler->enqueue_front(std::move(item));
   sdata->shard_lock.unlock();
+  // 工作已可见后唤醒一个等待线程。
   std::lock_guard l{sdata->sdata_wait_lock};
   sdata->sdata_cond.notify_one();
 }
 
+// 快速停机先关闭两种入队入口，再逐分片丢弃调度器中的工作。
 void OSD::ShardedOpWQ::stop_for_fast_shutdown()
 {
   m_fast_shutdown = true;
@@ -11784,6 +13023,7 @@ void OSD::ShardedOpWQ::stop_for_fast_shutdown()
   for (uint64_t shard_index = 0; shard_index < osd->num_shards; shard_index++) {
     auto& sdata = osd->shards[shard_index];
     ceph_assert(sdata);
+    // 与正在出队的线程串行，取出的项不再交给 PG 运行。
     std::lock_guard l(sdata->shard_lock);
     while (!sdata->scheduler->empty()) {
       sdata->scheduler->dequeue();
