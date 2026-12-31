@@ -144,7 +144,7 @@ public:
     ceph::bufferlist cmp_data;
     // 条件满足后写入的新字节。
     ceph::bufferlist data;
-    // 借用的可选输出地址，失配时返回镜像内字节位置。
+    // 借用可选的失配位置输出，分派描述不转换各层回填的字节偏移。
     uint64_t* mismatch_offset;
 
     // 移入两份数据，位置输出仍指向调用方存储。
@@ -208,7 +208,7 @@ public:
   ObjectDispatcherInterface* object_dispatcher;
   // 记录已到达的层，下次查找严格大于此值的已注册层。
   ObjectDispatchLayer dispatch_layer;
-  // 跨层传递强制刷新及错误后将重试等提示，默认均关闭。
+  // 缓存回写可要求刷新日志并声明失败会重试，日志层据此暂不提交失败区间。
   int object_dispatch_flags = 0;
   // 接管请求的层需在成功回调前给出继续或结束的决定。
   DispatchResult dispatch_result = DISPATCH_RESULT_INVALID;

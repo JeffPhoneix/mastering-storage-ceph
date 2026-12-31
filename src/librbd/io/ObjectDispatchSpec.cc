@@ -12,7 +12,7 @@ namespace io {
 void ObjectDispatchSpec::C_Dispatcher::complete(int r) {
   // 负值优先于继续标记，失败后不得再向下发送。
   if (r < 0) {
-    // 直接沿最终完成链传错，同时释放请求。
+    // 即使回写方标记了失败会重试，本次描述也沿最终完成链传错并释放。
     finish(r);
     return;
   }
@@ -40,7 +40,7 @@ void ObjectDispatchSpec::C_Dispatcher::complete(int r) {
 
 // 最终通知与释放只在终态执行一次。
 void ObjectDispatchSpec::C_Dispatcher::finish(int r) {
-  // 先让中间层包装的回调和原始调用方处理结果。
+  // 先通知完成链入口，包装回调可能只把原始回调投递到工作队列。
   on_finish->complete(r);
   // 内嵌回调随宿主一起销毁，此后不能再访问成员。
   delete object_dispatch_spec;

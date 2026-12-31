@@ -51,9 +51,9 @@ bool ObjectDispatch<I>::read(
   auto req = new ObjectReadRequest<I>(m_image_ctx, object_no, extents,
                                       io_context, op_flags, read_flags,
                                       parent_trace, version, on_dispatched);
-  // 启动对象读取，对象缺失时下层可先尝试父镜像。
+  // 对象映射确认缺失或读回 -ENOENT 时转入父读判断，禁用父读就返回 -ENOENT。
   req->send();
-  // 返回真使分派循环停下，等待层回调接续。
+  // 返回真停止遍历，对象请求在 finish 中先通知内嵌回调再自行销毁。
   return true;
 }
 
@@ -101,7 +101,7 @@ bool ObjectDispatch<I>::write(
                                        std::move(data), io_context, op_flags,
                                        write_flags, assert_version,
                                        parent_trace, on_dispatched);
-  // 启动对象写，必要的父数据复制由下层衔接。
+  // 启用写时复制时，存在性断言返回 -ENOENT 会在对象请求内部转入复制流程。
   req->send();
   // 写结果随后沿回调返回，此处只表示接管。
   return true;
@@ -157,7 +157,7 @@ bool ObjectDispatch<I>::compare_and_write(
                                                  io_context, mismatch_offset,
                                                  op_flags, parent_trace,
                                                  on_dispatched);
-  // 发起条件写，比较失配由对象请求转换为数据不匹配错误。
+  // 核心层将比较失配转为 -EILSEQ，直接结束本次写。
   req->send();
   // 接管成功不表示比较已经通过。
   return true;

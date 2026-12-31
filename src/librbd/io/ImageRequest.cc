@@ -79,7 +79,7 @@ struct C_AssembleSnapshotDeltas : public C_AioRequest {
       return;
     }
 
-    // 与创建槽位共用一把锁，遍历期间保持对象集合稳定。
+    // 内层计数归零时各对象已写完自己的槽位，这把锁只保护外层映射。
     std::unique_lock locker{lock};
     // 成功时从空结果重建，零个对象也会清掉旧区间。
     *snapshot_delta = {};
@@ -222,7 +222,7 @@ void readahead(I *ictx, const Extents& image_extents, IOContext io_context) {
       auto req_comp = new C_RBD_Readahead<I>(ictx, object_extent.object_no,
                                              object_extent.offset,
                                              object_extent.length);
-      // 沿用前台快照视图，从首个对象层开始且不请求版本号。
+      // 沿用前台快照视图，两组标志都置零，不继承前台的禁读父镜像标志。
       auto req = io::ObjectDispatchSpec::create_read(
         ictx, io::OBJECT_DISPATCH_LAYER_NONE, object_extent.object_no,
         &req_comp->extents, io_context, 0, 0, {}, nullptr, req_comp);
@@ -519,7 +519,7 @@ void ImageReadRequest<I>::send_request() {
   }
 
   AioCompletion *aio_comp = this->m_aio_comp;
-  // 在任何对象回调返回前保存原始区间，供结果组装使用。
+  // 下发前按目标类型更新线性缓冲的有效长度或保存稀疏缓冲的镜像区间。
   aio_comp->read_result.set_image_extents(image_extents);
 
   // issue the requests
@@ -531,7 +531,7 @@ void ImageReadRequest<I>::send_request() {
                    << oe.offset << "~" << oe.length << " from "
                    << oe.buffer_extents << dendl;
 
-    // 回调持有读区间和缓冲映射，缺失对象按稀疏空洞汇入结果。
+    // 回调持有区间和缓冲映射，最终返回 -ENOENT 的空洞也计入逻辑读取长度。
     auto req_comp = new io::ReadResult::C_ObjectReadRequest(
       aio_comp, {{oe.offset, oe.length, std::move(oe.buffer_extents)}});
     // 从首个对象层开始，允许缓存接管，普通读不索取对象版本。
@@ -654,7 +654,7 @@ void AbstractImageWriteRequest<I>::send_object_requests(
     ldout(cct, 20) << data_object_name(&image_ctx, oe.object_no) << " "
                    << oe.offset << "~" << oe.length << " from "
                    << oe.buffer_extents << dendl;
-    // 回调持有完成对象引用，结束时报告本段结果并释放引用。
+    // 构造回调只增加完成对象引用，待完成数已在循环前一次登记。
     C_AioRequest *req_comp = new C_AioRequest(aio_comp);
     // 派生类根据对象范围、日志编号和缓冲归属构造具体操作。
     auto request = create_object_request(oe, io_context, journal_tid,
@@ -1009,7 +1009,7 @@ ObjectDispatchSpec *ImageCompareAndWriteRequest<I>::create_object_request(
   bufferlist cmp_bl;
   // 按对象顺序准备长度对应的两条缓冲链。
   assemble_extent(object_extent, &bl, &cmp_bl);
-  // 先传预期值再传新值，下层可回填首个不匹配的镜像位置。
+  // 先传预期值再传新值，失配位置由实际执行比较的对象层回填。
   auto req = ObjectDispatchSpec::create_compare_and_write(
     &image_ctx, OBJECT_DISPATCH_LAYER_NONE, object_extent.object_no,
     object_extent.offset, std::move(cmp_bl), std::move(bl), io_context,
@@ -1100,7 +1100,7 @@ void ImageListSnapsRequest<I>::send_request() {
                                  AIO_TYPE_GENERIC);
 
   // issue the requests
-  // 按不同对象数计数，空集合也能触发汇总。
+  // 空集合也会排队完成内层请求，此时不会进入对象层校验快照数量。
   sub_aio_comp->set_request_count(object_number_extents.size());
   // 每轮移动一个对象的全部范围，快照序列则需分别复制。
   for (auto& oe : object_number_extents) {

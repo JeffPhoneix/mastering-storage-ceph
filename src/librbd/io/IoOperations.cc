@@ -83,7 +83,7 @@ uint64_t rbd_io_operations_from_string(const std::string& orig_value,
     if (unsupported_operations != 0ull) {
       // 无论是否报告错误，都先滤掉不支持的位。
       operations &= RBD_IO_OPERATIONS_ALL;
-      // 调用方传空指针时静默忽略未知位。
+      // ImageCtx 读取 rbd_qos_exclude_ops 时传空错误流，只把有效位交给限速层。
       if (err) {
 	*err << "ignoring unknown operation mask 0x"
              << std::hex << unsupported_operations << std::dec;

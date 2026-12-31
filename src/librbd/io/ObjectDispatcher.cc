@@ -54,7 +54,7 @@ struct ObjectDispatcher<I>::SendVisitor {
 
   // 读操作透传原地回填的区间、读视图和可选对象版本。
   bool operator()(ObjectDispatchSpec::ReadRequest& read) const {
-    // 对象缓存接管普通读后，缺失数据由回源请求从缓存层之后读取，避免再次进入缓存。
+    // ObjectCacher 缺数据时另发请求跳过自身，父缓存读文件失败则让原请求续发。
     // 最终回调地址供中间层包装，内嵌上下文供该层完成本轮分派。
     return object_dispatch->read(
       read.object_no, read.extents, object_dispatch_spec->io_context,
@@ -171,7 +171,7 @@ void ObjectDispatcher<I>::invalidate_cache(Context* on_finish) {
   // 迭代器保存当前层位置，已接管的层回调后从下一层继续。
   auto ctx = new C_InvalidateCache(
     this, OBJECT_DISPATCH_LAYER_NONE, on_finish);
-  // 以成功值启动遍历，实际通知要等迭代器走到链尾。
+  // 迭代器收到负值也继续查找，链尾回报零只表示遍历结束。
   ctx->complete(0);
 }
 
@@ -201,7 +201,7 @@ void ObjectDispatcher<I>::extent_overwritten(
 
   // 共享锁覆盖遍历和调用，阻止并发注销使当前层指针失效。
   std::shared_lock locker{this->m_lock};
-  // 按注册顺序广播，各层都能观察这次覆盖。
+  // 按层编号递增广播，后注册的缓存层也能先于核心层收到通知。
   for (auto it : this->m_dispatches) {
     auto& object_dispatch_meta = it.second;
     // 从注册信息取得处理器，此处不走可暂停的请求分派循环。
@@ -245,7 +245,7 @@ template <typename I>
 bool ObjectDispatcher<I>::send_dispatch(
     ObjectDispatchInterface* object_dispatch,
     ObjectDispatchSpec* object_dispatch_spec) {
-  // 返回访问器的接管标志，不能据此判断底层读写是否成功。
+  // 基类已释放注册表锁并记下当前层，接管方可在返回前同步回调并续发。
   return std::visit(
     SendVisitor{object_dispatch, object_dispatch_spec},
     object_dispatch_spec->request);

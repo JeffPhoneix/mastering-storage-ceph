@@ -405,7 +405,7 @@ private:
   bufferlist m_cmp_bl;
   // 比较成功后写入的替换字节。
   bufferlist m_bl;
-  // 可为空，失配时下层写回镜像字节位置。
+  // 可为空，核心层反向映射到镜像区域，加密层直接返回比较缓冲内的字节下标。
   uint64_t *m_mismatch_offset;
   // 传给对象比较写的通用操作标志。
   int m_op_flags;

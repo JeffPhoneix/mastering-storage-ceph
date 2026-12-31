@@ -25,7 +25,7 @@ struct ObjectDispatchSpec;
 struct ObjectDispatchInterface {
   // 通用分派器通过此类型调用单层接口。
   typedef ObjectDispatchInterface Dispatch;
-  // 层编号决定注册顺序及续发时的查找起点。
+  // 层编号决定遍历顺序，续发从编号更大的已注册层开始。
   typedef ObjectDispatchLayer DispatchLayer;
   // 请求描述跨层保存载荷和回调链。
   typedef ObjectDispatchSpec DispatchSpec;
@@ -57,7 +57,7 @@ struct ObjectDispatchInterface {
       uint64_t* journal_tid, DispatchResult* dispatch_result,
       Context**on_finish, Context* on_dispatched) = 0;
 
-  // 普通写可附版本断言，放行时需保留下层仍要使用的数据。
+  // 带版本断言或排他创建标志时，ObjectCacher 保留写数据，等重叠的在途回写结束后续发。
   virtual bool write(
       uint64_t object_no, uint64_t object_off, ceph::bufferlist&& data,
       IOContext io_context, int op_flags, int write_flags,
