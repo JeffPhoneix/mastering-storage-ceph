@@ -1969,7 +1969,7 @@ cdef class Completion(object):
         """
         # 让出解释器锁，否则正在分发的 Python 回调可能无法返回。
         with nogil:
-            # 原生回调返回并清空函数指针后会再次通知等待者。
+            # 原生分发器在回调返回后清空指针并通知等待者，未注册回调时只等完成标志。
             ret = rados_aio_wait_for_complete_and_cb(self.rados_comp)
         # 此处返回等待接口状态，操作结果另取。
         return ret
@@ -2021,7 +2021,7 @@ cdef class Completion(object):
     def _cleanup(self):
         # 与登记方共用池级锁，避免两个线程同时修改跟踪列表。
         with self.ioctx.lock:
-            # 按登记条件移除完成引用，同一对象可能同时出现在两张表中。
+            # 这里重新判断公开的回调属性，用户若在回调中清空它，原登记项就会留下。
             if self.oncomplete:
                 self.ioctx.complete_completions.remove(self)
             # 兼容回调对应的引用也要单独撤销。
@@ -2627,7 +2627,7 @@ cdef class Ioctx(object):
             complete_cb = <rados_callback_t>&__aio_complete_cb
 
         with nogil:
-            # 创建接口只登记一个完成函数和借用的 Python 参数指针。
+            # 只有函数指针非空时，原生层才保存它和借用的 Python 参数地址。
             ret = rados_aio_create_completion2(p_completion_obj, complete_cb,
                                               &completion)
         # 失败发生在列表登记之前，无需撤销跟踪。
@@ -2738,13 +2738,15 @@ cdef class Ioctx(object):
             # 起点按无符号 64 位字节偏移传递，与对象包装器的顺序游标无关。
             uint64_t _offset = offset
 
-        # 先建立原生完成句柄，两个 Python 函数共用一次完成分发。
+        # 此处直接使用池句柄，调用方须保持 Ioctx 打开，方法内没有状态检查。
+        # 注册 oncomplete 后，onsafe 才能随同一次完成通知执行。
         completion = self.__get_completion(oncomplete, onsafe)
         # 先保活回调参数，防止快速完成时清理路径找不到登记项。
         self.__track_completion(completion)
         # 提交期间让出解释器锁，回调线程可能在本方法返回前运行。
         with nogil:
-            # C 入口复制载荷，IoCtxImpl 登记在途写后交给 Objecter 判断何时发送。
+            # C 入口复制载荷，IoCtxImpl 持有完成引用并为写分配序号，再交给 Objecter。
+            # 应答为 -EAGAIN 且未设置 FAIL_ON_EAGAIN 时，Objecter 重提原操作，沿用这笔写的登记。
             ret = rados_aio_write(self.io, _object_name, completion.rados_comp,
                                 _to_write, size, _offset)
         # 超长写或写入快照视图可在排队前直接返回负值。
@@ -2753,7 +2755,7 @@ cdef class Ioctx(object):
             completion._cleanup()
             # 即时错误转成异常，提交方不会拿到可等待的句柄。
             raise make_ex(ret, "error writing object %s" % object_name)
-        # 提交成功只交回句柄，最终写结果需在完成后读取。
+        # 即使 Objecter 在选池时就以 -EIO 结束请求，提交仍返回零，错误从完成对象读取。
         return completion
 
     # 提交整对象替换，写入范围由完整载荷决定。
@@ -2833,7 +2835,7 @@ cdef class Ioctx(object):
         completion = self.__get_completion(oncomplete, None)
         self.__track_completion(completion)
         with nogil:
-            # 底层根据两种长度生成实际写入范围。
+            # 两种长度通过上限检查后，空模式或覆盖长度不能被模式长度整除都会在入队前返回 -EINVAL。
             ret = rados_aio_writesame(self.io, _object_name, completion.rados_comp, 
                                        _to_write, _data_len, _write_len, _offset)
 
@@ -2894,9 +2896,9 @@ cdef class Ioctx(object):
 
         :raises: :class:`Error`
         """
-        # 等待时释放解释器锁，后续更大序号的写不延长此次等待。
+        # 等待时让出解释器锁，已排入完成队列的 Python 回调仍可运行。
         with nogil:
-            # 底层只检查在途写队列，用户回调可能仍在执行。
+            # 原生层在写队列锁下记住当前序号，队列为空或队首超过该序号即可返回，回调可能尚未开始。
             ret = rados_aio_flush(self.io)
         # 这里检查刷新接口本身，逐笔写入结果仍需从各自句柄读取。
         if ret < 0:
@@ -2932,7 +2934,7 @@ cdef class Ioctx(object):
         self.__track_completion(completion)
 
         with nogil:
-            # 提交待比较字节串及其长度和对象内起点。
+            # C 接口把比较组装为读操作，按当前快照比较，不进入 aio_flush 等待的写队列。
             ret = rados_aio_cmpext(self.io, _object_name, completion.rados_comp,
                                    _cmp_buf, _cmp_buf_len, _offset)
 
@@ -2968,6 +2970,7 @@ cdef class Ioctx(object):
         completion = self.__get_completion(oncomplete, None)
         self.__track_completion(completion)
         with nogil:
+            # IoCtxImpl 把删除属性组装成复合写，经 aio_operate 登记到本上下文的写队列。
             ret = rados_aio_rmxattr(self.io, _object_name,
                                     completion.rados_comp, _xattr_name)
 
@@ -2978,7 +2981,7 @@ cdef class Ioctx(object):
         # 删除属性的实际结果仍由完成对象给出。
         return completion
 
-    # 异步读取直接写入由完成对象持有的字节存储。
+    # 原生层可直接填充完成对象持有的缓冲区，也可在完成时把连续结果复制回来。
     def aio_read(self, object_name: str, length: int, offset: int,
                   oncomplete: Optional[Callable] = None) -> Completion:
         """
@@ -3013,13 +3016,13 @@ cdef class Ioctx(object):
             cdef Completion _completion_v = completion_v
             # 返回值兼作实际读取字节数或负错误码。
             return_value = _completion_v.get_return_value()
-            # 仅正数短读会缩容，零字节结果不会进入该分支。
+            # 仅正数短读会缩容，读到零字节时下方仍传出原长缓冲区，有效长度以返回值为准。
             if return_value > 0 and return_value != length:
                 _PyBytes_Resize(&_completion_v.buf, return_value)
             # 失败传 None，非负结果传当前缓冲区，这里直接调用用户函数。
             return oncomplete(_completion_v, <object>_completion_v.buf if return_value >= 0 else None)
 
-        # 即使用户未提供函数也会注册内部读回调。
+        # 即使省略 oncomplete 也会注册内部回调，届时调用 None 会抛错并跳过 _cleanup。
         completion = self.__get_completion(oncomplete_, None)
         # 按请求上限预分配字节对象，完成对象负责最终减引用。
         completion.buf = PyBytes_FromStringAndSize(NULL, length)
@@ -3101,10 +3104,10 @@ cdef class Ioctx(object):
         # 输出缓冲区挂在完成对象上以跨越原生提交调用。
         completion.buf = PyBytes_FromStringAndSize(NULL, length)
         ret_buf = PyBytes_AsString(completion.buf)
-        # 回调需要在进入原生层前登记，避免完成与登记倒序。
+        # 两个回调都未提供时列表不保留包装器，调用方须持有返回的 Completion 直到原生层用完输出地址。
         self.__track_completion(completion)
         with nogil:
-            # 将类、方法、输入内容及输出上限交给同一次调用。
+            # C 入口复制输入，IoCtxImpl 借用输出地址并按读路径提交，aio_flush 不等待它。
             ret = rados_aio_exec(self.io, _object_name, completion.rados_comp,
                                  _cls, _method, _data, _data_len, ret_buf, _length)
         # 即时错误撤销跟踪，异常中保留方法和目标对象。
@@ -3143,6 +3146,7 @@ cdef class Ioctx(object):
         completion = self.__get_completion(oncomplete, None)
         self.__track_completion(completion)
         with nogil:
+            # C 入口按长度复制属性值，随后经 aio_operate 提交，受读快照的只读限制。
             ret = rados_aio_setxattr(self.io, _object_name,
                                completion.rados_comp,
                                _xattr_name, _xattr_value, xattr_value_len)
@@ -3902,7 +3906,7 @@ returned %d, but should return zero on success." % (self.name, ret))
                 size_t nr_timeouts
             # 先检查通知结果，再决定是否可以解码应答。
             return_value = _completion_v.get_return_value()
-            # 只有原生通知成功才进入解码和用户回调分支。
+            # 仅通知成功时解码响应，通知失败仍会在下方调用用户函数。
             if return_value == 0:
                 # 解码另有返回码，同时产出已确认和超时两组记录。
                 return_value = rados_decode_notify_response(reply, replylen, &acks, &nr_acks, &timeouts, &nr_timeouts)
@@ -3920,14 +3924,14 @@ returned %d, but should return zero on success." % (self.name, ret))
                 # 用户接收已复制的列表，不依赖已释放的原生数组。
                 return oncomplete(_completion_v, 0, ack_list, timeout_list)
             else:
-                # 解码失败时传递解码错误和两个空值。
+                # 通知或解码失败都传出对应错误码，两个列表位置均为 None。
                 return oncomplete(_completion_v, return_value, None, None)
 
         # 提交前保活持有响应输出位置的闭包。
         completion = self.__get_completion(oncomplete_, None)
         self.__track_completion(completion)
         with nogil:
-            # 传入毫秒超时和两个输出地址，由完成函数接管结果。
+            # IoCtxImpl 对非零毫秒数整除 1000 得到秒数，传零则沿用通知的默认超时。
             ret = rados_aio_notify(self.io, _obj, completion.rados_comp,
                                    _msg, _msglen, _timeout_ms, &reply, &replylen)
         # 提交失败不会进入内部回调，由调用方撤销登记。

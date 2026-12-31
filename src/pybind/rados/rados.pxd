@@ -63,7 +63,7 @@ cdef class Ioctx(object):
         # TODO(sileht): we need to track leaving completion objects
         # I guess we can do that in a lighter ways, but keep code simple
         # as before for now
-        # 持有带 onsafe 的完成对象，原生层没有为此列表单独注册回调。
+        # 仅传 onsafe 也会入表，但此时没有原生回调在完成后移除该引用。
         public object safe_completions
         # 在提交前保活带 oncomplete 的对象，正常回调结束或提交失败时移除。
         public object complete_completions
