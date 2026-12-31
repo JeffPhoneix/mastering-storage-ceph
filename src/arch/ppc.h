@@ -15,8 +15,10 @@
 extern "C" {
 #endif
 
+// 非零表示可选用 PowerPC 向量校验，依据是向量加密能力位。
 extern int ceph_arch_ppc_crc32;
 
+// 重新填写校验标志，未启用 HAVE_PPC64LE 时也返回零。
 extern int ceph_arch_ppc_probe(void);
 
 #ifdef __cplusplus

@@ -18,8 +18,10 @@
 extern "C" {
 #endif
 
+// 选择器用此标志区分 s390x 向量实现和通用 SCTP 校验实现。
 extern int ceph_arch_s390x_crc32;
 
+// 按内核报告的 VX 位刷新标志，返回零并不保证向量设施可用。
 extern int ceph_arch_s390x_probe(void);
 
 #ifdef __cplusplus
