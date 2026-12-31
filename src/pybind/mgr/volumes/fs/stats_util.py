@@ -42,37 +42,48 @@ def get_num_ratio_str(num1, num2):
     return num_string
 
 
+# 用源快照和目标目录的递归字节数估算复制进度。
 def get_amount_copied(src_path, dst_path, fs_handle):
+    # 两侧使用同一扩展属性，避免逐文件扫描目录树。
     rbytes = 'ceph.dir.rbytes'
 
     try:
+        # 源快照字节数作为复制总量。
         size_t = int(fs_handle.getxattr(src_path, rbytes))
         log.debug(f'rbytes on path src_path ({src_path}) = {size_t}')
+    # 源已消失时放弃本次采样，不能将其当成空快照。
     except ObjectNotFound:
         log.info(f'get_amount_copied(): source path "{src_path}" went missing, '
                   'couldn\'t run getxattr on it')
         return
 
     try:
+        # 目标字节数反映此次读取时已可见的数据量。
         size_c = int(fs_handle.getxattr(dst_path, rbytes))
         log.debug(f'rbytes on path dst_path ({dst_path}) = {size_c}')
+    # 两次读取之间目标可能被删除，此时不返回部分结果。
     except ObjectNotFound:
         log.info(f'get_amount_copied(): destination path "{dst_path}" went '
                   'missing, couldn\'t run getxattr on it')
         return
 
     percent: Optional[float]
+    # 任一侧为零均按零进度返回，空快照完成与否由状态机判定。
     if size_t == 0 or size_c == 0:
         percent = 0
     else:
+        # 先换算成百分数再保留三位小数，未对结果设置上限。
         percent = ((size_c/size_t) * 100)
         percent = round(percent, 3)
 
+    # 返回顺序是总字节数、已复制字节数和百分比。
     return size_t, size_c, percent
 
 
+# 为只需要百分比的调用者保留采样失败与零进度的区别。
 def get_percent_copied(src_path, dst_path, fs_handle):
     retval = get_amount_copied(src_path, dst_path, fs_handle)
+    # 路径消失时透传空结果，有效的零进度仍在三元组中。
     if not retval:
         return retval
     else:
@@ -80,12 +91,16 @@ def get_percent_copied(src_path, dst_path, fs_handle):
         return percent
 
 
+# 为单个克隆状态查询采集递归条目数和字节进度。
 def get_stats(src_path, dst_path, fs_handle):
+    # 条目数来自目录递归统计，百分比仍按字节计算。
     rentries = 'ceph.dir.rentries'
     # set it to true when either src_path or dst_path has gone missing.
+    # 两侧分别读取，任一路径缺失都会使这组统计失效。
     either_path_gone_missing = False
 
     try:
+        # 从快照取得总条目数。
         rentries_t = int(fs_handle.getxattr(src_path, rentries))
     except ObjectNotFound:
         either_path_gone_missing = True
@@ -93,19 +108,24 @@ def get_stats(src_path, dst_path, fs_handle):
                   'couldn\'t run getxattr on it')
 
     try:
+        # 从克隆数据目录取得可见条目数。
         rentries_c = int(fs_handle.getxattr(dst_path, rentries))
     except ObjectNotFound:
         either_path_gone_missing = True
         log.info(f'get_stats(): destination path "{dst_path}" went missing, '
                   'couldn\'t run getxattr on it')
 
+    # 不完整的条目统计以空字典交回状态查询。
     if either_path_gone_missing:
         return {}
 
+    # 重新访问两端读取字节数，期间任一路径仍可能消失。
     retval = get_amount_copied(src_path, dst_path, fs_handle)
+    # 字节采样失效时也不拼接部分进度。
     if not retval:
         return {}
 
+    # 保留原百分数，两个数量比均按目标在前、源在后组织。
     size_t, size_c, percent = retval
     return {
         'percentage cloned': percent,
