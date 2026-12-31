@@ -54,6 +54,8 @@ static constexpr int FORMATTER_LEN_FLUSH_THRESHOLD = 4 * 1024 * 1024;
 // (use marker to bridge between calls)
 static constexpr size_t listing_max_entries = 1000;
 
+// parse_bucket 从元数据键拆出租户和桶名，未传实例输出时只取第一个冒号前的桶名。
+// 租户为空且请求实例时，第二个冒号可将三段重新解释为租户、桶名和实例号。
 /*
  * The tenant_name is always returned on purpose. May be empty, of course.
  */
@@ -157,6 +159,7 @@ bool rgw_bucket_object_check_filter(const std::string& oid)
   return rgw_obj_key::oid_to_key_in_ns(oid, &key, empty_ns);
 }
 
+// 按桶和完整对象键发起 SAL 删除，供清桶和单对象删除共用。
 int rgw_remove_object(const DoutPrefixProvider *dpp,
 		      rgw::sal::Driver* driver,
 		      rgw::sal::Bucket* bucket,
@@ -165,22 +168,28 @@ int rgw_remove_object(const DoutPrefixProvider *dpp,
 		      const bool force)
 {
 
+  // 从已加载的桶取得对象句柄，键中的版本号由调用方决定。
   std::unique_ptr<rgw::sal::Object> object = bucket->get_object(key);
 
+  // 只有显式强制删除才附加强制标志，保留桶本身的版本控制语义。
   const uint32_t possible_force_flag = force ? rgw::sal::FLAG_FORCE_OP : 0;
 
+  // 请求记录删除操作，不附带额外索引清理列表或对象版本检查器。
   return object->delete_object(dpp, y, rgw::sal::FLAG_LOG_OP | possible_force_flag, nullptr, nullptr);
 }
 
+// 仅在调用方提供缓冲且有错误详情时覆盖原消息。
 static void set_err_msg(std::string *sink, std::string msg)
 {
   if (sink && !msg.empty())
     *sink = msg;
 }
 
+// 为桶管理请求加载目标实例，并把独立的桶句柄交给操作状态。
 int RGWBucket::init(rgw::sal::Driver* _driver, RGWBucketAdminOpState& op_state,
                     optional_yield y, const DoutPrefixProvider *dpp, std::string *err_msg)
 {
+  // 驱动缺失时无法构造用户或桶句柄。
   if (!_driver) {
     set_err_msg(err_msg, "no storage!");
     return -EINVAL;
@@ -188,41 +197,53 @@ int RGWBucket::init(rgw::sal::Driver* _driver, RGWBucketAdminOpState& op_state,
 
   driver = _driver;
 
+  // 复制输入后再拆租户前缀，保留请求中的原始桶名。
   auto bucket_name = op_state.get_bucket_name();
   auto bucket_id = op_state.get_bucket_id();
 
+  // 桶名和用户标识同时为空才在此拒绝，实例号本身不能替代二者。
   if (bucket_name.empty() && op_state.get_user_id().empty())
     return -EINVAL;
 
+  // 先用用户标识取得默认租户，此时还未读取用户资料。
   user = driver->get_user(op_state.get_user_id());
   std::string tenant = user->get_tenant();
 
   // split possible tenant/name
   auto pos = bucket_name.find('/');
+  // 显式前缀优先，即使斜杠在首位也会覆盖默认租户。
   if (pos != string::npos) {
     tenant = bucket_name.substr(0, pos);
     bucket_name = bucket_name.substr(pos + 1);
   }
 
+  // RADOS 在实例号为空时沿桶入口查找，否则直接读取指定实例。
   int r = driver->load_bucket(dpp, rgw_bucket(tenant, bucket_name, bucket_id),
                               &bucket, y);
+  // 加载失败时保留底层错误码，避免把所有失败都解释为桶不存在。
   if (r < 0) {
       set_err_msg(err_msg, "failed to fetch bucket info for bucket=" + bucket_name);
       return r;
   }
 
+  // 先保存克隆，后续用户加载失败也不会撤销这一步。
   op_state.set_bucket(bucket->clone());
 
+  // 未指定具体用户的请求无需读取用户记录。
   if (!rgw::sal::User::empty(user.get())) {
+    // 需要用户资料时在这里补齐显示名和所属账户。
     r = user->load_user(dpp, y);
+    // 调用者必须检查初始化返回值，单凭状态中已有桶无法判定成功。
     if (r < 0) {
       set_err_msg(err_msg, "failed to fetch user info");
       return r;
     }
   }
 
+  // 把显示名留给后续管理操作使用。
   op_state.display_name = user->get_display_name();
 
+  // 全部必要读取完成后才清除本地失败标记。
   clear_failure();
   return 0;
 }
@@ -264,6 +285,7 @@ bool rgw_find_bucket_by_id(const DoutPrefixProvider *dpp, CephContext *cct, rgw:
   return false;
 }
 
+// 从账户记录取得变更所有权时要写入的显示名。
 static int load_account_name(const DoutPrefixProvider* dpp,
                              optional_yield y,
                              rgw::sal::Driver* driver,
@@ -273,44 +295,56 @@ static int load_account_name(const DoutPrefixProvider* dpp,
   RGWAccountInfo info;
   rgw::sal::Attrs attrs;
   RGWObjVersionTracker objv;
+  // 按账户标识查询，属性和版本仅用于接收本次读取结果。
   int r = driver->load_account_by_id(dpp, y, id, info, attrs, objv);
   if (r < 0) {
     return r;
   }
+  // 读取成功后才替换调用方的名称。
   name = std::move(info.name);
   return 0;
 }
 
+// 确定合法的新所有者，再把桶和对象的归属变更交给公共实现。
 int RGWBucket::chown(RGWBucketAdminOpState& op_state, const string& marker,
                      optional_yield y, const DoutPrefixProvider *dpp, std::string *err_msg)
 {
   rgw_owner new_owner;
   std::string new_owner_name;
 
+  // 显式账户优先于用户身份。
   if (!op_state.account_id.empty()) {
     new_owner = op_state.account_id;
+    // 先确认账户存在，查询失败时尚未修改任何归属。
     int r = load_account_name(dpp, y, driver, op_state.account_id, new_owner_name);
     if (r < 0) {
       set_err_msg(err_msg, "failed to load account");
       return r;
     }
+  // 账户成员不能以个人身份持有桶。
   } else if (!user->get_info().account_id.empty()) {
     set_err_msg(err_msg, "account users cannot own buckets. use --account-id instead");
     return -EINVAL;
   } else {
+    // 独立用户直接使用初始化时加载的身份和显示名。
     new_owner = user->get_id();
     new_owner_name = user->get_display_name();
   }
 
+  // 先改桶归属，强制桶所有权时跳过对象 ACL，否则从指定标记继续遍历各版本。
   return rgw_chown_bucket_and_objects(driver, bucket.get(), new_owner, new_owner_name, marker, err_msg, dpp, y);
 }
 
+// 把请求中的配额写入目标桶实例。
 int RGWBucket::set_quota(RGWBucketAdminOpState& op_state, const DoutPrefixProvider *dpp, optional_yield y, std::string *err_msg)
 {
+  // 在克隆上改动配额，操作状态中的桶仍保留加载时的内容。
   bucket = op_state.get_bucket()->clone();
 
   bucket->get_info().quota = op_state.quota;
+  // 允许更新已有实例，写回包含新配额的桶信息。
   int r = bucket->put_info(dpp, false, real_time(), y);
+  // 本地赋值不能代表写入成功，失败时把驱动错误返回上层。
   if (r < 0) {
     set_err_msg(err_msg, "ERROR: failed writing bucket instance info: " + cpp_strerror(-r));
     return r;
@@ -318,14 +352,18 @@ int RGWBucket::set_quota(RGWBucketAdminOpState& op_state, const DoutPrefixProvid
   return r;
 }
 
+// 管理接口按对象名删除，不从该字符串另行提取版本号。
 int RGWBucket::remove_object(const DoutPrefixProvider *dpp, RGWBucketAdminOpState& op_state, optional_yield y, std::string *err_msg)
 {
   std::string object_name = op_state.get_object_name();
 
+  // 仅以名称构造键，版本桶的删除行为由下层决定。
   rgw_obj_key key(object_name);
 
+  // 为这次删除保留独立桶句柄，覆盖对象句柄的使用期。
   bucket = op_state.get_bucket()->clone();
 
+  // 沿用默认的非强制删除，失败时同时提供可选的错误说明。
   int ret = rgw_remove_object(dpp, driver, bucket.get(), key, y);
   if (ret < 0) {
     set_err_msg(err_msg, "unable to remove object" + cpp_strerror(-ret));
@@ -1288,13 +1326,16 @@ int RGWBucket::check_index(const DoutPrefixProvider *dpp, optional_yield y,
   return 0;
 }
 
+// 在元数据主区域更新桶的数据同步开关。
 int RGWBucket::sync(RGWBucketAdminOpState& op_state, const DoutPrefixProvider *dpp, optional_yield y, std::string *err_msg)
 {
+  // 其他区域拒绝本地修改，避免各自改变同步配置。
   if (!driver->is_meta_master()) {
     set_err_msg(err_msg, "ERROR: failed to update bucket sync: only allowed on meta master zone");
     return -EINVAL;
   }
   bool sync = op_state.will_sync_bucket();
+  // 实例保存的是禁用位，启用同步需要清位，停用则置位。
   if (sync) {
     bucket->get_info().flags &= ~BUCKET_DATASYNC_DISABLED;
   } else {
@@ -1303,7 +1344,9 @@ int RGWBucket::sync(RGWBucketAdminOpState& op_state, const DoutPrefixProvider *d
 
   // when writing this metadata, RGWSI_BucketIndex_RADOS::handle_overwrite()
   // will write the corresponding datalog and bilog entries
+  // 写回实例触发覆盖处理，返回成功不代表其他区域已经收到对象。
   int r = bucket->put_info(dpp, false, real_time(), y);
+  // 写入错误直接上报，这里不重试或恢复内存中的标志。
   if (r < 0) {
     set_err_msg(err_msg, "ERROR: failed writing bucket instance info:" + cpp_strerror(-r));
     return r;
@@ -1313,31 +1356,39 @@ int RGWBucket::sync(RGWBucketAdminOpState& op_state, const DoutPrefixProvider *d
 }
 
 
+// 通过对象的读操作取单个属性，供访问控制等元数据读取使用。
 int rgw_object_get_attr(const DoutPrefixProvider *dpp,
 			rgw::sal::Driver* driver, rgw::sal::Object* obj,
 			const char* attr_name, bufferlist& out_bl, optional_yield y)
 {
+  // 读操作由对象创建并在本次调用结束时释放。
   std::unique_ptr<rgw::sal::Object::ReadOp> rop = obj->get_read_op();
 
+  // 属性值以编码缓冲返回，具体类型交由调用方解码。
   return rop->get_attr(dpp, attr_name, out_bl, y);
 }
 
+// 根据是否指定对象名选择对象或桶的访问控制列表。
 int RGWBucket::get_policy(RGWBucketAdminOpState& op_state, RGWAccessControlPolicy& policy, optional_yield y, const DoutPrefixProvider *dpp)
 {
   int ret;
   std::string object_name = op_state.get_object_name();
 
+  // 复用初始化时取得的桶属性快照。
   bucket = op_state.get_bucket()->clone();
 
+  // 指定对象时只查该对象，读取失败不会回退到桶权限。
   if (!object_name.empty()) {
     bufferlist bl;
     std::unique_ptr<rgw::sal::Object> obj = bucket->get_object(rgw_obj_key(object_name));
 
+    // 通过对象读接口取得 ACL 的二进制值。
     ret = rgw_object_get_attr(dpp, driver, obj.get(), RGW_ATTR_ACL, bl, y);
     if (ret < 0){
       return ret;
     }
 
+    // 将反序列化结果直接返回，损坏的 ACL 不能当作空策略。
     ret = decode_bl(bl, policy);
     if (ret < 0) {
       ldout(driver->ctx(),0) << "failed to decode RGWAccessControlPolicy" << dendl;
@@ -1345,11 +1396,14 @@ int RGWBucket::get_policy(RGWBucketAdminOpState& op_state, RGWAccessControlPolic
     return ret;
   }
 
+  // 未指定对象时直接在实例属性中查找桶 ACL。
   map<string, bufferlist>::iterator aiter = bucket->get_attrs().find(RGW_ATTR_ACL);
+  // 缺少属性明确返回不存在，不在读取路径生成默认授权。
   if (aiter == bucket->get_attrs().end()) {
     return -ENOENT;
   }
 
+  // 沿用对象 ACL 的编码格式解出桶策略。
   ret = decode_bl(aiter->second, policy);
   if (ret < 0) {
     ldout(driver->ctx(),0) << "failed to decode RGWAccessControlPolicy" << dendl;
@@ -1359,15 +1413,18 @@ int RGWBucket::get_policy(RGWBucketAdminOpState& op_state, RGWAccessControlPolic
 }
 
 
+// 为管理接口返回已解码的策略，输出格式由外层选择。
 int RGWBucketAdminOp::get_policy(rgw::sal::Driver* driver, RGWBucketAdminOpState& op_state,
                   RGWAccessControlPolicy& policy, const DoutPrefixProvider *dpp, optional_yield y)
 {
   RGWBucket bucket;
 
+  // 先解析租户并加载桶，失败时不再查策略。
   int ret = bucket.init(driver, op_state, y, dpp);
   if (ret < 0)
     return ret;
 
+  // 将对象或桶的读取及解码错误原样传出。
   ret = bucket.get_policy(op_state, policy, y, dpp);
   if (ret < 0)
     return ret;
@@ -1414,6 +1471,10 @@ int RGWBucketAdminOp::dump_s3_policy(rgw::sal::Driver* driver, RGWBucketAdminOpS
   return 0;
 }
 
+// unlink 要求用户或账户身份，并通过 RADOS 桶控制器同步修改目录和入口。
+// link 先核对实例号并从旧 ACL 取得原所有者，再移除旧目录项并为新所有者生成默认 ACL。
+// 改名时以排他方式创建新实例，挂接新入口成功后才依次删除旧入口和旧实例元数据。
+// 这些写入分步完成，后续失败不会自动恢复原目录或撤销已写的新实例。
 #ifdef WITH_RADOSGW_RADOS
 int RGWBucketAdminOp::unlink(rgw::sal::Driver* driver, RGWBucketAdminOpState& op_state, const DoutPrefixProvider *dpp, optional_yield y, string *err)
 {
@@ -1606,14 +1667,17 @@ int RGWBucketAdminOp::link(rgw::sal::Driver* driver, RGWBucketAdminOpState& op_s
 }
 #endif
 
+// 把管理请求中的目标身份和遍历标记交给已初始化的桶。
 int RGWBucketAdminOp::chown(rgw::sal::Driver* driver, RGWBucketAdminOpState& op_state, const string& marker, const DoutPrefixProvider *dpp, optional_yield y, string *err)
 {
   RGWBucket bucket;
 
+  // 先加载桶及可选用户，避免在身份读取失败时启动对象遍历。
   int ret = bucket.init(driver, op_state, y, dpp, err);
   if (ret < 0)
     return ret;
 
+  // 桶与对象归属变更的错误和进度信息由下层提供。
   return bucket.chown(op_state, marker, y, dpp, err);
 
 }
@@ -1733,6 +1797,7 @@ int RGWBucketAdminOp::check_index(rgw::sal::Driver* driver,
 }
 #endif
 
+// 先协调主区域的删桶请求，再选择本地清理方式。
 int RGWBucketAdminOp::remove_bucket(rgw::sal::Driver* driver, const rgw::SiteConfig& site,
                                     RGWBucketAdminOpState& op_state,
 				    optional_yield y, const DoutPrefixProvider *dpp, 
@@ -1740,6 +1805,7 @@ int RGWBucketAdminOp::remove_bucket(rgw::sal::Driver* driver, const rgw::SiteCon
 {
   std::unique_ptr<rgw::sal::Bucket> bucket;
 
+  // 按租户和桶名加载当前实例，供归属校验和后续删除共用。
   int ret = driver->load_bucket(dpp, rgw_bucket(op_state.get_tenant(),
                                                 op_state.get_bucket_name()),
                                 &bucket, y);
@@ -1747,6 +1813,7 @@ int RGWBucketAdminOp::remove_bucket(rgw::sal::Driver* driver, const rgw::SiteCon
     return ret;
 
   // check if the bucket is owned by my zonegroup, if not, refuse to remove it
+  // 首次请求发错区域组时返回重定向错误，已转发的请求跳过此检查。
   if (!forwarded_request && bucket->get_info().zonegroup != driver->get_zone()->get_zonegroup().get_id()) {
     ldpp_dout(dpp, 0) << "ERROR: The bucket's zonegroup does not match. "
                       << "Removal is not allowed. Please execute this operation "
@@ -1755,6 +1822,7 @@ int RGWBucketAdminOp::remove_bucket(rgw::sal::Driver* driver, const rgw::SiteCon
   }
 
   // forward to master first
+  // 构造管理接口的删除请求，使用已解析的桶名和租户。
   const std::string delpath = "/admin/bucket";
   RGWEnv env;
   env.set("REQUEST_METHOD", "DELETE");
@@ -1763,14 +1831,17 @@ int RGWBucketAdminOp::remove_bucket(rgw::sal::Driver* driver, const rgw::SiteCon
   req_info req(dpp->get_cct(), &env);
   req.args.append("bucket", bucket->get_name());
   req.args.append("tenant", bucket->get_tenant());
+  // 只有调用方要求清空子对象时才向主区域附带清空参数。
   if (op_state.will_delete_children()) {
     req.args.append("purge-objects", "true");
   }
+  // 绕过垃圾回收的选择也要传给主区域。
   if (bypass_gc) {
     req.args.append("bypass-gc", "true");
   }
   rgw_err err; // unused
 
+  // 以桶所有者身份协调主区域，转发失败时不执行本地删除。
   ret = rgw_forward_request_to_master(dpp, site, bucket->get_owner(), nullptr, nullptr, req, err, y);
   if (ret < 0) {
     ldpp_dout(dpp, 0) << "ERROR: failed to forward request to master zonegroup: "
@@ -1778,33 +1849,41 @@ int RGWBucketAdminOp::remove_bucket(rgw::sal::Driver* driver, const rgw::SiteCon
     return ret;
   }
 
+  // 直删路径接收并发上限和是否维护索引的选项，常规路径接收是否删除子对象。
   if (bypass_gc)
     ret = bucket->remove_bypass_gc(op_state.get_max_aio(), keep_index_consistent, y, dpp);
   else
     ret = bucket->remove(dpp, op_state.will_delete_children(), y);
 
+  // 本地失败直接返回，此处没有撤销主区域操作的步骤。
   return ret;
 }
 
+// 从管理请求加载桶后执行一次按名删除。
 int RGWBucketAdminOp::remove_object(rgw::sal::Driver* driver, RGWBucketAdminOpState& op_state, const DoutPrefixProvider *dpp, optional_yield y)
 {
   RGWBucket bucket;
 
+  // 初始化失败就停止，避免使用未加载的桶。
   int ret = bucket.init(driver, op_state, y, dpp);
   if (ret < 0)
     return ret;
 
+  // 由桶封装把对象名转为键并转发 SAL 的删除结果。
   return bucket.remove_object(dpp, op_state, y);
 }
 
+// 将管理请求中的同步设置应用到指定桶实例。
 int RGWBucketAdminOp::sync_bucket(rgw::sal::Driver* driver, RGWBucketAdminOpState& op_state, const DoutPrefixProvider *dpp, optional_yield y, string *err_msg)
 {
   RGWBucket bucket;
+  // 只有加载成功才能在原有标志上修改同步位。
   int ret = bucket.init(driver, op_state, y, dpp, err_msg);
   if (ret < 0)
   {
     return ret;
   }
+  // 交给桶方法校验元数据主区域并持久化。
   return bucket.sync(op_state, dpp, y, err_msg);
 }
 
@@ -2326,13 +2405,16 @@ int RGWBucketAdminOp::info(rgw::sal::Driver* driver,
   return 0;
 }
 
+// 为管理接口加载现有桶，再写入请求提供的配额。
 int RGWBucketAdminOp::set_quota(rgw::sal::Driver* driver, RGWBucketAdminOpState& op_state, const DoutPrefixProvider *dpp, optional_yield y)
 {
   RGWBucket bucket;
 
+  // 加载失败时不能凭请求单独构造实例覆盖原配置。
   int ret = bucket.init(driver, op_state, y, dpp);
   if (ret < 0)
     return ret;
+  // 由桶方法克隆现有信息并写回新配额。
   return bucket.set_quota(op_state, dpp, y);
 }
 
@@ -2720,16 +2802,23 @@ int RGWBucketAdminOp::fix_obj_expiry(rgw::sal::Driver* driver,
   return fix_bucket_obj_expiry(dpp, driver, bucket.get(), flusher, dry_run, y);
 }
 
+// 把实例配置与扩展属性放入同一份元数据，供跨区域传递。
 void RGWBucketCompleteInfo::dump(Formatter *f) const {
   encode_json("bucket_info", info, f);
+  // 生命周期和通知配置随属性传递，单独导出桶信息会遗漏它们。
   encode_json("attrs", attrs, f);
 }
 
+// 从同一份输入恢复实例及其属性，供写入前校验和写后比较。
 void RGWBucketCompleteInfo::decode_json(JSONObj *obj) {
   JSONDecoder::decode_json("bucket_info", info, obj);
   JSONDecoder::decode_json("attrs", attrs, obj);
 }
 
+// RGWBucketMetadataHandler 以桶名为键，读取时把入口、读版本、修改时间和属性一起交给元数据对象。
+// put 只把入口不存在当作新建，其他读取错误直接返回，再按传入时间和版本写入口。
+// 换主或解除关联时移除旧目录项，新建关联或换主时才向新所有者目录加桶。
+// 入口已写入，目录操作传入 false 避免重复写入口，后续报错也不会撤销首次写入。
 #ifdef WITH_RADOSGW_RADOS
 class RGWBucketMetadataHandler : public RGWMetadataHandler {
  protected:
@@ -2847,21 +2936,26 @@ int RGWBucketMetadataHandler::put(std::string& entry, RGWMetadataObject* obj,
 }
 #endif
 
+// 比较前后两份桶通知配置，增删从主题反查订阅桶的映射。
 int update_bucket_topic_mappings(const DoutPrefixProvider* dpp,
                                  const RGWBucketCompleteInfo* orig_bci,
                                  const RGWBucketCompleteInfo* current_bci,
                                  rgw::sal::Driver* driver) {
+  // 新旧属性共用解码规则，先完整解码再改动任何映射。
   const auto decode_attrs = [](const rgw::sal::Attrs& attrs,
                                rgw_pubsub_bucket_topics& bucket_topics) -> int {
     auto iter = attrs.find(RGW_ATTR_BUCKET_NOTIFICATION);
+    // 没有通知属性表示订阅集合为空，允许继续计算差集。
     if (iter == attrs.end()) {
       return 0;
     }
     try {
       const auto& bl = iter->second;
       auto biter = bl.cbegin();
+      // 从属性缓冲恢复各条通知规则引用的主题。
       bucket_topics.decode(biter);
     } catch (buffer::error& err) {
+      // 编码损坏时停止，避免把无法读取的配置当作退订。
       return -EIO;
     }
     return 0;
@@ -2869,7 +2963,9 @@ int update_bucket_topic_mappings(const DoutPrefixProvider* dpp,
   std::string bucket_name;
   std::string bucket_tenant;
   rgw_pubsub_bucket_topics old_bucket_topics;
+  // 新建实例没有旧快照，此时所有现有主题都待加入。
   if (orig_bci) {
+    // 先读取旧订阅，解码失败时不尝试删除映射。
     auto ret = decode_attrs(orig_bci->attrs, old_bucket_topics);
     if (ret < 0) {
       ldpp_dout(dpp, 1)
@@ -2877,11 +2973,14 @@ int update_bucket_topic_mappings(const DoutPrefixProvider* dpp,
           << orig_bci->info.bucket.name << dendl;
       return ret;
     }
+    // 删除实例时没有新快照，只能从旧实例取得租户和桶名。
     bucket_name = orig_bci->info.bucket.name;
     bucket_tenant = orig_bci->info.bucket.tenant;
   }
   rgw_pubsub_bucket_topics current_bucket_topics;
+  // 更新时以当前实例的身份构造后续增删共用的桶键。
   if (current_bci) {
+    // 新订阅也必须可解码，才能判断哪些旧关联仍有效。
     auto ret = decode_attrs(current_bci->attrs, current_bucket_topics);
     if (ret < 0) {
       ldpp_dout(dpp, 1)
@@ -2894,11 +2993,13 @@ int update_bucket_topic_mappings(const DoutPrefixProvider* dpp,
   }
   // fetch the list of subscribed topics stored inside old_bucket attrs.
   std::unordered_map<std::string, rgw_pubsub_topic> old_topics;
+  // 同名主题可被多条过滤规则引用，每个名字只保留一份映射。
   for (const auto& [_, topic_filter] : old_bucket_topics.topics) {
     old_topics[topic_filter.topic.name] = topic_filter.topic;
   }
   // fetch the list of subscribed topics stored inside current_bucket attrs.
   std::unordered_map<std::string, rgw_pubsub_topic> current_topics;
+  // 按相同粒度合并新规则，仅修改过滤条件不会引起同名主题的增删。
   for (const auto& [_, topic_filter] : current_bucket_topics.topics) {
     current_topics[topic_filter.topic.name] = topic_filter.topic;
   }
@@ -2906,33 +3007,45 @@ int update_bucket_topic_mappings(const DoutPrefixProvider* dpp,
   // the mapping, if present in both current and old then delete from current
   // set as we do not need to update those mapping.
   int ret = 0;
+  // 逐个消去两边共有的名字，循环结束后新表只剩新增主题。
   for (const auto& [topic_name, topic] : old_topics) {
     auto it = current_topics.find(topic_name);
+    // 最后一条同名订阅消失时才请求移除桶。
     if (it == current_topics.end()) {
+      // 用带租户的入口名删除关联，不把桶实例号写入反向映射。
       const auto op_ret = driver->update_bucket_topic_mapping(
           topic, rgw_make_bucket_entry_name(bucket_tenant, bucket_name),
           /*add_mapping=*/false, null_yield, dpp);
+      // 单个主题失败仍继续更新其余主题，保留最近一次错误。
       if (op_ret < 0) {
         ret = op_ret;
       }
     } else {
       // already that attr is present, so do not update the mapping.
+      // 仍有订阅的主题无需再次添加。
       current_topics.erase(it);
     }
   }
   // traverse thru current topics and check if they are any present, then add
   // the mapping.
+  // 只向旧配置中没有的主题注册这个桶。
   for (const auto& [topic_name, topic] : current_topics) {
     const auto op_ret = driver->update_bucket_topic_mapping(
         topic, rgw_make_bucket_entry_name(bucket_tenant, bucket_name),
         /*add_mapping=*/true, null_yield, dpp);
+    // 添加失败可覆盖先前的错误，成功则保留已有错误。
     if (op_ret < 0) {
       ret = op_ret;
     }
   }
+  // 返回零表示所有必要调用均成功，负值可能伴随部分映射已更新。
   return ret;
 }
 
+// 入口删除先读取所有者和版本，读取失败直接返回，随后摘除目录并按版本删入口。
+// 读取成功后的两步清理即使报错也只记录日志，返回零不能证明两处都已清除。
+// 分页列举由 list_keys_init 移交游标，调用者可取当前位置，结束时由 list_keys_complete 释放。
+// 归档改名以入口序列化内容的十六进制摘要区分同名桶，摘要仅用于命名。
 #ifdef WITH_RADOSGW_RADOS
 int RGWBucketMetadataHandler::remove(std::string& entry, RGWObjVersionTracker& objv_tracker,
                                      optional_yield y, const DoutPrefixProvider *dpp)
@@ -3024,18 +3137,24 @@ static void get_md5_digest(const RGWBucketEntryPoint *be, string& md5_digest) {
 
 #define ARCHIVE_META_ATTR RGW_ATTR_PREFIX "zone.archive.info"
 
+// 归档区域在实例属性中保存改名前的桶身份。
 struct archive_meta_info {
+  // 再次归档时从原名构造新名字，避免反复叠加删除后缀。
   rgw_bucket orig_bucket;
 
+  // 尝试从实例属性恢复最初的桶键。
   bool from_attrs(CephContext *cct, map<string, bufferlist>& attrs) {
     auto iter = attrs.find(ARCHIVE_META_ATTR);
+    // 缺少归档属性时由调用方用当前实例补记原始身份。
     if (iter == attrs.end()) {
       return false;
     }
 
     auto bliter = iter->second.cbegin();
     try {
+      // 按归档结构版本读取包含租户和实例号的桶键。
       decode(bliter);
+    // 损坏的属性同样返回假，调用方会采用与首次归档相同的分支。
     } catch (buffer::error& err) {
       ldout(cct, 0) << "ERROR: failed to decode archive meta info" << dendl;
       return false;
@@ -3044,16 +3163,19 @@ struct archive_meta_info {
     return true;
   }
 
+  // 把归档信息编码到实例属性表，实际持久化由后续实例写入完成。
   void store_in_attrs(map<string, bufferlist>& attrs) const {
     encode(attrs[ARCHIVE_META_ATTR]);
   }
 
+  // 第一版归档记录只保存原桶键。
   void encode(bufferlist& bl) const {
     ENCODE_START(1, 1, bl);
     encode(orig_bucket, bl);
     ENCODE_FINISH(bl);
   }
 
+  // 按版本边界还原原桶键，解码异常交给属性读取方处理。
   void decode(bufferlist::const_iterator& bl) {
      DECODE_START(1, bl);
      decode(orig_bucket, bl);
@@ -3062,6 +3184,13 @@ struct archive_meta_info {
 };
 WRITE_CLASS_ENCODER(archive_meta_info)
 
+// 归档入口的 remove 将删除转成改名，分别读取原入口和实例，保留两者各自的属性与修改时间。
+// 先写改名后的实例并另记归档时间，再排他创建同名入口并挂到所有者目录，失败即停止。
+// 清理旧名时按读版本删入口，版本冲突直接上报，最后删除旧实例失败只记日志。
+// 归档 put 若发现键中含有 -deleted- 且已有同名入口，先归档已有入口再应用传入内容。
+// 向量桶入口不参与区域间同步，实例 put 也会在读取本地状态前跳过远端向量实例。
+// RGWBucketInstanceMetadataHandler 校验属性后读取旧实例，只有不存在才按新建处理，禁止更换已有实例的向量类型。
+// put_prepare 确定本地布局与版本后才写实例，写入成功再进 put_post，此时返回错误也可能已改动实例。
 #ifdef WITH_RADOSGW_RADOS
 class RGWArchiveBucketMetadataHandler : public RGWBucketMetadataHandler {
  public:
@@ -3374,39 +3503,60 @@ int RGWBucketInstanceMetadataHandler::put(std::string& entry, RGWMetadataObject*
 }
 #endif
 
+// 为新桶构造初始索引和日志布局，实际分片由索引服务初始化。
+// 此处只决定怎样组织索引，单个对象名由对象写入路径在写头对象后另行提交索引更新。
 void init_default_bucket_layout(CephContext *cct, rgw::BucketLayout& layout,
 				const RGWZone& zone,
 				std::optional<rgw::BucketIndexType> type,
 				std::optional<uint32_t> shards) {
 
+  // 索引从第零代开始，普通布局按哈希取模选择分片。
   layout.current_index.gen = 0;
   layout.current_index.layout.normal.hash_type = rgw::BucketHashType::Mod;
 
+  // 未提供索引类型时选普通索引。
   layout.current_index.layout.type =
     type.value_or(rgw::BucketIndexType::Normal);
 
+  // 判断可选值是否存在，显式传零也会同时设定当前分片数和最小分片数。
   if (shards) {
     layout.current_index.layout.normal.num_shards = *shards;
     layout.current_index.layout.normal.min_num_shards = *shards;
+  // 未指定分片数时，正数配置覆盖区域默认值，仅修改当前分片数。
   } else if (cct->_conf->rgw_override_bucket_index_max_shards > 0) {
     layout.current_index.layout.normal.num_shards =
       cct->_conf->rgw_override_bucket_index_max_shards;
   } else {
+    // 没有有效覆盖值时采用本区域配置的分片数。
     layout.current_index.layout.normal.num_shards =
       zone.bucket_index_max_shards;
   }
 
+  // 仅普通索引追加初始日志布局，无索引桶可保持日志列表为空。
   if (layout.current_index.layout.type == rgw::BucketIndexType::Normal) {
+    // 配置值恰为 fifo 时才选择独立的先进先出日志。
     const bool use_fifo =
       (cct->_conf.get_val<std::string>("rgw_default_bucket_bilog_type") == "fifo");
     if (use_fifo) {
+      // 按当前索引生成第零代 FIFO 日志布局。
       layout.logs.push_back(fifo_log_layout_from_index(0, layout.current_index));
     } else {
+      // 其余配置使用随索引维护的日志布局。
       layout.logs.push_back(log_layout_from_index(0, layout.current_index));
     }
   }
 }
 
+// put_prepare 对远端更新保留本地布局，首次同步则清空对端布局并按本地默认值重建。
+// 新实例从元数据键解析桶身份，无索引向量实例跳过放置选择，支持写入的区域按规则查本地位置。
+// 同一实例沿用旧放置和缺失的日志布局，有索引却仍无日志时拒绝写入。
+// 普通桶首次标记删除时追加删除日志代，按上一代逐分片通知数据日志，单片失败仅告警。
+// 归档区域强制非向量桶启用版本控制，最后把读写版本带入实例写入。
+// put_post 先初始化当前代索引，向量实例到此回传版本，其他桶还要维护生命周期任务和主题映射。
+// 新属性含生命周期策略就登记任务，仅旧属性含策略则移除任务且不再重写属性。
+// 索引、生命周期或主题更新失败即返回错误，全部成功才回传实例版本和 STATUS_APPLIED。
+// remove 将不存在视为成功，向量实例直接删除，普通实例尽力解除主题映射并留待各区域清理。
+// 归档实例覆盖删除接口并直接返回成功，保留已有数据。
 #ifdef WITH_RADOSGW_RADOS
 int RGWBucketInstanceMetadataHandler::put_prepare(
     const DoutPrefixProvider* dpp, optional_yield y,
@@ -3663,6 +3813,7 @@ class RGWArchiveBucketInstanceMetadataHandler : public RGWBucketInstanceMetadata
 
 #endif
 
+// 绑定桶控制器借用的区域服务和两类所有者目录定位函数。
 RGWBucketCtl::RGWBucketCtl(RGWSI_Zone *zone_svc,
                            RGWSI_Bucket *bucket_svc,
                            RGWSI_Bucket_Sync *bucket_sync_svc,
@@ -3673,26 +3824,38 @@ RGWBucketCtl::RGWBucketCtl(RGWSI_Zone *zone_svc,
                            UserBucketsObjGetter user_obj_getter_func)
   : cct(zone_svc->ctx()), get_buckets_obj(obj_getter_func), get_user_buckets_obj(user_obj_getter_func)
 {
+  // 区域配置决定账户目录位置，桶服务负责入口和实例元数据。
   svc.zone = zone_svc;
   svc.bucket = bucket_svc;
+  // 同步策略查询与索引统计分别由独立服务提供。
   svc.bucket_sync = bucket_sync_svc;
   svc.bi = bi_svc;
+  // 用户目录通过用户服务定位，数据日志另由初始化阶段注册过滤器。
   svc.user = user_svc;
   svc.datalog_rados = datalog_svc;
 }
 
+// 在控制器就绪后为数据变更日志安装桶级导出判断。
 void RGWBucketCtl::init(RGWUserCtl *user_ctl,
                         RGWDataChangesLog *datalog,
                         const DoutPrefixProvider *dpp)
 {
   ctl.user = user_ctl;
 
+  // 日志保存捕获当前控制器的回调，调用期间控制器必须仍然有效。
   datalog->set_bucket_filter(
     [this](const rgw_bucket& bucket, optional_yield y, const DoutPrefixProvider *dpp) {
+      // 过滤器接收布尔值，策略查询的负错误码也会转为真，只有零会过滤掉该桶。
       return bucket_exports_data(bucket, y, dpp);
     });
 }
 
+// 入口读写按租户和桶名寻址，实例读写另带实例号，两者的版本跟踪器分别维护。
+// read_bucket_info 在实例号为空时才读入口并跟随其桶键，实例读取成功后才回填实例版本。
+// 实例写入与删除先用显式传入的版本覆盖信息中的跟踪器，否则沿用已有版本。
+// set_bucket_instance_attrs 遇到旧式内嵌信息先重读入口，已转换则跳过，否则沿用修改时间与属性拆分保存。
+// do_store_linked_bucket_info 先写实例，必要时再用独立写版本创建入口，第二步失败不会撤销实例。
+// 目录定位按所有者类型分派，用户走用户服务成员函数，账户走接收区域配置的定位函数。
 #ifdef WITH_RADOSGW_RADOS
 int RGWBucketCtl::read_bucket_entrypoint_info(const rgw_bucket& bucket,
                                               RGWBucketEntryPoint *info,
@@ -3966,6 +4129,9 @@ rgw_raw_obj RGWBucketCtl::get_owner_buckets_obj(RGWSI_User* svc_user,
 }
 #endif
 
+// link_bucket 需要更新入口时优先复用传入的入口快照，否则读取原属性与版本，读取异常仅记日志。
+// 先向所有者目录加桶，仅在要求更新入口时再写关联标志、所有者和桶键。
+// 目录添加或入口写入失败都会尝试带入口更新的解绑，清理失败只记录，最终返回原错误。
 #ifdef WITH_RADOSGW_RADOS
 int RGWBucketCtl::link_bucket(librados::Rados& rados,
                               const rgw_owner& owner,
@@ -4037,6 +4203,9 @@ done_err:
 }
 #endif
 
+// unlink_bucket 先删所有者目录项，失败只记日志，若无需更新入口便直接返回成功。
+// 需要改入口时重新读取版本与属性，入口不存在或已解绑视为成功，仍关联其他所有者则拒绝修改。
+// 通过检查后只清除关联位并带读版本写回，不删除桶实例或对象。
 #ifdef WITH_RADOSGW_RADOS
 int RGWBucketCtl::unlink_bucket(librados::Rados& rados, const rgw_owner& owner,
                                 const rgw_bucket& bucket, optional_yield y,
@@ -4075,20 +4244,26 @@ int RGWBucketCtl::unlink_bucket(librados::Rados& rados, const rgw_owner& owner,
 }
 #endif
 
+// 读取单个桶的统计并填充调用方提供的目录项。
 int RGWBucketCtl::read_bucket_stats(const rgw_bucket& bucket,
                                     RGWBucketEnt *result,
                                     optional_yield y,
                                     const DoutPrefixProvider *dpp)
 {
+  // 由桶服务解析实例并汇总用量，直接传回读取错误。
   return svc.bucket->read_bucket_stats(bucket, result, y, dpp);
 }
 
+// 原地补齐一组桶目录项的统计。
 int RGWBucketCtl::read_buckets_stats(std::vector<RGWBucketEnt>& buckets,
                                      optional_yield y, const DoutPrefixProvider *dpp)
 {
+  // 系统对象后端按顺序读取，成功返回条目数，遇错时前面的条目可能已更新。
   return svc.bucket->read_buckets_stats(buckets, y, dpp);
 }
 
+// sync_owner_stats 先从桶索引读出用量，未提供输出项时使用局部条目，读取失败不写目录。
+// 按用户或账户定位目录后写回统计，写回失败时调用者仍可能拿到已读取的用量。
 #ifdef WITH_RADOSGW_RADOS
 int RGWBucketCtl::sync_owner_stats(const DoutPrefixProvider *dpp,
                                    librados::Rados& rados,
@@ -4120,13 +4295,16 @@ int RGWBucketCtl::sync_owner_stats(const DoutPrefixProvider *dpp,
 }
 #endif
 
+// 为指定区域和桶取得同步策略处理器。
 int RGWBucketCtl::get_sync_policy_handler(std::optional<rgw_zone_id> zone,
                                           std::optional<rgw_bucket> bucket,
                                           RGWBucketSyncPolicyHandlerRef *phandler,
                                           optional_yield y,
                                           const DoutPrefixProvider *dpp)
 {
+  // 将可选区域和桶交给同步服务解析，成功时通过输出参数持有处理器。
   int r = svc.bucket_sync->get_policy_handler(zone, bucket, phandler, y, dpp);
+  // 查询失败保留负错误码，调用者不能继续解引用处理器。
   if (r < 0) {
     ldpp_dout(dpp, 20) << __func__ << "(): failed to get policy handler for bucket=" << bucket << " (r=" << r << ")" << dendl;
     return r;
@@ -4134,6 +4312,7 @@ int RGWBucketCtl::get_sync_policy_handler(std::optional<rgw_zone_id> zone,
   return 0;
 }
 
+// 判断本地区域是否向外同步该桶的数据。
 int RGWBucketCtl::bucket_exports_data(const rgw_bucket& bucket,
                                       optional_yield y,
                                       const DoutPrefixProvider *dpp)
@@ -4141,28 +4320,35 @@ int RGWBucketCtl::bucket_exports_data(const rgw_bucket& bucket,
 
   RGWBucketSyncPolicyHandlerRef handler;
 
+  // 不指定远端区域，按本地桶策略选择处理器。
   int r = get_sync_policy_handler(std::nullopt, bucket, &handler, y, dpp);
+  // 保留策略加载错误，供接收整数结果的调用方区分失败与禁用。
   if (r < 0) {
     return r;
   }
 
+  // 返回策略的导出判断，数据日志据此筛选桶变更。
   return handler->bucket_exports_data();
 }
 
+// 判断本地桶是否从其他区域接收数据。
 int RGWBucketCtl::bucket_imports_data(const rgw_bucket& bucket,
                                       optional_yield y, const DoutPrefixProvider *dpp)
 {
 
   RGWBucketSyncPolicyHandlerRef handler;
 
+  // 加载本地区域的桶策略，失败时不推断导入方向。
   int r = get_sync_policy_handler(std::nullopt, bucket, &handler, y, dpp);
   if (r < 0) {
     return r;
   }
 
+  // 导入和导出分别判断，允许单向同步。
   return handler->bucket_imports_data();
 }
 
+// 工厂将处理器所有权交给元数据服务，归档分别替换入口与实例处理器，向量桶使用独立入口类型。
 #ifdef WITH_RADOSGW_RADOS
 auto create_bucket_metadata_handler(librados::Rados& rados,
                                     RGWSI_Bucket* svc_bucket,
@@ -4231,27 +4417,35 @@ list<RGWBucketEntryPoint> RGWBucketEntryPoint::generate_test_instances()
   return o;
 }
 
+// 按元数据接口的字段名序列化桶入口，归档命名也使用这份表示。
 void RGWBucketEntryPoint::dump(Formatter *f) const
 {
+  // 同时保存目标实例键和所有者，供恢复目录关联时使用。
   encode_json("bucket", bucket, f);
   encode_json("owner", owner, f);
+  // 创建时间先转换为入口格式使用的时间类型。
   utime_t ut(creation_time);
   encode_json("creation_time", ut, f);
+  // 关联状态单独编码，入口存在时也可能已从所有者目录解绑。
   encode_json("linked", linked, f);
   encode_json("has_bucket_info", has_bucket_info, f);
+  // 仅旧式入口需要附带整份实例信息。
   if (has_bucket_info) {
     encode_json("old_bucket_info", old_bucket_info, f);
   }
 }
 
+// 从元数据输入恢复桶名指向的实例和目录关联状态。
 void RGWBucketEntryPoint::decode_json(JSONObj *obj) {
   JSONDecoder::decode_json("bucket", bucket, obj);
   JSONDecoder::decode_json("owner", owner, obj);
   utime_t ut;
   JSONDecoder::decode_json("creation_time", ut, obj);
+  // 把外部时间表示转换回桶入口使用的实时时钟。
   creation_time = ut.to_real_time();
   JSONDecoder::decode_json("linked", linked, obj);
   JSONDecoder::decode_json("has_bucket_info", has_bucket_info, obj);
+  // 只在兼容标记置位时读取内嵌的旧桶信息。
   if (has_bucket_info) {
     JSONDecoder::decode_json("old_bucket_info", old_bucket_info, obj);
   }
