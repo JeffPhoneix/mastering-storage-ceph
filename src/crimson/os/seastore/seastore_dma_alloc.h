@@ -19,6 +19,7 @@ namespace crimson::os::seastore {
 // which lets each device override the allocation. Keeping the SPDK dependency
 // behind this declaration keeps spdk_dma_buffer.h (and <spdk/env.h>) out of the
 // widely-included cached_extent.h and segment_manager/block.h headers.
+// 区间缓存和段状态表按字节数 len 申请缓冲区，由 bufferptr 接管所有权，需要清零时由调用方显式完成。
 ceph::unique_leakable_ptr<ceph::buffer::raw> alloc_dma_or_page_aligned(
   size_t len);
 
