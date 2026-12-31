@@ -14,6 +14,7 @@
 #include <string>
 
 namespace ceph {
+// 按取得内部锁后领取的票号依次放行。
 /// a FIFO mutex
 class fair_mutex {
 public:
@@ -26,33 +27,44 @@ public:
     uint64_t held_ns = 0;
   };
 
+  // 名称交给保护票号的内部互斥锁。
   fair_mutex(const std::string& name)
     : mutex{ceph::make_mutex(name)}
   {}
+  // 销毁前调用者须确保不再有等待者或持票者。
   ~fair_mutex() = default;
+  // 复制会分离票号与等待队列，因此禁止复制及赋值。
   fair_mutex(const fair_mutex&) = delete;
   fair_mutex& operator=(const fair_mutex&) = delete;
 
+  // 领取唯一票号，轮到该票后才把逻辑锁交给调用者。
   void lock()
   {
     const bool track = track_stats.load(std::memory_order_relaxed);
     const auto start = track ? mono_clock::now() : mono_clock::zero();
+    // 内部锁只串行分票和交接，不贯穿外层业务临界区。
     std::unique_lock lock(mutex);
+    // 在同一临界区发票并推进下次可用号码。
     const unsigned my_id = next_id++;
+    // 等待时释放内部锁，广播或虚假唤醒后都要核对本票。
     cond.wait(lock, [&] {
       return my_id == unblock_id;
     });
+    // 只有当前获准的票才能登记持有者。
     _set_locked_by();
     _account_acquired(track, start);
   }
 
+  // 先取得内部锁检查排队状态，不等待外层票号轮转。
   bool try_lock()
   {
     const bool track = track_stats.load(std::memory_order_relaxed);
     std::lock_guard lock(mutex);
+    // 有持票者或待交接的票就失败，不能越过队首。
     if (is_locked()) {
       return false;
     }
+    // 两个号码相等才直接占用当前票，失败路径不消耗号码。
     ++next_id;
     _set_locked_by();
     /* an uncontended acquisition, so there is no wait to account for */
@@ -60,6 +72,7 @@ public:
     return true;
   }
 
+  // 在内部锁下把通行资格交给下一张票。
   void unlock()
   {
     std::lock_guard lock(mutex);
@@ -68,11 +81,14 @@ public:
                         std::memory_order_relaxed);
       locked_at = mono_clock::zero();
     }
+    // 推进放行号后撤销旧持有者的调试记录。
     ++unblock_id;
     _reset_locked_by();
+    // 唤醒任意一个可能选错票号，因此广播后按票号筛选。
     cond.notify_all();
   }
 
+  // 两个号码不等表示仍有未归还的票，调用本身不取得内部锁。
   bool is_locked() const
   {
     return next_id != unblock_id;
@@ -103,6 +119,7 @@ public:
     return s;
   }
 
+// 调试构建按线程身份核对持有者，普通构建省略登记和清除。
 #ifdef CEPH_DEBUG_MUTEX
   bool is_locked_by_me() const {
     return is_locked() && locked_by == std::this_thread::get_id();
@@ -134,9 +151,13 @@ private:
     locked_at = now;
   }
 
+  // 下一次成功领票使用的号码，由内部锁保护。
   unsigned next_id = 0;
+  // 当前允许进入的票号，仅在归还时推进。
   unsigned unblock_id = 0;
+  // 所有未轮到的票共用此等待队列。
   ceph::condition_variable cond;
+  // 串行分票、检查放行条件和解锁交接。
   ceph::mutex mutex;
   std::atomic<bool> track_stats = false;
   /* `locked_at` is only ever read or written with `mutex` held; it is left at

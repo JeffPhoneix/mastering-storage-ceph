@@ -14,6 +14,9 @@
 // and make_recursive_mutex() factory methods, which take a string
 // naming the mutex for the purposes of the lockdep debug variant.
 
+// Crimson 使用空锁适配通用接口，不提供跨线程互斥，尝试取锁恒成功。
+// 绿色线程等待靠协程条件变量挂起，传入的空锁不参与释放和重取。
+// 单个通知映射为唤醒一个等待者，广播则唤醒全部等待者。
 #ifdef WITH_CRIMSON
 #include <seastar/core/condition-variable.hh>
 
@@ -93,6 +96,12 @@ namespace ceph {
 // ceph::make_recursive_mutex.  For legacy Mutex users that passed
 // lockdep=false, use std::mutex directly.
 
+// 普通构建按调试开关选择锁类型，调用方通过同一套工厂传入锁名。
+// 调试工厂转发构造参数，普通锁和递归锁分别选择不同的原生互斥属性。
+// 调试条件变量绑定非递归调试锁，读写锁另行记录读者数和写者身份。
+// 非调试工厂忽略锁名和跟踪选项，互斥锁、递归锁及条件变量使用标准库实现。
+// 非调试共享锁在非 Clang 的 MinGW 下改用 Boost，其余使用标准共享锁。
+// 非调试版正反持锁断言都恒真，不能用这些宏决定业务分支。
 #ifdef CEPH_DEBUG_MUTEX
 
 // ============================================================================
@@ -201,6 +210,7 @@ namespace ceph {
 
 namespace ceph {
 
+// 按下标直接在容器槽位构造锁，避免复制或移动已有的互斥对象。
 template <class LockT,
           class LockFactoryT>
 ceph::containers::tiny_vector<LockT> make_lock_container(
@@ -208,8 +218,10 @@ ceph::containers::tiny_vector<LockT> make_lock_container(
   LockFactoryT&& lock_factory)
 {
   return {
+    // 容器按请求数量提供槽位，工厂可用下标区分每把锁。
     num_instances, [&](const std::size_t i, auto emplacer) {
       // this will be called `num_instances` times
+      // 定位构造使用容器提供的存储，锁的寿命交由容器管理。
       new (emplacer.data()) LockT {lock_factory(i)};
     }
   };
