@@ -94,10 +94,10 @@ void osd_info_t::encode(ceph::buffer::list& bl) const
   // 最近一次干净区间包含起点，不包含终点。
   encode(last_clean_begin, bl);
   encode(last_clean_end, bl);
-  // 分别记下本次上线起点和已确认存活到的版本。
+  // up_from 记录标记上线的版本，up_thru 只证明 OSD 已开始处理相应版本。
   encode(up_from, bl);
   encode(up_thru, bl);
-  // 下线和宣告数据丢失是两个独立事件。
+  // down_at 记录标记下线的版本，只有另行宣告丢失才更新 lost_at。
   encode(down_at, bl);
   encode(lost_at, bl);
 }
@@ -109,10 +109,10 @@ void osd_info_t::decode(ceph::buffer::list::const_iterator& bl)
   __u8 struct_v;
   // 当前实现读过版本字节后直接按固定布局取值。
   decode(struct_v, bl);
-  // 先恢复干净区间，供后续判断旧副本是否可能参与过写入。
+  // 恢复监视器从 OSD 上报的 mounted 和 clean_thru 取得的干净区间。
   decode(last_clean_begin, bl);
   decode(last_clean_end, bl);
-  // 上线区间后紧跟下线与丢失标记，顺序与编码端一致。
+  // 对等协商会用主 OSD 的 up_from 和 up_thru 判断旧区间是否可能可写。
   decode(up_from, bl);
   decode(up_thru, bl);
   decode(down_at, bl);
@@ -1473,7 +1473,7 @@ void OSDMap::Incremental::decode(ceph::buffer::list::const_iterator& bl)
   if (have_crc) {
     // verify crc
     uint32_t actual = crc_front.crc32c(-1);
-    // 继续累计尾段，其中包括目标整图的校验值。
+    // full_crc 的字节也参与增量校验，目标整图是否匹配要等调用方重编码后才能判断。
     if (tail_offset < bl.get_off()) {
       ceph::buffer::list tail;
       tail.substr_of(bl.get_bl(), tail_offset, bl.get_off() - tail_offset);
@@ -2572,7 +2572,7 @@ void OSDMap::clean_temps(CephContext *cct,
     // redundant pg_temp?
     vector<int> raw_up;
     int primary;
-    // 计算不带临时覆盖的目标集合及其主，作为冗余判断基准。
+    // 以不含临时覆盖的 up 为基准，pg_to_raw_up 给出的参考主可能已被过滤。
     nextmap.pg_to_raw_up(pg.first, &raw_up, &primary);
     bool remove = false;
     const pg_pool_t *pool = nextmap.get_pg_pool(pg.first.pool());
@@ -2588,7 +2588,7 @@ void OSDMap::clean_temps(CephContext *cct,
         // primary might not be in raw_up - so keep pg_temp unless
 	// proven that the primary is not a non-primary shard
 	keep = true;
-        // 默认保留，直到在目标集合中找到可担任主的对应分片。
+        // 只检查首个与参考主同号的位置，未找到或该分片不能任主时不判为冗余。
         for (unsigned int i = 0; i < raw_up.size(); ++i) {
 	  if (raw_up[i] == primary) {
 	    if (!pool->is_nonprimary_shard(shard_id_t(i))) {
@@ -2695,7 +2695,7 @@ bool OSDMap::check_pg_upmaps(
       continue;
     }
     vector<int> raw, up;
-    // 同时保留规则原选结果和应用成员覆盖后的结果。
+    // up 在这里已应用成员和主覆盖，但还没过滤下线设备，也没按亲和力选主。
     pg_to_raw_upmap(pg, &raw, &up);
     auto crush_rule = get_pg_pool_crush_rule(pg);
     // 让 CRUSH 按池规则和目标宽度验证修正后的成员。
@@ -3197,7 +3197,7 @@ int OSDMap::apply_incremental(const Incremental &inc)
     else
       pg_temp->set(pg.first, pg.second);
   }
-  // 一批替换结束后统一重建紧凑存储，回收失效记录的空间。
+  // 批量增删后只重编码索引仍指向的记录，再解码以重建缓冲区内的指针。
   if (!inc.new_pg_temp.empty()) {
     // make sure pg_temp is efficiently stored
     pg_temp->rebuild();
@@ -3218,7 +3218,7 @@ int OSDMap::apply_incremental(const Incremental &inc)
   for (auto& pg : inc.old_pg_upmap) {
     pg_upmap.erase(pg);
   }
-  // 成对替换独立保存，查询时才决定是否使用整组覆盖。
+  // 配对表单独增删，查询时可在整组覆盖的结果上继续替换。
   for (auto& p : inc.new_pg_upmap_items) {
     pg_upmap_items[p.first] = p.second;
   }
@@ -3322,7 +3322,7 @@ int OSDMap::apply_incremental(const Incremental &inc)
     // 在新对象中解码，避免改写仍由其他地图引用的旧规则。
     crush.reset(new CrushWrapper);
     crush->decode(blp);
-    // 只在规范编码能保留此计数时推进 CRUSH 版本，普通 epoch 更新不会触发。
+    // 仅当本次替换规则图且要求的 OSD 版本至少为 Luminous 时才递增 crush_version。
     if (require_osd_release >= ceph_release_t::luminous) {
       // only increment if this is a luminous-encoded osdmap, lest
       // the mon's crush_version diverge from what the osds or others
@@ -3362,7 +3362,7 @@ int OSDMap::apply_incremental(const Incremental &inc)
     break;
   }
 
-  // 所有状态与地址变化完成后重算成员统计及在线能力交集。
+  // 刷新成员数和在线能力交集后内存更新即完成，整图校验和持久化由调用方安排。
   calc_num_osds();
   _calc_up_osd_features();
   return 0;
@@ -3459,7 +3459,7 @@ void OSDMap::_pg_to_raw_osds(
   ps_t *ppps) const
 {
   // map to osds[]
-  // 按 pgp_num 归并放置种子并混入池号，区别于按 pg_num 查找覆盖键。
+  // 按 pgp_num 归并后，启用 HASHPSPOOL 时与池号一起哈希，旧算法则加上池号。
   ps_t pps = pool.raw_pg_to_pps(pg);  // placement ps
   // 池要求的放置宽度是规则输出上限，实际结果可能更短。
   unsigned size = pool.get_size();
@@ -3530,7 +3530,7 @@ void OSDMap::_apply_upmap(const pg_pool_t& pi, pg_t raw_pg, vector<int> *raw) co
 	  break;
 	}
 	// ignore mapping if target is marked out (or invalid osd id)
-	// 只记录第一个可替换的源位置，目标为已移出的设备时不记录。
+	// 只记首个源位置，权重检查仅排除范围内的零权重目标，不能据此认定目标存在。
 	if (osd == osd_from &&
 	    pos < 0 &&
 	    !(osd_to != CRUSH_ITEM_NONE && osd_to < max_osd &&
@@ -3908,11 +3908,11 @@ void OSDMap::_get_temp_osds(const pg_pool_t& pool, pg_t pg,
     *temp_pg = pgtemp_undo_primaryfirst(pool, pg, temp);
   }
   const auto &pp = primary_temp->find(pg);
-  // 负一表示尚无临时主，显式指定的主优先于成员顺序。
+  // 无主以 -1 表示，命中临时主表时直接取值，不复查在线状态或成员资格。
   *temp_primary = -1;
   if (pp != primary_temp->end()) {
     *temp_primary = pp->second;
-  // 未单独指定时从还原前的向量中选首个有效成员。
+  // 未指定临时主时按还原前的顺序选主，优化纠删码池的主未必在实际分片首位。
   } else if (!temp.empty()) { // apply pg_temp's primary
     for (unsigned i = 0; i < temp.size(); ++i) {
       if (temp[i] != CRUSH_ITEM_NONE) {
@@ -3991,7 +3991,7 @@ bool OSDMap::get_primary_shard(const pg_t& pgid, spg_t *out) const {
   // 纠删码池以实际服务集合及其主为准。
   pg_to_acting_osds(pgid, &acting, &primary);
   for (uint8_t i = 0; i < acting.size(); ++i) {
-    // 此处取首个同号位置，同盘多分片时 Objecter 还会按主候选优先顺序另行查找。
+    // 此处取首个同号位置，Objecter 对带临时表的优化纠删码池则优先匹配能任主的分片。
     if (acting[i] == primary) {
       *out = spg_t(pgid, shard_id_t(i));
       return true;
@@ -4040,7 +4040,7 @@ void OSDMap::_pg_to_up_acting_osds(
   vector<int> *acting, int *acting_primary,
   bool raw_pg_to_pg) const
 {
-  // Objecter 按实际 PG 和地图 epoch 查缓存，未命中或版本过期时重新计算。
+  // Objecter 仅在实际 PG 和 epoch 都匹配时复用缓存，单改临时表也会换版重算。
   const pg_pool_t *pool = get_pg_pool(pg.pool());
   // 要求输入为实际 PG 时额外拒绝越界编号，原始哈希则允许后续归并。
   if (!pool ||
@@ -4062,7 +4062,7 @@ void OSDMap::_pg_to_up_acting_osds(
   int _up_primary;
   int _acting_primary;
   ps_t pps;
-  // 先查临时表，成员覆盖与主覆盖分别记录。
+  // 先过滤临时成员，全部下线时复制池得到空向量，纠删码池仍保留原有槽位。
   _get_temp_osds(*pool, pg, &_acting, &_acting_primary);
   // 只求 acting 且临时向量非空时可跳过 CRUSH，全为空槽的定长向量也算非空。
   if (_acting.empty() || up || up_primary) {
@@ -4092,7 +4092,7 @@ void OSDMap::_pg_to_up_acting_osds(
       *up_primary = _up_primary;
   }
 
-  // 交付最终服务集合和主编号，此处不判断是否已达到可写门槛。
+  // 只交付当前图的路由结果，可写性还要由调用方结合成员数和对等协商状态判断。
   if (acting)
     acting->swap(_acting);
   if (acting_primary)
@@ -4235,7 +4235,7 @@ uint64_t OSDMap::get_encoding_features() const
 void OSDMap::deepish_copy_from(const OSDMap& o) {
   // 先沿用普通赋值，CRUSH 由应用新规则时另建对象替换。
   *this = o;
-  // 普通赋值后另建临时主、临时成员和 UUID 表，避免增量写回旧图。
+  // 临时主、临时成员索引和 UUID 表分开复制，临时成员记录在重建前仍可共享底层缓冲区。
   primary_temp.reset(new mempool::osdmap::map<pg_t,int32_t>(*o.primary_temp));
   pg_temp.reset(new PGTempMap(*o.pg_temp));
   osd_uuid.reset(new mempool::osdmap::vector<uuid_d>(*o.osd_uuid));
@@ -4651,7 +4651,7 @@ void OSDMap::encode(ceph::buffer::list& bl, uint64_t features) const
   }
   ceph_le32 crc_le;
   crc_le = crc;
-  // 按小端序回填四字节校验值，供增量应用方比对整图。
+  // 回填四字节小端校验值，经典 OSD 重编码后若与增量携带的 full_crc 不符就请求整图。
   crc_filler->copy_in(4, (char*)&crc_le);
   crc_defined = true;
 }
@@ -7459,7 +7459,7 @@ int OSDMap::calc_pg_upmaps(
       ldout(cct, 20) << " local_fallback_retried " << local_fallback_retried
                      << " to_skip " << to_skip
                      << dendl;
-      // 从本轮已接受的基线重建临时分布，不扣减外层预算。
+      // 从上次接受的分布重新试算，保留本轮排除集和重试计数，不再扣减外层预算。
       goto retry;
     }
 
@@ -7473,7 +7473,7 @@ int OSDMap::calc_pg_upmaps(
     n_changes++;
 
 
-    // 将本轮撤销与替换同步到试算图及待提交增量。
+    // 只更新试算图和待提交增量，后续轮次能看到变更，当前路由图仍保持原样。
     num_changed += pack_upmap_results(cct, to_unmap, to_upmap, tmp_osd_map, pending_inc);
 
     ldout(cct, 10) << " bal_score " << bal_score << " max_deviation " << cur_max_deviation << dendl;
