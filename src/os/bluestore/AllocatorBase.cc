@@ -153,19 +153,23 @@ public:
 };
 
 
+// 将设备参数交给父类，并为本实例保存可查询的名称。
 AllocatorBase::AllocatorBase(std::string_view name,
                      int64_t _capacity,
                      int64_t _block_size)
   : Allocator(name, _capacity, _block_size)
 {
+  // 钩子复制传入的名称，空名称会在构造时生成替代值。
   asok_hook = new SocketHook(this, name);
 }
 
+// 随分配器释放持有名称的钩子，结束其注册的命令生命周期。
 AllocatorBase::~AllocatorBase()
 {
   delete asok_hook;
 }
 
+// 返回钩子内的字符串引用，混合分配器据此派生备用实例名。
 const string& AllocatorBase::get_name() const {
   return asok_hook->name;
 }
