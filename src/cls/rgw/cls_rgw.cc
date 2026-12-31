@@ -131,7 +131,7 @@ BIIndexType bi_type(const string& s, const string& prefix ="")
   } else if (ret == 0) {
     return BIIndexType::Plain;
   }
-  // 这里直接转换其余编号，调用方须限定键域，日志编号也可能与条目类型重合。
+  // 直接转换只适用于实例和逻辑头，误传桶日志键会把编号 1 解作 Plain。
   return (BIIndexType)ret;
 }
 
@@ -181,7 +181,7 @@ static int reshard_log_index_operation(cls_method_context_t hctx, const string& 
   if (log_bl && log_bl->length() == 0) {
     reshard_log_entry.type = BIIndexType::ReshardDeleted;
     rgw_bucket_deleted_entry delete_entry;
-    // 原值已移除，另存对象名和实例供接收端定位目标。
+    // 墓碑保留对象名和实例供迁移方选择目标分片，实际删除仍用原物理键。
     delete_entry.key = key;
     encode(delete_entry, reshard_log_entry.data);
   } else {
@@ -609,7 +609,7 @@ static int read_bucket_header(cls_method_context_t hctx,
 {
   bufferlist bl;
   int rc = cls_cxx_map_read_header(hctx, &bl);
-  // 读取失败直接上传，只有成功读到空头才使用默认值。
+  // 读取失败原样返回，只有成功读到空头才使用默认值。
   if (rc < 0)
     return rc;
 
@@ -635,7 +635,7 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
   // maximum number of calls to get_obj_vals we'll try; compromise
   // between wanting to return the requested # of entries, but not
   // wanting to slow down this op with too many omap reads
-  // 单次调用最多补读八轮，限制大量不可见版本占用的执行时间。
+  // 首次扫描也占一轮，最多调用八次 get_obj_vals，避免在不可见版本上无限补读。
   constexpr int max_attempts = 8;
 
   auto iter = in->cbegin();
@@ -856,10 +856,10 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
   }
   CLS_LOG(20, "%s: normal exit returning %ld entries, is_truncated=%d",
 	  __func__, ret.dir.m.size(), ret.is_truncated);
-  // 先编码响应，客户端完成回调在特殊重试码下也会解出新游标。
+  // 先编码游标，客户端的 ClsBucketIndexOpCtx 收到下方重试码时仍会尝试解码。
   encode(ret, *out);
 
-  // 本页没有可返回项但仍截断时要求推进游标，无序列表调用方会检查位置是否改变。
+  // 空页仍截断时，无序列表用新游标重试同一分片，游标未变则返回 -EIO。
   if (ret.is_truncated && name_entry_map.size() == 0) {
     CLS_LOG(5, "%s: returning value RGWBIAdvanceAndRetryError", __func__);
     return RGWBIAdvanceAndRetryError;
@@ -875,6 +875,7 @@ static int write_bucket_header(cls_method_context_t hctx, rgw_bucket_dir_header 
 
   bufferlist header_bl;
   encode(*header, header_bl);
+  // 经典 OSD 把写头操作加入当前对象事务，方法返回成功时仍需等待事务提交。
   return cls_cxx_map_write_header(hctx, &header_bl);
 }
 
@@ -975,7 +976,7 @@ int rgw_bucket_update_stats(cls_method_context_t hctx, bufferlist *in, bufferlis
   return write_bucket_header(hctx, &header);
 }
 
-// 仅为空索引建立初始分片头，避免重复初始化清空统计。
+// 初始化只检查分片头是否为空，不扫描已有的 OMAP 键。
 int rgw_bucket_init_index(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
@@ -1357,7 +1358,7 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
     return -EINVAL;
   }
 
-  // 准备后分片状态可能已变，完成时仍需检查是否允许写入。
+  // 准备后分片状态可能已变，RGW 异步完成回调只把重分片忙错误转交重试线程。
   rc = guard_bucket_resharding(hctx, header);
   if (rc < 0) {
     return rc;
@@ -1373,6 +1374,7 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
   // 缺键时用请求构造临时条目，后面的标签和版本校验仍然生效。
   if (rc == -ENOENT) {
     entry.key = op.key;
+    // 缺键且未带标签时，非零纪元会与这里复制的版本相等，随后按取消处理。
     entry.ver = op.ver;
     entry.meta = op.meta;
     entry.locator = op.locator;
@@ -1421,7 +1423,7 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
   }
 
   // controls whether remove_objs deletions are logged
-  // 请求要求记录且分片未暂停同步时才考虑写桶日志。
+  // 索引内日志受分片暂停标志限制，FIFO 路径始终关闭 op.log_op，需要记日志时由 RGW 在提交前写入。
   const bool default_log_op = op.log_op && !header.syncstopped;
   // controls whether this operation is logged (depends on op.op and ondisk)
   bool log_op = default_log_op;
@@ -1583,7 +1585,7 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
 
   CLS_LOG_BITX(bitx_inst, 20,
 	       "INFO: %s: writing bucket header", __func__);
-  // 最后统一写入统计、最大游标和分片版本，以写头结果返回。
+  // 取消也会走到写头步骤，返回值取写头结果，不能据此推断主对象已更新。
   rc = write_bucket_header(hctx, &header);
   if (rc < 0) {
     CLS_LOG_BITX(bitx_inst, 0,
@@ -1605,7 +1607,7 @@ static int read_olh(cls_method_context_t hctx,cls_rgw_obj_key& obj_key, rgw_buck
   // 忽略实例后构造同名版本共享的逻辑头键。
   encode_olh_data_key(olh_key, index_key);
   int ret = read_index_entry(hctx, *index_key, olh_data_entry);
-  // 缺头允许上层初始化，其他失败直接上传。
+  // 缺头允许上层初始化，其他读取错误原样返回。
   if (ret < 0 && ret != -ENOENT) {
     CLS_LOG(0, "ERROR: read_index_entry() olh_key=%s ret=%d", olh_key.name.c_str(), ret);
     return ret;
@@ -2190,7 +2192,7 @@ static int rgw_bucket_link_olh(cls_method_context_t hctx, bufferlist *in, buffer
     // 相等也视作条件未满足，登记过期操作供上层收尾。
     if (mtime >= unmod) {
       olh.update_log(CLS_RGW_OLH_OP_STALE, op.op_tag, op.key, false, now_epoch);
-      // 保存过期记录后直接返回，不切换当前版本或追加桶同步日志。
+      // 保存过期动作后直接返回成功，尚未向响应编码候选纪元，也不切换当前版本。
       ret = olh.write(header);
       if (ret < 0) {
         CLS_LOG(0, "ERROR: failed to update olh ret=%d", ret);
@@ -2399,7 +2401,7 @@ static int rgw_bucket_link_olh(cls_method_context_t hctx, bufferlist *in, buffer
 
   // 区分普通链接与删除标记链接，两者都带版本化操作标志。
   RGWModifyOp operation = (op.delete_marker ? CLS_RGW_OP_LINK_OLH_DM : CLS_RGW_OP_LINK_OLH);
-  // 日志记录修改时间、访问区域和分片游标，失败直接上传。
+  // 日志记录修改时间和访问区域，写失败时直接返回错误，跳过分片头回写。
   ret = log_index_operation(hctx, op.key, operation, op.op_tag,
                             entry.meta.mtime, ver,
                             CLS_RGW_STATE_COMPLETE, header.ver, header.max_marker, op.bilog_flags | RGW_BILOG_FLAG_VERSIONED_OP,
@@ -2450,7 +2452,7 @@ static int rgw_bucket_refresh_instance(cls_method_context_t hctx, bufferlist *in
             __func__, op.key.to_string().c_str());
     return 0;
   }
-  // 其余读错无法证明实例已消失，必须上传。
+  // 其他读取错误无法证明实例已消失，原样返回给调用方。
   if (rc < 0) {
     CLS_LOG(1, "ERROR: %s: read_key_entry key=%s rc=%d",
             __func__, op.key.to_string().c_str(), rc);
@@ -2705,7 +2707,7 @@ static int rgw_bucket_unlink_instance(cls_method_context_t hctx, bufferlist *in,
 
   real_time mtime = obj.mtime(); /* mtime has no real meaning in
                                   * instance removal context */
-  // 记录版本化解链事件，日志写失败时不继续更新最大游标。
+  // 日志写失败时内存中的最大游标可能已推进，但本次不会再写回分片头。
   ret = log_index_operation(hctx, op.key, CLS_RGW_OP_UNLINK_INSTANCE, op.op_tag,
                             mtime, ver,
                             CLS_RGW_STATE_COMPLETE, header.ver, header.max_marker,
@@ -2725,8 +2727,8 @@ static int rgw_bucket_read_olh_log(cls_method_context_t hctx, bufferlist *in, bu
   rgw_cls_read_olh_log_op op;
   auto iter = in->cbegin();
   try {
+    // 解析排他游标、头标签和是否保留过期动作。
     decode(op, iter);
-  // 解析排他游标、头标签和是否保留过期动作。
   } catch (ceph::buffer::error& err) {
     CLS_LOG(0, "ERROR: rgw_bucket_read_olh_log(): failed to decode request\n");
     return -EINVAL;
@@ -2863,7 +2865,7 @@ static int rgw_bucket_trim_olh_log(cls_method_context_t hctx, bufferlist *in, bu
   }
 
   /* write the olh data entry */
-  // 只回写裁剪后的逻辑头，写失败返回调用方。
+  // 裁剪只回写逻辑头，记录阶段虽会追加增量，本方法没有另写分片头保存计数。
   ret = write_entry(hctx, olh_data_entry, olh_data_key, header);
   if (ret < 0) {
     CLS_LOG(0, "ERROR: write_entry() olh_key=%s ret=%d", olh_data_key.c_str(), ret);
@@ -3513,7 +3515,7 @@ static int rgw_bi_get_op(cls_method_context_t hctx, bufferlist *in, bufferlist *
   return 0;
 }
 
-// 按给定物理键回放单条索引变动，此入口不调整分类统计。
+// 按物理键回放单条变动，初次搬迁时由迁移方在同一复合操作中另行更新分类统计。
 static int rgw_bi_put_op(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
@@ -3666,7 +3668,7 @@ static int rgw_bi_put_entries(cls_method_context_t hctx, bufferlist *in, bufferl
     return r;
   }
 
-  // 最后写回统计和分片版本，外层异步请求的最终状态由迁移方等待完成后收取。
+  // 写头结果交回 OSD，迁移方从共享队列取出完成句柄，等待完成并读取结果后释放。
   return write_bucket_header(hctx, &header);
 }
 
@@ -4205,7 +4207,7 @@ static int check_index(cls_method_context_t hctx,
   // 切换到实例区前清空普通键游标。
   start_obj = "";
   do {
-    // 分批列出所有名称下的实例，读取错误直接上传。
+    // 分批列出所有名称下的实例，读取失败就停止重算。
     int rc = list_instance_entries(hctx, filter_prefix, start_obj, CHECK_CHUNK_SIZE, &entries, &more);
     if (rc < 0) {
       return rc;
@@ -4947,7 +4949,7 @@ static int rgw_user_usage_log_add(cls_method_context_t hctx, bufferlist *in, buf
     string key_by_user;
     // 用相同的计费主体生成用户键，供单用户查询。
     usage_record_name_by_user(puser->to_str(), entry.epoch, entry.bucket, key_by_user);
-    // 用户副本写入失败也必须上传。
+    // 用户键写失败则中止本批，不再尝试清理旧格式键。
     ret = cls_cxx_map_set_val(hctx, key_by_user, &new_record_bl);
     if (ret < 0)
       return ret;
@@ -5245,7 +5247,7 @@ static int usage_log_trim_cb(cls_method_context_t hctx, const string& key, rgw_u
   if (trim_param->key_transition && o.starts_with('0')) {
     string key_by_user_old;
     usage_record_name_by_user_old(o, entry.epoch, entry.bucket, key_by_user_old);
-    // 忽略兼容键删除失败，正常用户键的结果仍要上传。
+    // 旧键删除失败仍继续，当前格式用户键的删除结果决定本次回调是否成功。
     (void)cls_cxx_map_remove_key(hctx, key_by_user_old);
   }
 
@@ -5406,7 +5408,7 @@ static int gc_update_entry(cls_method_context_t hctx, uint32_t expiration_secs,
                            cls_rgw_gc_obj_info& info)
 {
   cls_rgw_gc_obj_info old_info;
-  // 先按稳定标签查找旧记录，仅查询成功时才清理旧时间键。
+  // 只有读到旧链才能清理原时间键，缺键或解码失败都会跳过清理并继续写新链。
   int ret = gc_omap_get(hctx, GC_OBJ_NAME_INDEX, info.tag, &old_info);
   if (ret == 0) {
     string key;
@@ -5645,7 +5647,7 @@ static int gc_list_entries(cls_method_context_t hctx, const string& marker,
   return ret;
 }
 
-// 读取回收队列的一页，返回链、截断状态及完整时间键。
+// 读取旧版 OMAP 回收记录，RGW 确认分片已切换后改用独立的队列类接口。
 static int rgw_cls_gc_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
@@ -5969,7 +5971,7 @@ static int rgw_mp_upload_part_info_update(cls_method_context_t hctx, bufferlist 
 
   RGWUploadPartInfo stored_info;
 
-  // 先按分段键取得历史记录，只有首次上传允许缺键。
+  // 分段键不存在时按无历史记录继续，其他读取错误会中止更新。
   int ret = read_omap_entry(hctx, op.part_key, &stored_info);
   if (ret < 0 && ret != -ENOENT) {
     return ret;
@@ -6276,7 +6278,7 @@ static int rgw_get_bucket_resharding(cls_method_context_t hctx,
   }
 
   rgw_bucket_dir_header header;
-  // 读取失败直接上传，避免误报为空闲。
+  // 读取失败时返回错误，避免把默认状态误报为空闲。
   int rc = read_bucket_header(hctx, &header);
   if (rc < 0) {
     CLS_LOG(1, "ERROR: %s: failed to read header", __func__);
