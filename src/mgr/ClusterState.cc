@@ -33,62 +33,82 @@ using std::set;
 using std::string;
 using std::stringstream;
 
+// 活跃 Mgr 创建集群视图时传入选主所用的 MgrMap，稍后再接入 Objecter。
 ClusterState::ClusterState(
   MonClient *monc_,
   Objecter *objecter_,
   const MgrMap& mgrmap)
+  // 保存借用的客户端指针，构造时即复制传入的 MgrMap。
   : monc(monc_),
     objecter(objecter_),
     mgr_map(mgrmap),
     asok_hook(NULL)
 {}
 
+// Mgr 在启动服务前补齐访问 OSDMap 所需的 Objecter。
 void ClusterState::set_objecter(Objecter *objecter_)
 {
+  // 写指针时持有状态锁，单独读取 OSDMap 的路径仍依赖初始化顺序。
   std::lock_guard l(lock);
 
   objecter = objecter_;
 }
 
+// 用 Mgr 解码出的完整 FSMap 替换本地副本。
 void ClusterState::set_fsmap(FSMap const &new_fsmap)
 {
+  // 与启动等待条件及模块读取共用一把锁，避免读到复制中的地图。
   std::lock_guard l(lock);
 
   fsmap = new_fsmap;
 }
 
+// 活跃 Mgr 确认无需重启后才把新 MgrMap 交给这里。
 void ClusterState::set_mgr_map(MgrMap const &new_mgrmap)
 {
+  // 等待正在读取旧 MgrMap 的回调退出再替换。
   std::lock_guard l(lock);
   mgr_map = new_mgrmap;
 }
 
+// 接收 Mgr 从服务地图消息中取出的快照。
 void ClusterState::set_service_map(ServiceMap const &new_service_map)
 {
+  // 与服务查询互斥，避免查询跨越两版服务列表。
   std::lock_guard l(lock);
   servicemap = new_service_map;
 }
 
+// 接管 MON 摘要中的两个缓冲区，随后由 Mgr 通知模块读取。
 void ClusterState::load_digest(MMgrDigest *m)
 {
+  // 两项在同一临界区内替换，分别调用读取接口仍可能跨越两次更新。
   std::lock_guard l(lock);
+  // 接管健康信息的存储，模块读取时无需再访问原消息。
   health_json = std::move(m->health_json);
+  // MON 状态与健康信息各自保留原始 JSON。
   mon_status_json = std::move(m->mon_status_json);
 }
 
+// 把一次 OSD 上报拆成整机、逐 PG 和逐池统计，暂存到当前增量。
 void ClusterState::ingest_pgstats(ref_t<MPGStats> stats)
 {
+  // 串行化并发上报和增量应用，使版本检查与覆盖之间不会插入另一份报告。
   std::lock_guard l(lock);
 
+  // 用消息原始来源的编号关联 OSDMap 记录及各池的统计。
   const int from = stats->get_orig_source().num();
+  // 在同一次 Objecter 读锁内取得三个判断依据，回调退出后只保留值。
   const auto [exists, is_in, stale_before] =
     with_osdmap([from](const OSDMap& osdmap) {
       // pg stats produced before the reporter was last marked down
       // describe a PG interval that has already ended. Keep the cutoff
       // after the OSD is back up, so that a delayed pre-down report
       // cannot clear PG_STATE_STALE.
+      // 先确认该编号仍有记录，才能读取最近一次被标记为 down 的纪元。
       const bool exists = osdmap.exists(from);
       const epoch_t cutoff = exists ? osdmap.get_info(from).down_at : 0;
+      // 是否参与数据放置与当前是否在线是两个不同条件。
       return std::make_tuple(exists, osdmap.is_in(from), cutoff);
     });
 
@@ -99,6 +119,7 @@ void ClusterState::ingest_pgstats(ref_t<MPGStats> stats)
   // re-create osd_stat and pool_statfs entries for the removed OSD.
   // If our OSDMap is merely behind a new OSD, its next report will
   // carry all of its PG stats.
+  // 来源不存在时整包丢弃，若只是本地地图落后则等该 OSD 下次上报。
   if (!exists) {
     dout(10) << fmt::format(
 		  "ignoring pg stats from osd.{}: not in the OSDMap", from)
@@ -106,23 +127,29 @@ void ClusterState::ingest_pgstats(ref_t<MPGStats> stats)
     return;
   }
 
+  // 仍在放置集合中的 OSD 用本次整机统计覆盖同编号的待应用值。
   if (is_in) {
     pending_inc.update_stat(from, std::move(stats->osd_stat));
   } else {
+    // 已 out 的 OSD 只保留报告序号，后面的 PG 与池统计仍分别处理。
     osd_stat_t empty_stat;
     empty_stat.seq = stats->osd_stat.seq;
+    // 用空统计替换旧值，避免继续计入该 OSD 的容量。
     pending_inc.update_stat(from, std::move(empty_stat));  
   }
 
   const auto existing_pools_end_it = existing_pools.end();
   const auto pg_map_pg_stat_end_it = pg_map.pg_stat.end();
+  // 逐个筛选 PG，拒绝一条记录不会撤销已暂存的整机统计。
   for (auto p : stats->pg_stat) {
     pg_t pgid = p.first;
     const auto &pg_stats = p.second;
 
     // In case we're hearing about a PG that according to last
     // OSDMap update should not exist
+    // 按上次同步到 PGMap 的池范围校验，避免混用更新的放置边界。
     auto r = existing_pools.find(pgid.pool());
+    // 池已删除或尚未同步时跳过该 PG，防止在本轮凭报告创建池。
     if (r == existing_pools_end_it) {
       dout(15) << " got " << pgid
 	       << " reported at " << pg_stats.reported_epoch << ":"
@@ -132,6 +159,7 @@ void ClusterState::ingest_pgstats(ref_t<MPGStats> stats)
                << dendl;
       continue;
     }
+    // PG 编号从零开始，等于当前 pg_num 就已经越界。
     if (pgid.ps() >= r->second) {
       dout(15) << " got " << pgid
 	       << " reported at " << pg_stats.reported_epoch << ":"
@@ -142,6 +170,7 @@ void ClusterState::ingest_pgstats(ref_t<MPGStats> stats)
       continue;
     }
     // In case the reporter was marked down after producing these stats
+    // 仅拒绝早于最近一次 down 的报告，同纪元仍须继续比较版本。
     if (pg_stats.reported_epoch < stale_before) {
       dout(15) << fmt::format(
 		    " got {} reported at {}:{} but osd.{} was marked down at e{}",
@@ -152,7 +181,9 @@ void ClusterState::ingest_pgstats(ref_t<MPGStats> stats)
     }
     // In case we already heard about more recent stats from this PG
     // from another OSD
+    // 先查已应用的 PG 记录，主 OSD 切换后不同来源也按同一 PG 比较。
     const auto q = pg_map.pg_stat.find(pgid);
+    // 先比上报纪元再比序号，已有版本严格较新才丢弃来报。
     if (q != pg_map_pg_stat_end_it &&
 	q->second.get_version_pair() > pg_stats.get_version_pair()) {
       dout(15) << " had " << pgid << " from "
@@ -161,6 +192,7 @@ void ClusterState::ingest_pgstats(ref_t<MPGStats> stats)
       continue;
     }
     // ... or from another OSD, earlier in this same reporting window
+    // 再查本轮尚未应用的记录，防止乱序到达的旧值覆盖新值。
     if (const auto pq = pending_inc.pg_stat_updates.find(pgid);
 	pq != pending_inc.pg_stat_updates.end() &&
 	pq->second.get_version_pair() > pg_stats.get_version_pair()) {
@@ -172,16 +204,22 @@ void ClusterState::ingest_pgstats(ref_t<MPGStats> stats)
       continue;
     }
 
+    // 相同版本也允许替换，因此不能省略前面对 down 纪元的检查。
     pending_inc.pg_stat_updates.insert_or_assign(pgid, pg_stats);
   }
+  // 池级空间统计独立遍历，不沿用某个 PG 的过滤结果。
   for (auto p : stats->pool_stat) {
+    // 同一池按来源 OSD 分开保存，重复上报只替换对应的那一份。
     pending_inc.pool_statfs_updates.insert_or_assign(std::make_pair(p.first, from), p.second);
   }
 }
 
+// DaemonServer 在可写 PGMap 回调内结束本轮统计并准备生成摘要。
 void ClusterState::update_delta_stats()
 {
+  // 以应用时刻作为统计差值的时间边界，调用者已持有状态锁。
   pending_inc.stamp = ceph_clock_now();
+  // 增量版本必须紧跟当前 PGMap 版本，与 OSDMap 纪元无关。
   pending_inc.version = pg_map.version + 1; // to make apply_incremental happy
   dout(10) << " v" << pending_inc.version << dendl;
 
@@ -193,23 +231,32 @@ void ClusterState::update_delta_stats()
     *_dout << dendl;
   }
 
+  // 即使没有更新也推进版本和时间戳，供随后编码摘要及计算健康状态。
   pg_map.apply_incremental(g_ceph_context, pending_inc);
+  // 应用完成后换成空增量，下一轮从新的 PGMap 基线开始。
   pending_inc = PGMap::Incremental();
 }
 
+// 首次取得或随后更新 OSDMap 时，把拓扑变化与待应用报告合并到同一版 PGMap。
 void ClusterState::notify_osdmap(const OSDMap &osd_map)
 {
+  // 调用者已先锁住集群状态再读锁 OSDMap，这里检查前提并沿用两把锁。
   assert(ceph_mutex_is_locked(lock));
 
+  // 地图更新也会结束统计窗口，记录本次合并时间。
   pending_inc.stamp = ceph_clock_now();
+  // 从已应用的版本分配下一版，避免与定期报告重复使用版本号。
   pending_inc.version = pg_map.version + 1; // to make apply_incremental happy
   dout(10) << " v" << pending_inc.version << dendl;
 
+  // 按 OSD 去留和池的 PG 数变化修正增量，包括删除旧 PG 和补入新 PG。
   PGMapUpdater::check_osd_map(g_ceph_context, osd_map, pg_map, &pending_inc);
 
   // update our list of pools that exist, so that we can filter pg_map updates
   // in synchrony with this OSDMap.
+  // 整体重建池索引，使已删除的池不再接受后续 PG 报告。
   existing_pools.clear();
+  // 遍历当前地图中的池，保存实际 PG 数而非调节目标。
   for (auto& p : osd_map.get_pools()) {
     existing_pools[p.first] = p.second.get_pg_num();
   }
@@ -217,6 +264,7 @@ void ClusterState::notify_osdmap(const OSDMap &osd_map)
   // brute force this for now (don't bother being clever by only
   // checking osds that went up/down)
   set<int> need_check_down_pg_osds;
+  // 传入 true 表示扫描全部已有 PG，结合待更新的主 OSD 判断是否标为 stale。
   PGMapUpdater::check_down_pgs(osd_map, pg_map, true,
 			       need_check_down_pg_osds, &pending_inc);
 
@@ -228,7 +276,9 @@ void ClusterState::notify_osdmap(const OSDMap &osd_map)
     *_dout << dendl;
   }
 
+  // 在释放状态锁前同步应用统计和拓扑修正，使后续读取与池索引一致。
   pg_map.apply_incremental(g_ceph_context, pending_inc);
+  // 此批报告已计入 PGMap，定期上报时无需再次应用。
   pending_inc = PGMap::Incremental();
   // TODO: Complete the separation of PG state handling so
   // that a cut-down set of functionality remains in PGMonitor
