@@ -39,6 +39,7 @@
 
 // ---------------
 
+// 只有编入 XFS 支持且类型魔数匹配时才启用专用分配提示。
 FS *FS::create(uint64_t f_type)
 {
   switch (f_type) {
@@ -47,24 +48,33 @@ FS *FS::create(uint64_t f_type)
     return new XFS;
 #endif
   default:
+    // 未匹配的类型仍可使用通用句柄和清零接口。
     return new FS;
   }
 }
 
+// 用已打开文件所在的文件系统选择实现，无需再按路径查找。
 FS *FS::create_by_fd(int fd)
 {
   struct statfs st;
+  // 这里未检查查询结果，失败时没有可靠的类型魔数可供分派。
   ::fstatfs(fd, &st);
   return create(st.f_type);
 }
 
 // ---------------
 
+// 通用实现接受提示但不修改文件属性，也不预分配空间。
 int FS::set_alloc_hint(int fd, uint64_t hint)
 {
   return 0;  // no-op
 }
 
+// 支持句柄时，get_handle 以空路径和 AT_EMPTY_PATH 指向 fd 本身。
+// 调用前填入载荷容量，成功后只复制头部和实际载荷，保留内嵌零字节并舍弃挂载编号。
+// open_handle 先拒绝不足一个头部的输入，再将声明的载荷长度与整个字符串长度比较。
+// 后一检查未扣除头部，调用者仍需传入完整句柄，并用 mount_fd 指定所属文件系统。
+// 两个系统调用失败时均返回负 errno，未编入句柄支持时两个接口均返回 -EOPNOTSUPP。
 #ifdef HAVE_NAME_TO_HANDLE_AT
 int FS::get_handle(int fd, std::string *h)
 {
@@ -110,6 +120,7 @@ int FS::open_handle(int mount_fd, const std::string& h, int flags)
 
 #endif // HAVE_NAME_TO_HANDLE_AT
 
+// 通用复制入口尚未实现，调用者无法通过返回错误码切换到其他复制方式。
 int FS::copy_file_range(int to_fd, uint64_t to_offset,
 			int from_fd,
 			uint64_t from_offset, uint64_t from_len)
@@ -117,6 +128,7 @@ int FS::copy_file_range(int to_fd, uint64_t to_offset,
   ceph_abort_msg("write me");
 }
 
+// 优先保留文件大小并打洞，无法使用打洞接口时再从指定位置写零。
 int FS::zero(int fd, uint64_t offset, uint64_t length)
 {
   int r;
@@ -151,6 +163,7 @@ int FS::zero(int fd, uint64_t offset, uint64_t length)
    So: we only do this is PUNCH_HOLE *and* KEEP_SIZE are defined.
 
   */
+  // 打洞成功和除 -EOPNOTSUPP 外的错误都直接返回，避免重复写入或掩盖原错误。
 #if !defined(__APPLE__) && !defined(__FreeBSD__)
 # ifdef CEPH_HAVE_FALLOCATE
 #  ifdef FALLOC_FL_KEEP_SIZE
@@ -170,16 +183,22 @@ int FS::zero(int fd, uint64_t offset, uint64_t length)
   {
     // fall back to writing zeros
     ceph::bufferlist bl;
+    // 一次构造整段零数据，append_zero 的 unsigned 参数限制了可表示的字节数。
     bl.append_zero(length);
+    // 后续写入依赖共享文件位置，调用者需避免其他操作在定位与写入之间移动它。
     r = ::lseek64(fd, offset, SEEK_SET);
+    // 定位结果已存入 int，大偏移可能被截窄后误判为失败。
     if (r < 0) {
+      // 定位失败时停止，避免在原位置写零。
       r = -errno;
       goto out;
     }
+    // write_fd 会续写短写留下的部分，最终报错时不会撤销已经写入的前缀。
     r = bl.write_fd(fd);
   }
 
  out:
+  // 返回本次文件操作的结果，此处没有同步刷盘或事务完成通知。
   return r;
 }
 

@@ -18,14 +18,18 @@
 
 #include "FS.h"
 
+// 系统头未提供类型魔数时，补齐 FS 工厂识别 XFS 所需的值。
 # ifndef XFS_SUPER_MAGIC
 #define XFS_SUPER_MAGIC 0x58465342
 # endif
 
+// XFS 只特化实现名称和分配提示，文件清零等操作沿用基类。
 class XFS : public FS {
+  // 通过 FS 接口可确认工厂选中了 XFS 实现。
   const char *get_name() override {
     return "xfs";
   }
+  // 提示普通文件后续分配的区段大小，已有区段时保留原设置并返回零。
   int set_alloc_hint(int fd, uint64_t hint) override;
 };
 
