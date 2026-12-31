@@ -62,9 +62,9 @@ reply->set_unsafe();
 
 向下跟到 [发给客户端](../../src/mds/Server.cc#L2684)。完成这一次发包后，MDS 还要登记 did_early_reply，并继续处理日志与锁。只凭返回码 0 不能抹掉这个标志。
 
-**[把尚未安全的请求挂到会话上 · Client.cc L3536–3538](../../src/client/Client.cc#L3536)**
+**[把尚未安全的请求挂到会话上 · Client.cc L3538–3540](../../src/client/Client.cc#L3538)**
 
-<a href="../../src/client/Client.cc#L3536">
+<a href="../../src/client/Client.cc#L3538">
 
 ```cpp
 if (!is_safe) {
@@ -74,7 +74,7 @@ if (!is_safe) {
 
 </a>
 
-若这时发生会话恢复，[重送尚未安全的请求](../../src/client/Client.cc#L4059) 仍能找到它。等到安全回复到达，再看 [摘除登记并唤醒等待者](../../src/client/Client.cc#L3581)。应用已经收到早期结果和内部请求对象仍然活着，可以同时成立。
+若这时发生会话恢复，[重送尚未安全的请求](../../src/client/Client.cc#L4061) 仍能找到它。等到安全回复到达，再看 [摘除登记并唤醒等待者](../../src/client/Client.cc#L3583)。应用已经收到早期结果和内部请求对象仍然活着，可以同时成立。
 
 **[预分配号码由会话交出 · Server.cc L4200–4204](../../src/mds/Server.cc#L4200)**
 
@@ -94,7 +94,7 @@ do {
 
 ## 顺着源码复盘
 
-[为响应所需的 inode 与目录项保留引用](../../src/mds/Server.cc#L2425) → [先尝试早回复，再交出日志](../../src/mds/Server.cc#L2435) → [把临时结果明确标为 unsafe](../../src/mds/Server.cc#L2655) → [把尚未安全的请求挂到会话上](../../src/client/Client.cc#L3536) → [预分配号码由会话交出](../../src/mds/Server.cc#L4200)
+[为响应所需的 inode 与目录项保留引用](../../src/mds/Server.cc#L2425) → [先尝试早回复，再交出日志](../../src/mds/Server.cc#L2435) → [把临时结果明确标为 unsafe](../../src/mds/Server.cc#L2655) → [把尚未安全的请求挂到会话上](../../src/client/Client.cc#L3538) → [预分配号码由会话交出](../../src/mds/Server.cc#L4200)
 
 如果关闭提前回复，为什么仍能看到 early_reply 调用？调用点不负责所有准入条件，必须进入函数查看它有没有真正构造和发送消息。
 

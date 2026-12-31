@@ -266,7 +266,7 @@ int Client::CommandHook::call(
 
 // -------------
 
-// 为相对路径解析取得起点引用，失败时调用方不能使用输出参数。
+// 取得描述符对应的 inode 引用，是否要求目录由调用方判断，查找失败时不改输出。
 int Client::get_fd_inode(int fd, InodeRef *in) {
   int r = 0;
   // 特殊描述符直接引用当前工作目录，无需查打开文件表。
@@ -3402,6 +3402,7 @@ ref_t<MClientRequest> Client::build_client_request(MetaRequest *request, mds_ran
   req->set_data(request->data);
   req->fscrypt_auth = request->fscrypt_auth;
   req->fscrypt_file = request->fscrypt_file;
+  // 首次构造消息写入零，随后本地计数已非零，重连时据此识别尝试过的请求。
   req->set_retry_attempt(request->retry_attempt++);
   req->head.ext_num_fwd = request->num_fwd;
   const gid_t *_gids;
@@ -3453,6 +3454,7 @@ void Client::handle_client_request_forward(const MConstRef<MClientRequestForward
   }
 
   // reset retry counter
+  // 改投新目标时重新计算尝试次数，事务号不变。
   request->retry_attempt = 0;
 
   // request not forwarded, or dest mds has no session.
@@ -3573,11 +3575,11 @@ void Client::handle_client_reply(const MConstRef<MClientReply>& reply)
     l.release();
   }
 
-  // 安全确认到达后才允许移除待确认记录并注销事务。
+  // 正常回复路径在安全确认时注销事务，会话关闭时另由 kick_requests_closed 清理。
   if (is_safe) {
     // the filesystem change is committed to disk
     // we're done, clean up
-    // 只有先收到非安全回复的事务才登记过这三条待确认链。
+    // 非安全回复必定挂入会话，目录和目标的挂链则取决于操作和回复内容。
     if (request->got_unsafe) {
       request->unsafe_item.remove_myself();
       request->unsafe_dir_item.remove_myself();
@@ -4073,7 +4075,7 @@ void Client::resend_unsafe_requests(MetaSession *session)
       continue;
     if (req->aborted())
       continue;
-    // 尚未重试的普通请求留给恢复到活跃状态后的发送路径。
+    // 当前目标尚未尝试发送的请求留给 kick_requests，已发过一次的也要在此重发。
     if (req->retry_attempt == 0)
       continue; // old requests only
     if (req->mds == session->mds_num)
@@ -5357,7 +5359,7 @@ void Client::_flush_range(Inode *in, int64_t offset, uint64_t size)
 				      offset, size, &onflush);
   if (!ret) {
     // wait for flush
-    // 让出客户端锁供对象完成路径推进，等待后恢复调用方锁状态。
+    // 让出客户端锁等区间刷回，此接口不向读写调用方传递等待返回的错误码。
     client_lock.unlock();
     onflush.wait();
     client_lock.lock();
@@ -8917,7 +8919,7 @@ int Client::path_walk(InodeRef dirinode, const filepath& origpath,
       rc = -ENOTDIR;
       goto out;
     }
-    // 每经过一级目录都检查搜索权限，末级文件权限由具体操作另查。
+    // 启用本地权限检查时逐级验证目录搜索权限，末级文件权限由具体操作另查。
     if (should_check_perms()) {
       int r = may_lookup(diri.get(), perms);
       if (r < 0) {
@@ -12776,10 +12778,11 @@ void Client::C_Read_Sync_NonBlocking::finish(int r)
 
     // The size may have grown: read on, as _read() does.  Only while Fr
     // is still issued: getting it back through get_caps() may wait.
-    // 文件已增长且读授权仍有效才续读，避免在完成线程阻塞申请新授权。
+    // 复查后仍有数据且读授权仍在才续读，授权已撤回时直接交付短读。
     if ((uint64_t)pos < in->effective_size() && have_caps &&
         in->caps_issued_mask(CEPH_CAP_FILE_RD)) {
       in->get_cap_ref(CEPH_CAP_FILE_RD);  // put by retry() on the OSD reply
+      // 下一轮只比较剩余字节，提前返回让同一完成对象继续接收回复。
       wanted = left;
       retry();
       clnt->client_lock.unlock();
@@ -12829,6 +12832,7 @@ error:
   if (have_caps)
     in->get_cap_ref(CEPH_CAP_FILE_RD);
   onfinish->complete(r);
+  // 最终通知后才允许 complete 删除自身，续读分支会跳过这里。
   fini = true;
 
   clnt->client_lock.unlock();
@@ -12904,7 +12908,7 @@ retry:
   if (f->flags & O_DIRECT)
     have &= ~(CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_LAZYIO);
 
-  // 内联内容优先从 inode 取出，按逻辑文件尾裁剪返回范围。
+  // 即使指定 O_DIRECT 也先检查内联数据，命中时直接返回，跳过对象读完成链。
   if (in->inline_version < CEPH_INLINE_NONE) {
     uint32_t len = in->inline_data.length();
     uint64_t endoff = offset + size;
@@ -12980,7 +12984,7 @@ retry:
       // handle non-blocking caller (onfinish != nullptr), we can now safely
       // release all the managed pointers, but we might need to do something
       // with iofinisher.
-      // 释放本地智能指针的所有权，后续由完成链负责销毁。
+      // 缓存命中时回调可能已销毁这两个对象，解除本地所有权以免重复释放。
       Context *iof = iofinish.release();
       crf.release();
 
@@ -13004,7 +13008,7 @@ retry:
     // is duplicated and modified and exists in
     // C_Read_Sync_NonBlocking::finish().
 
-    // 无缓存授权的非阻塞读取由独立状态对象接管剩余范围与回调。
+    // 绕过缓存的非阻塞读由独立状态对象续读，不经过下方阻塞分支的 O_DIRECT 刷回。
     C_Read_Sync_NonBlocking *crsa =
       new C_Read_Sync_NonBlocking(this, iofinish.release(), f, in, f->pos,
                                   offset, size, bl, filer.get(), have);
@@ -13027,12 +13031,12 @@ retry:
     rc = _read_sync(f, offset, size, bl, &checkeof);
     if (rc < 0)
       goto done;
-    // 短读仅推进已消费的区间，剩余长度留给复查后的下一轮。
+    // 按已知长度补零后仍未读满才复查，偏移和剩余长度按此次返回值调整。
     if (checkeof) {
       offset += rc;
       size -= rc;
 
-      // 等待 MDS 核对长度之前放下读引用，并清空标志避免重复归还。
+      // 先归还读引用并清空标志，已有授权覆盖长度时 _getattr 可直接使用缓存。
       put_cap_ref(in, CEPH_CAP_FILE_RD);
       have = 0;
       // reverify size
@@ -13045,7 +13049,7 @@ retry:
       }
 
       // eof?  short read.
-      // 文件尾已经向后移动时重新取得授权并读取剩余部分。
+      // 新偏移仍在文件内才重新取得读授权，下一轮会按实得授权重选读取路径。
       if ((uint64_t)offset < in->effective_size())
 	goto retry;
     }
@@ -13317,6 +13321,7 @@ int Client::_read_async(Fh *f, uint64_t off, uint64_t len, bufferlist *bl,
     update_read_io_size(bl->length());
     subvolume_tracker->add_metric(in->ino, SimpleIOMetric{false, mono_clock_now() - start_time, bl->length()});
   } else {
+    // 阻塞读在等待或立即返回后都已归还缓存引用，负结果在这里还会再归还一次。
     put_cap_ref(in, CEPH_CAP_FILE_CACHE);
   }
 
@@ -13371,12 +13376,13 @@ uint64_t read_start;
     int r = onfinish.wait();
 
     // if we get ENOENT from OSD, assume 0 bytes returned
-    // 缺少对象视作本轮没有读到数据，其余对象错误直接传播。
+    // 仅对传到这里的 -ENOENT 按零字节处理，多区间读由 Objecter 按拼接长度回调。
     if (r == -ENOENT)
       r = 0;
     if (r < 0)
       return r;
 
+    // 追加到已有前缀，后续补零从本轮实际返回数据的末端开始。
     if (tbl.length()) {
       r = tbl.length();
 
@@ -13459,6 +13465,7 @@ uint64_t read_start;
 #endif
       read = pbl->length();
   }
+  // 未加密时 pbl 就是调用方的缓冲链，重试后返回的总长度可能包含前轮数据。
   return read;
 }
 
@@ -13775,7 +13782,7 @@ bool Client::C_Write_Finisher::try_complete()
                        << " fsync_finished " << fsync_finished
                        << dendl;
 
-  // 写成功且还有同步要求时移交给非阻塞同步状态机。
+  // 数据写成功且要求同步时启动 fsync，迁移只需已结束，其错误留到最终通知时判断。
   if (onuninlinefinished && iofinished && !fsync_finished && iofinished_r >= 0) {
     // Done with I/O AND uninline, but we want to do fsync
     CWF_fsync_finish *fsync_f = new CWF_fsync_finish(this);
@@ -13873,6 +13880,7 @@ int Client::WriteEncMgr::read(uint64_t off, uint64_t len, bufferlist *bl,
   // 标明这是写入前的内部读取，允许只写句柄读取要保留的字节。
   int r = clnt->_read(f, off, len, bl, ioctx->ctx(), true);
   if (r < 0) {
+    // 读请求立即失败时取消子操作，并在这里归还原本留给读回调的引用。
     ioctx->cancel(r);
     put();
   }
@@ -13886,6 +13894,7 @@ int Client::WriteEncMgr::read(uint64_t off, uint64_t len, bufferlist *bl,
 int Client::WriteEncMgr::read_modify_write(Context *_iofinish)
 {
   get();
+  // 写完成时先归还管理对象引用，再通过单独捕获的上层回调传递结果。
   iofinish = new LambdaContext([this, _iofinish](int r) {
     this->put();
     if(_iofinish) {
@@ -14279,7 +14288,7 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
 
       uint32_t len = in->inline_data.length();
 
-      // 覆盖中间区间时保留旧尾部，跨过原内容末端写入时补零。
+      // 只有写入起点越过旧内容末端时才补零，覆盖中间区间时保留旧尾部。
       if (endoff < len)
         in->inline_data.begin(endoff).copy(len - endoff, bl); // XXX
 
@@ -14327,6 +14336,7 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
     ldout(cct, 10) << " _write_oc " << dendl;
     // 缓存路径先保留需要的旧块字节，再把合成的数据交给对象缓存。
     r = enc_mgr->read_modify_write(iofinish.get());
+    // 立即失败在此归还写引用并返回，跳过下方的迁移等待和完成对象移交。
     if (r < 0) {
       ldout(cct, 0) << __func__ << "(): enc_mgr read failed (r=" << r << ")" << dendl;
       put_cap_ref(in, CEPH_CAP_FILE_WR);
@@ -14359,7 +14369,7 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
           check_caps(in, 0);
         }
 
-        // 迁移结果交给完成对象，与可能已经返回的数据写结果汇合。
+        // 迁移结果可能满足最后一个完成条件并销毁 cwfp，之后不能再访问它。
         cwfp->finish_onuninline(uninline_ret);
       }
 
@@ -14410,7 +14420,7 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
     }
 
     ldout(cct, 10) << " _write_filer" << dendl;
-    // 非缓存路径最终由 Filer 按布局提交带截断信息的对象写。
+    // 非缓存路径不检查读改写的即时返回值，阻塞等待和异步通知都依赖完成回调。
     enc_mgr->read_modify_write(filer_iofinish.get());
 
     // 异步提交后转交本地持有的完成对象，零返回值不代表写入已提交。
@@ -14420,7 +14430,7 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
       filer_iofinish.release();
       // 将数据写完成对象交给回调链，本地退出时不再销毁它。
       iofinish.release();
-      // 此处释放迁移等待对象的本地所有权，当前分支没有显式调用迁移完成函数。
+      // 若已启动内联迁移，这里只放弃条件对象的所有权，未像缓存分支那样调用 finish_onuninline。
       onuninline.release();
       cwf.release();
 
@@ -14463,13 +14473,13 @@ done:
 
   // can not get here if non-blocking caller (onfinish != nullptr)
 
-  // 写入路径即使失败，也要收取已经启动的迁移结果。
+  // 只有进入这条收尾路径才等待已启动的迁移，迁移失败可覆盖先前的数据写结果。
   if (nullptr != onuninline) {
     client_lock.unlock();
     int uninline_ret = onuninline->wait();
     client_lock.lock();
 
-    // 迁移结束后清除旧副本并置脏写授权，促使 MDS 更新内联状态。
+    // 迁移成功或版本比较被取消时清除旧副本，置脏写授权以便向 MDS 更新内联状态。
     if (uninline_ret >= 0 || uninline_ret == -ECANCELED) {
       in->inline_data.clear();
       in->inline_version = CEPH_INLINE_NONE;
@@ -17862,7 +17872,7 @@ int Client::_create(const walk_dentry_result& wdr, int flags, mode_t mode,
   }
   req->head.args.open.flags = cflags | CEPH_O_CREAT;
 
-  // 将条带单元字节数、条带宽度和对象字节容量交给 MDS 确定新布局。
+  // 向 MDS 提交新文件的布局参数，单元和对象大小按字节计，条带数按每组对象个数计。
   req->head.args.open.stripe_unit = stripe_unit;
   req->head.args.open.stripe_count = stripe_count;
   req->head.args.open.object_size = object_size;
@@ -18714,7 +18724,7 @@ int Client::ll_get_stripe_osd(Inode *in, uint64_t blockno,
   uint64_t stripes_per_object = object_size / su;
   uint64_t stripeno = 0, stripepos = 0;
 
-  // 对条带宽度做整除和取余，分别得到轮次与对象组内的位置。
+  // 用文件条带单元编号除以每组对象数，商是轮次，余数是组内对象下标。
   if(stripe_count) {
       stripeno = blockno / stripe_count;    // which horizontal stripe        (Y)
       stripepos = blockno % stripe_count;   // which object in the object set (X)
@@ -18738,7 +18748,7 @@ int Client::ll_get_stripe_osd(Inode *in, uint64_t blockno,
 
 /* Return the offset of the block, internal to the object */
 
-// 按对象可容纳的单元数取模，将传入块号换算为对象内字节偏移。
+// 直接对传入块号取模计算对象内字节偏移，这里没有先按条带数换算轮次。
 uint64_t Client::ll_get_internal_offset(Inode *in, uint64_t blockno)
 {
   std::scoped_lock lock(client_lock);
@@ -18750,7 +18760,7 @@ uint64_t Client::ll_get_internal_offset(Inode *in, uint64_t blockno)
   return (blockno % stripes_per_object) * su;
 }
 
-// 校验目录访问权限后为低层创建独立目录流。
+// 为低层创建独立目录流，启用本地权限检查时先按打开标志验证访问权限。
 int Client::ll_opendir(Inode *in, int flags, dir_result_t** dirpp,
 		       const UserPerm& perms)
 {
@@ -19087,7 +19097,7 @@ int Client::ll_read_block(Inode *in, uint64_t blockid,
   C_SaferCond onfinish;
   bufferlist bl;
 
-  // 对象读取使用文件快照号，访问给定布局的数据池。
+  // 按文件快照号读取，定位器只取布局的池编号，未传入池命名空间。
   objecter->read(oid,
 		 object_locator_t(layout->pool_id),
 		 offset,
@@ -19367,7 +19377,7 @@ int64_t Client::ll_preadv_pwritev(struct Fh *fh, const struct iovec *iov,
     if (retval < 0) {
       if (onfinish != nullptr) {
         //async io failed
-        // 提交前失败时在锁外主动通知异步调用方，避免回调重入客户端锁。
+        // 锁内实现返回负值时由此处解锁后补发通知，零返回也可能已在调用栈内完成。
         cl.unlock();
         onfinish->complete(retval);
         cl.lock();
@@ -19932,7 +19942,7 @@ int Client::get_file_extent_osds(int fd, loff_t off, loff_t *len, vector<int>& o
    * It seems simpler to stick with length = 1 and manually compute the
    * remainder.
    */
-  // 输出长度是到本条带单元末尾的剩余字节数，与映射探针的一字节长度不同。
+  // 按布局原始单元计算剩余字节，即使单条带映射可合并到对象边界也只报到单元末尾。
   if (len) {
     uint64_t su = in->layout.stripe_unit;
     *len = su - (off % su);
@@ -20413,7 +20423,7 @@ int Client::check_pool_perm(Inode *in, int need)
       return -EIO;
     }
 
-    // 先发布带已检查标志的结果，再通知同一键上的等待者。
+    // -EPERM 也会缓存为缺少对应许可，唤醒共享队列后各等待者按自己的键重查。
     pool_perms[perm_key] = have | POOL_CHECKED;
     signal_cond_list(waiting_for_pool_perm);
   }

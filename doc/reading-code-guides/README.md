@@ -77,7 +77,7 @@
 | 0009 | osd · 副本状态 · PeeringState | 1 | [10 Peering、日志与恢复](10-peering.md) | [PeeringState.cc](../../src/osd/PeeringState.cc#L2022) |
 | 0010 | mds · 目录缓存 · MDCache | 1 | [21 MDS 请求、缓存与锁](21-mds.md) | [MDCache.cc](../../src/mds/MDCache.cc#L15396) |
 | 0011 | mds · 请求执行 · Server | 2 | [21 MDS 请求、缓存与锁](21-mds.md) | [Server.cc](../../src/mds/Server.cc#L2425) |
-| 0012 | client · Client | 1 | [20 CephFS 客户端和文件条带](20-striper.md) | [Client.cc](../../src/client/Client.cc#L13370) |
+| 0012 | client · Client | 1 | [20 CephFS 客户端和文件条带](20-striper.md) | [Client.cc](../../src/client/Client.cc#L13375) |
 | 0013 | rgw · 对象写入 · rgw_op | 1 | [25 对象网关写入与索引](25-put.md) | [rgw_op.cc](../../src/rgw/rgw_op.cc#L5567) |
 | 0014 | rgw/driver/rados · 存储服务 · rgw_rados | 1 | [25 对象网关写入与索引](25-put.md) | [rgw_rados.cc](../../src/rgw/driver/rados/rgw_rados.cc#L4082) |
 | 0015 | librbd · librbd | 1 | [17 RBD 镜像读写与缓存](17-rbd.md) | [librbd.cc](../../src/librbd/librbd.cc#L1549) |
