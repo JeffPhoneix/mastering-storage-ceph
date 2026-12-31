@@ -45,7 +45,7 @@ struct RGWZoneParams;
 // conforms to the type RGWBucketListNameFilter
 extern bool rgw_bucket_object_check_filter(const std::string& oid);
 
-// 在给定布局上设置初始索引代，普通索引还会追加日志代，调用前应准备好初始日志列表。
+// 初始化第零代索引布局，普通索引会追加日志代，不清空已有日志，也不创建分片对象。
 void init_default_bucket_layout(CephContext *cct, rgw::BucketLayout& layout,
 				const RGWZone& zone,
 				std::optional<rgw::BucketIndexType> type,
@@ -619,7 +619,7 @@ public:
                BucketsObjGetter obj_getter_func,
                UserBucketsObjGetter user_buckets_getter_func);
 
-  // 绑定用户控制器，并在传入的日志服务上注册导出过滤回调。
+  // 日志服务保存捕获 this 的导出过滤器，回调仍可能执行时控制器必须有效。
   void init(RGWUserCtl *user_ctl,
             RGWDataChangesLog *datalog,
             const DoutPrefixProvider *dpp);
@@ -784,7 +784,7 @@ public:
                                                    nullptr: orig_info was not found (new bucket instance */
       // 写入时可保留原实例的修改时间。
       ceph::real_time mtime;
-      // 排他创建不走已有实例的覆盖处理。
+      // 排他创建跳过覆盖处理，系统对象后端将 -EEXIST 视为成功，原实例内容保持不变。
       bool exclusive{false};
       // 借用实例写入所需的扩展属性。
       const std::map<std::string, bufferlist> *attrs{nullptr};
@@ -904,7 +904,7 @@ public:
 
   /* user/bucket */
   // 先登记所有者目录，默认再写入口，传入快照时可省去入口读取。
-  // 任一步写入失败都会尝试解绑并保留首次错误。
+  // 添加目录项或写入口失败都按 update_entrypoint=true 尝试解绑，再返回原错误。
   int link_bucket(librados::Rados& rados,
                   const rgw_owner& owner,
                   const rgw_bucket& bucket,

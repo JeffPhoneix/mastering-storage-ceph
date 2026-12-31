@@ -124,7 +124,7 @@
 | 0056 | crimson/os/seastore · 缓存与区间 · cache | 2 | [29 SeaStore 的事务与回收](29-seastore.md) | [cache.cc](../../src/crimson/os/seastore/cache.cc#L130) |
 | 0057 | crimson/os/seastore · 事务执行 · seastore_types | 2 | [29 SeaStore 的事务与回收](29-seastore.md) | [seastore_types.cc](../../src/crimson/os/seastore/seastore_types.cc#L1042) |
 | 0058 | mds · 集群状态 · MDSRank | 2 | [23 目录迁移、快照和隔离](23-migration.md) | [MDSRank.cc](../../src/mds/MDSRank.cc#L3293) |
-| 0059 | rgw/driver/rados · 存储服务 · rgw_bucket | 2 | [25 对象网关写入与索引](25-put.md) | [rgw_bucket.cc](../../src/rgw/driver/rados/rgw_bucket.cc#L1506) |
+| 0059 | rgw/driver/rados · 存储服务 · rgw_bucket | 2 | [25 对象网关写入与索引](25-put.md) | [rgw_bucket.cc](../../src/rgw/driver/rados/rgw_bucket.cc#L1507) |
 | 0060 | tools/cephfs_mirror · PeerReplayer | 2 | [23 目录迁移、快照和隔离](23-migration.md) | [PeerReplayer.cc](../../src/tools/cephfs_mirror/PeerReplayer.cc#L3063) |
 | 0061 | kv · RocksDBStore | 2 | [09 BlueFS、键值存储和空间分配](09-bluefs.md) | [RocksDBStore.cc](../../src/kv/RocksDBStore.cc#L4252) |
 | 0062 | rgw/driver/posix · rgw_sal_posix | 1 | [25 对象网关写入与索引](25-put.md) | [rgw_sal_posix.cc](../../src/rgw/driver/posix/rgw_sal_posix.cc#L5237) |

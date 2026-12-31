@@ -1471,8 +1471,9 @@ int RGWBucketAdminOp::dump_s3_policy(rgw::sal::Driver* driver, RGWBucketAdminOpS
   return 0;
 }
 
-// unlink 要求用户或账户身份，并通过 RADOS 桶控制器同步修改目录和入口。
-// link 先核对实例号并从旧 ACL 取得原所有者，再移除旧目录项并为新所有者生成默认 ACL。
+// link 和 unlink 都要求用户或账户身份，驱动无法转为 RadosStore 时返回 -ENOTSUP。
+// unlink 先尝试移除目录项，再核对入口所有者，目录删除失败不阻止入口更新。
+// link 核对实例号后从旧 ACL 取得原所有者，尝试摘除旧目录项，再为新所有者生成默认 ACL。
 // 改名时以排他方式创建新实例，挂接新入口成功后才依次删除旧入口和旧实例元数据。
 // 这些写入分步完成，后续失败不会自动恢复原目录或撤销已写的新实例。
 #ifdef WITH_RADOSGW_RADOS
@@ -1849,7 +1850,8 @@ int RGWBucketAdminOp::remove_bucket(rgw::sal::Driver* driver, const rgw::SiteCon
     return ret;
   }
 
-  // 直删路径接收并发上限和是否维护索引的选项，常规路径接收是否删除子对象。
+  // RADOS 直删由驱动等待并释放异步删除句柄，末批收尾成功后才继续删桶。
+  // 仅常规路径在此传入是否清空子对象，直删路径单独指定并发参数和索引维护选项。
   if (bypass_gc)
     ret = bucket->remove_bypass_gc(op_state.get_max_aio(), keep_index_consistent, y, dpp);
   else
@@ -2817,8 +2819,8 @@ void RGWBucketCompleteInfo::decode_json(JSONObj *obj) {
 
 // RGWBucketMetadataHandler 以桶名为键，读取时把入口、读版本、修改时间和属性一起交给元数据对象。
 // put 只把入口不存在当作新建，其他读取错误直接返回，再按传入时间和版本写入口。
-// 换主或解除关联时移除旧目录项，新建关联或换主时才向新所有者目录加桶。
-// 入口已写入，目录操作传入 false 避免重复写入口，后续报错也不会撤销首次写入。
+// 换主或解除关联时尝试摘除旧目录项，新入口要求关联时才为首次关联、重新关联或换主添加目录项。
+// 入口写入后传入 false 以免重复修改，但目录添加失败时 link_bucket 仍会尝试清除入口关联位。
 #ifdef WITH_RADOSGW_RADOS
 class RGWBucketMetadataHandler : public RGWMetadataHandler {
  protected:
@@ -3022,7 +3024,7 @@ int update_bucket_topic_mappings(const DoutPrefixProvider* dpp,
       }
     } else {
       // already that attr is present, so do not update the mapping.
-      // 仍有订阅的主题无需再次添加。
+      // 同名就跳过，若上次写实例后添加映射失败，重放相同配置也不会补写。
       current_topics.erase(it);
     }
   }
@@ -3504,7 +3506,7 @@ int RGWBucketInstanceMetadataHandler::put(std::string& entry, RGWMetadataObject*
 #endif
 
 // 为新桶构造初始索引和日志布局，实际分片由索引服务初始化。
-// 此处只决定怎样组织索引，单个对象名由对象写入路径在写头对象后另行提交索引更新。
+// 普通原子 PUT 在写头对象后异步提交索引更新，Indexless 桶的 UpdateIndex 跳过准备和提交。
 void init_default_bucket_layout(CephContext *cct, rgw::BucketLayout& layout,
 				const RGWZone& zone,
 				std::optional<rgw::BucketIndexType> type,
@@ -3518,7 +3520,7 @@ void init_default_bucket_layout(CephContext *cct, rgw::BucketLayout& layout,
   layout.current_index.layout.type =
     type.value_or(rgw::BucketIndexType::Normal);
 
-  // 判断可选值是否存在，显式传零也会同时设定当前分片数和最小分片数。
+  // 显式传零也会设置当前和最小分片数，普通索引此时使用一个不带分片后缀的对象。
   if (shards) {
     layout.current_index.layout.normal.num_shards = *shards;
     layout.current_index.layout.normal.min_num_shards = *shards;
@@ -3547,14 +3549,16 @@ void init_default_bucket_layout(CephContext *cct, rgw::BucketLayout& layout,
   }
 }
 
-// put_prepare 对远端更新保留本地布局，首次同步则清空对端布局并按本地默认值重建。
-// 新实例从元数据键解析桶身份，无索引向量实例跳过放置选择，支持写入的区域按规则查本地位置。
+// put_prepare 收到远端更新时沿用已有本地布局，首次同步先按本地默认值生成普通布局。
+// 新建或实例号变化时从键解析桶身份，除无索引向量桶外均用放置规则信息重设索引类型。
+// 只有同步模块支持写入才查询本地放置规则，否则使用规则结构默认的普通索引。
 // 同一实例沿用旧放置和缺失的日志布局，有索引却仍无日志时拒绝写入。
-// 普通桶首次标记删除时追加删除日志代，按上一代逐分片通知数据日志，单片失败仅告警。
+// 已标记删除的非向量桶若末代日志还不是删除记录，就追加一代并按上一代逐片通知，单片失败仅告警。
 // 归档区域强制非向量桶启用版本控制，最后把读写版本带入实例写入。
-// put_post 先初始化当前代索引，向量实例到此回传版本，其他桶还要维护生命周期任务和主题映射。
+// put_post 调用 RADOS 索引服务，普通布局等分片初始化结束，其他布局直接返回成功。
+// 索引服务成功后，向量实例直接回传版本，其他桶还要维护生命周期任务和主题映射。
 // 新属性含生命周期策略就登记任务，仅旧属性含策略则移除任务且不再重写属性。
-// 索引、生命周期或主题更新失败即返回错误，全部成功才回传实例版本和 STATUS_APPLIED。
+// 后置步骤失败不会撤销实例写入，STATUS_APPLIED 只确认桶实例处理完成，不确认任何对象名可见。
 // remove 将不存在视为成功，向量实例直接删除，普通实例尽力解除主题映射并留待各区域清理。
 // 归档实例覆盖删除接口并直接返回成功，保留已有数据。
 #ifdef WITH_RADOSGW_RADOS
