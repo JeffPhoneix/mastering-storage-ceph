@@ -20,6 +20,7 @@
  * and other compilers, but still maintain portability.
  */
 
+// 支持 GNU 属性时提醒调用方检查安全读写等接口的返回值，其他编译器下宏展开为空。
 #ifdef __GNUC__
 // GCC
 #define WARN_UNUSED_RESULT __attribute__((warn_unused_result))

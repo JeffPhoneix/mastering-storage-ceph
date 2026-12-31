@@ -54,19 +54,27 @@
 // In which case it is allocated manually, and still that is not a real guarantee
 // that a full buffer is allocated on disk, since it could be compressed.
 // To prevent this the written buffer needs to be loaded with random data.
+// 通过实际覆盖指定字节区间模拟预分配，文件位置也会随写入改变。
 int manual_fallocate(int fd, off_t offset, off_t len) {
+  // 从文件起点定位到目标偏移，失败时返回正的系统错误码。
   int r = lseek(fd, offset, SEEK_SET);
   if (r == -1)
     return errno;
+  // 在栈上复用一块128 KiB的写入缓冲区。
   char data[1024*128];
   // TODO: compressing filesystems would require random data
   // FIPS zeroization audit 20191115: this memset is not security related.
+  // 重复填充同一字节，可压缩文件系统上的物理占用可能更少。
   memset(data, 0x42, sizeof(data));
+  // 按块推进相对字节偏移，长度为零时不发起写入。
   for (off_t off = 0; off < len; off += sizeof(data)) {
+    // 最后一块不足缓冲区大小时只写剩余字节。
     if (off + static_cast<off_t>(sizeof(data)) > len)
       r = safe_write(fd, data, len - off);
     else
+      // 完整块由安全写接口循环补足短写。
       r = safe_write(fd, data, sizeof(data));
+    // 安全写接口返回负错误码，此判断只匹配负一，其他负值可能被忽略。
     if (r == -1) {
       return errno;
     }
@@ -74,6 +82,7 @@ int manual_fallocate(int fd, off_t offset, off_t len) {
   return 0;
 }
 
+// 非 Windows 路径直接比较文件系统类型，未检查查询是否成功，Windows 固定返回假。
 int on_zfs(int basedir_fd) {
   #ifndef _WIN32
   struct statfs basefs;
@@ -84,9 +93,11 @@ int on_zfs(int basedir_fd) {
   #endif
 }
 
+// 按平台选择预分配方式，调用方以零表示成功、正错误码表示失败。
 int ceph_posix_fallocate(int fd, off_t offset, off_t len) {
   // Return 0 if oke, otherwise errno > 0
 
+// 有标准接口时仅对识别出的 ZFS 改用写入模拟，其余文件直接请求预分配。
 #ifdef HAVE_POSIX_FALLOCATE
   if (on_zfs(fd)) {
     return manual_fallocate(fd, offset, len);
@@ -110,8 +121,10 @@ int ceph_posix_fallocate(int fd, off_t offset, off_t len) {
 #endif
 } 
 
+// 创建管道时优先原子设置执行时关闭标记，只有原子接口同时接收附加标志。
 int pipe_cloexec(int pipefd[2], int flags)
 {
+// 回退路径逐端设置标志，任一端失败都关闭两端并恢复原错误号。
 #if defined(HAVE_PIPE2)
   return pipe2(pipefd, O_CLOEXEC | flags);
 #else
@@ -145,8 +158,10 @@ fail:
 }
 
 
+// 创建套接字时优先同时禁止跨执行继承，返回的新描述符归调用方。
 int socket_cloexec(int domain, int type, int protocol)
 {
+// 非原子设置失败时关闭新套接字并保留原错误号，Windows 回退直接返回描述符。
 #ifdef SOCK_CLOEXEC
   return socket(domain, type|SOCK_CLOEXEC, protocol);
 #else
@@ -168,8 +183,10 @@ fail:
 #endif
 }
 
+// 成对创建本地通信端点，回退设置失败时两端一起关闭并恢复错误号。
 int socketpair_cloexec(int domain, int type, int protocol, int sv[2])
 {
+// 缺少原子接口的 Windows 分支直接返回负的不支持错误码。
 #ifdef SOCK_CLOEXEC
   return socketpair(domain, type|SOCK_CLOEXEC, protocol, sv);
 #elif _WIN32
@@ -197,8 +214,10 @@ fail:
 #endif
 }
 
+// 接收连接时只给新描述符设置执行时关闭标记，监听套接字仍由调用方管理。
 int accept_cloexec(int sockfd, struct sockaddr* addr, socklen_t* addrlen)
 {
+// 回退路径设置失败只关闭刚接收的连接，保留设置操作的错误号。
 #ifdef HAVE_ACCEPT4
   return accept4(sockfd, addr, addrlen, SOCK_CLOEXEC);
 #else
@@ -221,6 +240,7 @@ fail:
 #endif
 }
 
+// 此处的 FreeBSD 亲和性兼容实现直接报告成功，没有修改线程绑定。
 #if defined(__FreeBSD__)
 int sched_setaffinity(pid_t pid, size_t cpusetsize,
                       cpu_set_t *mask)
@@ -229,8 +249,10 @@ int sched_setaffinity(pid_t pid, size_t cpusetsize,
 }
 #endif
 
+// 调用方应使用返回的错误文本指针，部分平台可能返回传入缓冲区以外的地址。
 char *ceph_strerror_r(int errnum, char *buf, size_t buflen)
 {
+// 整数返回型接口失败时在给定字节容量内写入带错误号的替代文本。
 #ifdef _WIN32
   strerror_s(buf, buflen, errnum);
   return buf;
@@ -244,7 +266,9 @@ char *ceph_strerror_r(int errnum, char *buf, size_t buflen)
 #endif
 }
 
+// 清零长度和目标容量都以字节计，调用方须保证清零范围落在目标内。
 int ceph_memzero_s(void *dest, size_t destsz, size_t count) {
+// 只有标准安全接口接收目标容量并透传状态，其他分支按指定长度清零后返回零。
 #ifdef HAVE_MEMSET_S
     return memset_s(dest, destsz, 0, count);
 #elif defined(_WIN32)
@@ -255,6 +279,17 @@ int ceph_memzero_s(void *dest, size_t destsz, size_t count) {
     return 0;
 }
 
+// Windows 兼容层用系统句柄实现文件操作，所有者变更接口仅报告成功。
+// 对齐分配通过输出指针交付内存，失败返回错误号，时间解析失败返回空指针。
+// 管道使用64 KiB缓冲并禁止继承，随机数兼容接口复用运行库生成器。
+// 文件刷新先转换句柄，转换或刷新失败均返回负一。
+// 定位读写把字节偏移拆成高低两部分，成功返回实际字节数，读到文件末尾允许返回零。
+// 向量读写按段累加实际字节数，短传输即停止，出错则直接返回该段的负值。
+// 启动时先按需安排线程局部存储槽，再初始化网络库，初始化失败直接退出。
+// 回环套接字配对通过临时监听端连接和接收，失败清理后恢复网络错误号。
+// 地址占用时每轮等待两秒，配对最多尝试十五次，其他错误直接结束。
+// 环境变量已有值且禁止覆盖时直接成功，用户和组标识兼容接口固定返回零。
+// 两个平台分支都以字节为单位返回系统页大小。
 #ifdef _WIN32
 
 #include <iomanip>
@@ -566,11 +601,15 @@ unsigned get_page_size() {
 #endif /* _WIN32 */
 
 
+// 每个线程单独缓存名称，零初始化使首字节可表示尚无缓存。
 static thread_local char cached_thread_name[256]{};
 
+// 先记录当前线程请求的名称，再尝试调用平台命名接口。
 int ceph_pthread_setname(char const* name)
 {
+  // 最多保存二百五十五字节，末字节保留初始零值，即使系统设置失败也不回滚。
   strncpy(cached_thread_name, name, sizeof cached_thread_name - 1);
+// 不支持原生命名的分支仍返回成功，此时只能从本地缓存读回名称。
 #if defined(_WIN32) && defined(__clang__) && \
     !defined(_LIBCPP_HAS_THREAD_API_PTHREAD)
   // In this case, llvm doesn't use the pthread api for std::thread.
@@ -591,15 +630,20 @@ int ceph_pthread_setname(char const* name)
 #endif
 }
 
+// 获取当前线程名称，调用方应提供至少一个字节以容纳结束符。
 int ceph_pthread_getname(char* name, size_t len)
 {
+  // 缓存非空时优先返回本线程保存的名称，不再查询系统。
   if (cached_thread_name[0]) {
+    // 命中缓存且容量为零时跳过写入并返回成功。
     if (len > 0) {
       strncpy(name, cached_thread_name, len);
+      // 源名称过长时强制在目标缓冲区末尾截断。
       name[len-1] = 0;
     }
     return 0;
   } else {
+// 系统查询成功后缓存并复制名称，该分支直接写末字节，失败则透传错误码。
 #if defined(_WIN32) && defined(__clang__) && \
     !defined(_LIBCPP_HAS_THREAD_API_PTHREAD)
     if (len > 0) {
