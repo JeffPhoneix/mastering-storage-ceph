@@ -86,7 +86,7 @@ if (!index_op->is_prepared()) {
 			 meta.user_data, meta.appendable, log_op,
 			 idx_restore_status, idx_restore_expiry_date);
   tracepoint(rgw_rados, complete_exit, req_id.c_str());
-  // 索引阶段报错时头可能已经写入，取消索引不会撤销该头写。
+  // 头写已成功，索引提交或后续数据日志报错都不能靠取消索引撤销头写。
   if (r < 0)
     goto done_cancel;
 ```
@@ -101,14 +101,14 @@ if (!index_op->is_prepared()) {
 
 ```cpp
 if (r != -ETIMEDOUT) {
-  // 取消使用原事务标识，失败只记日志并保留最初的错误。
+  // 用原事务标识提交取消，不等待索引回调。
   int ret = index_op->cancel(rctx.dpp, meta.remove_objs, rctx.y, log_op);
   // 取消失败也不覆盖原错误，未清掉的待定项可能仍需列举时核对。
   if (ret < 0) {
     ldpp_dout(rctx.dpp, 0) << "ERROR: index_op.cancel() returned ret=" << ret << dendl;
   }
 
-  // 即使后面把竞争错误转成成功，写入器仍能据此识别本次取消。
+  // 即使取消提交失败也置位，竞争错误转为成功后原子写入器仍保留待清理的尾对象。
   meta.canceled = true;
 }
 ```

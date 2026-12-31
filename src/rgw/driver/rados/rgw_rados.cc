@@ -150,7 +150,7 @@ static inline void read_attr(std::map<std::string, bufferlist>& attrs,
 }
 
 // reads attribute as bufferlist
-// 复制编码后的属性，交给了解其格式的调用方解码。
+// 重建索引时保留属性原始编码，缺键不改目标缓冲区。
 static inline void read_attr(std::map<std::string, bufferlist>& attrs,
 			     const std::string& attr_name,
 			     bufferlist& dest,
@@ -159,7 +159,7 @@ static inline void read_attr(std::map<std::string, bufferlist>& attrs,
   if (i != attrs.cend()) {
     dest = i->second; // copy
   }
-  // 未要求存在性结果时只更新目标缓冲区。
+  // 单独报告键是否存在，重建索引时据此识别追加写对象，无需解码段号。
   if (found) {
     *found = i != attrs.end();
   }
@@ -1027,7 +1027,7 @@ struct complete_op_data {
   rgw_bucket_dir_entry_meta dir_meta;
   // 本次完成操作还需移除的其他目录键。
   list<cls_rgw_obj_key> remove_objs;
-  // 决定重试成功后是否补记数据日志。
+  // 保存对象类的日志开关，FIFO 布局下即使已写桶日志也为假。
   bool log_op;
   // 保留桶索引日志的操作标志位。
   uint16_t bilog_op;
@@ -1171,7 +1171,7 @@ void RGWIndexCompletionManager::process()
       std::unique_lock l{retry_completions_lock};
       // 等待时释放队列锁，唤醒后重新检查退出和非空条件。
       cond.wait(l, [this](){return _stop || !retry_completions.empty();});
-      // 收到停止标志时直接退出，不再换取新一批重试项。
+      // 停机优先于取队列，等待线程退出不保证排队项都已重放。
       if (_stop) {
         return;
       }
@@ -1196,7 +1196,7 @@ void RGWIndexCompletionManager::process()
         continue;
       }
 
-      // 重放时仍需防范再次重分片。
+      // 重放中分片消失可重新定位，重分片忙则等待布局变化后再试。
       r = store->guard_reshard(&dpp, &bs, c->obj, bucket_info,
 			     [&](RGWRados::BucketShard *bs) -> int {
 			       const bool bitx = ctx()->_conf->rgw_bucket_index_transaction_instrumentation;
@@ -1227,7 +1227,7 @@ void RGWIndexCompletionManager::process()
         continue;
       }
 
-      // 只有启用日志的成功重放才尝试补记同步提示。
+      // 只有对象类负责记桶日志时才补数据日志，重放不会再次推送 FIFO。
       if (c->log_op) {
         /* this null_yield can stay for now since we're in our own
          * thread */
@@ -1333,7 +1333,7 @@ bool RGWIndexCompletionManager::handle_completion(completion_t cb, complete_op_d
       " for obj=" << arg->key << dendl;
     return true;
   }
-  // 入队后返回假，让回调保留这一副本。
+  // 入队后消费者即可取走指针，返回假让回调跳过删除。
   add_completion(arg);
   ldout(arg->manager->ctx(), 20) << __func__ << "(): async completion added for obj=" << arg->key << dendl;
   return false;
@@ -4030,7 +4030,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     auto iter = bl.cbegin();
     decode(rt, iter);
 
-    // 临时恢复时索引仍展示云端类别，本地副本的放置不随之改变。
+    // 临时恢复且保留了云端类别时才改写列举值，本地副本的放置不变。
     if (rt == rgw::sal::RGWRestoreType::Temporary) {
       // temporary restore; set storage-class to cloudtier storage class
       auto c_iter = attrs.find(RGW_ATTR_CLOUDTIER_STORAGE_CLASS);
@@ -4148,7 +4148,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
 			 meta.user_data, meta.appendable, log_op,
 			 idx_restore_status, idx_restore_expiry_date);
   tracepoint(rgw_rados, complete_exit, req_id.c_str());
-  // 索引阶段报错时头可能已经写入，取消索引不会撤销该头写。
+  // 头写已成功，索引提交或后续数据日志报错都不能靠取消索引撤销头写。
   if (r < 0)
     goto done_cancel;
 
@@ -4207,16 +4207,16 @@ done_cancel:
   // if r == -ETIMEDOUT, rgw can't determine whether or not the rados op succeeded
   // we shouldn't be calling index_op->cancel() in this case
   // Instead, we should leave that pending entry in the index so than bucket listing can recover with check_disk_state() and cls_rgw_suggest_changes()
-  // 超时无法判定写入结果，留下待定项供列举时核对磁盘状态。
+  // 超时跳过取消和 canceled 赋值，列举遇到待定项时再核对实体头。
   if (r != -ETIMEDOUT) {
-    // 取消使用原事务标识，失败只记日志并保留最初的错误。
+    // 用原事务标识提交取消，不等待索引回调。
     int ret = index_op->cancel(rctx.dpp, meta.remove_objs, rctx.y, log_op);
     // 取消失败也不覆盖原错误，未清掉的待定项可能仍需列举时核对。
     if (ret < 0) {
       ldpp_dout(rctx.dpp, 0) << "ERROR: index_op.cancel() returned ret=" << ret << dendl;
     }
 
-    // 即使后面把竞争错误转成成功，写入器仍能据此识别本次取消。
+    // 即使取消提交失败也置位，竞争错误转为成功后原子写入器仍保留待清理的尾对象。
     meta.canceled = true;
   }
 
@@ -4232,7 +4232,7 @@ done_cancel:
       if (meta.mtime) {
         *meta.mtime = meta.set_mtime;
       }
-      // 返回零并不清除取消标志，原子写入器仍会保留失败清理清单。
+      // 仅改写返回码，不重试头写。
       r = 0;
     }
   } else {
@@ -4274,7 +4274,7 @@ int RGWRados::Object::Write::write_meta(uint64_t size, uint64_t accounted_size,
   RGWBucketInfo& bucket_info = target->get_bucket_info();
 
   RGWRados::Bucket bop(target->get_store(), bucket_info);
-  // 索引操作绑定具体对象实例，包含重试期间沿用的分片与事务状态。
+  // 两次尝试共用同一索引操作，第二次可沿用已登记的事务标签。
   RGWRados::Bucket::UpdateIndex index_op(&bop, target->get_obj());
   // 跨区写沿用调用方提供的同步轨迹。
   index_op.set_zones_trace(meta.zones_trace);
@@ -9883,7 +9883,7 @@ int RGWRados::Bucket::UpdateIndex::guard_reshard(const DoutPrefixProvider *dpp, 
 int RGWRados::Bucket::UpdateIndex::prepare(const DoutPrefixProvider *dpp, RGWModifyOp op, const string *write_tag,
                                            optional_yield y)
 {
-  // 无索引布局直接跳过准备，不会创建待定目录项。
+  // 无索引布局直接返回成功，既不登记待定项也不设置 prepared。
   if (blind) {
     return 0;
   }
@@ -10051,7 +10051,7 @@ int RGWRados::Bucket::UpdateIndex::cancel(const DoutPrefixProvider *dpp,
      * for following the specific bucket shard log. Otherwise they end up staying behind, and users
      * have no way to tell that they're all caught up
      */
-    // 此处使用保护函数回填的分片指针，并以日志返回值作为最终结果。
+    // 这里用实际分片号登记数据日志并覆盖取消返回码，分片指针仅在保护函数成功时回填。
     ret = add_datalog_entry(dpp, store->svc.datalog_rados,
 			    target->bucket_info, obj.get_hash_object(),
 			    bs->shard_id, y);
@@ -13023,7 +13023,7 @@ int RGWRados::cls_obj_complete_op(const DoutPrefixProvider* dpp,
     dpp,
     [&](auto& op_issuer, auto& bilog_handler) {
       // Record the bilog entry (into FIFO, or NOP for InIndex) before the CLS op.
-      // FIFO 路径先记录带本次写版本的日志，内嵌日志路径留给对象类。
+      // FIFO 仅在请求记日志、本区需同步且桶启用数据同步时先写日志，其余情况此处为空操作。
       rgw_bucket_dir_entry bilog_ent = ent;
       bilog_ent.ver = ver;
       // 日志记录包含操作类型、同一版本的目录项和经过的区域。
@@ -13059,7 +13059,7 @@ int RGWRados::cls_obj_complete_op(const DoutPrefixProvider* dpp,
       completion->release(); /* can't reference arg here, as it might have already been released */
 
       ldout_bitx_c(bitx, cct, 10) << "EXITING " << __func__ << ": ret=" << ret << dendl_bitx;
-      // 返回的是提交状态，后续重分片冲突由完成管理器接收。
+      // 同步提交失败直接返回，此处没有从在途集合摘除请求。
       return ret;
     },
     bucket_info,
@@ -13425,7 +13425,7 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
     const bool force_check =
       force_check_filter && force_check_filter(dirent.key.name);
 
-    // 缺实体的普通项、仍有待定事务的项或强制检查项需要核对磁盘。
+    // 目录标为不存在的普通项仍可能已有实体头，待定项和强制检查项也要核对。
     if ((!dirent.exists &&
 	 !dirent.is_delete_marker() &&
 	 !dirent.is_common_prefix()) ||
@@ -14020,7 +14020,7 @@ int RGWRados::check_disk_state(const DoutPrefixProvider *dpp,
   // for InIndex buckets, CLS writes the bilog entry when
   // processing the suggestion (CEPH_RGW_DIR_SUGGEST_LOG_OP flag).
   // for FIFO buckets we suppress that flag and write the entry ourselves.
-  // 内嵌日志由对象类随建议记录，FIFO 日志由网关另行写入。
+  // 内嵌日志标志只看本区是否需要记录，FIFO 还受调用方开关和桶同步配置约束。
   const bool is_inindex =
     bucket_info.layout.logs.empty() ||
     bucket_info.layout.logs.back().layout.type != rgw::BucketLogType::FIFO;
