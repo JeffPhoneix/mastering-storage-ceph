@@ -31,7 +31,7 @@
  */
 namespace pg_log_trim {
 
-// 对象已经移除时只回收撤销所用的旧代对象，跳过对原对象的 OMAP 更新。
+// 丢弃分歧写时只回收回滚资料，即使保留现有对象供恢复，也不能重放该分支的 OMAP 更新。
 template <typename Backend>
 struct TrimmerPostRemove : public ObjectModDesc::Visitor {
   // 借用日志项中的对象标识，清理时再配上代号和本地分片号。
@@ -59,7 +59,7 @@ struct TrimmerPostRemove : public ObjectModDesc::Visitor {
     // 只有开启 EC 优化且支持 OMAP 的池才需要清理对应的删除记录。
     if (pg->get_parent()->get_pool().allows_ecoptimizations()
         && pg->get_parent()->get_pool().supports_omap()) {
-      // 按对象和旧版本清理日志中的删除状态。
+      // 两种后端都在此同步移除内存中的删除标记，旧代对象的删除仍在事务中。
       pg->omap_trim_delete_from_journal(soid, old_version);
     }
   }
@@ -126,7 +126,7 @@ struct Trimmer : TrimmerPostRemove<Backend> {
     spg_t spg = pg->get_parent()->get_info().pgid;
     // 分片布局决定谁存储 OMAP，和当前 PG 的主副角色分开判断。
     auto sinfo = pg->ec_get_sinfo();
-    // 从日志取得对象代号及丢失删除标志，避免把旧更新写给重建后的对象。
+    // 取最早尚未清理的删除版本作为目标代，无删除记录时用 NO_GEN 指向当前对象。
     const auto [gen, lost_delete] = pg->omap_get_generation(soid);
 
     // 只有布局中承载 OMAP 的分片才把操作加入存储事务。
@@ -135,7 +135,7 @@ struct Trimmer : TrimmerPostRemove<Backend> {
       bool should_update = true;
       // 丢失删除可能没有留下对应对象，必须额外确认这一代在本地存在。
       if (lost_delete) {
-        // 若不存在则跳过整组更新，后面的日志清理仍独立判断。
+        // 经典 OSD 仅在 stat 成功时写入，Crimson 不支持丢失删除，进入此检查会中止。
         if (!pg->object_exists(ghobject_t(soid, gen, shard))) {
           // Object doesn't exist on this shard, skip the update
           should_update = false;
@@ -197,7 +197,8 @@ struct Trimmer : TrimmerPostRemove<Backend> {
         entry.version, clear_omap,
         omap_header, omap_updates
         );
-      // 从内存日志撤下对应更新，存储变更仍随外层事务提交。
+      // 经典 EC 后端立即尝试移除，Crimson 在提交前仍需从内存日志读取这次更新。
+      // Crimson 的提交回调持有 PG 强引用并复制对象标识和记录，无需延长访问器的生命周期。
       pg->remove_ec_omap_journal_entry(soid, to_remove);
     }
   }
@@ -237,7 +238,7 @@ void trim(
   entry.mod_desc.visit(&trimmer);
 }
 
-// 分歧对象被舍弃时，禁止将旧分支的 OMAP 内容再写回。
+// 分歧项只需清理备份时走此入口，调用方可能已移除对象，也可能保留其已有版本。
 /// Trim an entry whose object was removed: do not apply its omap updates
 template <typename Backend>
 void trim_after_remove(

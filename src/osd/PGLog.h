@@ -163,7 +163,7 @@ struct PGLog : DoutPrefixProvider {
     // 为裁掉的历史清理仍附着的回滚资料。
     virtual void trim(
       const pg_log_entry_t &entry) = 0;
-    // 对象已舍弃时仅清理备份，避免重放其 OMAP 修改。
+    // 清理废弃分支的备份，不向可能仍保留的对象重放 OMAP 修改。
     virtual void trim_after_remove(
       const pg_log_entry_t &entry) = 0;
     // 将不能继续作为恢复基础的对象移除。
@@ -367,7 +367,7 @@ public:
 
     // 截下新头之后的分歧项并返回给调用方逐对象处理。
     mempool::osd_pglog::list<pg_log_entry_t> rewind_from_head(eversion_t newhead, bool *dirty_log = nullptr) {
-      // 基类按版本序号切出后缀，必要时下调两条回滚水位。
+      // 基类只按 version 序号切分后缀，随后用含 epoch 的完整版本收缩两条回滚水位。
       auto divergent = pg_log_t::rewind_from_head(newhead, dirty_log);
       // 截断最新端可能露出对象的旧版本，需要重建映射。
       index();
@@ -500,6 +500,7 @@ public:
     }
 
     // 按主请求、附带请求、去重摘要的顺序查找重发应复用的结果。
+    // 经典 PG 先查 projected_log 再查已接收的日志，命中请求号本身不能证明事务已提交。
     bool get_request(
       const osd_reqid_t &r,
       eversion_t *version,
@@ -738,7 +739,7 @@ public:
       // 主请求映射已启用时才增量维护它。
       if (indexed_data & PGLOG_INDEXED_CALLER_OPS) {
 	// divergent merge_log indexes new before unindexing old
-        // 合并可能先加入新分支，同号请求应指向新节点。
+        // 主请求按插入顺序覆盖同号映射，这里没有对象索引的版本比较。
         if (e.reqid_is_indexed()) {
 	  caller_ops[e.reqid] = &e;
         }
@@ -938,7 +939,7 @@ protected:
   bool touched_log;
   // 即使无条目增删，单独移动回滚边界也会置脏。
   bool dirty_log;
-  // 读入旧版分歧信息后指示写路径删除遗留键。
+  // 旧格式重建后随下一次写回删除遗留键，此标志本身不参与 is_dirty 判断。
   bool clear_divergent_priors;
   // 删除语义需要独立持久化，不能仅靠当前缺失项推断。
   bool may_include_deletes_in_missing_dirty = false;
@@ -1030,7 +1031,7 @@ protected:
     // 下一轮可以复用已安排创建的元数据对象。
     touched_log = true;
     dirty_log = false;
-    // 两类离散删除已转入事务，清空后重新收集。
+    // 写出后或显式放弃历史时，下一轮都从空的删除集合开始。
     trimmed.clear();
     trimmed_dups.clear();
     writeout_from = eversion_t::max();
@@ -1244,8 +1245,9 @@ public:
       const bool missing_empty = missing.get_items().empty();
 
       // raise last_complete?
+      // 此处只改内存进度，经典 OSD 随后将 last_complete 和 epoch 存入提交回调。
+      // 回调重新取得 PG 锁后，若 PG 已删除或保存的 epoch 早于最近重置，就不更新 last_complete_ondisk。
       // 最后一项恢复后直接追到逻辑头，无需日志中恰好存在该版本。
-      // 此处只改内存进度，经典 OSD 的提交回调重新取得 PG 锁并排除已删除或已重置的旧轮次后才更新磁盘进度。
       if (missing_empty) {
 	log.complete_to = log.log.end();
 	info.last_complete = info.last_update;
@@ -1621,7 +1623,7 @@ protected:
         ldpp_dout(dpp, 10) << __func__ << ": hoid " << hoid
                            << " missing.have is " << missing.get_items().at(hoid).have
                            << ", adjusting" << dendl;
-        // 否则把 need 改回前驱版本，目标为恢复内容而非执行删除。
+        // 保留 have，把 need 改回前驱版本并标记全对象待恢复，不能沿用分歧写的干净区间。
         missing.revise_need(hoid, prior_version, false);
         if (prior_version <= info.log_tail) {
           ldpp_dout(dpp, 10) << __func__ << ": hoid " << hoid
@@ -1816,7 +1818,8 @@ public:
       // 回填边界之外的对象和没有实际改动的错误记录都不进入恢复判断。
       if (p->soid <= last_backfill &&
 	  !p->is_error()) {
-	// 支持删除项时把删除也作为有版本的恢复目标交给跟踪器。
+	// 支持删除项时由跟踪器推进需求，跳过下面的直接删除和暂存路径。
+	// 非主分片未参与部分写且此前无缺口时可以跳过，已有缺口仍须更新 need。
 	if (missing.may_include_deletes) {
 	  missing.add_next_event(*p, pool, shard);
 	} else {
@@ -1844,7 +1847,7 @@ public:
     // 调用者据此决定是否让原统计失效，空批次或全错误批次返回假。
     return invalidate_stats;
   }
-  // 追加本地产生的新历史，保留可撤销删除，并登记本轮写回起点。
+  // 将新条目追加到本地，旧缺失格式下允许暂存可回滚的丢失删除，并登记写回起点。
   bool append_new_log_entries(
     const hobject_t &last_backfill,
     const mempool::osd_pglog::list<pg_log_entry_t> &entries,
@@ -1878,7 +1881,7 @@ public:
 	// always in a std::list of solely lost_delete entries, so it is
 	// sufficient to check whether the first entry is a
 	// lost_delete
-	// 重新定位完成游标但保留 PG 信息中的完成版本。
+	// 丢失删除直接排队恢复，不再经过激活流程，须在这里把游标从末端移回待检查区间。
 	reset_complete_to(nullptr, ec_optimizations_enabled);
       }
     }
@@ -2144,7 +2147,7 @@ public:
         // 参与写入的集合用相对分片号，提供池时先从实际分片号转换。
         const shard_id_t written_shard = pool ?
           pool->get_relative_shard(info.pgid.shard) : info.pgid.shard;
-	// 从最新端遍历保留历史，先排除不能代表本地对象状态的记录。
+	// 此处逆查全部保留项，不在 last_complete 处停止，后面的旧前驱映射才按该界限截断。
 	for (auto i = log.log.rbegin(); i != log.log.rend(); ++i) {
 	  // 回填范围之外的对象尚不由本地日志恢复。
 	  if (i->soid > info.last_backfill)
@@ -2333,7 +2336,7 @@ public:
 		       << " log.dups.size()=" << log.dups.size() << dendl;
   } // static read_log_and_missing
 
-// 下方异步接口把成员引用交给 Crimson 读取器，调用方需等返回的 future 完成后再使用结果。
+// Crimson 读取器借用 PG 信息、日志和缺失表，调用方须让它们存活到返回的 future 完成。
 #ifdef WITH_CRIMSON
   seastar::future<> read_log_and_missing_crimson(
     crimson::os::BackendStore store,

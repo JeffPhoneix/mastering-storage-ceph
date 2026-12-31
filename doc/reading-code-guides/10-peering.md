@@ -107,7 +107,7 @@ if (ps->info.last_update < best.log_tail) {
 ```cpp
 ceph_assert(!log.null() || olog.tail == eversion_t());
 // The logs must overlap.
-// 两个版本区间必须相交，缺少共同边界时不能直接拼接。
+// 任一端的头都不能早于另一端的尾，头尾相等即可衔接，无需共有实体条目。
 ceph_assert(log.head >= olog.tail && olog.head >= log.tail);
 ```
 

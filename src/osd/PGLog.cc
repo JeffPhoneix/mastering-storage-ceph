@@ -93,7 +93,7 @@ void PGLog::IndexedLog::trim(
     migration_src ? cct->_conf->osd_pg_log_dups_tracked * PG_LOG_DUPS_MIGRATION_SRC_FACTOR
                   : cct->_conf->osd_pg_log_dups_tracked;
 
-  // 取最后一条实际记录的序号作基准，序号不足一个窗口时避免无符号减法下溢。
+  // 实体日志须非空，按末项序号跨 epoch 计算窗口，序号不足时取零以免下溢。
   auto earliest_dup_version =
     log.rbegin()->version.version < dups_tracked
     ? 0u
@@ -235,13 +235,13 @@ void PGLog::reset_backfill()
   missing.clear();
 }
 
-// 丢弃内存历史和待写状态，不向对象存储发出删除。
+// 清空内存历史和缺失项，复位写回范围，不向对象存储发出删除。
 void PGLog::clear() {
   // 同时清除按对象记录的缺口和供查询的日志节点。
   missing.clear();
   log.clear();
   log_keys_debug.clear();
-  // 将清空后的状态作为新的干净基线。
+  // 清空条目变更跟踪，已置位的删除能力标志仍可触发写回。
   undirty();
 }
 
@@ -270,7 +270,7 @@ void PGLog::trim(
     dout(10) << __func__ << " missing = " << missing.num_missing() << dendl;
     // Don't assert for async_recovery_targets or backfill_targets
     // or whenever there are missing items
-    // 仅在事务已应用、非异步且无缺失时，才要求裁剪点不超过连续完成版本。
+    // 仅在本地应用本批更新、非异步恢复且无缺失时检查连续完成上界，回滚边界始终要检查。
     if (transaction_applied && !async && (missing.num_missing() == 0))
       ceph_assert(trim_to <= info.last_complete);
 
@@ -491,7 +491,7 @@ void PGLog::rewind_divergent_log(eversion_t newhead,
 }
 
 // 将调用方选定的权威历史合入本地，结合新历史决定如何处置本地分歧。
-// 经典 OSD 在 PG 分发事件时已检查发送和请求的 epoch，此处只比较日志版本。
+// 经典 OSD 分发事件时会丢弃发送或请求 epoch 早于最近一次 peering 重置的消息。
 void PGLog::merge_log(pg_info_t &oinfo, pg_log_t&& olog, pg_shard_t fromosd,
                       pg_info_t &info, const pg_pool_t &pool, pg_shard_t toosd,
 		      LogEntryHandler *rollbacker,
@@ -504,10 +504,10 @@ void PGLog::merge_log(pg_info_t &oinfo, pg_log_t&& olog, pg_shard_t fromosd,
   // Check preconditions
 
   // If our log is empty, the incoming log needs to have not been trimmed.
-  // 本地没有历史时，接收的日志必须能从零版本开始衔接。
+  // 仅当逻辑头为零时才要求对端尾界为零，拆分后实体链表为空也可能已有非零进度。
   ceph_assert(!log.null() || olog.tail == eversion_t());
   // The logs must overlap.
-  // 两个版本区间必须相交，缺少共同边界时不能直接拼接。
+  // 任一端的头都不能早于另一端的尾，头尾相等即可衔接，无需共有实体条目。
   ceph_assert(log.head >= olog.tail && olog.head >= log.tail);
 
   for (auto i = missing.get_items().begin();
@@ -1184,7 +1184,7 @@ void PGLog::_write_log_and_missing(
 	 p->version >= dirty_to_dups;
        ++p) {
     bufferlist bl;
-    // 用键赋值合并重复位置，内存中同版本的多条摘要不会产生多个键。
+    // 若裁剪生成的主请求和附带请求都在本段，逆序赋值会让主请求摘要最后覆盖同一版本键。
     encode(*p, bl);
     (*km)[p->get_key_name()] = std::move(bl);
   }
@@ -1306,7 +1306,8 @@ void PGLog::rebuild_missing_set_with_deletes(
   set_missing_may_contain_deletes();
 }
 
-// 下方 Crimson 读路径由 do_with 保持读取器存活，迭代冲突时清空暂存键值，等待遍历完成后才解码并建立索引。
+// Crimson 用 do_with 保持读取器存活，协程把回调收到的临时键值复制到本轮暂存表。
+// SeaStore 冲突重试前清空暂存表，遍历成功后才解码建索引，未预期的读错误触发断言。
 #ifdef WITH_CRIMSON
 
 namespace {
