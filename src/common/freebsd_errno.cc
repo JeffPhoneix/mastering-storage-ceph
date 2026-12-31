@@ -17,6 +17,7 @@
 #include "include/types.h"
 #include "include/compat.h"
 
+// 两张表都以来源编号作下标，分别填入协议编号和本机编号。
 #define H2C_ERRNO(a,b) conv[a] = b
 #define C2H_ERRNO(a,b) conv[a] = b
 
@@ -24,10 +25,13 @@
 // and the Linux error as value
 // Use the fact that the arry is initialised per default on all 0's
 // And we do not translate for 0's, but return the original value.
+// 接收错误时按 Ceph 线上编号查找 FreeBSD 的 errno。
 static constexpr std::array<__s32, 256> make_ceph_to_hostos_conv() {
+  // 零槽表示无需替换，查表时会保留输入编号。
   std::array<__s32, 256> conv{};
 
 //     Linux errno    FreeBSD errno
+        // 线上 11 表示可重试，不能直接按本机同号错误解释。
         C2H_ERRNO(11,  EAGAIN); 
         C2H_ERRNO(35,  EDEADLK);        
         C2H_ERRNO(36,  ENAMETOOLONG);   
@@ -37,6 +41,7 @@ static constexpr std::array<__s32, 256> make_ceph_to_hostos_conv() {
         C2H_ERRNO(40,  ELOOP);  
         C2H_ERRNO(42,  ENOMSG); 
         C2H_ERRNO(43,  EIDRM);  
+        // 这组缺少对应项的错误统一降为 EPERM，原始原因无法由反向表还原。
         C2H_ERRNO(44,  EPERM);   //TODO ECHRNG   /* Channel number out of range */
         C2H_ERRNO(45,  EPERM);   //TODO EL2NSYNC /* Level 2 not synchronized */
         C2H_ERRNO(46,  EPERM);   //TODO EL3HLT   /* Level 3 halted */
@@ -77,9 +82,11 @@ static constexpr std::array<__s32, 256> make_ceph_to_hostos_conv() {
         C2H_ERRNO(82,  EPERM);   //TODO ELIBMAX
         C2H_ERRNO(83,  EPERM);   //TODO ELIBEXEC
         C2H_ERRNO(84,  EILSEQ); 
+        // 系统调用重启在这里近似为中断，是否重试仍由上层判断。
         C2H_ERRNO(85,  EINTR);   /* not quite, since this is a syscll restart */
         C2H_ERRNO(86,  EPERM);   //ESTRPIPE;
         C2H_ERRNO(87,  EUSERS); 
+        // 套接字错误按语义换号，区分连接中断、超时和仍在进行等状态。
         C2H_ERRNO(88,  ENOTSOCK);       
         C2H_ERRNO(89,  EDESTADDRREQ);   
         C2H_ERRNO(90,  EMSGSIZE);       
@@ -118,6 +125,7 @@ static constexpr std::array<__s32, 256> make_ceph_to_hostos_conv() {
         C2H_ERRNO(123, EPERM);   //TODO ENOMEDIUM
         C2H_ERRNO(124, EPERM);   //TODO EMEDIUMTYPE - not used
         C2H_ERRNO(125, ECANCELED);      
+        // 密钥类错误也会丢失细分原因，收到 EPERM 未必源于权限检查。
         C2H_ERRNO(126, EPERM);   //TODO ENOKEY
         C2H_ERRNO(127, EPERM);   //TODO EKEYEXPIRED
         C2H_ERRNO(128, EPERM);   //TODO EKEYREVOKED
@@ -129,15 +137,18 @@ static constexpr std::array<__s32, 256> make_ceph_to_hostos_conv() {
 
         return conv;
 }
+// 收包路径直接读取编译期生成的固定表。
 static constexpr auto ceph_to_hostos_conv = make_ceph_to_hostos_conv();
 
 // Build a table with the FreeBSD error as index
 // and the Linux error as value
 // Use the fact that the arry is initialised per default on all 0's
 // And we do not translate for 0's, but return the original value.
+// 发送时独立构造反向表，因为接收方向存在多对一映射。
 static constexpr std::array<__s32, 256> make_hostos_to_ceph_conv() {
   std::array<__s32, 256> conv{};
         //        FreeBSD errno Linux errno
+        // 从本机符号取下标，写入对端按 Ceph 约定解释的编号。
         H2C_ERRNO(EDEADLK,      35);    /* Resource deadlock avoided */
         H2C_ERRNO(EAGAIN,       11);    /* Resource temporarily unavailable */
         H2C_ERRNO(EINPROGRESS,  115);   /* Operation now in progress */
@@ -176,6 +187,7 @@ static constexpr std::array<__s32, 256> make_hostos_to_ceph_conv() {
         H2C_ERRNO(EDQUOT,       122);   /* Disc quota exceeded */
         H2C_ERRNO(ESTALE,       116);   /* Stale NFS file handle */
         H2C_ERRNO(EREMOTE,      66);    /* Too many levels of remote in path */
+        // 这些本机 RPC 等错误共用 EPERM，传输后无法区分。
         H2C_ERRNO(EBADRPC,      EPERM); /* RPC struct is bad */
         H2C_ERRNO(ERPCMISMATCH, EPERM); /* RPC version wrong */
         H2C_ERRNO(EPROGUNAVAIL, EPERM); /* RPC prog. not avail */
@@ -191,6 +203,7 @@ static constexpr std::array<__s32, 256> make_hostos_to_ceph_conv() {
         H2C_ERRNO(EOVERFLOW,    75);    /* Value too large to be stored in data type */
         H2C_ERRNO(ECANCELED,    125);   /* Operation canceled */
         H2C_ERRNO(EILSEQ,       84);    /* Illegal byte sequence */
+        // 缺少属性在协议中使用 ENODATA 对应的编号 61。
         H2C_ERRNO(ENOATTR,      61);    /* Attribute not found */
         H2C_ERRNO(EDOOFUS,      EPERM); /* Programming error */
         H2C_ERRNO(EBADMSG,      74);    /* Bad message */
@@ -204,26 +217,35 @@ static constexpr std::array<__s32, 256> make_hostos_to_ceph_conv() {
 
         return conv;
 }
+// 编码路径共享只读表，无需每次发送时重建。
 static constexpr auto hostos_to_ceph_conv = make_hostos_to_ceph_conv();
 
 // converts from linux errno values to host values
+// 解码有符号返回值时只转换错误编号，保留调用者的符号约定。
 __s32 ceph_to_hostos_errno(__s32 r)
 {
+  // 先拆出符号，用绝对值索引数组。
   int sign = (r < 0 ? -1 : 1);
   int err = std::abs(r);
+  // 先检查范围再读表，越界或零槽都沿用原值。
   if (err < 256 && ceph_to_hostos_conv[err] !=0 ) {
     err = ceph_to_hostos_conv[err];
   }
+  // 把原符号还给本机编号，成功值零仍为零。
   return err * sign;
 }
 
 // converts Host OS errno values to linux/Ceph values
+// 将 FreeBSD 返回值转换为可写入消息的 Ceph 编号。
 __s32 hostos_to_ceph_errno(__s32 r)
 {
+  // 正 errno 与负返回值共用同一映射。
   int sign = (r < 0 ? -1 : 1);
   int err = std::abs(r);
+  // 只覆盖表内明确指定的编号，其他值直接透传。
   if (err < 256 && hostos_to_ceph_conv[err] !=0 ) {
     err = hostos_to_ceph_conv[err];
   }
+  // 交给编码层的值仍保留原返回值的正负号。
   return err * sign;
 }

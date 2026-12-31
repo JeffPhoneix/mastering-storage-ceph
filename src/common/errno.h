@@ -3,9 +3,11 @@
 
 #include <string>
 
+// 接受正 errno 或 Ceph 的负错误返回值，返回包含正编号和系统说明的字符串。
 /* Return a given error code as a string */
 std::string cpp_strerror(int err);
 
+// Windows 原生错误另有显式传码和读取最近错误两种入口。
 #ifdef _WIN32
 // While cpp_strerror handles errors defined in errno.h, this one
 // accepts standard Windows error codes.
