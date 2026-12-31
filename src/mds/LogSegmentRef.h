@@ -17,4 +17,5 @@
 #include <memory>
 
 class LogSegment;
+// 段表、待编码事件和过期回调可共同持有段，移出段表不会强制销毁它。
 using LogSegmentRef = std::shared_ptr<LogSegment>;

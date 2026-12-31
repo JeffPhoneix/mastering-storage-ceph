@@ -23,19 +23,26 @@
 
 #include "include/fs_types.h" // for inodeno_t
 
+// 把各类段依赖绑定到缓存对象内部不同的链表节点。
 LogSegment::LogSegment(uint64_t _seq, loff_t off) :
+  // 空段的起止位置相同，在线路径稍后用实际写位置替换占位值。
   seq(_seq), offset(off), end(off),
+  // 同一目录可分别通过脏节点和新建节点参与回写。
   dirty_dirfrags(member_offset(CDir, item_dirty)),
   new_dirfrags(member_offset(CDir, item_new)),
+  // inode 与目录项各用自身的脏节点，过期时再归并到待提交目录。
   dirty_inodes(member_offset(CInode, item_dirty)),
   dirty_dentries(member_offset(CDentry, item_dirty)),
+  // 打开状态和父路径写回互不替代，各自需要独立挂链。
   open_files(member_offset(CInode, item_open_file)),
   dirty_parent_inodes(member_offset(CInode, item_dirty_parent)),
+  // 三类分片更新分别等待对应的分布式锁完成汇总。
   dirty_dirfrag_dir(member_offset(CInode, item_dirty_dirfrag_dir)),
   dirty_dirfrag_nest(member_offset(CInode, item_dirty_dirfrag_nest)),
   dirty_dirfrag_dirfragtree(member_offset(CInode, item_dirty_dirfrag_dirfragtree))
 {}
 
+// 此处已能看到缓存对象的完整类型，析构只执行成员清理。
 LogSegment::~LogSegment() noexcept = default;
 
 std::ostream& operator<<(std::ostream& out, const LogSegment& ls) {
