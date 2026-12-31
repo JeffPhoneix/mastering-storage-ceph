@@ -48,7 +48,7 @@ public:
   int init();
 
   // shutdown replayer for a peer
-  // 首次调用负责等待工作线程并释放远端连接，统计请求另由上层冲刷。
+  // 首次调用等待工作线程并释放远端连接，按前缀清理统计前由 FSMirror 等待在途写入。
   void shutdown();
 
   // add a directory to mirror queue
@@ -325,7 +325,7 @@ private:
 
     // 扫描线程移交一个非目录项并通知本快照的等待者。
     void push_dataq_entry(PeerReplayer::SyncEntry e);
-    // 取到文件才返回真，返回假后仍须结算在途计数。
+    // 返回假时结束本批，普通收尾归还在途名额，全局退避则直接退出线程。
     bool pop_dataq_entry(PeerReplayer::SyncEntry &out);
     // 供全局调度锁内判断是否可分配线程，包含仅需收尾的任务。
     bool has_pending_work() const;
@@ -339,7 +339,7 @@ private:
     bool get_crawl_finished_unlocked() {
       return m_crawl_finished;
     }
-    // 无任务锁的调用者通过此接口一起发布错误标志和错误码。
+    // 加锁记录错误标志和错误码，唤醒等待者由批次收尾等路径负责。
     void set_datasync_error(int err) {
       std::unique_lock lock(sdq_lock);
       m_datasync_error = true;
@@ -456,7 +456,7 @@ private:
     bool m_crawl_finished = false;
     // 遍历失败时消费者应停止取项。
     bool m_crawl_error = false;
-    // 由收尾线程发布，等待方取走后复位。
+    // 最后一个在途线程可因队列耗尽或错误置位，等待方取走后复位。
     bool m_sync_done = false;
     // 数据错误可单独满足结果等待谓词。
     bool m_datasync_error = false;
@@ -553,7 +553,7 @@ private:
     bool failed = false; // hit upper cap for consecutive failures
     // 已完成的源编号和名称，可能来自历史摘要或远端核对。
     boost::optional<std::pair<uint64_t, std::string>> last_synced_snap;
-    // 正在尝试的源编号和名称，失败时只撤销这一项。
+    // 正在尝试的源编号和名称，同步失败时清除此项并保留上次成功摘要。
     boost::optional<std::pair<uint64_t, std::string>> current_syncing_snap;
     // 本实例在此目录成功新建的远端快照数。
     uint64_t synced_snap_count = 0;
@@ -563,7 +563,7 @@ private:
     uint64_t renamed_snap_count = 0;
     // 最近成功的墙钟时间，零值表示没有可用时间。
     utime_t last_synced;
-    // 上次成功同步的总秒数。
+    // 本轮成功时取起止时刻分别截到整秒后的差值，恢复历史时直接读秒数。
     boost::optional<double> last_sync_duration;
     // 上次成功同步中扫描所用秒数。
     boost::optional<double> last_sync_crawl_duration;
@@ -897,7 +897,7 @@ private:
   }
   // 返回真时通过输出参数区分隔离、主动停机和单目录撤销。
   bool should_backoff(const std::string &dir_root, int *retval) {
-    // 先查询上层客户端隔离状态，优先于本实例的停止标志。
+    // 上层任一监听器报告隔离就优先返回，尚未检查停机和目录取消。
     if (m_fs_mirror->is_blocklisted()) {
       *retval = -EBLOCKLISTED;
       return true;
@@ -951,7 +951,7 @@ private:
   std::map<std::string, SnapSyncStat> m_snap_sync_stats;
   // 等待持锁线程注销后删除统计键的路径集合。
   std::set<std::string> m_purging_directories;
-  // 加入通知触发的待核对集合，周期线程成批取走。
+  // 仅由 add_directory 填入，周期线程取走后即清空，核对失败不会自动重排。
   std::set<std::string> m_checkpoint_init_pending;
   // 借用源端挂载读取快照并更新检查点。
   MountRef m_local_mount;
@@ -1032,7 +1032,7 @@ private:
   void mark_and_notify_syncms_to_backoff(int err);
   // 调用方还须持有所访问任务的队列锁。
   void mark_all_syncms_to_backoff_unlocked(int err);
-  // 全局退避时通知等待者重新检查错误状态。
+  // 活动线程只剩一个时才逐任务通知，此时还要求持有各任务锁。
   void notify_all_syncms_to_backoff();
 
   // 从非空候选表挑选未注册且已过冷却期的目录。
@@ -1073,7 +1073,7 @@ private:
   int build_snap_map(const std::string &dir_root, std::map<uint64_t, std::string> *snap_map,
                      bool is_remote=false, SnapMetadataMap *snap_metadata_map = nullptr);
 
-  // 以远端最高主编号补记源端检查点并裁剪旧记录。
+  // 按远端最高主编号补记源端检查点，不要求远端逐一存在同号快照。
   void initialize_checkpoints(const std::string &dir_root);
   // An already-COMPLETE checkpoint eligible for pruning. metadata_keys is the
   // checkpoint key set read during initialize_checkpoints(), so prune does not

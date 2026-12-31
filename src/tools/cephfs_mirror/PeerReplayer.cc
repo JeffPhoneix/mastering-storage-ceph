@@ -591,7 +591,7 @@ int PeerReplayer::init() {
   for (auto &dir_root : m_directories) {
     m_snap_sync_stats.emplace(dir_root, SnapSyncStat());
   }
-  // 批量加载上次同步摘要，实际同步起点稍后从远端快照重建。
+  // 初始目录只恢复历史摘要，检查点核对由 add_directory 另行排队。
   load_persisted_dir_sync_stats();
   for (auto &dir_root : m_directories) {
     create_directory_perf_counters(dir_root);
@@ -1083,7 +1083,7 @@ void PeerReplayer::remove_persisted_dir_sync_stat(const std::string &dir_root) {
     aio_comp->release();
     return;
   }
-  // 已受理请求由回调报告最终结果，此处释放调用者的完成对象引用。
+  // 此处只释放提交方的完成对象引用，回调通过 Context::complete 销毁删除上下文。
   aio_comp->release();
 }
 
@@ -1279,7 +1279,7 @@ void PeerReplayer::persist_dir_sync_stat(const std::string &dir_root) {
     aio_comp->release();
     return;
   }
-  // 提交成功即可返回，异步失败不会反向改变同步返回码。
+  // 受理后由 RADOS 回调经 Context::complete 销毁上下文，写回失败不改变快照同步结果。
   aio_comp->release();
 }
 
@@ -1365,7 +1365,7 @@ void PeerReplayer::unregister_directory(const std::string &dir_root,
       remove_persisted_dir_sync_stat(dir_root);
     } else {
       auto &sync_stat = m_snap_sync_stats.at(dir_root);
-      // 普通移交清除在途标记，避免接收方看到仍在同步。
+      // 普通移交先清除在途标记，达到失败阈值的目录仍会写成 failed。
       sync_stat.current_syncing_snap = boost::none;
       if (auto *dir_perf = find_directory_perf_counters(dir_root)) {
         update_directory_current_sync_perf_counters(dir_perf, sync_stat);
@@ -1543,7 +1543,7 @@ int PeerReplayer::build_snap_map(const std::string &dir_root,
         (is_remote || (info.nr_snap_metadata && snap_metadata_map))) {
       std::string failed_reason = std::string(lr_str) + " fs snapshot '" + snap + "' has invalid metadata";
       derr << ": " << failed_reason << dendl;
-      // 保存具体失败原因并终止，避免用不完整的映射推导删除。
+      // 此处未持 m_lock，按路径写失败原因依赖目录统计项仍在表中。
       m_snap_sync_stats.at(dir_root).last_failed_reason = failed_reason;
       rv = -EINVAL;
       break;
@@ -1598,7 +1598,7 @@ void PeerReplayer::checkpoint_sync_complete(const std::string &dir_root,
   // Read snapshot metadata
   auto snap_path = snapshot_path(m_cct, dir_root, snap_name);
   std::map<std::string, std::string> snap_metadata;
-  // 重读源快照元数据，避免用同步开始前的状态覆盖后续变化。
+  // 按名称重读源快照的检查点状态，此处不再核对源编号。
   int r = read_snap_metadata(m_local_mount, snap_path, &snap_metadata);
   // 元数据读取失败不改变已完成的远端同步结果。
   if (r < 0) {
@@ -1736,7 +1736,7 @@ void PeerReplayer::initialize_checkpoints(const std::string &dir_root) {
       } else {
         dout(10) << ": successfully marked checkpoint as COMPLETE for snap_id=" << snap_id
                  << " snap_name=" << snap_name << dendl;
-        // 写接口返回成功才计入本轮新增数量。
+        // 按接口成功次数计数，状态键并发消失时底层也返回成功且不补建。
         ++newly_complete;
       }
     // 原已完成项携带现有键集，供后续按键移除。
@@ -2027,7 +2027,7 @@ int PeerReplayer::copy_to_remote(const std::string &dir_root,  const std::string
         break;
       }
 
-      // 单次请求按原块长度与缓冲容量中的较小值构造。
+      // 每次仍按原块长度和缓冲容量取小值，末次请求可能越过本块右端。
       auto cut_off = len;
       if (cut_off > NR_IOVECS*IOVEC_SIZE) {
         cut_off = NR_IOVECS*IOVEC_SIZE;
@@ -2520,7 +2520,7 @@ int PeerReplayer::propagate_deleted_entries(const std::string &dir_root,
       }
 
       struct ceph_statx cstx;
-      // 用同一相对路径查当前源快照，只有缺失是有效删除依据。
+      // 源端查询出错时仅允许路径缺失，查询成功还要核对类型。
       r = ceph_statxat(m_local_mount, fh.c_fd, dpath.c_str(), &cstx,
                        CEPH_STATX_MODE, AT_STATX_DONT_SYNC | AT_SYMLINK_NOFOLLOW);
       if (r < 0 && r != -ENOENT) {
@@ -2564,7 +2564,7 @@ int PeerReplayer::propagate_deleted_entries(const std::string &dir_root,
     }
   }
 
-  // 正常结束或跳出外层循环时关闭比较侧目录流。
+  // 正常结束或跳出循环才在此关流，循环内直接返回的错误路径会绕过这里。
   ceph_closedir(fh.p_mnt, dirp);
   return r;
 }
@@ -2601,7 +2601,7 @@ int PeerReplayer::open_dir(MountRef mnt, const std::string &dir_path,
     return r;
   }
 
-  // 名称匹配但编号不同也不能作为本轮输入。
+  // 编号不符就拒绝该路径，调用方只对前序缺失降级，不对编号冲突降级。
   if (info.id != *snap_id) {
     dout(5) << ": got mismatching snapshot id for path=" << dir_path << " (" << info.id
             << " vs " << *snap_id << ") -- possible recreate" << dendl;
@@ -2777,7 +2777,7 @@ bool PeerReplayer::SyncMechanism::pop_dataq_entry(SyncEntry &out_entry) {
         set_datasync_error_unlocked(r);
         dout(5) << ": snapshot data replayer, mirroring cancelled for syncm=" << this << dendl;
       } else { //shutdown/blocklist
-        // 停机或隔离要求全队列退避，被调函数还会断言各任务锁已持有。
+        // 除全局锁外这里只持当前任务锁，批量退避却要求持有队列中每个任务的锁。
         m_peer_replayer.mark_all_syncms_to_backoff_unlocked(r);
       }
       return false;
@@ -3168,7 +3168,7 @@ int PeerReplayer::SnapDiffSync::get_entry(std::string *epath, struct ceph_statx 
               // m_deleted. Keep this defensive check before trusting snapdiff.
               pic = true;
               purge_remote = true;
-            // 两端均为目录但 inode 不同也要丢弃旧子树。
+            // 两份本地快照中的同名目录若 inode 不同，远端旧子树也要重建。
             } else if (prev_stx.stx_ino != estx.stx_ino) {
               dout(10) << ": directory=" << _epath
                        << " changed inode between snapshots ("
@@ -3471,7 +3471,7 @@ int PeerReplayer::RemoteSync::get_entry(std::string *epath, struct ceph_statx *s
     // (and changed inode types) to the remote filesystem.
     // 该查询返回已处理标记，因此只在首次进入目录时取反调用清理。
     if (!entry.needs_remote_sync()) {
-      // 对照当前快照删除远端缺失或类型冲突的旧项。
+      // 删除远端仍有、当前源快照已缺失或类型不同的旧项。
       int r = dirsync_func(entry.epath);
       // 比较侧没有此目录可继续，其他清理错误中止遍历。
       if (r < 0 && r != -ENOENT) {
@@ -3701,7 +3701,7 @@ int PeerReplayer::do_synchronize(const std::string &dir_root, const Snapshot &cu
 
   // c_fd has been used in ceph_fdopendir call so
   // there is no need to close this fd manually.
-  // 此处只关闭比较侧，普通扫描用目录流接管当前根，差异扫描按路径另开游标。
+  // 普通遍历关流时连带关闭 c_fd，差异遍历另开游标，此处只显式关闭 p_fd。
   ceph_close(fh.p_mnt, fh.p_fd);
 
   // Wait for datasync threads to finish syncing
@@ -3722,7 +3722,7 @@ int PeerReplayer::do_synchronize(const std::string &dir_root, const Snapshot &cu
     auto cur_snap_id_str{stringify(current.second)};
     // 元数据写入源端编号，使下轮可跨文件系统识别同一快照。
     snap_metadata snap_meta[] = {{PRIMARY_SNAP_ID_KEY.c_str(), cur_snap_id_str.c_str()}};
-    // 用源端名称创建远端快照，成功后上层才推进完成记录。
+    // 用源端名称创建远端快照，本函数成功后不清除脏标记，下一轮仍可核对前序编号。
     r = ceph_mksnap(m_remote_mount, dir_root.c_str(), current.first.c_str(), 0755,
                     snap_meta, sizeof(snap_meta)/sizeof(snap_metadata));
     // 创建失败时工作树可能已变更，重试仍需检查脏标记。
@@ -3917,7 +3917,7 @@ int PeerReplayer::do_sync_snaps(const std::string &dir_root) {
     return 0;
   }
 
-  // 每轮成功同步数量受配置限制，给其他目录留出扫描机会。
+  // 额度在成功后才递减，初值为零也会先尝试第一份快照。
   auto snaps_per_cycle = g_ceph_context->_conf.get_val<uint64_t>(
     "cephfs_mirror_max_snapshot_sync_per_cycle");
 
@@ -4006,7 +4006,7 @@ int PeerReplayer::sync_snaps(const std::string &dir_root,
     update_directory_current_sync_perf_counters(dir_perf,
                                                 m_snap_sync_stats.at(dir_root));
   }
-  // 失败状态也需持久化，写回内部取锁，返回前恢复调用者持锁约定。
+  // 失败时也提交状态，未达阈值且已清除在途标记时写入的是 idle。
   if (r < 0) {
     locker.unlock();
     persist_dir_sync_stat(dir_root);
@@ -4294,7 +4294,7 @@ void PeerReplayer::run_datasync(SnapshotDataSyncThread *data_replayer) {
     // 扫描已失败时跳过打开，目录可能已进入注销路径。
     const bool crawl_error = syncm->get_crawl_error();
     if (!crawl_error) {
-      // 每个工作线程独立打开源和比较描述符，只借用注册的远端根。
+      // 本批独立打开两侧目录，前序消失可改变本线程的比较挂载，已入队的遍历策略不变。
       r = pre_sync_check_and_open_handles(std::string(syncm->get_m_dir_root()),
                                           syncm->get_m_current(), syncm->get_m_prev(), &fh);
       if (r < 0) {
@@ -4364,7 +4364,7 @@ void PeerReplayer::run_datasync(SnapshotDataSyncThread *data_replayer) {
       // backoff ?
       const bool syncm_backoff = syncm->get_backoff_unlocked();
       int syncm_errno = syncm->get_datasync_errno_unlocked();
-      // 全局退避走线程退出路径，单目录取消仍走任务收尾。
+      // 全局退避直接退出，跳过下方出队与计数递减，单目录取消仍走常规收尾。
       if (syncm_backoff && syncm_errno != -ECANCELED) {
         notify_all_syncms_to_backoff(); //shutdown/blocklist
         dout(5) << ": exiting snapshot data replayer=" << data_replayer
