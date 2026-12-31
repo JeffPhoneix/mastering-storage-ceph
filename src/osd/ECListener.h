@@ -43,7 +43,7 @@ struct ECListener {
    * down peers
    */
   // XXX
-  // 来源下线时撤销本次拉取，交还恢复名额并重新排队受阻请求。
+  // 来源下线时撤销本次拉取，经典 PG 会唤醒等待者，本地仍缺对象时重置恢复扫描起点。
   virtual void cancel_pull(
     const hobject_t &soid) = 0;
 
@@ -56,7 +56,7 @@ struct ECListener {
   /**
    * Called when a read from a std::set of replicas/primary fails
    */
-  // 把失败来源及所需版本交给 PG，供其修正缺失记录。
+  // 经典 PG 将出错的远端标为缺失，若本地也在失败集合中则另走主端错误处理。
   virtual void on_failed_pull(
     const std::set<pg_shard_t> &from,
     const hobject_t &soid,
@@ -195,7 +195,7 @@ struct ECListener {
   // 生成分片事务时按编码位置去重，同号的多个目标可共享编码结果。
   virtual const shard_id_set &get_acting_recovery_backfill_shard_id_set() const = 0;
   // XXX
-  // 返回假时旧版仍发送日志和空数据事务，目标仍需确认。
+  // 旧版在此判断前已登记应用和提交等待，返回假时仍向目标发送日志和空数据事务。
   virtual bool should_send_op(
     pg_shard_t peer,
     const hobject_t &hoid) = 0;

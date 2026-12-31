@@ -404,7 +404,7 @@ void ECBackendL::RecoveryBackend::handle_recovery_push_reply(
   if (!recovery_ops.count(op.soid))
     return;
   RecoveryOp &rop = recovery_ops[op.soid];
-  // 对仍在恢复的对象，重复或非目标来源的确认会触发断言。
+  // 回执只按对象和来源匹配，来源必须仍在本轮等待集合中。
   ceph_assert(rop.waiting_on_pushes.count(from));
   rop.waiting_on_pushes.erase(from);
   // 每次确认后重查等待集合，最后一份才能触发后续读或完成。
@@ -573,7 +573,7 @@ struct RecoveryReadCompleter : ECCommonL::ReadCompleter {
       &rm);
   }
 
-  // 所有对象的结果处理完毕后，沿用原读优先级分发积累的工作。
+  // 逐对象回调只积累推送，整批读结束时再按原优先级统一分发。
   void finish(int priority) && override
   {
     backend.dispatch_recovery_messages(rm, priority);
@@ -706,7 +706,7 @@ void ECBackendL::RecoveryBackend::continue_recovery_op(
         // 查不到磁盘对象也允许查询共享记录，其他存储错误不进入解析。
         if (auto [r, attrs, size] = ecbackend->get_attrs_n_size_from_disk(op.hoid);
 	    r >= 0 || r == -ENOENT) {
-          // 禁止无条件新建哈希记录，表未命中时还要核对磁盘分片长度。
+          // 未命中共享表且没有哈希属性时，只有分片长度为零才允许新建记录。
           op.hinfo = unstable_hashinfo_registry.get_hash_info(op.hoid, false, attrs, size);
         } else {
           derr << __func__ << ": can't stat-or-getattr on " << op.hoid << dendl;
@@ -1504,7 +1504,7 @@ void ECBackendL::handle_sub_write_reply(
     // 常规写回调会回到 PG，未中止的请求再检查提交进度并执行等待操作。
     on_all_commit->complete(0);
   }
-  // 每次确认后重新推进流水线，此时原迭代器可能已失效。
+  // 回调返回后原迭代器可能已失效，改从提交队首检查哪些操作可以释放。
   rmw_pipeline.check_ops();
 }
 
@@ -1588,7 +1588,7 @@ void ECBackendL::handle_sub_read_reply(
     rop.complete[i->first].attrs.emplace();
     (*(rop.complete[i->first].attrs)).swap(i->second);
   }
-  // 分片错误按对象和来源保留，供后续选源和失败通知使用。
+  // 错误分支直接按对象登记来源，没有像数据和属性分支那样跳过已取消的对象。
   for (auto i = op.errors.begin();
        i != op.errors.end();
        ++i) {
@@ -1642,11 +1642,11 @@ void ECBackendL::handle_sub_read_reply(
 	  // If we don't have enough copies, try other pg_shard_ts if available.
 	  // During recovery there may be multiple osds with copies of the same shard,
 	  // so getting EIO from one may result in multiple passes through this code path.
-	  // 非冗余读才尝试重选来源，恢复时还可能找到同号的其他副本。
+	  // 仅非冗余读重选来源，补读会跳过已请求过的编码编号，包括读失败的编号。
 	  if (!rop.do_redundant_reads) {
 	    // 此调用只改写对象读计划，实际发送在遍历整批之后。
 	    int r = read_pipeline.send_all_remaining_reads(iter->first, rop);
-	    // 新方案可用时暂不计入完成数，保留已有成功数据。
+	    // 返回零只表示计划已更新，保留已有数据，实际补发取决于新计划中的来源。
 	    if (r == 0) {
 	      // We changed the rop's to_read and not incrementing is_complete
 	      need_resend = true;
@@ -1697,7 +1697,7 @@ void ECBackendL::handle_sub_read_reply(
              is_complete == rop.complete.size()) {
     dout(20) << __func__ << " Complete: " << rop << dendl;
     rop.trace.event("ec read complete");
-    // 完成器逐对象处理结果后，流水线清理剩余来源索引和读编号。
+    // 完成器先逐对象处理再收尾，随后注销来源和读编号，客户端回调仍受队首顺序约束。
     read_pipeline.complete_read_op(rop);
   } else {
     dout(10) << __func__ << " readop not complete: " << rop << dendl;
@@ -1973,7 +1973,7 @@ void ECBackendL::objects_read_async(
   Context *on_complete,
   bool fast_read)
 {
-  // 按对象组织重建请求，此入口只处理一个对象。
+  // 旧版按传入区间规划读取，不用 object_size 裁剪，调用方须给出有效范围。
   map<hobject_t,std::list<ec_align_t>> reads;
 
   uint32_t flags = 0;
@@ -2088,7 +2088,7 @@ void ECBackendL::objects_read_async(
 	  }
 	}
       }
-      // 移除已消费的回调记录，避免析构时再次释放。
+      // 错误分支完成回调后没有逐项置空，须在析构前清掉这些已失效的指针。
       to_read.clear();
       // 整批成功返回零，失败返回前面保留的错误码。
       if (on_complete) {

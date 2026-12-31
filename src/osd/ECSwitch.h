@@ -279,7 +279,7 @@ public:
                           OpRequestRef op) override
   {
     if (is_optimized()) {
-      // 优化池按新布局拆分写入，事务所有权随调用转移。
+      // 优化版按实际派发的子写计数，队首写还要等缓存操作结束才能交付提交回调。
       optimized.submit_transaction(hoid, delta_stats,
                                    at_version, std::move(t), trim_to,
                                    pg_committed_to,
@@ -287,7 +287,7 @@ public:
                                    on_all_commit, tid, reqid, op);
     }
     else {
-      // 旧版从逻辑事务生成读改写计划，提交结果经回调返回。
+      // 旧版按目标分别等待应用和提交确认，只收到日志和空事务的目标也计入等待。
       legacy.submit_transaction(hoid, delta_stats,
                                 at_version, std::move(t), trim_to,
                                 pg_committed_to,

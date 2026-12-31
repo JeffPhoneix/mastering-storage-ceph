@@ -115,7 +115,7 @@ public:
 
   void dump_recovery_info(ceph::Formatter *f) const;
 
-  // 回调跟随先前写的发出顺序，没有等待发出的写时可立即执行。
+  // 回调排在尚未发出的写之后，若只剩等待提交的写则立即执行。
   void call_write_ordered(std::function<void(void)> &&cb) {
     rmw_pipeline.call_write_ordered(std::move(cb));
   }
@@ -168,7 +168,8 @@ public:
     bool fast_read,
     GenContextURef<ECCommonL::ec_extents_t &&> &&func) override;
 
-    // 各区间回调接收字节数或负错误，整批回调接收零或首个错误。
+    // 调用方保留输出缓冲区，后端接管区间和整批回调，取消时销毁尚未交付的回调。
+    // 正常交付时区间回调接收字节数或负错误，整批回调接收零或首个错误。
     void objects_read_async(
       const hobject_t &hoid,
       uint64_t object_size,
@@ -269,7 +270,7 @@ public:
 
     // 保存随推送传递的版本、逻辑大小和快照信息。
     ObjectRecoveryInfo recovery_info;
-    // 记录逻辑字节进度及首末段标记，发出末段后还要等回执。
+    // 组装推送时即推进逻辑偏移，末段补齐到条带边界，确认进度另看等待集合。
     ObjectRecoveryProgress recovery_progress;
 
     // 空闲时安排读，读完安排推送，写完按剩余范围决定是否继续。
