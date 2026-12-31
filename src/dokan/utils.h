@@ -14,5 +14,7 @@
 
 #include "include/compat.h"
 
+// 将 Unix 整秒写入调用方提供的 Windows 文件时间结构。
 void to_filetime(time_t t, LPFILETIME pft);
+// 将 Windows 文件时间换成 Unix 整秒，舍去不足一秒的部分。
 void to_unix_time(FILETIME ft, time_t *t);
