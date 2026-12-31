@@ -5,8 +5,10 @@
 #include "include/mempool.h"
 #include "messages/MOSDPGLog.h"
 
+// 将事件类经专用分配接口申请的内存计入 OSD 的 pg_peering_evt 类别。
 MEMPOOL_DEFINE_OBJECT_FACTORY(PGPeeringEvent, pg_peering_evt, osd);
 
+// 从消息裸指针取得一份引用，让接收路径交出消息后排队的事件仍能访问日志和缺失集合。
 MLogRec::MLogRec(pg_shard_t from, MOSDPGLog *msg)
   : from(from), msg(msg) {}
 
