@@ -33,7 +33,8 @@
 
 using namespace std;
 
-// RADOS 分支先发状态和头部，仅成功时序列化区域服务的当前参数，独立构建则回报不支持。
+// 编入 RADOS 时按注册此路由的 RadosStore 取区域参数，仅成功时输出正文。
+// 未编入 RADOS 时若调用此函数则回报不支持，能否命中路由仍取决于驱动注册。
 void RGWOp_ZoneConfig_Get::send_response() {
 #ifdef WITH_RADOSGW_RADOS
   const RGWZoneParams& zone_params = static_cast<rgw::sal::RadosStore*>(driver)->svc()->zone->get_zone_params();

@@ -139,7 +139,7 @@ void RGWOp_Ratelimit_Info::execute(optional_yield y)
     // 在序列化用户限额前提交成功状态。
     flusher.start(0);
     s->formatter->open_object_section("user_ratelimit");
-    // 这里返回用户属性值，不展开全局策略。
+    // 这里只返回用户属性，运行时只有启用的用户配置才会覆盖全局用户限额。
     encode_json("user_ratelimit", ratelimit_info, s->formatter);
     s->formatter->close_section();
     // 此处刷出正文后没有提前返回，后面仍会把操作结果置为参数错误。
@@ -349,10 +349,10 @@ void RGWOp_Ratelimit_Set::execute(optional_yield y)
   RESTArgs::get_bool(s, "global", false, &global, nullptr);
 
   // forward to master zonegroup
-  // 非元数据主区域用当前用户身份转发查询参数，此处没有请求体或待解析的成功正文。
+  // 无周期配置或本区就是元数据主区时跳过转发，否则用本区系统密钥签名并附带当前用户标识。
   op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->user->get_id(),
                                          nullptr, nullptr, s->info, s->err, y);
-  // 主区域定位、传输或远端应答失败均阻止本地修改。
+  // 转发函数返回负值才阻止本地修改，主区已成功时后续本地写失败也不会回滚主区。
   if (op_ret < 0) {
     ldpp_dout(this, 0) << "ERROR: forward_request_to_master returned ret=" << op_ret << dendl;
     return;
@@ -469,7 +469,7 @@ void RGWOp_Ratelimit_Set::execute(optional_yield y)
     // 用本区域所属域的标识读写同一份周期配置。
     std::string realm_id = driver->get_zone()->get_realm_id();
     RGWPeriodConfig period_config;
-    // 先读完整配置以保留其他作用域。
+    // 先读完整配置以保留其他作用域，RADOS 运行时从区域服务的当前周期取值。
     op_ret = cfgstore->read_period_config(s, y, realm_id, period_config);
     // 允许从不存在的配置开始创建，其他读取错误直接返回。
     if (op_ret && op_ret != -ENOENT) {

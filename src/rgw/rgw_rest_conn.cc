@@ -248,7 +248,7 @@ void RGWRESTConn::populate_connect_to(RGWEndpoint& endpoint, ResolvedEndpoint& r
     // 达到超时边界即可再试，无需先做探活。
     if (diff >= ip_fail_timeout) {
       // Failure expired, mark IP as up and use it
-      // 清除旧失败时间，再把该映射交给本次请求。
+      // 清零与上面的读取分开执行，期间其他请求写入的新失败时间也可能被清掉。
       ip_status.mark_up();
       ldout(cct, 5) << "IP " << ip_status.connect_to << " failure expired, marking up" << dendl;
       endpoint.set_connect_to(ip_status.connect_to);
@@ -446,7 +446,7 @@ auto RGWRESTConn::forward(const DoutPrefixProvider *dpp, const rgw_owner& uid,
     RGWRESTSimpleRequest req(cct, info.method, endpoint, NULL, &params, api_name);
     // 每轮从同一输入缓冲起点发送，等到取得状态或本地错误。
     auto result = req.forward_request(dpp, key, info, max_response, inbl, outbl, y);
-    // 有 HTTP 状态就原样交还上层，包括远端返回的错误状态。
+    // 远端 HTTP 503 也是有效返回值，交给上层解释，不触发这里的重试。
     if (result) {
       return result;
     // 仅服务不可用这一错误分支允许继续，签名等其他错误直接返回。
@@ -837,7 +837,7 @@ int RGWRESTConn::get_resource(const DoutPrefixProvider *dpp,
       headers.insert(extra_headers->begin(), extra_headers->end());
     }
 
-    // 提交读请求，提供输入时准备阶段会交换其缓冲。
+    // 首轮准备会换走输入正文，重试仍传原指针，不会自动补回已移走的字节。
     ret = req.send_request(dpp, &key, headers, resource, mgr, send_data);
     // 提交错误直接返回，只有完成阶段的特定错误可重试。
     if (ret < 0) {
@@ -851,7 +851,7 @@ int RGWRESTConn::get_resource(const DoutPrefixProvider *dpp,
     if (ret == -ERR_INTERNAL_ERROR) {
       // 标记本次选择的端点或具体地址。
       set_endpoint_unconnectable(endpoint);
-      // 还有预算时从新端点开始下一轮。
+      // 尚有次数就重新选址，只有一个端点时仍可能选回原 URL。
       if (tries < NUM_ENPOINT_IOERROR_RETRIES - 1) {
         ldpp_dout(dpp, 20) << __func__  << "(): failed to get resource. retries=" << tries << dendl;
         continue;
@@ -1013,7 +1013,7 @@ int RGWRESTReadResource::aio_read(const DoutPrefixProvider *dpp)
     return ret;
   }
 
-  // 返回零只说明提交成功，资源尚待异步消费。
+  // 读协程在提交成功后把引用存入 http_op，等完成通知到达再调用 wait。
   return 0;
 }
 
@@ -1105,6 +1105,6 @@ int RGWRESTSendResource::aio_send(const DoutPrefixProvider *dpp, bufferlist& out
     return ret;
   }
 
-  // 提交成功后外部仍须持有资源对象到完成阶段。
+  // 发送协程以 http_op 持有本对象，正常完成时先调用 wait 取结果再释放引用。
   return 0;
 }

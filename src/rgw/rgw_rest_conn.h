@@ -256,7 +256,7 @@ public:
   // 支持通过基类释放不同参数策略的连接。
   virtual ~RGWRESTConn() = default;
 
-  // 通过输出参数返回选中的端点，空配置会返回负错误。
+  // 应传入新端点，set_url 不清除旧连接提示，也不覆盖已有的失败查找键。
   int get_endpoint(RGWEndpoint& endpoint);
   // 按值取端点的便捷形式不转交选址错误码。
   RGWEndpoint get_endpoint();
@@ -264,7 +264,7 @@ public:
   const std::vector<ResolvedEndpoint>& get_resolved_endpoints() const { return resolved_endpoints; }
   // 按完整配置 URL 查找记录，未找到返回空指针。
   ResolvedEndpoint* find_resolved_endpoint(const std::string& url);
-  // 记录失败地址，无法精确定位时标记该端点所有已解析地址。
+  // 先按原 URL 定位端点，命中端点却匹配不到连接映射时才标记其全部地址。
   void set_endpoint_unconnectable(const RGWEndpoint& endpoint);
   // 取得生成来源系统参数所需的区域组标识。
   const std::string& get_self_zonegroup() {
@@ -486,7 +486,7 @@ int RGWRESTConn::get_json_resource(const DoutPrefixProvider *dpp, const std::str
     return ret;
   }
 
-  // 将完整缓冲解码为调用者要求的类型。
+  // 解码历次接收累积的缓冲，若重试前已收过错误正文，最终成功仍可能解析失败。
   ret = parse_decode_json(t, bl);
   // 网络成功后仍可能因 JSON 结构不匹配失败。
   if (ret < 0) {

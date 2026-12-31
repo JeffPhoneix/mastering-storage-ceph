@@ -12,7 +12,7 @@ class RGWGetDataCB;
 // 出站 HTTP 请求基类负责解析响应头并缓存简单请求的响应体。
 class RGWHTTPSimpleRequest : public RGWHTTPClient {
 protected:
-  // 记录最近状态行的数字码，初值零表示尚无有效应答。
+  // 记录头回调解析的最近状态码，基类完成时写入的是基类自己的同名字段。
   int http_status;
   // 保存状态码映射出的本地结果，临时继续应答不更新它。
   int status;
@@ -30,7 +30,7 @@ protected:
   // 借用转发过程的输入迭代器，空指针表示没有正文可发送。
   bufferlist::iterator *send_iter;
 
-  // 简单接收允许缓存的字节数，初值零，解析长度头后覆盖。
+  // 缓存上限初值为零，转发形参不会赋给它，只有长度头会更新它。
   size_t max_response; /* we need this as we don't stream out response */
   // 本请求持有的响应前缀，可在转发结束时移给调用者。
   bufferlist response;
@@ -96,7 +96,7 @@ public:
                        std::optional<std::string> _api_name) : RGWHTTPSimpleRequest(_cct, _method, _endpoint, _headers, _params), api_name(_api_name) {}
 
   // return the http status of the response or an error code from the transport
-  // 正常值包含远端错误状态，未取得状态或签名失败时走错误分支。
+  // 签名失败或状态码为零才返回错误，非零状态码不保证正文已收齐。
   auto forward_request(const DoutPrefixProvider *dpp, const RGWAccessKey& key, const req_info& info, size_t max_response, bufferlist *inbl, bufferlist *outbl, optional_yield y, std::string service="")
     -> tl::expected<int, int>;
 };
@@ -256,7 +256,7 @@ public:
   uint64_t get_pending_send_size();
 
   /* finish streaming writes */
-  // 标记生产结束并唤醒等待中的发送回调。
+  // 标记生产结束并申请恢复发送，已声明的总长度仍须满足。
   void finish_write();
 
   // 空管理器选择公共发送入口，成功仅表示提交。

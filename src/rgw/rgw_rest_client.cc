@@ -65,7 +65,7 @@ int RGWHTTPSimpleRequest::receive_header(void *ptr, size_t len)
   if (line == "\r\n" || line == "\n") {
     // End of headers (empty line "\r\n")
     ldpp_dout(this, 30) << "All headers received" << dendl;
-    // 将当前头表和原始状态码交给派生类，负值原样返回传输层。
+    // 临时应答的空行也会触发回调，下一组头仍沿用这张表。
     return handle_headers(out_headers, http_status);
   }
 
@@ -116,7 +116,7 @@ int RGWHTTPSimpleRequest::receive_header(void *ptr, size_t len)
     // .value_or(0) mimics atol's behavior on receiving no digits.
     // 无法解析时保留零，转发路径将其视为没有有效状态。
     http_status = ceph::parse<std::uint16_t>(status_tok).value_or(0);
-    // 临时的继续发送响应不更新最终错误映射。
+    // 100 只更新原始状态码，若后续状态行缺失，转发仍会读到这个非零值。
     if (http_status == 100) {
       return 0;
     }
@@ -582,7 +582,7 @@ auto RGWRESTSimpleRequest::forward_request(const DoutPrefixProvider *dpp, const 
   // 沿用被转发请求的方法。
   method = new_info.method;
 
-  // 等待请求处理结束，这里忽略处理返回值，随后只检查解析出的状态码。
+  // 提交成功后等待完成，但丢弃返回值，收到状态行后再发生的传输错误不会覆盖该状态。
   std::ignore = process(dpp, y);
 
   // 未拿到非零状态码时统一报告服务不可用。
@@ -1179,7 +1179,7 @@ int RGWRESTStreamRWRequest::send(RGWHTTPManager *mgr)
 
   const bufferlist *outblp{nullptr};
 
-  // 只有声明长度与待发字节数相等才把缓冲当作完整正文。
+  // 只比较长度，不检查是否显式设置过长度，默认零值也会与空缓冲匹配。
   if (send_len == outbl.length()) {
     outblp = &outbl;
   }
@@ -1213,7 +1213,7 @@ int RGWHTTPStreamRWRequest::complete_request(const DoutPrefixProvider* dpp,
                                              map<string, string> *pattrs,
                                              map<string, string> *pheaders)
 {
-  // 等待期间不持有头表锁，接收回调仍能写入最后一批头。
+  // 不持头表锁等待底层置位 done，收到头部结束空行时正文可能还没到达。
   int ret = wait(dpp, y);
   // 底层失败时直接返回，不再填写各可选输出。
   if (ret < 0) {
@@ -1383,7 +1383,7 @@ void RGWHTTPStreamRWRequest::unpause_receive()
 // 生产者交出一批数据，并通知传输层可以继续取数。
 void RGWHTTPStreamRWRequest::add_send_data(bufferlist& bl)
 {
-  // 同时锁定请求状态和发送队列，避免追加与发送回调取走数据交错。
+  // 写锁保护追加，基类请求锁保护随后对管理器和发送暂停位的检查。
   std::scoped_lock locker{get_req_lock(), write_lock};
   // 将输入链移到队尾，调用方不再保有这批待发内容。
   outbl.claim_append(bl);
