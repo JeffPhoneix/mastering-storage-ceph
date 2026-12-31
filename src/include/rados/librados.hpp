@@ -293,7 +293,7 @@ inline namespace v14_2_0 {
     /// Request immediate cancellation as if by IoCtx::aio_cancel().
     // 尚未关联上下文时直接返回零，否则按事务编号尝试取消。
     int cancel();
-    // 只等完成位置位，请求出错也会唤醒等待者。
+    // 只等 complete 置位，请求出错也会唤醒等待者，返回零不代表操作成功。
     int wait_for_complete();
     // 当前实现与等待 complete 共用同一条件。
     int wait_for_safe() __attribute__ ((deprecated));
@@ -313,11 +313,11 @@ inline namespace v14_2_0 {
     int get_return_value();
     // 旧接口宽度可能截断对象版本。
     int get_version() __attribute__ ((deprecated));
-    // 取该请求记录的完整版本号，供后续条件操作使用。
+    // 读取本次请求的完整版本号，禁用读版本回填时普通读留下的最大值不能用于版本断言。
     uint64_t get_version64();
     // 删除外层对象并触发析构，调用之后不得再访问该指针。
     void release();
-    // 内部实现把 Objecter 事务编号与客户端写序号分开保存。
+    // 写序号划定 flush 范围，取消用的是首次提交回填的 tid，重提后该编号可能已失效。
     AioCompletionImpl *pc;
   };
 
@@ -1470,6 +1470,7 @@ inline namespace v14_2_0 {
     uint64_t get_last_version();
 
     // 使用当前读快照，超过 INT_MAX 字节在提交前返回 -EDOM。
+    // 完成处理器借用 pbl 并从中取实际长度，确认完成前不要销毁或改写它。
     int aio_read(const std::string& oid, AioCompletion *c,
 		 bufferlist *pbl, size_t len, uint64_t off);
     /**
@@ -1539,8 +1540,9 @@ inline namespace v14_2_0 {
 		   uint64_t off,
 		   bufferlist& cmp_bl);
     // 长度超过 UINT_MAX/2 或选中只读快照时直接返回错误，尚未登记在途写。
-    // IoCtxImpl 先锁住写队列分配序号，再由 prepare_write_op 绑定完成处理器和版本输出。
-    // 返回零只说明已交给 Objecter，暂停时可能尚未发包，目标池异常也可直接完成为 -EIO。
+    // prepare_write_op 把 len 写入操作范围，整份 bl 作为载荷，调用方应让两者长度一致。
+    // 写入先在上下文登记，再交给 Objecter，提交返回零时仍可能在等映射。
+    // 若定位时发现池已标记为 EIO，Objecter 会在分配 tid 前以 -EIO 完成请求。
     // 正常回包由 Objecter 移出完成处理器并解开会话锁，再交给 C_aio_Complete 发布结果。
     int aio_write(const std::string& oid, AioCompletion *c, const bufferlist& bl,
 		  size_t len, uint64_t off);
@@ -1588,7 +1590,7 @@ inline namespace v14_2_0 {
      * @param c what to do when the writes are safe
      * @returns 0 on success, negative error code on failure
      */
-    // 以当前写序号登记等待者，即使队列已空也通过 finish_strand 交付完成。
+    // 记下当前写序号，队列为空或队首越过该序号时，向 finish_strand 排入完成任务。
     int aio_flush_async(AioCompletion *c);
     // 属性输出由完成路径写回，调用方须保持缓冲区有效。
     int aio_getxattr(const std::string& oid, AioCompletion *c, const char *name, bufferlist& bl);
@@ -1610,7 +1612,7 @@ inline namespace v14_2_0 {
      * @param c completion handle
      * @returns 0 on success, negative error code on failure
      */
-    // 按事务编号向 Objecter 请求取消，与正常回包竞争，已执行的修改无法回滚。
+    // 取消与正常回包竞争，找不到原 tid 也可返回零，须检查请求是否以 -ECANCELED 完成。
     int aio_cancel(AioCompletion *c);
 
 

@@ -135,6 +135,7 @@ enum librados_cmpxattr_op {
  * @{
  */
 // 提交复合请求时由 translate_flags 转成整条 OSD 请求的控制位。
+// 只要有一步属于修改或缓存操作，Objecter 就会清除 BALANCE_READS 和 LOCALIZE_READS。
 enum librados_operation {
   // 不额外指定策略，仍会叠加上下文携带的标志。
   LIBRADOS_OPERATION_NOFLAG             = 0,
@@ -2264,11 +2265,11 @@ CEPH_RADOS_API void rados_aio_release(rados_completion_t c);
  * @returns 0 on success, -EROFS if the io context specifies a snap_seq
  * other than LIBRADOS_SNAP_HEAD
  */
-// C 入口复制 len 字节，超出 UINT_MAX/2 返回 -E2BIG，选中历史快照返回 -EROFS。
+// len 超过 UINT_MAX/2 时在复制前返回 -E2BIG，复制后若读快照不是 HEAD 则返回 -EROFS。
 // 这两种错误都发生在入队前，调用方应释放句柄，不要等待此次请求的回调。
-// IoCtxImpl 在写队列锁内分配序号，再把数据和完成处理器交给 Objecter。
+// 完成处理器持有完成句柄，写队列另持上下文引用，锁内分配的写序号供 flush 划定范围。
 // 请求暂停或没有可用会话时可能只等待新映射，返回零不能证明已经发包。
-// Objecter 会忽略带过期尝试编号的回复，可重试的 -EAGAIN 也不会立即交付给用户。
+// 普通回包的非负尝试编号须匹配最近一次发送，未设 FAIL_ON_EAGAIN 时收到 -EAGAIN 会重新提交。
 CEPH_RADOS_API int rados_aio_write(rados_ioctx_t io, const char *oid,
 		                   rados_completion_t completion,
 		                   const char *buf, size_t len, uint64_t off);
@@ -2378,7 +2379,8 @@ CEPH_RADOS_API int rados_aio_remove(rados_ioctx_t io, const char *oid,
  * @param off the offset to start reading from in the object
  * @returns 0 on success, negative error code on failure
  */
-// 按当前读快照提交，保留目标缓冲区直到完成，再按实际字节数访问。
+// len 超过 INT_MAX 时直接返回 -EDOM，否则按当前读快照提交，目标缓冲区须保留到完成。
+// 成功时只读取完成值指定的字节数，非空结果若不连续，完成路径会报 -ERANGE。
 CEPH_RADOS_API int rados_aio_read(rados_ioctx_t io, const char *oid,
 		                  rados_completion_t completion,
 		                  char *buf, size_t len, uint64_t off);
@@ -2410,7 +2412,8 @@ CEPH_RADOS_API int rados_aio_flush(rados_ioctx_t io);
  * @param completion what to do when the writes are safe
  * @returns 0 on success, negative error code on failure
  */
-// 有在途写时按当前序号登记等待者，否则直接把完成任务排到 finish_strand。
+// 有在途写时按当前序号登记等待者，范围内的写全部摘链后，先为完成任务增引用，再释放等待者引用。
+// 即使队列已空也经 finish_strand 通知，完成值不汇总各笔写的错误。
 CEPH_RADOS_API int rados_aio_flush_async(rados_ioctx_t io,
                                          rados_completion_t completion);
 
@@ -2462,6 +2465,7 @@ CEPH_RADOS_API int rados_aio_cmpext(rados_ioctx_t io, const char *o,
  * @returns 0 on success, negative error code on failure
  */
 // 按事务编号请求 Objecter 以 -ECANCELED 收尾，无法撤销已经执行的写入。
+// 找不到该编号也可返回零，须从原请求的完成句柄确认取消是否生效。
 CEPH_RADOS_API int rados_aio_cancel(rados_ioctx_t io,
                                     rados_completion_t completion);
 
@@ -2515,7 +2519,7 @@ CEPH_RADOS_API int rados_aio_exec(rados_ioctx_t io, const char *o,
  * @param len size of buf in bytes
  * @returns length of xattr value on success, negative error code on failure
  */
-// 属性值在内部读取完成后才复制到调用方缓冲区，容量不足会反映在完成结果中。
+// 读取可直接填入 buf，内部回调仅在结果另存时复制，容量不足则以 -ERANGE 完成。
 CEPH_RADOS_API int rados_aio_getxattr(rados_ioctx_t io, const char *o,
 				      rados_completion_t completion,
 				      const char *name, char *buf, size_t len);
