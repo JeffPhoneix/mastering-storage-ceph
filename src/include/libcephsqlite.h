@@ -24,6 +24,7 @@
 
 #include <sqlite3.h>
 
+// 导出入口供 SQLite 加载器和直接链接的管理器定位。
 #ifdef _WIN32
 #  define LIBCEPHSQLITE_API __declspec(dllexport)
 #else
@@ -58,6 +59,8 @@ extern "C" {
  * sqlite3 can pass its API routines to the libcephsqlite extension.
  */
 
+// 首次调用注册非默认的 ceph 文件系统，随后为当前连接及后续连接注册扩展函数。
+// 文件系统注册失败会回收新建状态，成功初始化则要求 SQLite 保持扩展驻留。
 LIBCEPHSQLITE_API int sqlite3_cephsqlite_init(sqlite3* db, char** err, const sqlite3_api_routines* api);
 
 /* If you prefer to have libcephsqlite use a CephContext managed by your
@@ -65,6 +68,8 @@ LIBCEPHSQLITE_API int sqlite3_cephsqlite_init(sqlite3* db, char** err, const sql
  * context globally.
  */
 
+// 未取得接口表或找不到已注册的文件系统时返回负的参数错误，打开集群失败则透传错误。
+// 若提供 ident，调用方负责释放复制出的客户端地址串，管理器解析后用它登记客户端。
 LIBCEPHSQLITE_API int cephsqlite_setcct(class CephContext* cct, char** ident);
 #ifdef __cplusplus
 }
