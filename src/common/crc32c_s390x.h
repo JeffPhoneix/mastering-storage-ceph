@@ -27,9 +27,11 @@ extern "C" {
 #include <stdint.h>
 
 /* Portable implementations of CRC-32 (IEEE and Castagnoli) little-endian variant */
+// 按字节续算 CRC32C，空指针表示追加指定字节数的零，长度为零时保留初值。
 unsigned int crc32c_le(uint32_t, unsigned char const*, unsigned);
 
 /* Hardware-accelerated version of the above */
+// 由探测到向量扩展的分派器选用，调用方可传入任意对齐的只读数据和上一段的余数。
 unsigned int ceph_crc32c_s390x(uint32_t, unsigned char const*, unsigned);
 
 #ifdef __cplusplus

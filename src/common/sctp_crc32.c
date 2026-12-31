@@ -84,6 +84,7 @@ __FBSDID("$FreeBSD: src/sys/netinet/sctp_crc32.c,v 1.8 2007/05/08 17:01:10 rrs E
  * Tables for software CRC generation
  */
 
+// 八张表按输入字节离组尾的距离区分贡献，组内从首到尾依次使用偏移 88 到 32 的表。
 /*
  * The following CRC lookup table was generated automagically using the
  * following model parameters:
@@ -514,29 +515,41 @@ uint32_t sctp_crc_tableil8_o88[256] =
  * end of the CRC lookup table crc_tableil8_o88
  */
 
+// 先把读指针对齐到四字节边界，再把每八字节的查表结果合并成下一轮余数。
 static uint32_t
 sctp_crc32c_sb8_64_bit(uint32_t crc,
     unsigned char const *p_buf,
     uint32_t length,
     uint32_t offset)
 {
+	// 前后两段按字节计数，主体循环按八字节组计数。
 	uint32_t li;
+	// 暂存两个低字节的查表结果和待拆分的高半字。
 	uint32_t term1, term2;
+	// 主体长度以字节计，始终是八的倍数。
 	uint32_t running_length;
+	// 末尾不足八字节的部分不能按两个整字读取。
 	uint32_t end_bytes;
+	// 开头至多三个字节需单独读取才能对齐。
 	uint32_t init_bytes;
 
+	// 地址低两位为零时无需前缀，否则取到下一条四字节边界的距离。
 	init_bytes = (4-offset) & 0x3;
 
+	// 短缓冲区可能在到达边界前结束，此时把全部输入交给前缀循环。
 	if (init_bytes > length)
 		init_bytes = length;
 
+	// 只把前缀之后完整的八字节组分给主体循环。
 	running_length = ((length - init_bytes) / 8) * 8;
+	// 尾段从已扣除前缀和整组的剩余长度得出。
 	end_bytes = length - init_bytes - running_length;
 
+	// 逐字节混入余数低位，每次查表消去一个字节并推进读指针。
 	for (li = 0; li < init_bytes; li++)
 		crc = sctp_crc_tableil8_o32[(crc ^ *p_buf++) & 0x000000FF] ^
 		    (crc >> 8);
+	// 每组先把前四字节按小端顺序混入余数，大端逐字节拼接，小端直接读取对齐的字。
 	for (li = 0; li < running_length / 8; li++) {
 #ifdef CEPH_BIG_ENDIAN
 		crc ^= *p_buf++;
@@ -547,13 +560,17 @@ sctp_crc32c_sb8_64_bit(uint32_t crc,
 		crc ^= *(uint32_t *) p_buf;
 		p_buf += 4;
 #endif
+		// 最早进入的两个字节后面还有六到七个字节，查偏移最大的两张表。
 		term1 = sctp_crc_tableil8_o88[crc & 0x000000FF] ^
 		    sctp_crc_tableil8_o80[(crc >> 8) & 0x000000FF];
+		// 移出已查过的低半字，保留前四字节中尚未合并的两项。
 		term2 = crc >> 16;
+		// 汇合前半组的四项贡献，此时各表已计入它们距整组末尾的距离。
 		crc = term1 ^
 		    sctp_crc_tableil8_o72[term2 & 0x000000FF] ^
 		    sctp_crc_tableil8_o64[(term2 >> 8) & 0x000000FF];
 
+		// 后四字节依次用偏移 56、48、40、32 的表，大端按地址取字节，小端从第二个字拆出各项。
 #ifdef CEPH_BIG_ENDIAN
 		crc ^= sctp_crc_tableil8_o56[*p_buf++];
 		crc ^= sctp_crc_tableil8_o48[*p_buf++];
@@ -571,42 +588,56 @@ sctp_crc32c_sb8_64_bit(uint32_t crc,
 		p_buf += 4;
 #endif
 	}
+	// 从最后一组之后逐字节收尾，长度不足一组时也能覆盖前缀后的全部数据。
 	for (li = 0; li < end_bytes; li++)
 		crc = sctp_crc_tableil8_o32[(crc ^ *p_buf++) & 0x000000FF] ^
 		    (crc >> 8);
+	// 保留可继续累算的余数，不在段边界取反。
 	return crc;
 }
 
+// 对逻辑零段沿用八字节分组，只推进余数，无需分配或读取全零缓冲区。
 static uint32_t
 sctp_crc32c_sb8_64_bit_zero(uint32_t crc,
     uint32_t length,
     uint32_t offset)
 {
+	// 循环计数分别对应前缀字节、完整组和尾字节。
 	uint32_t li;
+	// 用两个临时量拆分余数并合并同一组的查表项。
 	uint32_t term1, term2;
+	// 完整零组占用的字节数决定余数要推进多少轮。
 	uint32_t running_length;
+	// 尾长只计未被前缀和八字节组覆盖的零。
 	uint32_t end_bytes;
+	// 沿用普通路径的前缀长度，空指针对应的偏移为零时无需前缀。
 	uint32_t init_bytes;
 
+	// 限制前缀不超过总长，避免随后计算剩余长度时无符号下溢。
 	init_bytes = (4-offset) & 0x3;
 
 	if (init_bytes > length)
 		init_bytes = length;
 
+	// 每轮可一次推进八个零字节，余数不足一组的部分另算。
 	running_length = ((length - init_bytes) / 8) * 8;
 	end_bytes = length - init_bytes - running_length;
 
+	// 若有前缀，输入零使查表索引只取决于当前余数的低字节。
 	for (li = 0; li < init_bytes; li++)
 		crc = sctp_crc_tableil8_o32[crc & 0x000000FF] ^
 		    (crc >> 8);
+	// 每轮用前四张位置表把旧余数推进八字节，下一轮接着使用更新值。
 	for (li = 0; li < running_length / 8; li++) {
 		term1 = sctp_crc_tableil8_o88[crc & 0x000000FF] ^
 		    sctp_crc_tableil8_o80[(crc >> 8) & 0x000000FF];
+		// 保留旧余数的高两字节，待查完四项才能覆盖旧值。
 		term2 = crc >> 16;
 		crc = term1 ^
 		    sctp_crc_tableil8_o72[term2 & 0x000000FF] ^
 		    sctp_crc_tableil8_o64[(term2 >> 8) & 0x000000FF];
 
+		// 后四个输入全为零，两种端序下对应表项都取索引零，异或后余数不变。
 #ifdef CEPH_BIG_ENDIAN
 		crc ^= sctp_crc_tableil8_o56[0];
 		crc ^= sctp_crc_tableil8_o48[0];
@@ -623,9 +654,11 @@ sctp_crc32c_sb8_64_bit_zero(uint32_t crc,
 		    sctp_crc_tableil8_o32[(term2 >> 8) & 0x000000FF];
 #endif
 	}
+	// 逐个计入剩余的零字节，不能把尾段补齐到八字节。
 	for (li = 0; li < end_bytes; li++)
 		crc = sctp_crc_tableil8_o32[crc & 0x000000FF] ^
 		    (crc >> 8);
+	// 交回恰好推进指定长度的余数，供上层计算不同初值之间的差值。
 	return crc;
 }
 
@@ -644,20 +677,26 @@ sctp_crc32c_sb8_64_bit_zero(uint32_t crc,
  *
  *		none
  */
+// 按实际字节数和缓冲区是否存在选择续算路径，初值由调用方传入。
 static uint32_t
 update_crc32(uint32_t crc32c,
     unsigned char const *buffer,
     unsigned int length)
 {
+	// 只需要地址低两位就能确定读到四字节边界所需的前缀长度。
 	uint32_t offset;
 
+	// 零长度不改变余数，即使指针为空也无需做零段运算。
 	if (length == 0) {
 		return (crc32c);
 	}
+	// 取地址模四的偏移，供分组函数计算前缀字节数。
 	offset = ((uintptr_t) buffer) & 0x3;
+	// 非空指针指向调用方持有的只读数据，在本次调用内完成读取。
 	if (buffer)
 		return (sctp_crc32c_sb8_64_bit(crc32c, buffer, length, offset));
 	else
+		// 有长度却没有缓冲区时，按相同数量的零字节推进初值。
 		return (sctp_crc32c_sb8_64_bit_zero(crc32c, length, offset));
 }
 
@@ -780,8 +819,10 @@ sctp_csum_finalize(uint32_t crc32c)
 }
 #endif
 
+// 未选中架构专用实现时，公共分派器使用此软件入口。
 uint32_t ceph_crc32c_sctp(uint32_t crc, unsigned char const *data, unsigned length)
 {
+	// 直接返回更新后的余数，跨缓冲区续算无需执行上面停用的取反步骤。
 	return update_crc32(crc, data, length);
 }
 

@@ -24,6 +24,7 @@
 #ifndef __ASM_S390_VX_INSN_H
 #define __ASM_S390_VX_INSN_H
 
+// 汇编入口按四字节对齐并导出全局符号，供 C 代码调用 crc32c_le_vgfm_16。
 /* Boilerplate for function entry points */
 #define ENTRY(name) \
 .globl name;        \
@@ -32,8 +33,10 @@ name:
 
 /* Macros to generate vector instruction byte code */
 
+// 用寄存器编号范围之外的值标记尚未匹配的操作数。
 #define REG_NUM_INVALID	       255
 
+// 逐个匹配通用寄存器名并写回四位编号，未命中时由汇编器报错。
 /* GR_NUM - Retrieve general-purpose register number
  *
  * @opd:	Operand to store register number
@@ -94,9 +97,11 @@ name:
     .endif
 .endm
 
+// 指令的常规寄存器字段只有四位，第五位另由 RXB 保存。
 /* VX_R() - Macro to encode the VX_NUM into the instruction */
 #define VX_R(v)		(v & 0x0F)
 
+// 先把向量寄存器名解析成零到三十一的完整编号，非法名称在汇编期拒绝。
 /* VX_NUM - Retrieve vector register number
  *
  * @opd:	Operand to store register number
@@ -210,6 +215,7 @@ name:
     .endif
 .endm
 
+// 按操作数顺序把四个编号的最高位放入 RXB 的位 3 到位 0，省略的操作数不置位。
 /* RXB - Compute most significant bit used vector registers
  *
  * @rxb:	Operand to store computed RXB value
@@ -234,6 +240,7 @@ name:
     .endif
 .endm
 
+// 将控制字段放在高半字节，低半字节保留各向量寄存器的扩展位。
 /* MRXB - Generate Element Size Control and RXB value
  *
  * @m:		Element size control
@@ -248,6 +255,7 @@ name:
     .byte	(\m << 4) | rxb
 .endm
 
+// 先输出控制字段和扩展位，再追加末字节操作码，补齐六字节指令。
 /* MRXBOPC - Generate Element Size Control, RXB, and final Opcode fields
  *
  * @m:		Element size control
@@ -264,6 +272,7 @@ name:
 
 /* Vector support instructions */
 
+// 立即数的每一位控制对应结果字节全零或全一，装入初始余数前用 VZERO 清空向量。
 /* VECTOR GENERATE BYTE MASK */
 .macro	VGBM	vr imm2
     VX_NUM	v1, \vr
@@ -278,6 +287,7 @@ name:
     VGBM	\vxr, 0xFFFF
 .endm
 
+// 把通用寄存器内容写入指定元素，CRC 入口用 VLVGF 把初值放进第 3 号字。
 /* VECTOR LOAD VR ELEMENT FROM GR */
 .macro	VLVG	v, gr, disp, m
     VX_NUM	v1, \v
@@ -300,6 +310,7 @@ name:
     VLVG	\v, \gr, \index, 3
 .endm
 
+// 基址、变址和位移共同定位一个完整向量，折叠余下的 16 字节块时省略变址。
 /* VECTOR LOAD */
 .macro	VL	v, disp, index="%r0", base
     VX_NUM	v1, \v
@@ -310,6 +321,7 @@ name:
     MRXBOPC 0, 0x06, v1
 .endm
 
+// 单元素装入用操作码区分读取宽度，控制字段指定写入向量中的位置。
 /* VECTOR LOAD ELEMENT */
 .macro	VLEx	vr1, disp, index="%r0", base, m3, opc
     VX_NUM	v1, \vr1
@@ -332,6 +344,7 @@ name:
     VLEx	\vr1, \disp, \index, \base, \m3, 0x02
 .endm
 
+// 把立即数写到指定元素，最终折叠用 VLEIB 设置移位量，用 VLEIG 写入乘数的一部分。
 /* VECTOR LOAD ELEMENT IMMEDIATE */
 .macro	VLEIx	vr1, imm2, m3, opc
     VX_NUM	v1, \vr1
@@ -352,6 +365,7 @@ name:
     VLEIx	\vr1, \imm2, \index, 0x42
 .endm
 
+// 将选定元素送回通用寄存器，返回前用 VLGVF 从第 2 号字取出 32 位余数。
 /* VECTOR LOAD GR FROM VR ELEMENT */
 .macro	VLGV	gr, vr, disp, base="%r0", m
     GR_NUM	r1, \gr
@@ -374,6 +388,7 @@ name:
     VLGV	\gr, \vr, \disp, \base, 3
 .endm
 
+// 按首尾寄存器编号连续装入多个向量，首次读取数据时从第 1 到第 4 号向量共装入 64 字节。
 /* VECTOR LOAD MULTIPLE */
 .macro	VLM	vfrom, vto, disp, base
     VX_NUM	v1, \vfrom
@@ -384,6 +399,7 @@ name:
     MRXBOPC	0, 0x36, v1, v3
 .endm
 
+// 连续保存指定范围的向量寄存器，汇编入口用它保存第 8 到第 15 号向量，返回前用 VLM 恢复。
 /* VECTOR STORE MULTIPLE */
 .macro	VSTM	vfrom, vto, disp, base
     VX_NUM	v1, \vfrom
@@ -394,6 +410,7 @@ name:
     MRXBOPC	0, 0x3E, v1, v3
 .endm
 
+// 第四个向量提供字节选择序列，折叠前用它重排同一输入向量的字节顺序。
 /* VECTOR PERMUTE */
 .macro	VPERM	vr1, vr2, vr3, vr4
     VX_NUM	v1, \vr1
@@ -405,6 +422,7 @@ name:
     MRXBOPC	VX_R(v4), 0x8C, v1, v2, v3, v4
 .endm
 
+// 将源向量低半部的元素零扩展到两倍宽度，归约时用 VUPLLF 拆开两个 32 位字。
 /* VECTOR UNPACK LOGICAL LOW */
 .macro	VUPLL	vr1, vr2, m3
     VX_NUM	v1, \vr1
@@ -426,6 +444,7 @@ name:
 
 /* Vector integer instructions */
 
+// 逐位异或两个源向量，首块重排后借此混入调用方的初始余数。
 /* VECTOR EXCLUSIVE OR */
 .macro	VX	vr1, vr2, vr3
     VX_NUM	v1, \vr1
@@ -436,6 +455,7 @@ name:
     MRXBOPC	0, 0x6D, v1, v2, v3
 .endm
 
+// 按控制字段指定的元素宽度做无进位乘法并异或相邻乘积，最终折叠使用双字形式 VGFMG。
 /* VECTOR GALOIS FIELD MULTIPLY SUM */
 .macro	VGFM	vr1, vr2, vr3, m4
     VX_NUM	v1, \vr1
@@ -458,6 +478,7 @@ name:
     VGFM	\vr1, \vr2, \vr3, 3
 .endm
 
+// 将乘积之和再与第四个向量异或，VGFMAG 借此把下一块数据并入先前的折叠结果。
 /* VECTOR GALOIS FIELD MULTIPLY SUM AND ACCUMULATE */
 .macro	VGFMA	vr1, vr2, vr3, vr4, m5
     VX_NUM	v1, \vr1
@@ -481,6 +502,7 @@ name:
     VGFMA	\vr1, \vr2, \vr3, \vr4, 3
 .endm
 
+// 按第三个向量给出的移位量整字节右移，归约前借此分离仍需合并的高位。
 /* VECTOR SHIFT RIGHT LOGICAL BY BYTE */
 .macro	VSRLB	vr1, vr2, vr3
     VX_NUM	v1, \vr1

@@ -27,11 +27,15 @@
 #include <sys/types.h>
 #include "crc32c_s390x.h"
 
+// 汇编入口首次就装入四个向量，必须至少有 64 字节可读。
 #define VX_MIN_LEN		64
+// 每个向量占 16 字节，首地址和交给汇编的长度都按此粒度对齐。
 #define VX_ALIGNMENT		16L
+// 低四位既能给出地址在块内的偏移，也能给出不足一块的尾长。
 #define VX_ALIGN_MASK		(VX_ALIGNMENT - 1)
 
 /* CRC-32C slicing-by-8 constants, for use on big-endian systems */
+// 表项按大端寄存器中的字节顺序存放，下面逐字节更新只用第零行。
 static const unsigned int __attribute__((aligned(128))) crc32ctable_le[8][256] = {
     {
     0x00000000, 0x03836bf2, 0xf7703be1, 0xf4f35013,
@@ -557,52 +561,75 @@ static const unsigned int __attribute__((aligned(128))) crc32ctable_le[8][256] =
 };
 
 /* Prototypes for functions in assembly files */
+// 调用者保证起点按 16 字节对齐，且字节数至少为 64 并且是 16 的倍数。
 unsigned int crc32c_le_vgfm_16(uint32_t crc, unsigned char const*buf, unsigned size);
 
 /* Pure C implementations of CRC, one byte at a time */
+// 在大端主机上用查表法续算短段、对齐前缀和向量处理后的尾段。
 unsigned int crc32c_le(uint32_t crc, unsigned char const *buf, unsigned len){
 	// It is only built when HAVE_S390X is set, and s390x is always big
 	// endian, so both calls swap the bytes. Call __builtin_bswap32() directly
 	// instead.
+	// 将外部余数的低字节换到最高位，以便从高端取索引并向左移位。
 	crc = __builtin_bswap32(crc);
+	// 有实际缓冲区时才读取输入，每轮只消耗一个字节。
 	if(buf != 0)
 		while (len--)
+			// 用当前高字节与输入的异或值查表，再合入左移后保留的三字节。
 			crc = crc32ctable_le[0][((crc >> 24) ^ *buf++) & 0xFF] ^ (crc << 8);
 	else
+		// 追加零时异或不改变索引，仍须按长度逐次推进余数。
 		while (len--)
 			crc = crc32ctable_le[0][((crc >> 24)) & 0xFF] ^ (crc << 8);
+	// 换回调用方的余数表示，下一段可直接交给查表或向量实现。
 	crc = __builtin_bswap32(crc);
 	return crc;
 }
 
+// 按输入地址和长度切分连续区间，按原顺序把各段余数传给下一段。
 unsigned int ceph_crc32c_s390x(uint32_t crc, unsigned char const *data, unsigned datalen)
 {
+	// 三个长度均以字节计，分别对应对齐前缀、向量主体和尾段。
 	unsigned long prealign, aligned, remaining;
 
+	// 空指针表示逻辑零段，不能让汇编从该地址装入向量。
 	if(data == 0)
 		return crc32c_le(crc, data, datalen);
 
+	// 统一预留最多 15 字节的前缀，因此即使地址已对齐，少于 79 字节也走查表路径。
 	if(datalen < VX_MIN_LEN + VX_ALIGN_MASK)
 		return crc32c_le(crc, data, datalen);
 
+	// 仅起点未对齐时才处理前缀，避免在对齐地址上额外处理一整块。
 	if ((unsigned long)data & VX_ALIGN_MASK) {
+		// 从当前块内偏移算出到下一条 16 字节边界的距离。
 		prealign = VX_ALIGNMENT - ((unsigned long)data & VX_ALIGN_MASK);
+		// 先从待分配长度扣除前缀，后续分块只覆盖剩下的数据。
 		datalen -= prealign;
+		// 把前缀计入传给汇编的初值，保持分段与连续计算一致。
 		crc = crc32c_le(crc, data, prealign);
+		// 跳过已计入余数的字节，使下一次装入从对齐地址开始。
 		data = data + prealign;
 	}
 
+	// 按当前入口门槛扣完前缀仍至少有 64 字节，这里再次检查汇编的最低读长。
 	if (datalen < VX_MIN_LEN)
 		return crc32c_le(crc, data, datalen);
 
+	// 向下取整得到完整向量覆盖的字节数，避免读过缓冲区末端。
 	aligned = datalen & ~VX_ALIGN_MASK;
+	// 低四位记录留给逐字节实现的零到十五个字节。
 	remaining = datalen & VX_ALIGN_MASK;
 
+	// 汇编先按 64 字节折叠，再吸收余下的完整向量并返回 32 位余数。
 	crc = crc32c_le_vgfm_16(crc, data, aligned);
+	// 将读指针移到汇编覆盖区间的末端。
 	data = data + aligned;
 
+	// 只有存在零散字节时才用向量结果继续查表。
 	if (remaining)
 		crc = crc32c_le(crc, data, remaining);
 
+	// 直接交回累计余数，由上层决定继续拼接还是与消息尾部的校验值比较。
 	return crc;
 }
