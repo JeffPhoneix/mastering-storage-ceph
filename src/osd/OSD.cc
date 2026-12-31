@@ -1948,7 +1948,7 @@ void OSDService::queue_recovery_context(
     }
   }();
 
-  // 回调保留传入优先级，外层队列使用统一的恢复优先级。
+  // PGRecoveryContext 独占回调，运行时交给 complete，未运行就被丢弃时直接销毁。
   enqueue_back(
     OpSchedulerItem(
       unique_ptr<OpSchedulerItem::OpQueueable>(
@@ -1965,7 +1965,7 @@ void OSDService::queue_for_snap_trim(PG *pg, uint64_t cost_per_object)
 {
   dout(10) << "queueing " << *pg << " for snaptrim" << dendl;
   uint64_t cost_for_queue = [this, cost_per_object] {
-    // 时钟调度按单对象成本和并行上限估算一轮，其他队列按固定成本。
+    // 仅配置名为 mclock_scheduler 时按单对象成本乘并发上限估算，这里不查实际队列类型。
     if (cct->_conf->osd_op_queue == "mclock_scheduler") {
       /* The cost calculation is valid for most snap trim iterations except
        * for the following cases:
@@ -2393,7 +2393,7 @@ void OSDService::_queue_for_recovery(
     }
   }();
 
-  // 工作项保留原排队版本及恢复优先级，供执行时检查重置并在延时后重排。
+  // PGRecovery 保留原版本和优先级供重排，外层调度项另用统一的恢复优先级。
   enqueue_back(
     OpSchedulerItem(
       unique_ptr<OpSchedulerItem::OpQueueable>(
@@ -2861,7 +2861,7 @@ OSD::OSD(CephContext *cct_,
 
   // initialize shards
   num_shards = get_num_op_shards();
-  // 为每个哈希目标创建独立槽位表、调度器和回调队列。
+  // 每个调度分片各有一张槽位表，哈希到同一分片的多个 PG 共用调度器和回调队列。
   for (uint32_t i = 0; i < num_shards; i++) {
     OSDShard *one_shard = new OSDShard(
       i,
@@ -5045,13 +5045,13 @@ static bool wait_for_commit(ObjectStore::CollectionHandle& ch)
   };
   auto r = std::make_shared<released_t>();
   Context *c = new C_Released(r);
-  // 返回真表示没有在途提交且存储未接管回调，调用方自行删除。
+  // BlueStore 队列为空或尾事务已达 KV_DONE 时返回真，回调仍归调用方。
   if (ch->flush_commit(c)) {
     // nothing in flight, and the store did not take c
     delete c;
     return false;
   }
-  // 存储已接管回调时按谓词等待，睡眠期间释放锁供析构路径置位。
+  // 返回假时回调已挂到尾事务，等待其析构即可，即使停机时工作线程跳过了 finish。
   std::unique_lock l(r->lock);
   r->cond.wait(l, [&r] { return r->done; });
   return true;
@@ -5981,7 +5981,7 @@ void OSD::load_pgs()
     {
       uint32_t shard_index = pgid.hash_to_shard(shards.size());
       ceph_assert(NULL != shards[shard_index]);
-      // 将存储提交回调交给同一分片的指定工作线程。
+      // BlueStore 把集合的异步应用和提交回调都送往此分片，MemStore 忽略这项设置。
       store->set_collection_commit_queue(pg->coll, &(shards[shard_index]->context_queue));
     }
 
@@ -6060,7 +6060,7 @@ PGRef OSD::handle_pg_create_info(const OSDMapRef& osdmap,
   {
     uint32_t shard_index = pgid.hash_to_shard(shards.size());
     ceph_assert(NULL != shards[shard_index]);
-    // 新集合也将提交回调投向目标分片的工作线程。
+    // BlueStore 也能在新集合登记表中绑定队列，使创建事务的回调进入目标分片。
     store->set_collection_commit_queue(pg->coll, &(shards[shard_index]->context_queue));
   }
 
@@ -8557,7 +8557,7 @@ void OSDService::maybe_share_map(
     }
     // send incremental maps in the range of:
     // (projected_epoch, osdmap]
-    // 从预计进度之后第一版开始补齐。
+    // 预计进度的下一版是补发起点，实际发送范围还受共享跨度和消息预算限制。
     send_from = session->projected_epoch + 1;
     dout(10) << __func__ << ": con " << con->get_peer_addr()
              << " map epoch " << session->projected_epoch
@@ -8587,7 +8587,7 @@ void OSD::dispatch_session_waiting(const ceph::ref_t<Session>& session, OSDMapRe
     if (m->get_min_epoch() > osdmap->get_epoch()) {
       break;
     }
-    // 先保存下一位置再归还入链时额外取得的引用。
+    // 先把迭代器移到下一项再摘链，随后归还入链时额外取得的引用。
     session->waiting_on_map.erase(i++);
     op->put();
 
@@ -8722,7 +8722,7 @@ void OSD::ms_fast_dispatch(Message *m)
     op->osd_trace.init("osd op", &trace_endpoint, &m->trace);
 
   // note sender epoch, min req's epoch
-  // 发送版本用于调度和补图，最低版本决定请求何时具备处理条件。
+  // 发送版本用于调度和补图，最低版本用于等图判断，普通 MOSDOp 的两者相同。
   op->sent_epoch = static_cast<MOSDFastDispatchOp*>(m)->get_map_epoch();
   op->min_epoch = static_cast<MOSDFastDispatchOp*>(m)->get_min_epoch();
   // 最低可处理版本不能晚于发送者据以构造请求的版本。
@@ -10482,7 +10482,7 @@ void OSD::consume_map()
 
   service.maybe_inject_dispatch_delay();
 
-  // 取出已登记的会话逐个重试，仍缺图的会话会自行重新登记。
+  // 先换出等待集合再逐个取会话锁，仍缺图的会话可重新登记到下一批。
   dispatch_sessions_waiting_on_map();
 
   service.maybe_inject_dispatch_delay();
@@ -10673,7 +10673,7 @@ void OSD::dispatch_context(PeeringCtx &ctx, PG *pg, OSDMapRef curmap,
       ls.clear();
     }
   }
-  // 即使没有写操作，只要注册了回调也要把事务交给 PG 集合。
+  // 有 PG 时即使只注册了回调也要提交事务，入队失败会触发断言。
   if ((!ctx.transaction.empty() || ctx.transaction.has_contexts()) && pg) {
     int tr = store->queue_transaction(
       pg->ch,
@@ -11224,7 +11224,7 @@ void OSD::enqueue_op(spg_t pg, OpRequestRef&& op, epoch_t epoch)
   // 标记开始排队，此时尚未取得目标 PG 锁。
   op->mark_queued_for_pg();
   logger->tinc(l_osd_op_before_queue_op_lat, latency);
-  // 推送、拉取、回填和扫描等恢复消息先分类型统计排队时间，再进入相同的 dequeue_op 路径。
+  // 推送、拉取、回填和扫描等消息在 PGRecoveryMsg::run 中分类型统计排队时间，再进入 dequeue_op。
   if (PGRecoveryMsg::is_recovery_msg(op)) {
     // 恢复网络消息已有请求引用，与携带预留推送数的 PGRecovery 工作分开调度。
     op_shardedwq.queue(
@@ -12100,7 +12100,7 @@ void OSDShard::consume_map(
   {
     // 另用地图锁与只读取分片地图的线程同步引用替换。
     std::lock_guard l(osdmap_lock);
-    // 暂留旧引用，后续对比时可区分首次安装与正常换图。
+    // 将旧引用移到锁外的局部变量，替换分片地图时不在地图锁内释放旧图。
     old_osdmap = std::move(shard_osdmap);
     shard_osdmap = new_osdmap;
   }
@@ -12131,7 +12131,7 @@ void OSDShard::consume_map(
       ++p;
       continue;
     }
-    // 优先检查对等事件，因为它可能负责创建普通请求所等待的 PG。
+    // 只要有对等事件就跳过下方普通项清理，即使最早的事件还在等图。
     if (!slot->waiting_peering.empty()) {
       epoch_t first = slot->waiting_peering.begin()->first;
       // 最早一桶到期就重排整个槽位，较新的事件出队后可再次等待。
@@ -12146,7 +12146,7 @@ void OSDShard::consume_map(
       continue;
     }
     if (!slot->waiting.empty()) {
-      // 新图仍把该分片分给本机时只保留普通等待项，单靠版本推进不会将它们重新入队。
+      // 本机仍在 up 或 acting 中时保留普通项，等建 PG 或分裂完成等路径唤醒槽位。
       if (new_osdmap->is_up_acting_osd_shard(pgid, osd->get_nodeid())) {
 	dout(20) << __func__ << "  " << pgid << " maps to us, keeping"
 		 << dendl;
@@ -12212,7 +12212,7 @@ int OSDShard::_wake_pg_slot(
   }
   // 调度器已接管原待取项，清空留下的已移动元素。
   slot->to_process.clear();
-  // 再逆序前插普通等待项，使它们先于刚取出的同类工作重试。
+  // 再逆序前插普通等待项，使它们在同一调度子队列中排在刚取出的工作之前。
   for (auto i = slot->waiting.rbegin();
        i != slot->waiting.rend();
        ++i) {
@@ -12227,7 +12227,7 @@ int OSDShard::_wake_pg_slot(
     // this is overkill; we requeue everything, even if some of these
     // items are waiting for maps we don't have yet.  FIXME, maybe,
     // someday, if we decide this inefficiency matters
-    // 桶内也逆序前插以保留同版本事件原来的次序。
+    // 同版对等事件使用相同的优先级和所有者，逆序前插可恢复桶内次序。
     for (auto j = i->second.rbegin(); j != i->second.rend(); ++j) {
       scheduler->enqueue_front(std::move(*j));
       count++;
@@ -12481,7 +12481,7 @@ OSDShard::OSDShard(
     osdmap_lock{make_mutex(shard_name + "::osdmap_lock")},
     shard_lock_name(shard_name + "::shard_lock"),
     shard_lock{make_mutex(shard_lock_name)},
-    // 将介质类型、分片总数及优先级分界交给调度器工厂。
+    // 工厂对 FileStore 强制使用加权优先队列，其他后端按选定策略创建 WPQ 或 mClock。
     scheduler(ceph::osd::scheduler::make_scheduler(
       cct, osd->whoami, osd->num_shards, id, osd->store->is_rotational(),
       osd->store->get_type(), osd_op_queue, osd_op_queue_cut_off)),
@@ -12581,7 +12581,7 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
   }
 
   list<Context *> oncommits;
-  // 指定线程将当前一批回调移入局部列表，随后在分片锁外完成。
+  // 指定线程接管这批回调，列表虽名为 oncommits，也可能含 BlueStore 的异步应用回调。
   if (is_smallest_thread_index) {
     sdata->context_queue.move_to(oncommits);
   }
@@ -12620,7 +12620,7 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
 
     // If the work item is scheduled in the future, wait until
     // the time returned in the dequeue response before retrying.
-    // 返回浮点数表示绝对就绪时间，此轮尚未获得可执行项。
+    // mClock 可返回下次尝试的绝对时刻，工作仍归调度器，醒来后需重新出队。
     if (auto when_ready = std::get_if<double>(&work_item)) {
       // 指定线程先在锁外完成手中已有的回调，避免它们跟着限速工作睡眠。
       if (is_smallest_thread_index) {
@@ -12808,9 +12808,9 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, uint32_t shard_index, hea
 	  } else {
 	    dout(20) << __func__ << " " << token
 		     << " no pg, should create on " << qi << dendl;
-	    // 创建可能因池变化或数量限制返回空，成功则带回已锁定的 PG。
+	    // 池已删除或不再接受监视器创建时可返回空，成功则带回已锁定的 PG。
 	    pg = osd->handle_pg_create_info(osdmap, create_info);
-	    // 创建返回空时本次工作结束，有效实例才进入绑定与重排。
+	    // 若因数量上限返回空，只保留延期记录，原创建事件不会留在槽内重试。
 	    if (pg) {
 	      // we created the pg! drop out and continue "normally"!
 	      // 先绑定新 PG 再重排旧等待项，使下一位线程能找到它。
@@ -12973,7 +12973,7 @@ void OSD::ShardedOpWQ::_enqueue(OpSchedulerItem&& item) {
   }
 }
 
-// 将重试项放到同一目标尚未执行的工作之前。
+// 优先把重试项插到同槽已出队工作之前，槽内无待取项时由调度器决定前插位置。
 void OSD::ShardedOpWQ::_enqueue_front(OpSchedulerItem&& item)
 {
   // 快速退出时也要拒绝重试项，防止前插路径重新填充队列。
