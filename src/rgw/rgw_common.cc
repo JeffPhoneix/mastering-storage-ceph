@@ -42,10 +42,10 @@ using rgw::IAM::Effect;
 using rgw::IAM::op_to_perm;
 using rgw::IAM::Policy;
 
-// 无索引桶用最大无符号值作哨兵，不能把它当实际分片数。
+// 此分片数常量取 32 位无符号最大值，判断无索引桶另看当前索引布局。
 const uint32_t RGWBucketInfo::NUM_SHARDS_BLIND_BUCKET(UINT32_MAX);
 
-// 公共映射也包含重定向和条件请求结果，表键统一取正数。
+// 公共表用非负编号查找响应，零映射到 200，重定向和条件请求也在表内。
 rgw_http_errors rgw_http_s3_errors({
     { 0, {200, "" }},
     { STATUS_CREATED, {201, "Created" }},
@@ -136,7 +136,7 @@ rgw_http_errors rgw_http_s3_errors({
     { ERR_NOT_IMPLEMENTED, {501, "NotImplemented" }},
     { ERR_SERVICE_UNAVAILABLE, {503, "ServiceUnavailable"}},
     { EBUSY, {503, "ServiceUnavailable"}},
-    // 限流以服务暂不可用提示客户端减速，等待时间由响应层另行填入。
+    // 调度拒绝和执行前限流都可映射为 SlowDown，只有正的等待秒数才会触发 Retry-After。
     { ERR_RATE_LIMITED, {503, "SlowDown"}},
     { ERR_ZERO_IN_URL, {400, "InvalidRequest" }},
     { ERR_NO_SUCH_TAG_SET, {404, "NoSuchTagSet"}},
@@ -242,7 +242,7 @@ static string get_abs_path(const string& request_uri) {
   if (!isAbs) {  // it is not a valid absolute uri
     return request_uri;
   }
-  // 越过协议分隔符后再找路径起点，跳过主机和端口。
+  // 从协议分隔符之后找首个斜杠，此时还没拆查询串，查询值中的斜杠也可能命中。
   size_t beg_pos = request_uri.find("://") + 3;
   size_t len = request_uri.size();
   beg_pos = request_uri.find('/', beg_pos);
@@ -258,7 +258,7 @@ static std::string to_expected_bucket_owner(const rgw_owner &o)
   {
     // 账户拥有的桶使用完整账户号。
     std::string operator()(const rgw_account_id &a) { return a; }
-    // 用户拥有的桶只比较用户标识，租户不参与拼接。
+    // 用户拥有的桶只取 id，不拼接租户或命名空间。
     std::string operator()(const rgw_user &u) { return u.id; }
   };
   return std::visit(visitor{}, o);
@@ -274,12 +274,11 @@ req_info::req_info(CephContext *cct, const class RGWEnv *env) : env(env) {
   if (request_uri[0] != '/') {
     request_uri = get_abs_path(request_uri);
   }
-  // 只在第一个问号处分割，查询值内的问号继续保留。
+  // 只在第一个问号处分割，即使其后为空也不再读取 QUERY_STRING。
   auto pos = request_uri.find('?');
   if (pos != string::npos) {
     request_params = request_uri.substr(pos + 1);
     request_uri = request_uri.substr(0, pos);
-  // 仅当目标完全没有问号时才采用独立查询变量。
   } else {
     request_params = env->get("QUERY_STRING", "");
   }
@@ -308,8 +307,10 @@ req_info::req_info(CephContext *cct, const class RGWEnv *env) : env(env) {
 // 转发时复用已解析参数，目标实例仍绑定自己的环境。
 void req_info::rebuild_from(const req_info& src)
 {
+  // 仅借用源请求的方法字符串，转发使用期间源字符串须保持有效。
   method = src.method;
   script_uri = src.script_uri;
+  // 转发端从参数表重新拼查询串，目标的 request_params 不随此次赋值更新。
   args = src.args;
   // 有路由改写结果就以它为新路径，否则沿用原路径。
   if (src.effective_uri.empty()) {
@@ -321,7 +322,7 @@ void req_info::rebuild_from(const req_info& src)
   effective_uri.clear();
   host = src.host;
 
-  // 复制后只删副本的签名日期，让转发端重新填写。
+  // 只从副本移除旧签名日期，forward_request 会在新环境中设置 HTTP_DATE 并重新签名。
   x_meta_map = src.x_meta_map;
   x_meta_map.erase("x-amz-date");
 }
@@ -377,12 +378,13 @@ void set_req_state_err(struct rgw_err& err,	/* out */
 			int err_no,		/* in  */
 			const int prot_flags)	/* in  */
 {
-  // 兼容正负两种输入，以正值查表、负值记录内部结果。
+  // 正负两种输入都先归一为非负的查表编号。
   if (err_no < 0)
     err_no = -err_no;
 
+  // 成功状态也按编号取负，例如 STATUS_CREATED 对应 HTTP 201，不能仅凭 ret 为负判定失败。
   err.ret = -err_no;
-  // 已定制协议码时仍更新内部结果，但保留既有回包映射。
+  // 已有非空协议码就保留原 HTTP 状态和错误名，即使本次传入的内部结果不同。
   if (!err.err_code.empty()) { // request already set the error
     return;
   }
@@ -1737,7 +1739,7 @@ bool verify_bucket_permission(const DoutPrefixProvider* dpp,
     return false;
   }
 
-  // 用桶资源名同时评估身份和资源两侧。
+  // 两侧都匹配调用方传入的 ARN，普通 PUT 在这里传入目标对象的 ARN。
   const auto effect = evaluate_iam_policies(
       dpp, s->env, *s->identity, account_root, op, arn, arn,
       bucket_policy, identity_policies, session_policies, cross_account);
@@ -2032,7 +2034,7 @@ bool verify_object_permission_no_policy(const DoutPrefixProvider* dpp,
 					const RGWAccessControlPolicy& object_acl,
 					const int perm, bool *granted_by_acl)
 {
-  // 递归模式检查原权限，完全控制模式要求桶级完整控制，任一成功即结束。
+  // 两种非零配置在权限上下文中都变为一，只能匹配第一项，按原权限回查桶和用户授权表。
   if (check_deferred_bucket_only_acl(dpp, ps, user_acl, bucket_acl, RGW_DEFER_TO_BUCKET_ACLS_RECURSE, perm, granted_by_acl) ||
       check_deferred_bucket_only_acl(dpp, ps, user_acl, bucket_acl, RGW_DEFER_TO_BUCKET_ACLS_FULL_CONTROL, RGW_PERM_FULL_CONTROL, granted_by_acl)) {
     return true;
@@ -2126,7 +2128,7 @@ bool verify_object_permission(const DoutPrefixProvider* dpp, req_state *s, uint6
 }
 
 
-// 检查对象保留期和法律保留，两者都解除才允许继续。
+// 保留期已过或获准绕过治理保留时，仍须通过法律保留检查。
 int verify_object_lock(const DoutPrefixProvider* dpp, const rgw::sal::Attrs& attrs, const bool bypass_perm, const bool bypass_governance_mode) {
   auto aiter = attrs.find(RGW_ATTR_OBJECT_RETENTION);
   // 缺少保留期属性时仍需检查法律保留。
@@ -2716,7 +2718,7 @@ bool RGWUserCaps::is_valid_cap_type(const string& tp)
 void rgw_pool::from_str(const string& s)
 {
   name.clear();
-  // 转义的冒号属于名称，返回指针指向分隔符之后。
+  // 转义的冒号属于名称，返回的剩余区间从首个未转义冒号之后开始。
   auto sr = rgw_unescape_str(s, '\\', ':', std::back_inserter(name));
   // 仅分隔符后仍有内容时才重读命名空间，空余串不会清除旧值。
   if (sr) {
@@ -3924,7 +3926,7 @@ rgw_global_init(const std::map<std::string,std::string> *defaults,
   // Get the store backend
   const auto& config_store = g_conf().get_val<std::string>("rgw_backend_store");
 
-  // 这些后端不依赖监视器，追加跳过远端配置的标志。
+  // 仅为这三种后端追加跳过监视器配置的标志，其他后端沿用调用方传入的标志。
   if ((config_store == "dbstore") ||
       (config_store == "posix") || 
       (config_store == "daos")) {

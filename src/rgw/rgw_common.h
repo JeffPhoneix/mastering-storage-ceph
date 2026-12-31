@@ -304,7 +304,7 @@ inline constexpr const char* RGW_REST_STS_XMLNS =
 // 新建用户及缺少该字段的旧记录共用默认桶数上限。
 #define RGW_DEFAULT_MAX_BUCKETS 1000
 
-// 对象回查桶授权时可要求原权限或更严格的完全控制。
+// 配置区分原权限与完全控制，但传入 perm_state_base 的布尔形参时两者都会变成一。
 #define RGW_DEFER_TO_BUCKET_ACLS_RECURSE 1
 #define RGW_DEFER_TO_BUCKET_ACLS_FULL_CONTROL 2
 
@@ -699,7 +699,7 @@ inline std::ostream& operator<<(std::ostream& out, const rgw_placement_rule& rul
 }
 
 class RateLimiter;
-// 限流按配置周期分别计算操作次数和字节预算，开关独立于数值。
+// 限流按配置周期计算次数和字节预算，关闭时跳过整组检查，零额度不产生等待。
 struct RGWRateLimitInfo {
   // 写类操作的次数上限。
   int64_t max_write_ops;
@@ -1250,7 +1250,7 @@ struct RGWObjVersionTracker {
   ///
   /// This function is defined in `rgw_rados.cc` rather than
   /// `rgw_common.cc`.
-  // 新接口同样先检查旧版本再读取当前值，提交前不能视为已更新。
+  // 读操作将结果写回本实例的 read_version，调用方须保留实例直到读取完成。
   void prepare_read(neorados::ReadOp& op);
 
   /// This function is to be called on any write operation. If we have
@@ -1288,12 +1288,12 @@ struct RGWObjVersionTracker {
   ///
   /// This function is defined in `rgw_rados.cc` rather than
   /// `rgw_common.cc`.
-  // 写成功后才推进本地状态，只有已做版本检查的隐式递增才在本地加一。
+  // 写成功后采用显式版本或递增已核对的读版本，无旧版本可推算时读版本仍为空。
   void apply_write();
 
   /// Clear `read_version` and `write_version`, making the instance
   /// identical to a default-constructed instance.
-  // 冲突后丢弃旧读写条件，再重新读取并据新内容计算。
+  // 遇到版本冲突时清除读写条件，调用方需重新读取并据新内容计算后再试。
   void clear() {
     read_version = obj_version();
     write_version = obj_version();
@@ -1622,7 +1622,7 @@ struct req_info {
   std::string request_uri_aws4;
   // 保存路由选择后的有效路径，转发时优先采用。
   std::string effective_uri;
-  // 不含首个问号的原始查询内容。
+  // 优先取请求目标首个问号之后的内容，无问号时才取 QUERY_STRING。
   std::string request_params;
   // 保存主机匹配得到的服务域名。
   std::string domain;
@@ -1631,7 +1631,7 @@ struct req_info {
 
   // 从环境取方法、路径、查询和主机，尚未完成身份认证。
   req_info(CephContext *cct, const RGWEnv *env);
-  // 复用已解析参数和有效路径，移除旧签名日期。
+  // 转发时复制参数表和选定路径，保留目标环境，不复制源请求的原始查询串。
   void rebuild_from(const req_info& src);
   // 重新收集扩展头，可选地向调用方报告异常元数据名称。
   void init_meta_info(const DoutPrefixProvider *dpp, bool *found_bad_meta, const int prot_flags);
@@ -1659,11 +1659,11 @@ struct req_state : DoutPrefixProvider {
   const RGWProcessEnv& penv;
   // 前端提供的客户端读写接口，由预处理绑定。
   rgw::io::BasicClient *cio{nullptr};
-  // HTTP 方法决定操作选择，初始尚未识别。
+  // REST 预处理把方法文本映射为此枚举，供处理器选择具体操作。
   http_op op{OP_UNKNOWN};
   // 具体网关操作类型可进一步区分同一方法的不同用途。
   RGWOpType op_type{};
-  // 共享限流器，使费用扣减和返还使用同一实例。
+  // 持有本次请求使用的限流器，扣减和退还操作令牌时使用同一实例。
   std::shared_ptr<RateLimiter> ratelimit_data;
   // 保存本次采用的用户级速率预算。
   RGWRateLimitInfo user_ratelimit;
@@ -1671,7 +1671,7 @@ struct req_state : DoutPrefixProvider {
   RGWRateLimitInfo bucket_ratelimit;
   // 账户级预算可覆盖同账户下多个用户。
   RGWRateLimitInfo account_ratelimit;
-  // 限流重试等待秒数，正值才写入响应头。
+  // 限流器估算的重试秒数，调度阶段直接拒绝时仍为零，错误回包省略 Retry-After。
   int64_t ratelimit_retry_after{0};
   // 以桶标记区分限流计数目标。
   std::string ratelimit_bucket_marker;
@@ -1783,7 +1783,7 @@ struct req_state : DoutPrefixProvider {
     // 保存认证后供各操作判断主体和所有权的身份。
     std::unique_ptr<rgw::auth::Identity> identity;
 
-    // 正文验证可延后，收尾时从请求移出此指针，避免重复调用同一验证器。
+    // AWS4 正文校验前先移出共享指针，即使校验失败，再次进入也不会从请求取到同一验证器。
     std::shared_ptr<rgw::auth::Completer> completer;
 
     /* A container for credentials of the S3's browser upload. It's necessary
@@ -2455,7 +2455,7 @@ bool verify_bucket_permission(
   const std::vector<rgw::IAM::Policy>& identity_policies,
   const std::vector<rgw::IAM::Policy>& session_policies,
   const uint64_t op);
-// 对指定资源名应用当前请求的桶授权上下文。
+// 普通 PUT 用此重载检查目标写权限，资源名指向对象，授权表和策略取自请求。
 bool verify_bucket_permission(const DoutPrefixProvider* dpp, req_state* s,
                               const rgw::ARN& arn, uint64_t op);
 // 从请求桶派生资源名，缺桶时拒绝。
@@ -2950,7 +2950,7 @@ struct AioCompletionDeleter {
   // 释放调用方引用不表示操作已完成，也不等待回调。
   void operator()(librados::AioCompletion* c) { c->release(); }
 };
-// 由独占指针在离开作用域时调用完成对象的释放接口。
+// 仅托管调用方的完成句柄引用，异步提交时传入的回调参数由调用方另行安排释放。
 using aio_completion_ptr = std::unique_ptr<librados::AioCompletion, AioCompletionDeleter>;
 
 // 仅当策略属性存在时才按指定租户构造策略。

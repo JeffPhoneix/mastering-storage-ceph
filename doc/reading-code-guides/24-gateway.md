@@ -157,7 +157,7 @@ return (ret < 0 ? ret : s->err.ret);
 
 </a>
 
-若配置成功创建对象返回 201，[状态转换](../../src/rgw/rgw_rest_s3.cc#L3700)会选取 STATUS_CREATED。[内部状态](../../src/rgw/rgw_common.cc#L384)按负值保存，[协议映射](../../src/rgw/rgw_common.cc#L51)却是 HTTP 201 Created。只看整数的正负不能判定客户端收到失败响应。
+若配置成功创建对象返回 201，[状态转换](../../src/rgw/rgw_rest_s3.cc#L3700)会选取 STATUS_CREATED。[内部状态](../../src/rgw/rgw_common.cc#L386)按负值保存，[协议映射](../../src/rgw/rgw_common.cc#L51)却是 HTTP 201 Created。只看整数的正负不能判定客户端收到失败响应。
 
 ## 顺着源码复盘
 
