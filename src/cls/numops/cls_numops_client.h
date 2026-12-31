@@ -12,6 +12,11 @@
  *
  */
 
+// 四个接口借用可写的 ioctx，在对象 oid 的 OMAP 中更新 key，同步返回操作状态。
+// add 把增量加到旧值上，缺键或空值按零起算。
+// sub 以减数的相反数调用 add，减去负数会增加键值。
+// mul 把乘积写回原键，缺键时用零作被乘数。
+// div 用除数的倒数调用 mul，除数为零时在本地返回 -EINVAL。
 #ifndef CEPH_LIBRBD_CLS_NUMOPS_CLIENT_H
 #define CEPH_LIBRBD_CLS_NUMOPS_CLIENT_H
 
