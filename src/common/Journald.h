@@ -9,13 +9,16 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 
+// 监视器传入集群日志记录，正文只需在同步编码和发送期间有效。
 struct LogEntry;
 
 namespace ceph::logging {
 
+// 本地日志条目与监视器转发的集群日志条目使用不同的编码入口。
 class Entry;
 class SubsystemMap;
 
+// 启用系统日志支持时，集群日志器独占编码器，客户端借用其向量并持有发送套接字。
 #ifdef WITH_SYSTEMD
 
 namespace detail {
@@ -105,6 +108,7 @@ public:
 
 #endif // WITH_SYSTEMD
 
+// 未启用系统日志支持时两个空实现都返回零，单凭返回值无法确认消息已送出。
 } // ceph::logging
 
 #endif

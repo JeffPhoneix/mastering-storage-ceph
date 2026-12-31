@@ -54,6 +54,7 @@
  * that are never destructed (thereby avoiding issues with the order of
  * destruction).
  */
+// 把初始化动作绑定到对象构造时机，类本身不提供跨线程的一次性保护。
 class Initialize {
  public:
   /**
@@ -69,6 +70,7 @@ class Initialize {
    *      function should normally contain an internal guard so that it
    *      only performs its initialization the first time it is invoked.
    */
+  // 函数形式每次构造都会立即调用，重复进入时由目标函数自行判重。
   explicit Initialize(void (*func)()) {
     (*func)();
   }
@@ -85,9 +87,12 @@ class Initialize {
    *      it is replaced with a pointer to a newly allocated object of
    *      the given type.
    */
+  // 指针形式通过引用写回新对象，初始化器不持有其所有权。
   template<typename T>
   explicit Initialize(T*& p) {
+    // 已有实例时保留原指针，避免覆盖先完成的初始化。
     if (p == NULL) {
+      // 只在空指针时默认构造对象，初始化器析构不会自动删除它。
       p = new T;
     }
   }

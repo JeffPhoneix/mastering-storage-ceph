@@ -40,14 +40,17 @@
  * cycle counter and translate between cycle-level times and absolute
  * times.
  */
+// 以硬件计数器的读数差估算经过时间，RDMA 轮询用它判断空闲时长。
 class Cycles {
  public:
+  // 首次依赖本机频率换算前需由调用方完成校准。
   static void init();
 
   /**
    * Return the current value of the fine-grain CPU cycle counter
    * (accessed via the RDTSC instruction).
    */
+  // 各架构读取各自的时间基准，未提供实现的平台返回零。
   static __inline __attribute__((always_inline)) uint64_t rdtsc() {
 #if defined(__i386__)
     int64_t ret;
@@ -95,25 +98,35 @@ class Cycles {
 #endif
   }
 
+  // 读取已保存的每秒计数，调用本身不触发校准。
   static double per_second();
+  // 把计数差换成浮点秒，频率参数为零时采用本机值。
   static double to_seconds(uint64_t cycles, double cycles_per_sec = 0);
+  // 按给定或本机频率估算秒数对应的整数计数。
   static uint64_t from_seconds(double seconds, double cycles_per_sec = 0);
+  // 先换算成整数纳秒，再取完整微秒数。
   static uint64_t to_microseconds(uint64_t cycles, double cycles_per_sec = 0);
+  // 按计数来源的频率换算到最接近的整数纳秒。
   static uint64_t to_nanoseconds(uint64_t cycles, double cycles_per_sec = 0);
+  // 将纳秒间隔折算到硬件计数器的刻度。
   static uint64_t from_nanoseconds(uint64_t ns, double cycles_per_sec = 0);
+  // 以微秒指定忙等时长，线程持续读取计数器。
   static void sleep(uint64_t us);
 
 private:
+  // 仅提供静态操作，调用者无需创建计时对象。
   Cycles();
 
   /// Conversion factor between cycles and the seconds; computed by
   /// Cycles::init.
+  // 进程共享的每秒计数，初值零表示尚未获得可用频率。
   static double cycles_per_sec;
 
   /**
    * Returns the conversion factor between cycles in seconds, using
    * a mock value for testing when appropriate.
    */
+  // 直接返回校准字段，不会为零频率提供替代值。
   static __inline __attribute__((always_inline)) double get_cycles_per_sec() {
     return cycles_per_sec;
   }

@@ -9,17 +9,21 @@
 #include "FixedCDC.h"
 #include "include/byteorder.h" // for ceph_le64
 
+// 把池配置转换为本次分块独占的算法对象。
 std::unique_ptr<CDC> CDC::create(
   const std::string& type,
   int bits,
   int windowbits)
 {
+  // 按内容选边界时把目标指数和硬限制窗口一起交给 FastCDC。
   if (type == "fastcdc") {
     return std::unique_ptr<CDC>(new FastCDC(bits, windowbits));
   }
+  // 固定分块只用目标指数决定步长，保留统一的构造参数。
   if (type == "fixed") {
     return std::unique_ptr<CDC>(new FixedCDC(bits, windowbits));
   }
+  // 让 do_cdc 在读取对象前以 -EINVAL 拒绝未知算法。
   return nullptr;
 }
 
