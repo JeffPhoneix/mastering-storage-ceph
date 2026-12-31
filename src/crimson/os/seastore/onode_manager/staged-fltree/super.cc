@@ -6,12 +6,15 @@
 
 namespace crimson::os::seastore::onode {
 
+// 在当前树内按事务对象身份查找已经绑定的根。
 Ref<Node> RootNodeTrackerIsolated::get_root(Transaction& t) const
 {
   auto iter = tracked_supers.find(&t);
+  // 没有登记只说明需要访问后端，集合是否存在由后端判定。
   if (iter == tracked_supers.end()) {
     return nullptr;
   } else {
+    // 将入口借出的根指针转成引用，供调用方跨异步操作持有。
     return iter->second->get_p_root();
   }
 }
