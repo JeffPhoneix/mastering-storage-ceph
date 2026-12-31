@@ -59,6 +59,7 @@ class BtreeLBAManager;
  * The concrete btree type: keys are laddr_t, values are lba_map_val_t
  * (length, pladdr, refcount, checksum, extent-type), nodes are 4096 bytes.
  */
+// 将通用定长树绑定到逻辑地址键、映射值和两种 LBA 页。
 using LBABtree = FixedKVBtree<
   laddr_t, lba_map_val_t, LBAInternalNode,
   LBALeafNode, LBACursor, LBA_BLOCK_SIZE>;
@@ -96,8 +97,10 @@ using LBABtree = FixedKVBtree<
  *               LBA entry that holds the actual paddr)
  *   - Zero:     laddr → P_ADDR_ZERO (reserved region, no data yet)
  */
+// 管理事务视图中的正向映射，回收候选的反向索引由独立管理器维护。
 class BtreeLBAManager : public LBAManager {
 public:
+  // 与事务管理器共享缓存，实例编号用于区分分片内的存储实例。
   BtreeLBAManager(Cache &cache, store_index_t store_index)
     : cache(cache)
   {
@@ -112,6 +115,7 @@ public:
   /**
    * Create the initial empty LBA tree (single empty leaf as root).
    */
+  // 在格式化事务的可写根块中安装初始叶根。
   mkfs_ret mkfs(
     Transaction &t) final;
 
@@ -120,6 +124,7 @@ public:
    * Uses upper_bound_right to find the first overlapping entry, then
    * iterates forward.  Returns a list of cursors.
    */
+  // 返回与指定字节范围相交的完整映射游标，空洞不产生占位结果。
   get_cursors_ret get_cursors(
     Transaction &t,
     laddr_t offset, extent_len_t length) final;
@@ -128,6 +133,7 @@ public:
    * Find the mapping at exactly 'offset', or (if search_containing) the
    * mapping whose range contains 'offset'.  Returns enoent if not found.
    */
+  // 默认要求起始键相等，开启包含查找后允许地址落在映射内部。
   get_cursor_ret get_cursor(
     Transaction &t,
     laddr_t offset,
@@ -137,6 +143,7 @@ public:
    * Find the mapping for a known LogicalChildNode by navigating up from
    * the extent to its parent leaf node (avoids a full tree traversal).
    */
+  // 从已跟踪的逻辑子块反查本事务可见的父叶。
   get_cursor_ret get_cursor(
     Transaction &t,
     LogicalChildNode &extent) final;
@@ -144,19 +151,23 @@ public:
   /**
    * Standard btree lower_bound - returns cursor to first entry >= laddr.
    */
+  // 按起始键找第一个不小于给定地址的项，允许返回末尾游标。
   lower_bound_ret lower_bound(
     Transaction &t,
     laddr_t laddr) final;
 
+  // 供区间降级定位首项，走到树尾时以找不到映射的错误结束。
   upper_bound_right_ret upper_bound_right(
     Transaction &t,
     laddr_t laddr) final;
 
+  // 提升后由新块提供主地址，原位置保留为影子地址。
   promote_extent_ret promote_extent(
     Transaction &t,
     LBACursor &cursor,
     std::vector<LogicalChildNodeRef> extents) final;
 
+  // 将直接映射切回已有影子副本，并清除影子标记。
   demote_extent_ret demote_extent(
     Transaction &t,
     LBACursor &cursor,
@@ -170,6 +181,7 @@ public:
    * Reserve a region at a specific laddr (inserts a zero-mapping with
    * P_ADDR_ZERO).  'pos' is a cursor used as an insertion hint.
    */
+  // 在给定游标之前按指定地址预留逻辑字节范围。
   alloc_extent_ret reserve_region(
     Transaction &t,
     LBACursorRef pos,
@@ -181,16 +193,20 @@ public:
    * Reserve a region using a hint-based address search.  Delegates to
    * alloc_contiguous_mappings with a single zero-mapping info.
    */
+  // 按提示寻找能容纳整个零映射的空隙。
   alloc_extent_ret reserve_region(
     Transaction &t,
     laddr_hint_t hint,
     extent_len_t len,
     extent_types_t type) final
   {
+    // 零映射只占逻辑范围，此时不绑定数据子块。
     std::vector<alloc_mapping_info_t> alloc_infos = {
       alloc_mapping_info_t::create_zero(len, type)};
+    // 等待选址和插入都完成，描述数组在协程帧内保持有效。
     auto cursors = co_await alloc_contiguous_mappings(
       t, hint, alloc_infos);
+    // 单项请求恰好取得一个游标，将其交给调用者。
     assert(cursors.size() == 1);
     co_return std::move(cursors.front());
   }
@@ -205,6 +221,7 @@ public:
    * of the target mapping (updateref=true).
    * 'pos' is used as an insertion hint for the new indirect entry.
    */
+  // 克隆可只覆盖直接项的一段，是否增加直接项引用由调用方决定。
   clone_mapping_ret clone_mapping(
     Transaction &t,
     LBACursorRef pos,
@@ -217,13 +234,16 @@ public:
   /**
    * Move an indirect mapping: copy src to dest_laddr, then remove src.
    */
+  // 移动间接项只需复制克隆标识，无需传入数据块。
   move_mapping_ret move_indirect_mapping(
     Transaction &t,
     LBACursorRef src,
     laddr_t dest_laddr,
     LBACursorRef dest) final {
+    // 间接项不能持有影子物理地址。
     assert(src->is_indirect());
     assert(!src->has_shadow_paddr());
+    // 空子块参数让目标叶使用占位指针。
     return _move_mapping(
       t, std::move(src), dest_laddr, std::move(dest), nullptr);
   }
@@ -232,12 +252,14 @@ public:
    * Move a direct mapping: copy src to dest_laddr (re-linking the data
    * extent), then remove src.
    */
+  // 移动直接项时需同时将逻辑子块关联到新位置。
   move_mapping_ret move_direct_mapping(
     Transaction &t,
     LBACursorRef src,
     laddr_t dest_laddr,
     LBACursorRef dest,
     LogicalChildNode &extent) final {
+    // 只有直接项能把实体子块传给复制路径。
     assert(!src->is_indirect());
     return _move_mapping(
       t, std::move(src), dest_laddr, std::move(dest), &extent);
@@ -248,6 +270,7 @@ public:
    * converts the original src mapping into an indirect mapping pointing
    * at the new location.  Used during snapshot operations.
    */
+  // 保留原键作为间接引用，目标键接管直接映射。
   move_mapping_ret move_and_clone_direct_mapping(
     Transaction &t,
     LBACursorRef src,
@@ -264,6 +287,7 @@ public:
    * using 'pos' as a btree insertion hint.  Inserts in reverse order for
    * efficiency (each insertion stays near the hint).
    */
+  // 从右侧提示位置逆序插入已定址的块，结果仍按输入顺序排列。
   alloc_extents_ret alloc_extents(
     Transaction &t,
     LBACursorRef pos,
@@ -274,6 +298,7 @@ public:
    * mapping (laddr -> ext.paddr), and assigns the laddr to the extent.
    * Delegates to alloc_contiguous_mappings with a single direct mapping info.
    */
+  // 为尚未取得逻辑键的单块寻找空间，保留调用方给出的引用数。
   alloc_extent_ret alloc_extent(
     Transaction &t,
     laddr_hint_t hint,
@@ -281,8 +306,10 @@ public:
     extent_ref_count_t refcount) final
   {
     // The real checksum will be updated upon transaction commit
+    // 此入口要求新块尚无已提交校验值和逻辑地址。
     assert(ext.get_last_committed_crc() == 0);
     assert(!ext.has_laddr());
+    // 空键表示等待选址，物理位置和长度取自当前块。
     std::vector<alloc_mapping_info_t> alloc_infos = {
       alloc_mapping_info_t::create_direct(
 	L_ADDR_NULL,
@@ -291,6 +318,7 @@ public:
 	refcount,
 	ext.get_last_committed_crc(),
 	ext)};
+    // 等待分配器将实际键写回子块，再交回对应游标。
     auto cursors = co_await alloc_contiguous_mappings(
       t, hint, alloc_infos
     );
@@ -304,6 +332,7 @@ public:
    * Otherwise, uses alloc_contiguous_mappings (packed sequentially from
    * a single hint-based starting point).
    */
+  // 批量请求须统一使用预设键或统一由分配器连续选址。
   alloc_extents_ret alloc_extents(
     Transaction &t,
     laddr_hint_t hint,
@@ -311,11 +340,15 @@ public:
     extent_ref_count_t refcount) final
   {
     std::vector<alloc_mapping_info_t> alloc_infos;
+    // 由首块决定整批选址模式，空批次无法作此判断。
     assert(!extents.empty());
     auto has_laddr = extents.front()->has_laddr();
+    // 每个描述借用对应子块，协程中的引用列表保证其存活。
     for (auto &extent : extents) {
       assert(extent);
+      // 混用已定址和未定址的块会破坏批量偏移计算。
       assert(extent->has_laddr() == has_laddr);
+      // 同时保留每个块自己的长度、地址、校验值和类型。
       alloc_infos.emplace_back(
 	alloc_mapping_info_t::create_direct(
 	  extent->has_laddr() ? extent->get_laddr() : L_ADDR_NULL,
@@ -326,8 +359,10 @@ public:
 	  *extent));
     }
     std::list<LBACursorRef> cursors;
+    // 已有逻辑地址时要求固定选址，连同键间空隙一起检查冲突。
     if (has_laddr) {
       assert(hint.condition == laddr_conflict_condition_t::all_at_never);
+      // 稀疏插入保留各块原键，结果应与描述逐项对应。
       cursors = co_await alloc_sparse_mappings(
         t, hint, alloc_infos);
       assert(alloc_infos.size() == cursors.size());
@@ -340,8 +375,10 @@ public:
       }
 #endif
     } else {
+      // 从同一个起点紧密排列所有未定址的块。
       cursors = co_await alloc_contiguous_mappings(t, hint, alloc_infos);
     }
+    // 以输入顺序向事务管理器交回各块的游标。
     co_return std::vector<LBACursorRef>(cursors.begin(), cursors.end());
   }
 
@@ -353,6 +390,7 @@ public:
    * Adjust a mapping's refcount by 'delta'.  If refcount reaches 0,
    * _update_mapping removes the entry entirely.
    */
+  // 引用归零时返回被删项的后继，否则返回更新后的当前项。
   base_iertr::future<LBACursorRef> update_mapping_refcount(
     Transaction &t,
     LBACursorRef cursor,
@@ -363,6 +401,7 @@ public:
    * Used by the remap_pin flow to adjust mapping boundaries (e.g. when
    * an extent is partially overwritten).
    */
+  // 按相对原映射起点的字节偏移保留指定片段。
   remap_ret remap_mappings(
     Transaction &t,
     LBACursorRef mapping,
@@ -386,6 +425,7 @@ public:
    * child-tracking array.
    * For tree nodes (internal/leaf): delegates to LBABtree::init_cached_extent.
    */
+  // 挂载时检查缓存对象能否从当前树到达，并恢复有效链接。
   init_cached_extent_ret init_cached_extent(
     Transaction &t,
     CachedExtentRef e) final;
@@ -398,6 +438,7 @@ public:
    * Iterate all direct mappings in [begin, end) and invoke f for each.
    * Skips indirect mappings.
    */
+  // 向回调报告相交的物理地址编码项，包括零映射及影子地址字段。
   scan_mappings_ret scan_mappings(
     Transaction &t,
     laddr_t begin,
@@ -410,6 +451,7 @@ public:
    * allocates a new copy and patches the parent pointer.  Skips non-LBA
    * extents.
    */
+  // 只重写树节点，返回的异步结果覆盖本事务内的树修改。
   rewrite_extent_ret rewrite_extent(
     Transaction &t,
     CachedExtentRef extent) final;
@@ -420,6 +462,7 @@ public:
    * initial-write segment to their final location).  Validates that the
    * old paddr/length match before updating.
    */
+  // 按旧地址区分主块和影子块的迁移，返回更新后的引用数。
   update_mapping_ret update_mapping(
     Transaction& t,
     LBACursorRef cursor,
@@ -432,6 +475,7 @@ public:
    * extent, navigates to its parent leaf (via get_parent_node) and
    * updates paddr + checksum.
    */
+  // 批量消费子块保存的旧地址，在提交前同步已有叶项。
   update_mappings_ret update_mappings(
     Transaction& t,
     const std::list<LogicalChildNodeRef>& extents);
@@ -440,6 +484,7 @@ public:
    * GC helper: check if a tree node at (type, paddr, laddr) is still
    * live in the tree.  Returns the extent if live, null otherwise.
    */
+  // 按逻辑键重走树路径，返回物理地址仍匹配的节点或空引用。
   get_physical_extent_if_live_ret get_physical_extent_if_live(
     Transaction &t,
     extent_types_t type,
@@ -452,11 +497,13 @@ public:
    * invoking f with (laddr, paddr, len, type) for each entry plus
    * (paddr, len) for each internal tree node.  Used for space accounting.
    */
+  // 分两遍报告实际数据位置和树自身占用，供挂载时恢复空间账目。
   scan_mapped_space_ret scan_mapped_space(
     Transaction &t,
     scan_mapped_space_func_t &&f) final;
 
 private:
+  // 缓存由外部持有，树操作需要用它解析事务可见版本。
   Cache &cache;
 
   /**
@@ -482,20 +529,27 @@ private:
    *   create_direct   - normal mapping, pladdr holds the paddr, 'extent'
    *                     points to the in-memory data extent for child-tracking
    */
+  // 将选址所需的逻辑键、待写叶值和内存子块放在同一描述中。
   struct alloc_mapping_info_t {
+    // 空键等待分配，确定后插入必须命中这个位置。
     laddr_t key = L_ADDR_NULL; // once assigned, the allocation to
 			       // key must be exact and successful
+    // 叶值包含字节长度、主地址或克隆标识、影子地址和引用等属性。
     lba_map_val_t value;
+    // 借用真实子块用于建立父子链接，零映射和间接项无需子块。
     LogicalChildNode* extent = nullptr;
 
+    // 必须先判别地址类型，克隆标识不能按物理零地址解释。
     bool is_zero_mapping() const {
       return value.pladdr.is_paddr() && value.pladdr.get_paddr().is_zero();
     }
 
+    // 逻辑地址编码意味着要再查直接映射才能找到数据。
     bool is_indirect_mapping() const {
       return value.pladdr.is_laddr();
     }
 
+    // 构造尚未选址的预留项，使用默认引用数和空影子地址。
     static alloc_mapping_info_t create_zero(
       extent_len_t len,
       extent_types_t type) {
@@ -503,6 +557,7 @@ private:
 	L_ADDR_NULL,
 	{
 	  len,
+	  // 零地址表示已预留逻辑区间，区别于没有影子副本的空地址。
 	  pladdr_t(P_ADDR_ZERO),
 	  P_ADDR_NULL,
 	  EXTENT_DEFAULT_REF_COUNT,
@@ -510,6 +565,7 @@ private:
 	  type
 	}};
     }
+    // 间接项只保存局部克隆标识，查找时再结合本项键重建目标。
     static alloc_mapping_info_t create_indirect(
       laddr_t laddr,
       extent_len_t len,
@@ -518,6 +574,7 @@ private:
 	laddr,
 	{
 	  len,
+	  // 目标逻辑地址的其余上下文由游标提供。
 	  pladdr_t(intermediate_key.get_local_clone_id()),
 	  P_ADDR_NULL,
 	  EXTENT_DEFAULT_REF_COUNT,
@@ -527,6 +584,7 @@ private:
 	  extent_types_t::OBJECT_DATA_BLOCK
 	}};
     }
+    // 直接项从子块取得类型，既可携带指定键也可留待分配。
     static alloc_mapping_info_t create_direct(
       laddr_t laddr,
       extent_len_t len,
@@ -536,6 +594,7 @@ private:
       LogicalChildNode& extent) {
       return {
 	laddr,
+	// 新描述不带影子副本，保留传入的引用数和校验值。
 	{len, pladdr_t(paddr), P_ADDR_NULL, refcount, checksum, extent.get_type()},
 	&extent
       };
@@ -546,6 +605,7 @@ private:
    * Bundle cache + transaction into the op_context_t passed throughout
    * the btree operations.
    */
+  // 将共享缓存与当前事务配对，后续查找和修改使用同一视图。
   op_context_t get_context(Transaction &t) {
     return op_context_t{cache, t};
   }
@@ -566,6 +626,7 @@ private:
    *
    * Return: the mappings next to "src" and the "dest" mapping
    */
+  // 普通移动删除源项后返回源和目标两处的后继游标。
   move_mapping_ret _move_mapping(
     Transaction &t,
     LBACursorRef src,
@@ -583,6 +644,7 @@ private:
    *
    * Return: the "src" and the new "dest"
    */
+  // 只建立目标项并刷新源游标，源项的去留由上层决定。
   move_mapping_ret _copy_mapping(
     op_context_t c,
     LBABtree &btree,
@@ -600,6 +662,7 @@ private:
    *
    * Synchronous - requires the leaf to already be cached.
    */
+  // 同步修补已缓存的目标片段，未提供影子参数时保留目标原值。
   void update_paddr_sync(
     Transaction &t,
     laddr_t laddr,
@@ -621,10 +684,13 @@ private:
    * remap_mappings.  The LogicalChildNode* parameter, when non-null and
    * not yet tracked, is linked as the leaf's child pointer for the entry.
    */
+  // 更新可能跨页删除，异步结果携带修改后可继续访问的位置。
   using _update_mapping_ret = ref_iertr::future<LBACursorRef>;
+  // 回调由旧值计算完整新值，删除条件由新引用数表示。
   using update_func_t = std::function<
     lba_map_val_t(const lba_map_val_t &v)
     >;
+  // 统一执行值更新或删除，必要时为新子块建立父链接。
   _update_mapping_ret _update_mapping(
     Transaction &t,
     LBACursor &cursor,
@@ -639,8 +705,11 @@ private:
    * Result of search_insert_position: the chosen laddr and a btree iterator
    * positioned just past it (suitable as an insertion hint).
    */
+  // 同时返回选定地址和可用于插入的右邻位置。
   struct insert_position_t {
+    // 逻辑区间的实际起点，可能已按冲突策略移动。
     laddr_t laddr;
+    // 保留查找路径，避免写入时再次从根定位。
     LBABtree::iterator insert_iter;
   };
 
@@ -650,16 +719,21 @@ private:
    * retry depending on hint.policy) to skip past occupied regions.
    * Tracks iteration cost in stats.num_alloc_extents_iter_nexts.
    */
+  // 选址沿用树访问的基础错误集合。
   using search_insert_position_iertr = base_iertr;
+  // 异步查找成功后地址与迭代器一同交付。
   using search_insert_position_ret =
       search_insert_position_iertr::future<insert_position_t>;
+  // 按提示的冲突条件为整个字节跨度找空隙。
   search_insert_position_ret search_insert_position(
     op_context_t c,
     LBABtree &btree,
     laddr_hint_t hint,
     extent_len_t length);
 
+  // 批量插入将树访问错误沿原异步链传回。
   using alloc_mappings_iertr = base_iertr;
+  // 成功时每条输入描述对应一个按键排序的游标。
   using alloc_mappings_ret =
       alloc_mappings_iertr::future<std::list<LBACursorRef>>;
 
@@ -672,6 +746,7 @@ private:
    * should be L_ADDR_NULL, the final laddr is relative to the allocated
    * laddr based on preceding mappings' total length.
    */
+  // 未定址的各项按累计字节数在同一空隙中展开。
   alloc_mappings_ret alloc_contiguous_mappings(
     Transaction &t,
     laddr_hint_t hint,
@@ -686,6 +761,7 @@ private:
    * are non-null laddr hints and must be incremental, each mapping's final
    * laddr maintains same offset to allocated laddr as original to hint.
    */
+  // 已排序的稀疏项按首尾跨度选址，保留中间空隙。
   alloc_mappings_ret alloc_sparse_mappings(
     Transaction &t,
     laddr_hint_t hint,
@@ -701,6 +777,7 @@ private:
    * since the successive insertion is possible to invalidate the parent
    * extent of predecessively returned LBACursor.
    */
+  // 顺序插入完成后再反向收集游标，避免沿用分裂前的页位置。
   alloc_mappings_ret insert_mappings(
     op_context_t c,
     LBABtree &btree,
@@ -714,6 +791,7 @@ private:
   /**
    * Exact-match lookup: lower_bound(offset), return enoent if no match.
    */
+  // 已持有树时直接检索相等键，后继键不能替代缺失项。
   get_cursor_ret get_cursor(
     op_context_t c,
     LBABtree& btree,
@@ -723,6 +801,7 @@ private:
    * Containing-match: upper_bound_right(laddr) to find the mapping whose
    * range [key, key+len) contains laddr.
    */
+  // 查找覆盖指定地址的映射，地址落在空洞时返回未找到。
   get_cursor_ret get_containing_cursor(
     op_context_t c,
     LBABtree &btree,
@@ -731,6 +810,7 @@ private:
   /**
    * Range lookup: upper_bound_right + iterate while key < offset+length.
    */
+  // 共用现有树视图，按逻辑起点顺序收集相交项。
   get_cursors_ret get_cursors(
     op_context_t c,
     LBABtree& btree,
@@ -743,7 +823,9 @@ private:
    * the full laddr of the direct mapping.  get_cursors() on that key
    * returns the single direct cursor that owns the physical data.
    */
+  // 解析结果只应包含一个覆盖整个间接区间的直接项。
   using resolve_indirect_cursor_ret = base_iertr::future<LBACursorRef>;
+  // 在给定树内按中间键及长度核实直接项覆盖关系。
   resolve_indirect_cursor_ret resolve_indirect_cursor(
     op_context_t c,
     LBABtree& btree,
@@ -752,18 +834,23 @@ private:
   /**
    * Convenience overload that fetches the btree internally.
    */
+  // 调用方只提供上下文时，先取得树再执行同一解析。
   resolve_indirect_cursor_ret resolve_indirect_cursor(
     op_context_t c,
     const LBACursor& indirect_cursor) {
+    // 仅间接项能还原中间键，引用需存活到异步查询结束。
     assert(indirect_cursor.is_indirect());
+    // 树对象的使用期由异步包装延长到回调返回的操作完成。
     return with_btree<LBABtree>(
       cache,
       c,
       [c, &indirect_cursor, this](auto &btree) {
+      // 复用已取到的树，避免在区间查询前再取一次根。
       return resolve_indirect_cursor(c, btree, indirect_cursor);
     });
   }
 };
+// 具体管理器由唯一所有者管理，缓存仍由外部持有。
 using BtreeLBAManagerRef = std::unique_ptr<BtreeLBAManager>;
 
 }
