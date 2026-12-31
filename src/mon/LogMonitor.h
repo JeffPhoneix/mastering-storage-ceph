@@ -13,6 +13,12 @@
  * 
  */
 
+// LogMonitor 将待提交条目按时间戳放入 pending_log，用 pending_keys 排除本批重复上报。
+// summary 记录已应用的服务版本和去重信息，各通道的条目序号独立于该版本。
+// prepare_log 用 C_Log 持有原请求以便按发送方序号确认，命令写入则由 C_Command 应答。
+// check_sub 从订阅游标读取已提交增量，按严重程度筛选后推进到摘要版本的下一版。
+// external_log_to 单独跟踪本机对外输出进度，不能用它判定订阅者是否收到消息。
+// reopen_logs 只设置原子标记，实际关闭通道文件的工作留给后续文件输出。
 #ifndef CEPH_LOGMONITOR_H
 #define CEPH_LOGMONITOR_H
 
