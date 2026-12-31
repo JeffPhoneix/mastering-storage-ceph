@@ -120,7 +120,7 @@
 | 0052 | rgw · rgw_common | 2 | [24 RGW 协议入口与鉴权](24-gateway.md) | [rgw_common.h](../../src/rgw/rgw_common.h#L903) |
 | 0053 | rgw/driver/posix · zpp_bits | 1 | [25 对象网关写入与索引](25-put.md) | [zpp_bits.h](../../src/rgw/driver/posix/zpp_bits.h#L5214) |
 | 0054 | cls/rgw · cls_rgw | 1 | [27 对象类与服务端扩展](27-cls.md) | [cls_rgw.cc](../../src/cls/rgw/cls_rgw.cc#L3860) |
-| 0055 | crimson/os/seastore · 事务执行 · seastore | 2 | [29 SeaStore 的事务与回收](29-seastore.md) | [seastore.cc](../../src/crimson/os/seastore/seastore.cc#L2786) |
+| 0055 | crimson/os/seastore · 事务执行 · seastore | 2 | [29 SeaStore 的事务与回收](29-seastore.md) | [seastore.cc](../../src/crimson/os/seastore/seastore.cc#L2787) |
 | 0056 | crimson/os/seastore · 缓存与区间 · cache | 2 | [29 SeaStore 的事务与回收](29-seastore.md) | [cache.cc](../../src/crimson/os/seastore/cache.cc#L130) |
 | 0057 | crimson/os/seastore · 事务执行 · seastore_types | 2 | [29 SeaStore 的事务与回收](29-seastore.md) | [seastore_types.cc](../../src/crimson/os/seastore/seastore_types.cc#L1042) |
 | 0058 | mds · 集群状态 · MDSRank | 2 | [23 目录迁移、快照和隔离](23-migration.md) | [MDSRank.cc](../../src/mds/MDSRank.cc#L3293) |

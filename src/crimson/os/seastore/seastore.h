@@ -158,7 +158,7 @@ public:
       size_t len,
       uint32_t op_flags = 0) override final;
 
-    // 逐区间发起独立读取，按区间顺序拼接数据。
+    // 逐区间独立读取并顺序拼接，各段可能来自不同事务视图。
     read_errorator::future<ceph::bufferlist> readv(
       CollectionRef c,
       const ghobject_t& oid,
@@ -224,7 +224,7 @@ public:
     seastar::future<> set_collection_opts(CollectionRef c,
                                         const pool_opts_t& opts) override final;
 
-    // 接管已分离回调的事务，所在批次提交完成后通知上层。
+    // 接管已分离回调的事务，返回的 future 只确认所在批次的本地提交。
     seastar::future<> do_transaction_no_callbacks(
       CollectionRef ch,
       ceph::os::Transaction&& txn) override final;
@@ -342,7 +342,7 @@ public:
     void validate_devices();
     // 在一次批提交期间同时持有原始操作流和内部写事务。
     struct internal_context_t {
-      // 按队列顺序保存外部事务，迭代器借用其中的集合和对象表。
+      // 按队列顺序持有外部事务，供迭代器借用操作缓冲区并构造自己的集合和对象表。
       std::vector<ceph::os::Transaction> ext_transactions;
 
       // 移入两类事务的所有权，使解码与提交可安全跨越等待点。
@@ -386,7 +386,7 @@ public:
 
     // 事务数上限为零时不按个数封批。
     uint64_t batch_max_txns = 0;
-    // 编码字节上限为零时仍需检查日志最大写入长度。
+    // 零表示不限制编码字节数，追加第二条及后续事务时仍检查日志长度上限。
     uint64_t batch_max_bytes = 0;
 
     // 串行执行各批，整批成功后才通知该批每个请求。
@@ -421,7 +421,7 @@ public:
         [this, ch, src, op_type, begin_time, tname, cache_hint_flags
         ](auto &oid, auto &ret, auto &f)
       {
-        // 仅重试可重试冲突，其他错误由各读接口决定如何传递。
+        // 只有 EAGAIN 会重开读事务，已执行的用户回调不会随冲突撤销。
         return repeat_eagain([&, this, ch, src, tname, cache_hint_flags] {
           // 写事务不能复用这条无写门的重试路径。
           assert(src == Transaction::src_t::READ);
@@ -891,7 +891,7 @@ public:
     using omaptree_list_bare_ret = OMapManager::omap_list_bare_ret;
     // 异步列举允许上报事务中断或底层错误。
     using omaptree_list_ret = OMapManager::omap_list_ret;
-    // 从可选起点列举，是否包含边界和数量限制由配置指定。
+    // B 树按配置列举，日志型映射沿用日志管理器自身的范围和完成语义。
     omaptree_list_ret omaptree_list(
       Transaction& t,
       omap_root_t&& root,
@@ -914,7 +914,7 @@ public:
       omap_root_t&& root,
       const omap_keys_t& keys) const;
 
-    // 元组首项为真表示列举已完成，次项保存键值表。
+    // 首项为底层返回的完成标志，日志管理器即使已取完键值也返回假。
     using omap_values_paged_t = std::tuple<bool, omap_values_t>;
     // 排除指定起始键并取消默认数量限制后读取映射。
     base_iertr::future<omap_values_paged_t> omaptree_get_values(

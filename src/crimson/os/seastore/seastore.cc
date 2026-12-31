@@ -87,16 +87,17 @@ namespace {
 // the transaction is built. What it misses is handled in
 // TransactionManager::submit_transaction().
 // Per op, allow for the metadata extents it may write (split nodes).
-// 按外部事务编码字节和操作数估算写前空间，供取得写门前申请。
+// 写批用编码长度和操作数估算空间，建库和根元数据写入各按一次操作计。
 io_usage_t estimate_writer_usage(std::size_t bytes, std::size_t ops)
 {
-  // 每个操作另计 16 KiB 元数据预算，实际编码大小要到构造记录时才知道。
+  // 每个操作另留 16 KiB 给节点分裂等元数据开销。
   constexpr std::size_t METADATA_PER_OP = 16 << 10;
   const std::size_t usage_bytes = bytes + ops * METADATA_PER_OP;
   io_usage_t usage;
   // 同一估值分别用于日志内联空间和主清理器的空间检查。
   usage.inline_usage = usage_bytes;
   usage.cleaner_usage.main_usage = usage_bytes;
+  // 冷层预算保持为零，提交时再按延迟分配结果尝试补足。
   return usage;
 }
 
@@ -1036,7 +1037,7 @@ seastar::future<> SeaStore::Shard::do_gc()
   INFO("stopping background and running cleaner...");
   // 先等后台循环停止，避免与常规后台周期同时驱动同一清理器。
   co_await epm->stop_background();
-  // 只循环检查主清理器的清理条件，随机块清理器的该条件恒为假。
+  // 只检查主清理器，随机块后端的清理条件恒假，段式后端还要有可回收段并达到阈值。
   co_await epm->run_cleaner_until_done();
   // 此处不重启后台循环，显式清理与常规后台调度是两条入口。
   INFO("done");
@@ -1641,7 +1642,7 @@ SeaStore::Shard::list_objects(CollectionRef ch,
     RetType(std::vector<ghobject_t>(), start),
     std::move(limit),
     [this, ch, start, end, op_flags](auto& ret, auto& limit) {
-    // 冲突时重开读事务，重新获取集合的分裂信息。
+    // 冲突后按原始起止键重算区间，先前追加的对象和扣减后的额度仍保留。
     return repeat_eagain([this, ch, start, end, &limit, &ret, op_flags] {
       ++(shard_stats.repeat_read_num);
 
@@ -1982,7 +1983,7 @@ SeaStore::Shard::readv(
   DEBUG("cid={} oid={} op_flags=0x{:x} {} intervals",
         ch->get_cid(), _oid, op_flags, m.num_intervals());
 
-  // 在各次异步读取之间保留对象标识和累积缓冲区。
+  // 这里保存对象标识和累积缓冲区，区间集仍由调用方持有到遍历结束。
   return seastar::do_with(
     _oid,
     ceph::bufferlist{},
@@ -2288,7 +2289,7 @@ SeaStore::Shard::omap_iterate(
   assert(store_active);
   ++(shard_stats.read_num);
   ++(shard_stats.pending_read_num);
-  // 跨重试保留起始位置和已进入遍历回调的次数。
+  // 跨重试保留可变游标和取得节点后进入回调的次数，查节点时的冲突不计数。
   return seastar::do_with(
     std::move(start_from),
     uint32_t(0),
@@ -2474,7 +2475,7 @@ seastar::future<> SeaStore::Shard::do_transaction_no_callbacks(
   entry.journal_bytes = entry.bytes +
     entry.txn.get_num_ops() * 2 * primary_device->get_block_size();
   entry.enqueued = std::chrono::steady_clock::now();
-  // 调度可能立即移走队首，必须先从该条目的承诺取得等待端。
+  // 调度可能立即移走队首，先从该请求的 promise 取出 future。
   auto fut = entry.pr.get_future();
   DEBUG("enqueue cid={} queue_depth={} in_flight={}",
         _ch->get_cid(), pending_txns.size(), batch_in_flight);
@@ -2483,7 +2484,7 @@ seastar::future<> SeaStore::Shard::do_transaction_no_callbacks(
     // 在启动协程前同步置位，避免等待期间又启动第二个消费者。
     batch_in_flight = true;
     DEBUG("gate closed, starting dispatch");
-    // 调用者等待自己的承诺，调度协程独立负责排空整个分片队列。
+    // 调度协程负责排空分片队列，调用者只等本条请求的 future。
     std::ignore = dispatch_batches();
   }
   return fut;
@@ -2522,7 +2523,7 @@ std::vector<ceph::os::Transaction> SeaStore::Shard::build_next_batch(
     // 确认接纳后才累计事务字节和估计日志字节。
     batch_bytes += pending_txns.front().bytes;
     batch_journal_bytes += pending_txns.front().journal_bytes;
-    // 先移出事务及其承诺，再销毁队首条目。
+    // 先移出事务和对应的 promise，再销毁队首条目。
     auto e = std::move(pending_txns.front());
     pending_txns.pop_front();
     // 首项确定整批共用的数据特性。
@@ -2567,10 +2568,10 @@ seastar::future<> SeaStore::Shard::dispatch_batches()
     DEBUG("draining {} txns, committing batch ({} ops)",
           pending_txns_promises.size(), total_ops);
     add_batch_sample(pending_txns_promises.size(), total_bytes);
-    // 必须等整批内部事务提交完成，不能在出队或构造结束时通知成功。
+    // run_one_batch 先借用本协程的 batch，取得写门后才把事务移入批上下文。
     co_await run_one_batch(std::move(batch));
     DEBUG("committed batch of {} txns", pending_txns_promises.size());
-    // 逐个兑现本批承诺，外层随后才可执行各自的完成回调。
+    // 整批提交成功后逐个唤醒请求，跨核调用由外层回到发起核执行完成回调。
     for (auto& p : pending_txns_promises) {
       p.set_value();
     }
@@ -2616,7 +2617,7 @@ seastar::future<> SeaStore::Shard::run_one_batch(
   // 日志组批估值与写前空间预算用途不同，这里另计每个操作的元数据。
   const auto usage = estimate_writer_usage(total_bytes, total_ops);
   auto t_pre_reserve = seastar::lowres_clock::now();
-  // 后台清理也需要写门，先在门外等到空间可用。
+  // 写前预留串行执行，额度不足时撤销已取得的部分，在门外等需要写门的后台任务腾出空间。
   co_await transaction_manager->reserve_writer_usage(usage);
   auto reserve_wait = seastar::lowres_clock::now() - t_pre_reserve;
   // 作用域退出时归还预算，析构顺序使写门先释放。
@@ -2690,9 +2691,9 @@ seastar::future<> SeaStore::Shard::run_one_batch(
       // 到这里仅完成批内操作构造，尚未提交日志。
       DEBUGT("completed all {} ops", t, total_ops);
       auto submit_start = seastar::lowres_clock::now();
-      // 整批共用一次提交，事务管理器完成外置写和地址更新后才准备日志记录。
+      // 整批提交一次，段式后端的延迟外置写在更新映射前执行，随机块后端的预分配写在其后执行。
       co_await transaction_manager->submit_transaction(
-        // 传入已有预算，若估算不足则只尝试即时补足，不能持门等待清理。
+        // 持门期间只尝试即时补差，失败时记录超额并继续提交，原预算仍由本协程归还。
         *ctx.transaction, &usage);
       // 日志提交回调已完成缓存提交和日志尾更新，排序句柄也已完成。
       ctx.submit_time += seastar::lowres_clock::now() - submit_start;
@@ -2859,7 +2860,7 @@ SeaStore::Shard::_do_transaction_step(
   using onode_iertr = OnodeManager::get_onode_iertr::extend<
     crimson::ct_error::value_too_large>;
   // cid must stay a reference into the iterator: the async lookups outlive a local copy
-  // 集合引用指向外部事务的索引表，在异步节点查找期间保持有效。
+  // 集合和对象引用指向迭代器自己的索引表，外层等本步结束才推进或销毁迭代器。
   const coll_t &cid = i.get_cid(op->cid);
   // 命中缓存时用已完成的空结果进入公共分派路径。
   auto fut = onode_iertr::make_ready_future<OnodeRef>(OnodeRef());
@@ -3480,7 +3481,7 @@ SeaStore::Shard::_write(
   // the requested size fits.  Reject oversized writes here -- mirrors
   // the corresponding check in _zero() -- so the OSD returns EIO to the
   // client instead of aborting (and taking peer replicas with it).
-  // 末端超过对象上限时返回输入输出错误，批处理层仍会统一处理该错误。
+  // 越界时本层返回 EIO，若错误传到 run_one_batch 会终止进程，不能据此推断客户端收到 EIO。
   if (offset + len > max_object_size) {
     LOG_PREFIX(SeaStoreS::_write);
     ERRORT("0x{:x}~0x{:x} > 0x{:x}",
@@ -4339,9 +4340,9 @@ void SeaStore::Shard::init_managers()
   onode_manager.reset();
   shard_stats = {};
 
-  // 工厂按层选择清理器，日志优先采用缓存层后端，缺席时采用数据层后端。
+  // 有缓存设备时缓存层是主层，数据层是冷层，否则数据层独自承担主层职责。
   transaction_manager = make_transaction_manager(
-      // 段式日志和有界循环日志的选择在工厂内部完成，主设备还提供块大小。
+      // 主层采用段式后端时使用分段日志，采用随机块后端时使用有界循环日志。
       primary_device,
       cache_devices,
       data_devices,
@@ -4595,7 +4596,7 @@ SeaStore::Shard::omaptree_iterate(
       std::move(root),
       [&t, &start_from, callback](auto &manager, auto &root)
     {
-      // 起始位置按引用传入，键值回调交由具体管理器驱动。
+      // B 树遍历会回写游标，日志映射只读起点，冲突重入时可能再次交付已读键。
       return manager.omap_iterate(root, t, start_from, callback);
     });
   };
@@ -4631,7 +4632,7 @@ SeaStore::Shard::omaptree_list(
       std::optional<std::string>(std::nullopt),
       [&t, config](auto &manager, auto &root, auto &start, auto &end)
     {
-      // 由配置决定边界包含关系和单次列举限制。
+      // B 树按配置分页，日志管理器忽略配置并将完成标志固定为假。
       return manager.omap_list(root, t, start, end, config);
     });
   };
@@ -4785,7 +4786,7 @@ SeaStore::Shard::omaptree_clone(
       std::optional<std::string>(std::nullopt),
       [&t, &onode, &d_onode, this, type, FNAME](auto &start)
     {
-      // 列举配置排除起始键，保留每页最多 128 项的默认限制。
+      // 对 B 树排除起始键，沿用每页最多 128 项的默认限制。
       auto config = OMapManager::omap_list_config_t()
         .with_inclusive(false, false);
       // 每轮从源节点重新取得指定类型的根。
