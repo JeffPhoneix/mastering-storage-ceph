@@ -19,6 +19,7 @@
 
 // -----------------------------------------------------------------------------
 
+// 加载器在初始化前比对 Ceph 构建版本，版本不符就关闭动态库。
 const char *__ceph_plugin_version()
 {
   return CEPH_GIT_NICE_VER;
@@ -26,11 +27,14 @@ const char *__ceph_plugin_version()
 
 // -----------------------------------------------------------------------------
 
+// 以加载器传入的类型和名称注册工厂，供 Compressor::create 按同一对键查找。
 int __ceph_plugin_init(CephContext *cct,
                        const std::string& type,
                        const std::string& name)
 {
+  // 加载路径已持有当前上下文的注册表锁，add 要求调用方持锁。
   auto instance = cct->get_plugin_registry();
 
+  // 注册成功后由表保存插件，键已存在时原样返回 -EEXIST，保留原条目。
   return instance->add(type, name, new CompressionPluginZstd(cct));
 }
