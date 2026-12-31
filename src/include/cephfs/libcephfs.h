@@ -40,6 +40,7 @@ using CephContext = ceph::common::CephContext;
 extern "C" {
 #endif
 
+// 这组常量标识头文件接口版本，运行库的项目版本由 ceph_version 另行报告。
 #define LIBCEPHFS_VER_MAJOR 11
 #define LIBCEPHFS_VER_MINOR 1
 #define LIBCEPHFS_VER_EXTRA 0
@@ -58,6 +59,7 @@ extern "C" {
 /*
  * If using glibc check that file offset is 64-bit.
  */
+// 目录项跨库边界传递，调用方必须与库使用一致的文件偏移宽度。
 #if defined(__GLIBC__) && !defined(__USE_FILE_OFFSET64)
 # error libceph: glibc must define __USE_FILE_OFFSET64 or readdir results will be corrupted
 #endif
@@ -67,6 +69,7 @@ extern "C" {
  * in the interface, but shouldn't be re-typing it (and using different
  * C data types).
  */
+// C 接口用 NOSNAP 表示当前视图，旧布局按条带单元字节数、并行对象数和单对象容量描述文件。
 #ifndef __cplusplus
 
 #define CEPH_INO_ROOT  1
@@ -92,52 +95,82 @@ struct ceph_file_layout {
 struct CephContext;
 #endif /* ! __cplusplus */
 
+// 显式凭据描述本次文件操作的用户和组，挂载身份另由客户端配置确定。
 struct UserPerm;
 typedef struct UserPerm UserPerm;
 
+// 缓存中的 inode 可以跨多次打开共享，持有低层引用期间才可继续使用该指针。
 struct Inode;
 typedef struct Inode Inode;
 
+// 挂载句柄持有配置上下文、默认凭据和初始化后创建的客户端。
 struct ceph_mount_info;
+// 目录流保存遍历位置和目录引用，关闭时一并释放。
 struct ceph_dir_result;
 
 // user supplied key,value pair to be associated with a snapshot.
 // callers can supply an array of this struct via ceph_mksnap().
+// 创建快照可传入键值数组，查询返回的数组则由库分配。
 struct snap_metadata {
+  // 键是以空字符结尾的名称，在单个快照的元数据映射内标识一项。
   const char *key;
+  // 查询结果的值与键共用一块内存，不可单独释放。
   const char *value;
 };
 
+// 查询成功后按记录的数量读取键值，使用完毕由调用方交回缓冲区。
 struct snap_info {
+  // 快照编号用于区分同一目录在不同时间的视图。
   uint64_t id;
+  // 数量为零时没有可遍历的元数据项。
   size_t nr_snap_metadata;
+  // 查询前宜将结构清零，空结果路径不会给数组指针重新赋值。
   struct snap_metadata *snap_metadata;
 };
 
+// 目录差异中的名字要结合所属快照解读。
 struct ceph_snapdiff_entry_t {
+  // 保存本轮读出的目录项，供调用方逐项比较。
   struct dirent dir_entry;
+  // 标识该条目来自哪一个快照视图。
   uint64_t snapid; //should be snapid_t but prefer not to exposure it
 };
 
+// 完成上下文保存此结构的指针，提交前须填好各项并保持有效直至回调。
 struct ceph_ll_io_info {
+  // 读数据复制完并写好结果后调用，参数仍是提交时的结构地址。
   void (*callback) (struct ceph_ll_io_info *cb_info);
+  // 应用可在这里保存请求状态，完成时通过原结构取回。
   void *priv; // private for caller
+  // 向量读写使用仍处于打开状态的低层句柄。
   struct Fh *fh;
+  // 异步读完成时才按顺序填充各段，向量和目标缓冲区都要保持有效。
   const struct iovec *iov;
+  // 表示向量元素个数，负数会被拒绝。
   int iovcnt;
+  // 文件起点以字节计，负偏移走句柄当前位置路径。
   int64_t off;
+  // 完成时记录实际传输字节数或负错误码，同步操作成功时为零。
   int64_t result;
+  // 为真时收集各段写入文件，为假时把读取结果分散到各段。
   bool write;
+  // 请求在写入之后追加同步阶段。
   bool fsync;
+  // 只同步数据时跳过普通完整同步对脏元数据和未安全确认请求的等待。
   bool syncdataonly;
 };
 
+// 密钥标识用于找到内存中的密钥，接口按标识查询状态或请求移除。
 struct ceph_fscrypt_key_identifier;
+// 查询参数同时承载待查标识和返回的密钥状态。
 struct fscrypt_get_key_status_arg;
+// 目录策略记录加密方式和主密钥标识。
 struct fscrypt_policy_v2;
+// 移除请求通过参数结构指定要移除的密钥。
 struct fscrypt_remove_key_arg;
 
 /* setattr mask bits (up to an int in size) */
+// 更新掩码选择待写字段，低层权限检查还用 NOW 位区分设为当前时间和指定任意时间。
 #ifndef CEPH_SETATTR_MODE
 #define CEPH_SETATTR_MODE		(1 << 0)
 #define CEPH_SETATTR_UID		(1 << 1)
@@ -157,6 +190,7 @@ struct fscrypt_remove_key_arg;
 #endif
 
 /* define error codes for the mount function*/
+// 初始化分阶段保留失败原因，建监视器映射、创建客户端和启动消息服务失败时返回相应负值。
 # define CEPHFS_ERROR_MON_MAP_BUILD 1000
 # define CEPHFS_ERROR_NEW_CLIENT 1002
 # define CEPHFS_ERROR_MESSENGER_START 1003
@@ -177,6 +211,7 @@ struct fscrypt_remove_key_arg;
  * @param ngids number of gids in supplemental grouplist
  * @param gidlist array of gid_t's in the list of groups
  */
+// 凭据借用附加组数组，创建失败返回空指针，数组仍由调用者管理。
 UserPerm *ceph_userperm_new(uid_t uid, gid_t gid, int ngids, gid_t *gidlist);
 
 /**
@@ -187,6 +222,7 @@ UserPerm *ceph_userperm_new(uid_t uid, gid_t gid, int ngids, gid_t *gidlist);
  * Currently this just frees the object. Note that the gidlist array is not
  * freed. The caller must do so if it's necessary.
  */
+// 只销毁自行创建的凭据，附加组数组须由其所有者另行释放。
 void ceph_userperm_destroy(UserPerm *perm);
 
 /**
@@ -199,6 +235,7 @@ void ceph_userperm_destroy(UserPerm *perm);
  *
  * Unlike with ceph_userperm_new, this object should not be freed.
  */
+// 返回挂载句柄内部的默认凭据，不能交给凭据销毁接口。
 struct UserPerm *ceph_mount_perms(struct ceph_mount_info *cmount);
 
 /**
@@ -213,6 +250,7 @@ struct UserPerm *ceph_mount_perms(struct ceph_mount_info *cmount);
  *
  * Returns 0 on success, and -EISCONN if the cmount is already mounted.
  */
+// 初始化会选取默认身份，须在初始化后、挂载前拷入替代凭据。
 int ceph_mount_perms_set(struct ceph_mount_info *cmount, UserPerm *perm);
 
 /**
@@ -232,6 +270,7 @@ int ceph_mount_perms_set(struct ceph_mount_info *cmount, UserPerm *perm);
  * @param minor where to store the minor version number
  * @param patch where to store the extra version number
  */
+// 返回项目版本字符串，各数字输出指针可分别省略。
 const char *ceph_version(int *major, int *minor, int *patch);
 
 /**
@@ -244,6 +283,7 @@ const char *ceph_version(int *major, int *minor, int *patch);
  *           pass in NULL, and the id will be the process id of the client.
  * @returns 0 on success, negative error code on failure
  */
+// 按客户端标识建立上下文和挂载句柄，成功后仍须挂载才能按路径访问文件。
 int ceph_create(struct ceph_mount_info **cmount, const char * const id);
 
 /**
@@ -256,6 +296,7 @@ int ceph_create(struct ceph_mount_info **cmount, const char * const id);
  * @param conf reuse this pre-existing CephContext config
  * @returns 0 on success, negative error code on failure
  */
+// 复用配置上下文时新挂载句柄持有独立引用，销毁句柄时归还。
 #ifdef __cplusplus
 int ceph_create_with_context(struct ceph_mount_info **cmount, CephContext *conf);
 #else
@@ -275,6 +316,7 @@ typedef void *rados_t;
  * @param cluster reference to already-initialized librados handle
  * @returns 0 on success, negative error code on failure
  */
+// 从已有 RADOS 实例取得配置上下文，新句柄仍有自己的挂载状态。
 int ceph_create_from_rados(struct ceph_mount_info **cmount, rados_t cluster);
 
 /**
@@ -282,6 +324,7 @@ int ceph_create_from_rados(struct ceph_mount_info **cmount, rados_t cluster);
  *
  * @returns 0 on success, negative error code on failure
  */
+// 建立监视器和消息连接并初始化 Client，随后才可注册低层回调。
 int ceph_init(struct ceph_mount_info *cmount);
 
 /**
@@ -299,6 +342,7 @@ int ceph_init(struct ceph_mount_info *cmount);
  * @param cmount the mount info handle
  * @returns 0 on success, negative error code on failure
  */
+// 挂载前选定文件系统名称，空指针无效，已挂载时拒绝切换。
 int ceph_select_filesystem(struct ceph_mount_info *cmount, const char *fs_name);
 
 
@@ -314,6 +358,7 @@ int ceph_select_filesystem(struct ceph_mount_info *cmount, const char *fs_name);
  * 	       be "/".  Passing in NULL is equivalent to "/".
  * @returns 0 on success, negative error code on failure
  */
+// 必要时先初始化，再用默认凭据挂载指定子树，Client 挂载失败会清理本轮资源。
 int ceph_mount(struct ceph_mount_info *cmount, const char *root);
 
 /**
@@ -323,10 +368,13 @@ int ceph_mount(struct ceph_mount_info *cmount, const char *root);
  * function returns that value. If the ceph_mount_info does not refer to a
  * mounted filesystem, this returns a negative error code.
  */
+// 仅已挂载时可取文件系统标识，未连接返回 -ENOTCONN。
 int64_t ceph_get_fs_cid(struct ceph_mount_info *cmount);
 
+// 回调接收命令结果、两段带长度的输出和用户上下文，需留存的内容应在回调内复制。
 typedef void (*libcephfs_c_completion_t)(int rc, const void* out, size_t outlen, const void* outs, size_t outslen, void* ud);
 
+// 客户端须已初始化，提交失败直接返回并销毁上下文，受理后由回调报告结果。
 int ceph_mds_command2(struct ceph_mount_info *cmount,
     const char *mds_spec,
     const char **cmd,
@@ -354,6 +402,7 @@ int ceph_mds_command2(struct ceph_mount_info *cmount,
  * @return 0 on success, negative error code on failure
  *
  */
+// 等待远端命令完成后分别复制数据和状态文本，两段输出都应按长度读取。
 int ceph_mds_command(struct ceph_mount_info *cmount,
     const char *mds_spec,
     const char **cmd,
@@ -365,6 +414,7 @@ int ceph_mds_command(struct ceph_mount_info *cmount,
 /**
  * Free a buffer, such as those used for output arrays from ceph_mds_command
  */
+// 释放库分配的命令输出缓冲区，传空指针无需特殊处理。
 void ceph_buffer_free(char *buf);
 
 /**
@@ -373,6 +423,7 @@ void ceph_buffer_free(char *buf);
  * @param cmount the mount handle
  * @return 0 on success, negative error code on failure
  */
+// 卸载会关闭客户端资源但保留挂载句柄，未挂载时返回 -ENOTCONN。
 int ceph_unmount(struct ceph_mount_info *cmount);
 
 /**
@@ -381,6 +432,7 @@ int ceph_unmount(struct ceph_mount_info *cmount);
  * @param cmount the mount handle
  * @return 0 on success, negative error code on failure
  */
+// 已挂载时中止连接并清除挂载标记，句柄本身仍由调用者持有。
 int ceph_abort_conn(struct ceph_mount_info *cmount);
 
 /**
@@ -392,6 +444,7 @@ int ceph_abort_conn(struct ceph_mount_info *cmount);
  * @param cmount the mount handle
  * @return 0 on success, negative error code on failure.
  */
+// 仅销毁未挂载的句柄，返回 -EISCONN 时原挂载仍存在。
 int ceph_release(struct ceph_mount_info *cmount);
 
 /**
@@ -402,6 +455,7 @@ int ceph_release(struct ceph_mount_info *cmount);
  *
  * @param cmount the mount handle to shutdown
  */
+// 一并关闭挂载和销毁句柄，返回后不能再通过原指针访问。
 void ceph_shutdown(struct ceph_mount_info *cmount);
 
 /**
@@ -412,6 +466,7 @@ void ceph_shutdown(struct ceph_mount_info *cmount);
  * @returns 0 on success, a negative error code on failure
  * @note the returned addrs should be free by the caller
  */
+// 初始化后可取消息服务的地址字符串副本，用完需释放。
 int ceph_getaddrs(struct ceph_mount_info *cmount, char** addrs);
 
 /**
@@ -423,6 +478,7 @@ int ceph_getaddrs(struct ceph_mount_info *cmount, char** addrs);
  * @param cmount the mount handle
  * @returns instance global id
  */
+// 返回客户端实例号，尚未初始化时返回零。
 uint64_t ceph_get_instance_id(struct ceph_mount_info *cmount);
 
 /**
@@ -431,6 +487,7 @@ uint64_t ceph_get_instance_id(struct ceph_mount_info *cmount);
  * @param cmount the ceph mount handle to get the context from.
  * @returns the CephContext associated with the mount handle.
  */
+// 借用挂载句柄持有的配置上下文，不能据此判断是否已挂载。
 #ifdef __cplusplus
 CephContext *ceph_get_mount_context(struct ceph_mount_info *cmount);
 #else
@@ -441,6 +498,7 @@ struct CephContext *ceph_get_mount_context(struct ceph_mount_info *cmount);
  *
  * Return non-zero value if mounted. Otherwise, zero.
  */
+// 读取本句柄的挂载标记，初始化成功不等于已经挂载。
 int ceph_is_mounted(struct ceph_mount_info *cmount);
 
 /** @} init */
@@ -459,6 +517,7 @@ int ceph_is_mounted(struct ceph_mount_info *cmount);
  * @param path_list the configuration file path
  * @returns 0 on success, negative error code on failure
  */
+// 解析配置文件列表成功后才应用变更，解析错误直接返回。
 int ceph_conf_read_file(struct ceph_mount_info *cmount, const char *path_list);
 
 /**
@@ -469,6 +528,7 @@ int ceph_conf_read_file(struct ceph_mount_info *cmount, const char *path_list);
  * @param argv the argument list
  * @returns 0 on success, negative error code on failure
  */
+// 从参数向量提取客户端选项，解析失败时返回错误。
 int ceph_conf_parse_argv(struct ceph_mount_info *cmount, int argc, const char **argv);
 
 /**
@@ -486,6 +546,7 @@ int ceph_conf_parse_argv(struct ceph_mount_info *cmount, int argc, const char **
  * @param var name of the environment variable to read
  * @returns 0 on success, negative error code on failure
  */
+// 按客户端模块解析指定环境变量并应用配置变更。
 int ceph_conf_parse_env(struct ceph_mount_info *cmount, const char *var);
 
 /** Sets a configuration value from a string.
@@ -496,6 +557,7 @@ int ceph_conf_parse_env(struct ceph_mount_info *cmount, const char *var);
  * 
  * @returns 0 on success, negative error code otherwise.
  */
+// 选项值通过配置层校验后才应用到当前上下文。
 int ceph_conf_set(struct ceph_mount_info *cmount, const char *option, const char *value);
 
 /** Set mount timeout.
@@ -505,6 +567,7 @@ int ceph_conf_set(struct ceph_mount_info *cmount, const char *option, const char
  *
  * @returns 0 on success, negative error code otherwise.
  */
+// 挂载前按秒设置客户端挂载超时，已挂载时返回 -EINVAL。
 int ceph_set_mount_timeout(struct ceph_mount_info *cmount, uint32_t timeout);
 
 /**
@@ -516,6 +579,7 @@ int ceph_set_mount_timeout(struct ceph_mount_info *cmount, uint32_t timeout);
  * @param len the length of the buffer.
  * @returns the size of the buffer filled in with the value, or negative error code on failure
  */
+// 调用者提供接收配置值的缓冲区，空指针会被拒绝。
 int ceph_conf_get(struct ceph_mount_info *cmount, const char *option, char *buf, size_t len);
 
 /** @} config */
@@ -537,6 +601,7 @@ int ceph_conf_get(struct ceph_mount_info *cmount, const char *option, char *buf,
  * @param stbuf the file system statistics filled in by this function.
  * @return 0 on success, negative error code otherwise.
  */
+// 用默认凭据查询路径所在文件系统的容量和空间统计。
 int ceph_statfs(struct ceph_mount_info *cmount, const char *path, struct statvfs *stbuf);
 
 /**
@@ -545,6 +610,7 @@ int ceph_statfs(struct ceph_mount_info *cmount, const char *path, struct statvfs
  * @param cmount the ceph mount handle to use for performing the sync_fs.
  * @returns 0 on success or negative error code on failure.
  */
+// 同步挂载范围内的待提交变更，单个文件可用 ceph_fsync。
 int ceph_sync_fs(struct ceph_mount_info *cmount);
 
 /**
@@ -553,6 +619,7 @@ int ceph_sync_fs(struct ceph_mount_info *cmount);
  * @param cmount the ceph mount to get the current working directory for.
  * @returns the path to the current working directory
  */
+// 借用挂载内保存的路径字符串，当前目录被删除后可能仍返回原路径。
 const char* ceph_getcwd(struct ceph_mount_info *cmount);
 
 /**
@@ -562,6 +629,7 @@ const char* ceph_getcwd(struct ceph_mount_info *cmount);
  * @param path the path to the working directory to change into.
  * @returns 0 on success, negative error code otherwise.
  */
+// 成功切换后刷新挂载保存的工作目录，后续相对路径从新位置解析。
 int ceph_chdir(struct ceph_mount_info *cmount, const char *path);
 
 /** @} fsops */
@@ -582,6 +650,7 @@ int ceph_chdir(struct ceph_mount_info *cmount, const char *path);
  * @param dirpp the directory result pointer structure to fill in.
  * @returns 0 on success or negative error code otherwise.
  */
+// 按默认凭据打开目录，成功取得的目录流须在卸载前关闭。
 int ceph_opendir(struct ceph_mount_info *cmount, const char *name, struct ceph_dir_result **dirpp);
 
 /**
@@ -592,6 +661,7 @@ int ceph_opendir(struct ceph_mount_info *cmount, const char *name, struct ceph_d
  * @param dirpp the directory result pointer structure to fill in
  * @returns 0 on success or negative error code otherwise
  */
+// 成功后目录流接管该描述符，关闭目录流时会一并关闭它。
 int ceph_fdopendir(struct ceph_mount_info *cmount, int dirfd, struct ceph_dir_result **dirpp);
 
 /**
@@ -601,6 +671,7 @@ int ceph_fdopendir(struct ceph_mount_info *cmount, int dirfd, struct ceph_dir_re
  * @param dirp the directory result pointer (set by ceph_opendir) to close
  * @returns 0 on success or negative error code on failure.
  */
+// 清除遍历缓冲、归还目录引用并销毁目录流。
 int ceph_closedir(struct ceph_mount_info *cmount, struct ceph_dir_result *dirp);
 
 /**
@@ -613,6 +684,7 @@ int ceph_closedir(struct ceph_mount_info *cmount, struct ceph_dir_result *dirp);
  *          is empty.  This pointer should not be freed by the caller, and is only safe to
  *          access between return and the next call to ceph_readdir or ceph_closedir.
  */
+// 返回目录流内部的条目，下一次读取会复用，空指针时结合 errno 区分错误和结束。
 struct dirent * ceph_readdir(struct ceph_mount_info *cmount, struct ceph_dir_result *dirp);
 
 /**
@@ -625,6 +697,7 @@ struct dirent * ceph_readdir(struct ceph_mount_info *cmount, struct ceph_dir_res
  * @returns 1 if the next entry was filled in, 0 if the end of the directory stream was reached,
  *          and a negative error code on failure.
  */
+// 向调用方复制一项返回一，到末尾返回零，出错返回负值。
 int ceph_readdir_r(struct ceph_mount_info *cmount, struct ceph_dir_result *dirp, struct dirent *de);
 
 /**
@@ -642,10 +715,12 @@ int ceph_readdir_r(struct ceph_mount_info *cmount, struct ceph_dir_result *dirp,
  * @returns 1 if the next entry was filled in, 0 if the end of the directory stream was reached,
  *          and a negative error code on failure.
  */
+// 同步取目录项和所需属性，若还接收 inode 引用，用完须通过低层接口归还。
 int ceph_readdirplus_r(struct ceph_mount_info *cmount, struct ceph_dir_result *dirp, struct dirent *de,
 		       struct ceph_statx *stx, unsigned want, unsigned flags, struct Inode **out);
 
 /* attr mask bits (up to an int in size) */
+// 第二版目录差异接口用这些位指定还要比较哪些元数据字段。
 #ifndef CEPH_SNAPDIFF_MODE
 #define CEPH_SNAPDIFF_MODE		(1 << 0)
 #define CEPH_SNAPDIFF_UID		(1 << 1)
@@ -658,36 +733,51 @@ int ceph_readdirplus_r(struct ceph_mount_info *cmount, struct ceph_dir_result *d
 #define CEPH_SNAPDIFF_BTIME		(1 << 8)
 #endif
 
+// 两个目录流分别推进主目录扫描和标识对照快照。
 struct ceph_snapdiff_info
 {
+  // 读差异和关闭目录时都要求原挂载仍有效。
   struct ceph_mount_info* cmount;
+  // 从主目录流的当前位置继续读取差异条目。
   struct ceph_dir_result* dir1;    // primary dir entry to build snapdiff for.
+  // 另一视图缺少目标目录时可借其父目录确定快照号。
   struct ceph_dir_result* dir_aux; // aux dir entry to identify the second snapshot.
                                    // Can point to the parent dir entry if entry-in-question
                                    // doesn't exist in the second snapshot
 };
 
 // Opaque handle for the snapdiff2 stream.
+// 第二版把目录流和比较掩码一并封装，由对应的关闭函数销毁。
 struct ceph_snapdiff_info2;
 
+// 文件差异扫描的内部状态由客户端维护，调用方只传回指针。
 struct ceph_file_blockdiff_result;
 
 // blockdiff stream handle
+// 跨多次请求保存同一对快照文件的扫描进度。
 struct ceph_file_blockdiff_info
 {
+  // 后续取批次时从原挂载取得客户端和默认凭据。
   struct ceph_mount_info* cmount;
+  // 指向含两个文件描述符和下一轮扫描索引的状态。
   struct ceph_file_blockdiff_result* blockp;
 };
 
 // set of file block diff's
+// 描述可能变化的文件逻辑区间，可覆盖未实际变化的数据。
 struct cblock
 {
+  // 从文件起点算起的字节偏移。
   uint64_t offset;
+  // 从该偏移起需重新检查的字节数。
   uint64_t len;
 };
+// 每次取回一批区间，数组寿命独立于扫描句柄。
 struct ceph_file_blockdiff_changedblocks
 {
+  // 本批区间条数，不能据此推算下一轮扫描位置。
   uint64_t num_blocks;
+  // 非空批次由库分配连续数组，消费后须释放。
   struct cblock *b;
 };
 
@@ -703,6 +793,7 @@ struct ceph_file_blockdiff_changedblocks
                    retrieval via ceph_file_blockdiff().
  * @returns 0 on success and negative error code otherwise
  */
+// 用同一相对路径打开两个快照视图，为分批扫描建立状态。
 int ceph_file_blockdiff_init(struct ceph_mount_info* cmount,
                              const char* root_path,
                              const char* rel_path,
@@ -723,6 +814,7 @@ int ceph_file_blockdiff_init(struct ceph_mount_info* cmount,
  * @param blocks next set of file blockdiff's (offset, length)
  * @returns 0 or 1 on success and negative error code otherwise
  */
+// 按服务端返回的索引推进，布局或权威 MDS 不同时可能报告整个文件。
 int ceph_file_blockdiff(struct ceph_file_blockdiff_info* info,
                         struct ceph_file_blockdiff_changedblocks* blocks);
 /**
@@ -731,6 +823,7 @@ int ceph_file_blockdiff(struct ceph_file_blockdiff_info* info,
  * @param blocks file block diff's from ceph_file_blockdiff()
  * @returns None
  */
+// 释放本批数组并把指针和数量清零，不结束扫描。
 void ceph_free_file_blockdiff_buffer(struct ceph_file_blockdiff_changedblocks* blocks);
 
 /**
@@ -739,6 +832,7 @@ void ceph_free_file_blockdiff_buffer(struct ceph_file_blockdiff_changedblocks* b
  * @param info blockdiff stream handle
  * @returns 0 on success and negative error code otherwise
  */
+// 在挂载有效时结束扫描并释放所持文件资源，已取出的数组另行释放。
 int ceph_file_blockdiff_finish(struct ceph_file_blockdiff_info* info);
 
 /**
@@ -753,6 +847,7 @@ int ceph_file_blockdiff_finish(struct ceph_file_blockdiff_info* info);
               retrieval via ceph_readdir_snapdiff
  * @returns 0 on success and negative error code otherwise
  */
+// 建立两侧目录流，打开中途失败时会关闭已经取得的目录流。
 int ceph_open_snapdiff(struct ceph_mount_info* cmount,
                        const char* root_path,
                        const char* rel_path,
@@ -773,6 +868,7 @@ int ceph_open_snapdiff(struct ceph_mount_info* cmount,
               retrieval via ceph_readdir_snapdiff2
  * @returns 0 on success and negative error code otherwise
  */
+// 由库分配第二版句柄并保存比较掩码，成功后用对应版本关闭。
 int ceph_open_snapdiff2(struct ceph_mount_info* cmount,
                         const char* root_path,
                         const char* rel_path,
@@ -791,6 +887,7 @@ int ceph_open_snapdiff2(struct ceph_mount_info* cmount,
  * @returns >0 on success, 0 if no more entries in the stream and negative
  *          error code otherwise
  */
+// 每次读一条差异，旧接口传零掩码，不额外指定要比较的属性。
 int ceph_readdir_snapdiff(struct ceph_snapdiff_info* snapdiff,
                           struct ceph_snapdiff_entry_t* out);
 
@@ -804,6 +901,7 @@ int ceph_readdir_snapdiff(struct ceph_snapdiff_info* snapdiff,
  * @returns >0 on success, 0 if no more entries in the stream and negative
  *          error code otherwise
  */
+// 读取时沿用打开时保存的比较掩码，挂载失效会返回 -ENOTCONN。
 int ceph_readdir_snapdiff2(struct ceph_snapdiff_info2* snapdiff,
                            struct ceph_snapdiff_entry_t* out);
 
@@ -813,6 +911,7 @@ int ceph_readdir_snapdiff2(struct ceph_snapdiff_info2* snapdiff,
  * @param info snapdiff stream handle opened via ceph_open_snapdiff()
  * @returns 0 on success and negative error code otherwise
  */
+// 依次关闭辅助和主目录流，再清空调用方结构中的指针。
 int ceph_close_snapdiff(struct ceph_snapdiff_info* snapdiff);
 
 /**
@@ -821,6 +920,7 @@ int ceph_close_snapdiff(struct ceph_snapdiff_info* snapdiff);
  * @param info snapdiff stream handle opened via ceph_open_snapdiff2()
  * @returns 0 on success and negative error code otherwise
  */
+// 关闭内嵌目录流并释放第二版句柄，不能再用它继续扫描。
 int ceph_close_snapdiff2(struct ceph_snapdiff_info2* snapdiff);
 
 /**
@@ -834,6 +934,7 @@ int ceph_close_snapdiff2(struct ceph_snapdiff_info2* snapdiff);
  * @returns the length of the buffer that was filled in, will always be multiples of sizeof(struct dirent), or a
  *          negative error code.  If the buffer is not large enough for a single entry, -ERANGE is returned.
  */
+// 按完整目录项填充缓冲区，连一项都放不下时返回 -ERANGE。
 int ceph_getdents(struct ceph_mount_info *cmount, struct ceph_dir_result *dirp, char *name, int buflen);
 
 /**
@@ -847,6 +948,7 @@ int ceph_getdents(struct ceph_mount_info *cmount, struct ceph_dir_result *dirp, 
  * @returns the length of the buffer filled in with entry names, or a negative error code on failure.
  *          If the buffer isn't large enough for a single entry, -ERANGE is returned.
  */
+// 仅打包逐个以空字符结尾的名称，返回已占用的字节数。
 int ceph_getdnames(struct ceph_mount_info *cmount, struct ceph_dir_result *dirp, char *name, int buflen);
 
 /**
@@ -855,6 +957,7 @@ int ceph_getdnames(struct ceph_mount_info *cmount, struct ceph_dir_result *dirp,
  * @param cmount the ceph mount handle to use for performing the rewinddir.
  * @param dirp the directory stream pointer to rewind.
  */
+// 重置该目录流的遍历位置，下次从头读取。
 void ceph_rewinddir(struct ceph_mount_info *cmount, struct ceph_dir_result *dirp);
 
 /**
@@ -866,6 +969,7 @@ void ceph_rewinddir(struct ceph_mount_info *cmount, struct ceph_dir_result *dirp
  *          by ceph_telldir do not have a particular order (cannot be compared with
  *          inequality).
  */
+// 保存可交还给同一目录流的遍历位置，不能按文件字节偏移运算。
 int64_t ceph_telldir(struct ceph_mount_info *cmount, struct ceph_dir_result *dirp);
 
 /**
@@ -877,6 +981,7 @@ int64_t ceph_telldir(struct ceph_mount_info *cmount, struct ceph_dir_result *dir
  *        a value returned by telldir.  Note that this value does not refer to the nth
  *        entry in a directory, and can not be manipulated with plus or minus.
  */
+// 用此前记录的位置恢复目录遍历，挂载失效时直接返回。
 void ceph_seekdir(struct ceph_mount_info *cmount, struct ceph_dir_result *dirp, int64_t offset);
 
 /**
@@ -888,6 +993,7 @@ void ceph_seekdir(struct ceph_mount_info *cmount, struct ceph_dir_result *dirp, 
  * @param mode the permissions the directory should have once created.
  * @returns 0 on success or a negative return code on error.
  */
+// 按挂载默认身份创建末级目录，缺失的父目录需另行建立。
 int ceph_mkdir(struct ceph_mount_info *cmount, const char *path, mode_t mode);
 
 /**
@@ -899,6 +1005,7 @@ int ceph_mkdir(struct ceph_mount_info *cmount, const char *path, mode_t mode);
  * @param mode the permissions the directory should have once created.
  * @returns 0 on success or a negative return code on error.
  */
+// 从目录描述符解析相对路径，避免依赖当前工作目录。
 int ceph_mkdirat(struct ceph_mount_info *cmount, int dirfd, const char *relpath, mode_t mode);
 
 /**
@@ -913,6 +1020,7 @@ int ceph_mkdirat(struct ceph_mount_info *cmount, int dirfd, const char *relpath,
  * @param nr_snap_metadata number of snap metadata struct entries
  * @returns 0 on success or a negative return code on error.
  */
+// 先把指定数量的键值插入映射再创建快照，重复键保留第一次插入的值。
 int ceph_mksnap(struct ceph_mount_info *cmount, const char *path, const char *name,
                 mode_t mode, struct snap_metadata *snap_metadata, size_t nr_snap_metadata);
 
@@ -925,6 +1033,7 @@ int ceph_mksnap(struct ceph_mount_info *cmount, const char *path, const char *na
  * @param name snapshot name
  * @returns 0 on success or a negative return code on error.
  */
+// 在指定目录的快照视图中删除具名快照，并检查快照目录可见性。
 int ceph_rmsnap(struct ceph_mount_info *cmount, const char *path, const char *name);
 
 /**
@@ -939,6 +1048,7 @@ int ceph_rmsnap(struct ceph_mount_info *cmount, const char *path, const char *na
  *        update or remove.
  * @returns 0 on success or a negative return value on error.
  */
+// 路径须指向快照，操作位组合不合法或目标为当前视图时返回 -EINVAL。
 int ceph_do_snap_md_op(struct ceph_mount_info* cmount, const char* path,
                        const char* md_key, const char* md_val,
                        const unsigned int op_flag);
@@ -952,6 +1062,7 @@ int ceph_do_snap_md_op(struct ceph_mount_info* cmount, const char* path,
  * @param mode the permissions the directory should have once created.
  * @returns 0 on success or a negative return code on error.
  */
+// 逐级建立路径中缺失的目录，供父目录尚未就绪时使用。
 int ceph_mkdirs(struct ceph_mount_info *cmount, const char *path, mode_t mode);
 
 /**
@@ -961,6 +1072,7 @@ int ceph_mkdirs(struct ceph_mount_info *cmount, const char *path, mode_t mode);
  * @param path the path of the directory to remove.
  * @returns 0 on success or a negative return code on error.
  */
+// 对目录执行移除操作，普通文件应走解除链接接口。
 int ceph_rmdir(struct ceph_mount_info *cmount, const char *path);
 
 /** @} dir */
@@ -980,6 +1092,7 @@ int ceph_rmdir(struct ceph_mount_info *cmount, const char *path);
  * @param newname the path to the new file/directory to link from.
  * @returns 0 on success or a negative return code on error.
  */
+// 为已有 inode 增加名字，两个目录项共享文件内容。
 int ceph_link(struct ceph_mount_info *cmount, const char *existing, const char *newname);
 
 /**
@@ -991,6 +1104,7 @@ int ceph_link(struct ceph_mount_info *cmount, const char *existing, const char *
  * @param size the length of the buffer
  * @returns number of bytes copied on success or negative error code on failure
  */
+// 读取符号链接保存的目标文本，按返回字节数取用，不能假定有结尾空字符。
 int ceph_readlink(struct ceph_mount_info *cmount, const char *path, char *buf, int64_t size);
 
 /**
@@ -1003,6 +1117,7 @@ int ceph_readlink(struct ceph_mount_info *cmount, const char *path, char *buf, i
  * @param size the length of the buffer
  * @returns number of bytes copied on success or negative error code on failure
  */
+// 以目录描述符为起点查找链接本身，缓冲区容量按字节给出。
 int ceph_readlinkat(struct ceph_mount_info *cmount, int dirfd, const char *relpath, char *buf,
                     int64_t size);
 
@@ -1014,6 +1129,7 @@ int ceph_readlinkat(struct ceph_mount_info *cmount, int dirfd, const char *relpa
  * @param newname the path to the new file/directory to link from.
  * @returns 0 on success or a negative return code on failure.
  */
+// 将目标路径作为链接内容保存在新名字下，创建时无需打开目标。
 int ceph_symlink(struct ceph_mount_info *cmount, const char *existing, const char *newname);
 
 /**
@@ -1025,6 +1141,7 @@ int ceph_symlink(struct ceph_mount_info *cmount, const char *existing, const cha
  * @param newname the path to the new file/directory to link from.
  * @returns 0 on success or a negative return code on failure.
  */
+// 目录描述符定位新链接的创建位置，目标文本仍由调用者给出。
 int ceph_symlinkat(struct ceph_mount_info *cmount, const char *existing, int dirfd,
                    const char *newname);
 
@@ -1045,6 +1162,7 @@ int ceph_symlinkat(struct ceph_mount_info *cmount, const char *existing, int dir
  * @param path the path of the file, link or directory.
  * @returns 0 on success or negative error code on failure.
  */
+// 仅用当前凭据检查删除权限，随后真正删除时目录状态仍可能发生变化。
 int ceph_may_delete(struct ceph_mount_info *cmount, const char *path);
 
 /**
@@ -1055,6 +1173,7 @@ int ceph_may_delete(struct ceph_mount_info *cmount, const char *path);
  * @param path the path of the file or link to unlink.
  * @returns 0 on success or negative error code on failure.
  */
+// 移除指定名字，其他硬链接或打开句柄仍可能持有该文件。
 int ceph_unlink(struct ceph_mount_info *cmount, const char *path);
 
 /**
@@ -1068,6 +1187,7 @@ int ceph_unlink(struct ceph_mount_info *cmount, const char *path);
  * @param flags bitfield that can be used to set AT_* modifier flags (only AT_REMOVEDIR)
  * @returns 0 on success or negative error code on failure.
  */
+// 相对目录描述符删除条目，指定 AT_REMOVEDIR 时按目录处理。
 int ceph_unlinkat(struct ceph_mount_info *cmount, int dirfd, const char *relpath, int flags);
 
 /**
@@ -1078,6 +1198,7 @@ int ceph_unlinkat(struct ceph_mount_info *cmount, int dirfd, const char *relpath
  * @param to the new name of the file or directory
  * @returns 0 on success or negative error code on failure.
  */
+// 在同一挂载内移动名字，由客户端协调源与目标目录项的更新。
 int ceph_rename(struct ceph_mount_info *cmount, const char *from, const char *to);
 
 /**
@@ -1090,6 +1211,7 @@ int ceph_rename(struct ceph_mount_info *cmount, const char *from, const char *to
  * @param flags bitfield that can be used to set AT_* modifier flags (AT_STATX_SYNC_AS_STAT, AT_STATX_FORCE_SYNC, AT_STATX_DONT_SYNC and AT_SYMLINK_NOFOLLOW)
  * @returns 0 on success or negative error code on failure.
  */
+// 从打开句柄取 inode，按所需能力决定是否刷新属性。
 int ceph_fstatx(struct ceph_mount_info *cmount, int fd, struct ceph_statx *stx,
 		unsigned int want, unsigned int flags);
 
@@ -1104,6 +1226,7 @@ int ceph_fstatx(struct ceph_mount_info *cmount, int fd, struct ceph_statx *stx,
  * @param flags bitfield that can be used to set AT_* modifier flags (AT_STATX_DONT_SYNC, AT_SYMLINK_NOFOLLOW and AT_EMPTY_PATH)
  * @returns 0 on success or negative error code on failure.
  */
+// 从目录描述符开始查找，支持空路径标志的平台会单独扩展允许的标志位。
 int ceph_statxat(struct ceph_mount_info *cmount, int dirfd, const char *relpath,
                  struct ceph_statx *stx, unsigned int want, unsigned int flags);
 
@@ -1117,6 +1240,7 @@ int ceph_statxat(struct ceph_mount_info *cmount, int dirfd, const char *relpath,
  * @param flags bitfield that can be used to set AT_* modifier flags (AT_STATX_SYNC_AS_STAT, AT_STATX_FORCE_SYNC, AT_STATX_DONT_SYNC and AT_SYMLINK_NOFOLLOW)
  * @returns 0 on success or negative error code on failure.
  */
+// 用默认凭据遍历路径，能力不足时向 MDS 补取属性，成功后按返回掩码读取。
 int ceph_statx(struct ceph_mount_info *cmount, const char *path, struct ceph_statx *stx,
 	       unsigned int want, unsigned int flags);
 
@@ -1130,6 +1254,7 @@ int ceph_statx(struct ceph_mount_info *cmount, const char *path, struct ceph_sta
  * @param stbuf the stat struct that will be filled in with the file's statistics.
  * @returns 0 on success or negative error code on failure.
  */
+// 旧接口跟随末级符号链接并填充传统属性结构。
 int ceph_stat(struct ceph_mount_info *cmount, const char *path, struct stat *stbuf)
   LIBCEPHFS_DEPRECATED;
 
@@ -1143,6 +1268,7 @@ int ceph_stat(struct ceph_mount_info *cmount, const char *path, struct stat *stb
  * @param stbuf the stat struct that will be filled in with the file's statistics.
  * @returns 0 on success or negative error code on failure.
  */
+// 需要链接自身属性时使用此旧入口，对应 statx 的不跟随选项。
 int ceph_lstat(struct ceph_mount_info *cmount, const char *path, struct stat *stbuf)
   LIBCEPHFS_DEPRECATED;
 
@@ -1157,6 +1283,7 @@ int ceph_lstat(struct ceph_mount_info *cmount, const char *path, struct stat *st
  *    function.
  * @returns 0 on success or a negative error code on failure
  */
+// 旧描述符接口不提供逐字段请求和有效位反馈。
 int ceph_fstat(struct ceph_mount_info *cmount, int fd, struct stat *stbuf)
   LIBCEPHFS_DEPRECATED;
 
@@ -1170,6 +1297,7 @@ int ceph_fstat(struct ceph_mount_info *cmount, int fd, struct stat *stbuf)
  * @param flags mask of AT_* flags (only AT_ATTR_NOFOLLOW is respected for now)
  * @returns 0 on success or negative error code on failure.
  */
+// 用 CEPH_SETATTR 位选取待写属性，路径标志单独校验。
 int ceph_setattrx(struct ceph_mount_info *cmount, const char *relpath, struct ceph_statx *stx, int mask, int flags);
 
 /**
@@ -1181,6 +1309,7 @@ int ceph_setattrx(struct ceph_mount_info *cmount, const char *relpath, struct ce
  * @param mask a mask of all the stat values that have been set on the stat struct.
  * @returns 0 on success or negative error code on failure.
  */
+// 以已打开文件为目标更新选中的属性，无需重新解析名字。
 int ceph_fsetattrx(struct ceph_mount_info *cmount, int fd, struct ceph_statx *stx, int mask);
 
 /**
@@ -1191,6 +1320,7 @@ int ceph_fsetattrx(struct ceph_mount_info *cmount, int fd, struct ceph_statx *st
  * @param mode the new permissions to set.
  * @returns 0 on success or a negative error code on failure.
  */
+// 按路径修改目标权限，操作身份取挂载的默认凭据。
 int ceph_chmod(struct ceph_mount_info *cmount, const char *path, mode_t mode);
 
 /**
@@ -1202,6 +1332,7 @@ int ceph_chmod(struct ceph_mount_info *cmount, const char *path, mode_t mode);
  * @param mode the new permissions to set.
  * @returns 0 on success or a negative error code on failure.
  */
+// 修改末级符号链接自身的模式，避免作用于链接目标。
 int ceph_lchmod(struct ceph_mount_info *cmount, const char *path, mode_t mode);
 
 /**
@@ -1212,6 +1343,7 @@ int ceph_lchmod(struct ceph_mount_info *cmount, const char *path, mode_t mode);
  * @param mode the new permissions to set.
  * @returns 0 on success or a negative error code on failure.
  */
+// 对描述符绑定的 inode 改权限，即使原路径已改名仍能定位。
 int ceph_fchmod(struct ceph_mount_info *cmount, int fd, mode_t mode);
 
 /**
@@ -1224,6 +1356,7 @@ int ceph_fchmod(struct ceph_mount_info *cmount, int fd, mode_t mode);
  * @param flags bitfield that can be used to set AT_* modifier flags (AT_SYMLINK_NOFOLLOW)
  * @returns 0 on success or negative error code on failure.
  */
+// 以目录描述符解析相对路径，标志控制是否跟随末级链接。
 int ceph_chmodat(struct ceph_mount_info *cmount, int dirfd, const char *relpath,
                  mode_t mode, int flags);
 
@@ -1236,6 +1369,7 @@ int ceph_chmodat(struct ceph_mount_info *cmount, int dirfd, const char *relpath,
  * @param gid the group id to set on the file/directory.
  * @returns 0 on success or negative error code on failure.
  */
+// 设置目标用户和组时，权限检查仍使用发起者的默认凭据。
 int ceph_chown(struct ceph_mount_info *cmount, const char *path, uid_t uid, gid_t gid);
 
 /**
@@ -1247,6 +1381,7 @@ int ceph_chown(struct ceph_mount_info *cmount, const char *path, uid_t uid, gid_
  * @param gid the group id to set on the file/directory.
  * @returns 0 on success or negative error code on failure.
  */
+// 由文件描述符定位待变更属主的 inode。
 int ceph_fchown(struct ceph_mount_info *cmount, int fd, uid_t uid, gid_t gid);
 
 /**
@@ -1258,6 +1393,7 @@ int ceph_fchown(struct ceph_mount_info *cmount, int fd, uid_t uid, gid_t gid);
  * @param gid the group id to set on the file/directory.
  * @returns 0 on success or negative error code on failure.
  */
+// 变更链接自身的归属，保留目标文件的用户和组。
 int ceph_lchown(struct ceph_mount_info *cmount, const char *path, uid_t uid, gid_t gid);
 
 /**
@@ -1271,6 +1407,7 @@ int ceph_lchown(struct ceph_mount_info *cmount, const char *path, uid_t uid, gid
  * @param flags bitfield that can be used to set AT_* modifier flags (AT_SYMLINK_NOFOLLOW and AT_EMPTY_PATH)
  * @returns 0 on success or negative error code on failure.
  */
+// 相对目录描述符查找待改归属的对象，可指定不跟随链接。
 int ceph_chownat(struct ceph_mount_info *cmount, int dirfd, const char *relpath,
                  uid_t uid, gid_t gid, int flags);
 
@@ -1282,6 +1419,7 @@ int ceph_chownat(struct ceph_mount_info *cmount, int dirfd, const char *relpath,
  * @param buf holding the access and modification times to set on the file.
  * @returns 0 on success or negative error code on failure.
  */
+// 按秒提供路径目标的访问时间和修改时间。
 int ceph_utime(struct ceph_mount_info *cmount, const char *path, struct utimbuf *buf);
 
 /**
@@ -1292,6 +1430,7 @@ int ceph_utime(struct ceph_mount_info *cmount, const char *path, struct utimbuf 
  * @param buf holding the access and modification times to set on the file.
  * @returns 0 on success or negative error code on failure.
  */
+// 使用已打开描述符更新秒级时间，无需重复查找路径。
 int ceph_futime(struct ceph_mount_info *cmount, int fd, struct utimbuf *buf);
 
 /**
@@ -1302,6 +1441,7 @@ int ceph_futime(struct ceph_mount_info *cmount, int fd, struct utimbuf *buf);
  * @param times holding the access and modification times to set on the file.
  * @returns 0 on success or negative error code on failure.
  */
+// 两个微秒精度时间依次表示访问和修改时刻。
 int ceph_utimes(struct ceph_mount_info *cmount, const char *path, struct timeval times[2]);
 
 /**
@@ -1312,6 +1452,7 @@ int ceph_utimes(struct ceph_mount_info *cmount, const char *path, struct timeval
  * @param times holding the access and modification times to set on the file.
  * @returns 0 on success or negative error code on failure.
  */
+// 将微秒精度时间写到符号链接本身。
 int ceph_lutimes(struct ceph_mount_info *cmount, const char *path, struct timeval times[2]);
 
 /**
@@ -1322,6 +1463,7 @@ int ceph_lutimes(struct ceph_mount_info *cmount, const char *path, struct timeva
  * @param times holding the access and modification times to set on the file.
  * @returns 0 on success or negative error code on failure.
  */
+// 按描述符更新访问和修改时刻，输入的小数部分以微秒计。
 int ceph_futimes(struct ceph_mount_info *cmount, int fd, struct timeval times[2]);
 
 /**
@@ -1332,6 +1474,7 @@ int ceph_futimes(struct ceph_mount_info *cmount, int fd, struct timeval times[2]
  * @param times holding the access and modification times to set on the file.
  * @returns 0 on success or negative error code on failure.
  */
+// 使用纳秒精度更新打开文件的两项时间。
 int ceph_futimens(struct ceph_mount_info *cmount, int fd, struct timespec times[2]);
 
 /**
@@ -1346,6 +1489,7 @@ int ceph_futimens(struct ceph_mount_info *cmount, int fd, struct timespec times[
  * @param flags bitfield that can be used to set AT_* modifier flags (AT_SYMLINK_NOFOLLOW)
  * @returns 0 on success or negative error code on failure.
  */
+// 相对目录描述符更新时间，数组先列访问时刻再列修改时刻。
 int ceph_utimensat(struct ceph_mount_info *cmount, int dirfd, const char *relpath,
                    struct timespec times[2], int flags);
 
@@ -1361,6 +1505,7 @@ int ceph_utimensat(struct ceph_mount_info *cmount, int dirfd, const char *relpat
  * @param owner the user-supplied owner identifier (an arbitrary integer)
  * @returns 0 on success or negative error code on failure.
  */
+// 用调用方指定的所有者标识管理整文件锁，附加 LOCK_NB 可避免等待冲突解除。
 int ceph_flock(struct ceph_mount_info *cmount, int fd, int operation,
 	       uint64_t owner);
 
@@ -1373,6 +1518,7 @@ int ceph_flock(struct ceph_mount_info *cmount, int fd, int operation,
  * @param owner the user-supplied owner identifier (an arbitrary integer)
  * @returns 0 on success or negative error code on failure.
  */ 
+ // 仅查询给定字节范围的冲突锁，成功返回后从锁结构读取结果。
  int ceph_getlk(struct ceph_mount_info *cmount, int fd, struct flock *flock,
 		uint64_t owner);
 
@@ -1387,6 +1533,7 @@ int ceph_flock(struct ceph_mount_info *cmount, int fd, int operation,
  * @returns 0 on success or negative error code on failure.
  */ 
  
+ // 按所有者和范围设置或解除记录锁，非零 sleep 表示允许等待。
  int ceph_setlk(struct ceph_mount_info *cmount, int fd, struct flock *flock,
 		uint64_t owner, int sleep);
 
@@ -1399,6 +1546,7 @@ int ceph_flock(struct ceph_mount_info *cmount, int fd, int operation,
  * @param size the new size of the file.
  * @returns 0 on success or a negative error code on failure.
  */
+// 按绝对字节长度改变文件大小，缩短时丢弃新末尾之后的数据。
 int ceph_truncate(struct ceph_mount_info *cmount, const char *path, int64_t size);
 
 /**
@@ -1413,6 +1561,7 @@ int ceph_truncate(struct ceph_mount_info *cmount, const char *path, int64_t size
  *        it is ignored.
  * @returns 0 on success or negative error code on failure.
  */
+// 模式指定节点类型和权限，设备节点还需提供设备号。
 int ceph_mknod(struct ceph_mount_info *cmount, const char *path, mode_t mode, dev_t rdev);
 /**
  * Create and/or open a file.
@@ -1425,6 +1574,7 @@ int ceph_mknod(struct ceph_mount_info *cmount, const char *path, mode_t mode, de
  *        is specified in the flags.
  * @returns a non-negative file descriptor number on success or a negative error code on failure.
  */
+// 打开成功返回本挂载管理的描述符，创建模式仅在新建时使用。
 int ceph_open(struct ceph_mount_info *cmount, const char *path, int flags, mode_t mode);
 
 /**
@@ -1439,6 +1589,7 @@ int ceph_open(struct ceph_mount_info *cmount, const char *path, int flags, mode_
  *        is specified in the flags.
  * @returns a non-negative file descriptor number on success or a negative error code on failure.
  */
+// 用目录描述符固定相对路径的查找起点，再按打开标志处理目标。
 int ceph_openat(struct ceph_mount_info *cmount, int dirfd, const char *relpath, int flags, mode_t mode);
 
 /**
@@ -1456,6 +1607,8 @@ int ceph_openat(struct ceph_mount_info *cmount, int dirfd, const char *relpath, 
  * @param data_pool name of target data pool name (optional, NULL or empty string for default)
  * @returns a non-negative file descriptor number on success or a negative error code on failure.
  */
+// 新建时把条带单元字节数、并行对象数和单对象字节容量交给 MDS，已有文件沿用原布局。
+// 指定池名时先在当前 OSD 映射查找，找不到就返回 -EINVAL，不发创建请求。
 int ceph_open_layout(struct ceph_mount_info *cmount, const char *path, int flags,
  		     mode_t mode, int stripe_unit, int stripe_count, int object_size,
  		     const char *data_pool);
@@ -1467,6 +1620,7 @@ int ceph_open_layout(struct ceph_mount_info *cmount, const char *path, int flags
  * @param fd the file descriptor referring to the open file.
  * @returns 0 on success or a negative error code on failure.
  */
+// 关闭后不得再使用该描述符，需要确认写回结果时应在关闭前同步。
 int ceph_close(struct ceph_mount_info *cmount, int fd);
 
 /**
@@ -1482,6 +1636,7 @@ int ceph_close(struct ceph_mount_info *cmount, int fd);
  *      SEEK_END: the offset is set to the end of the file plus @e offset bytes.
  * @returns 0 on success or a negative error code on failure.
  */
+// 按指定基准调整句柄的字节位置，后续使用当前位置的读写从这里开始。
 int64_t ceph_lseek(struct ceph_mount_info *cmount, int fd, int64_t offset, int whence);
 /**
  * Read data from the file.
@@ -1494,6 +1649,7 @@ int64_t ceph_lseek(struct ceph_mount_info *cmount, int fd, int64_t offset, int w
  *        function reads from the current offset of the file descriptor.
  * @returns the number of bytes read into buf, or a negative error code on failure.
  */
+// 负偏移使用并推进句柄位置，读取可能在文件末尾提前结束。
 int ceph_read(struct ceph_mount_info *cmount, int fd, char *buf, int64_t size, int64_t offset);
 
 /**
@@ -1506,6 +1662,7 @@ int ceph_read(struct ceph_mount_info *cmount, int fd, char *buf, int64_t size, i
  *        function reads from the current offset of the file descriptor.
  * @returns the number of bytes read into buf, or a negative error code on failure.
  */
+// 从文件偏移连续读取，再依向量顺序分配实际读到的字节。
 int ceph_preadv(struct ceph_mount_info *cmount, int fd, const struct iovec *iov, int iovcnt,
            int64_t offset);
 
@@ -1520,6 +1677,9 @@ int ceph_preadv(struct ceph_mount_info *cmount, int fd, const struct iovec *iov,
  *        function writes to the current offset of the file descriptor.
  * @returns the number of bytes written, or a negative error code
  */
+// 客户端在锁内查找句柄并检查写模式，扩展文件超出字节配额时返回 -EDQUOT。
+// 启用对象缓存且取得缓冲或延迟写能力时，非内联数据可按条带拆分后先写入缓存。
+// 普通缓冲写返回的字节数只表明客户端已接受这些数据，需要确认写回时另行同步。
 int ceph_write(struct ceph_mount_info *cmount, int fd, const char *buf, int64_t size,
 	       int64_t offset);
 
@@ -1534,6 +1694,7 @@ int ceph_write(struct ceph_mount_info *cmount, int fd, const char *buf, int64_t 
  *        function writes to the current offset of the file descriptor.
  * @returns the number of bytes written, or a negative error code
  */
+// 将各段拼成一次连续写请求，向量分界与底层对象边界无关。
 int ceph_pwritev(struct ceph_mount_info *cmount, int fd, const struct iovec *iov, int iovcnt,
            int64_t offset);
 
@@ -1545,6 +1706,7 @@ int ceph_pwritev(struct ceph_mount_info *cmount, int fd, const struct iovec *iov
  * @param size the new size of the file
  * @returns 0 on success or a negative error code on failure.
  */
+// 直接修改打开文件的字节长度，长度参数与当前读写位置无关。
 int ceph_ftruncate(struct ceph_mount_info *cmount, int fd, int64_t size);
 
 /**
@@ -1556,6 +1718,8 @@ int ceph_ftruncate(struct ceph_mount_info *cmount, int fd, int64_t size);
  *        or just data (1).
  * @return 0 on success or a negative error code on failure.
  */
+// 等待数据写回，完整同步还要等待未安全确认的元数据操作和相应能力刷新。
+// 等待缓存写回时会释放客户端锁让完成回调推进，本轮成功后仍会取出句柄记录的后台错误。
 int ceph_fsync(struct ceph_mount_info *cmount, int fd, int syncdataonly);
 
 /**
@@ -1573,6 +1737,7 @@ int ceph_fsync(struct ceph_mount_info *cmount, int fd, int syncdataonly);
  * @param length the length of the range.
  * @return 0 on success or a negative error code on failure.
  */
+// 当前实现拒绝零模式，打洞必须同时指定保持文件大小，偏移非负且长度为正。
 int ceph_fallocate(struct ceph_mount_info *cmount, int fd, int mode,
 	                      int64_t offset, int64_t length);
 
@@ -1584,6 +1749,7 @@ int ceph_fallocate(struct ceph_mount_info *cmount, int fd, int mode,
  * @param enable a boolean to enable lazyio or disable lazyio.
  * @returns 0 on success or a negative error code on failure.
  */
+// 为该打开句柄切换延迟一致性模式，应用负责协调写出和重新读取。
 int ceph_lazyio(struct ceph_mount_info *cmount, int fd, int enable);
 
 
@@ -1595,6 +1761,7 @@ int ceph_lazyio(struct ceph_mount_info *cmount, int fd, int enable);
  * @param offset a boolean to enable lazyio or disable lazyio.
  * @returns 0 on success or a negative error code on failure.
  */
+// 当前按整个文件调用数据同步，忽略范围且未传回内部同步错误。
 int ceph_lazyio_propagate(struct ceph_mount_info *cmount, int fd, int64_t offset, size_t count);
 
 
@@ -1606,6 +1773,7 @@ int ceph_lazyio_propagate(struct ceph_mount_info *cmount, int fd, int64_t offset
  * @param offset a boolean to enable lazyio or disable lazyio.
  * @returns 0 on success or a negative error code on failure.
  */
+// 同步后尝试释放缓存，释放成功时重新取得文件大小，可返回属性刷新错误。
 int ceph_lazyio_synchronize(struct ceph_mount_info *cmount, int fd, int64_t offset, size_t count);
 
 /** @} file */
@@ -1627,6 +1795,7 @@ int ceph_lazyio_synchronize(struct ceph_mount_info *cmount, int fd, int64_t offs
  * @param size the size of the pre-allocated buffer
  * @returns the size of the value or a negative error code on failure.
  */
+// 读取路径目标的具名属性，容量为零时可先查询值的字节长度。
 int ceph_getxattr(struct ceph_mount_info *cmount, const char *path, const char *name, 
 	void *value, size_t size);
 
@@ -1640,6 +1809,7 @@ int ceph_getxattr(struct ceph_mount_info *cmount, const char *path, const char *
  * @param size the size of the pre-allocated buffer
  * @returns the size of the value or a negative error code on failure.
  */
+// 对打开文件取属性值，按返回长度处理可能含零字节的内容。
 int ceph_fgetxattr(struct ceph_mount_info *cmount, int fd, const char *name,
 	void *value, size_t size);
 
@@ -1656,6 +1826,7 @@ int ceph_fgetxattr(struct ceph_mount_info *cmount, int fd, const char *name,
  * @param size the size of the pre-allocated buffer
  * @returns the size of the value or a negative error code on failure.
  */
+// 读取链接自己的属性，避免解引用到目标文件。
 int ceph_lgetxattr(struct ceph_mount_info *cmount, const char *path, const char *name, 
 	void *value, size_t size);
 
@@ -1668,6 +1839,7 @@ int ceph_lgetxattr(struct ceph_mount_info *cmount, const char *path, const char 
  * @param size the size of the list buffer.
  * @returns the size of the resulting list filled in.
  */
+// 列出属性名称，按空字符分隔逐项解析返回的字节序列。
 int ceph_listxattr(struct ceph_mount_info *cmount, const char *path, char *list, size_t size);
 
 /**
@@ -1679,6 +1851,7 @@ int ceph_listxattr(struct ceph_mount_info *cmount, const char *path, char *list,
  * @param size the size of the list buffer.
  * @returns the size of the resulting list filled in.
  */
+// 对描述符对应的文件列名，容量按总字节数计算。
 int ceph_flistxattr(struct ceph_mount_info *cmount, int fd, char *list, size_t size);
 
 /**
@@ -1690,6 +1863,7 @@ int ceph_flistxattr(struct ceph_mount_info *cmount, int fd, char *list, size_t s
  * @param size the size of the list buffer.
  * @returns the size of the resulting list filled in.
  */
+// 只列末级链接自身的扩展属性名称。
 int ceph_llistxattr(struct ceph_mount_info *cmount, const char *path, char *list, size_t size);
 
 /**
@@ -1700,6 +1874,7 @@ int ceph_llistxattr(struct ceph_mount_info *cmount, const char *path, char *list
  * @param name the name of the extended attribute to remove.
  * @returns 0 on success or a negative error code on failure.
  */
+// 删除目标上的单个属性，保留文件和其他属性。
 int ceph_removexattr(struct ceph_mount_info *cmount, const char *path, const char *name);
 
 /**
@@ -1710,6 +1885,7 @@ int ceph_removexattr(struct ceph_mount_info *cmount, const char *path, const cha
  * @param name the name of the extended attribute to remove.
  * @returns 0 on success or a negative error code on failure.
  */
+// 通过已打开描述符移除具名属性，无需依赖原路径。
 int ceph_fremovexattr(struct ceph_mount_info *cmount, int fd, const char *name);
 
 /**
@@ -1720,6 +1896,7 @@ int ceph_fremovexattr(struct ceph_mount_info *cmount, int fd, const char *name);
  * @param name the name of the extended attribute to remove.
  * @returns 0 on success or a negative error code on failure.
  */
+// 移除链接自身的指定属性，保留目标上的同名属性。
 int ceph_lremovexattr(struct ceph_mount_info *cmount, const char *path, const char *name);
 
 /**
@@ -1735,6 +1912,7 @@ int ceph_lremovexattr(struct ceph_mount_info *cmount, const char *path, const ch
  *      CEPH_XATTR_REPLACE: replace the extended attribute, Must already exist.
  * @returns 0 on success or a negative error code on failure.
  */
+// 按给定字节数写入属性，复合布局值还要经过键值解析和数据池检查。
 int ceph_setxattr(struct ceph_mount_info *cmount, const char *path, const char *name, 
 	const void *value, size_t size, int flags);
 
@@ -1751,6 +1929,7 @@ int ceph_setxattr(struct ceph_mount_info *cmount, const char *path, const char *
  *      CEPH_XATTR_REPLACE: replace the extended attribute, Must already exist.
  * @returns 0 on success or a negative error code on failure.
  */
+// 由描述符选定目标，标志可限制只创建或只替换已有属性。
 int ceph_fsetxattr(struct ceph_mount_info *cmount, int fd, const char *name,
 	const void *value, size_t size, int flags);
 
@@ -1767,6 +1946,7 @@ int ceph_fsetxattr(struct ceph_mount_info *cmount, int fd, const char *name,
  *      CEPH_XATTR_REPLACE: replace the extended attribute, Must already exist.
  * @returns 0 on success or a negative error code on failure.
  */
+// 在末级链接自身设置属性，值的长度由调用者显式给出。
 int ceph_lsetxattr(struct ceph_mount_info *cmount, const char *path, const char *name, 
 	const void *value, size_t size, int flags);
 
@@ -1786,6 +1966,7 @@ int ceph_lsetxattr(struct ceph_mount_info *cmount, const char *path, const char 
  * @param fh the open file descriptor referring to the file to get the striping unit of.
  * @returns the striping unit of the file or a negative error code on failure.
  */
+// 返回布局中的条带单元字节数，只有一个并行对象时映射可直接按对象容量切分。
 int ceph_get_file_stripe_unit(struct ceph_mount_info *cmount, int fh);
 
 /**
@@ -1795,6 +1976,7 @@ int ceph_get_file_stripe_unit(struct ceph_mount_info *cmount, int fh);
  * @param path the path of the file/directory get the striping unit of.
  * @returns the striping unit of the file or a negative error code on failure.
  */
+// 用默认凭据按路径查询条带单元大小，单位为字节。
 int ceph_get_path_stripe_unit(struct ceph_mount_info *cmount, const char *path);
 
 /**
@@ -1804,6 +1986,7 @@ int ceph_get_path_stripe_unit(struct ceph_mount_info *cmount, const char *path);
  * @param fh the open file descriptor referring to the file to get the striping count of.
  * @returns the striping count of the file or a negative error code on failure.
  */
+// 返回一组中轮流承接条带单元的对象数，与池副本数无关。
 int ceph_get_file_stripe_count(struct ceph_mount_info *cmount, int fh);
 
 /**
@@ -1813,6 +1996,7 @@ int ceph_get_file_stripe_count(struct ceph_mount_info *cmount, int fh);
  * @param path the path of the file/directory get the striping count of.
  * @returns the striping count of the file or a negative error code on failure.
  */
+// 由路径布局确定每轮分条涉及的对象数量。
 int ceph_get_path_stripe_count(struct ceph_mount_info *cmount, const char *path);
 
 /**
@@ -1822,6 +2006,7 @@ int ceph_get_path_stripe_count(struct ceph_mount_info *cmount, const char *path)
  * @param fh the open file descriptor referring to the file to get the object size of.
  * @returns the object size of the file or a negative error code on failure.
  */
+// 返回单个数据对象的布局容量，除以条带单元大小可得每对象容纳的单元数。
 int ceph_get_file_object_size(struct ceph_mount_info *cmount, int fh);
 
 /**
@@ -1831,6 +2016,7 @@ int ceph_get_file_object_size(struct ceph_mount_info *cmount, int fh);
  * @param path the path of the file/directory get the object size of.
  * @returns the object size of the file or a negative error code on failure.
  */
+// 按路径取得单对象容量，末尾对象的实际长度可能更短。
 int ceph_get_path_object_size(struct ceph_mount_info *cmount, const char *path);
 
 /**
@@ -1840,6 +2026,7 @@ int ceph_get_path_object_size(struct ceph_mount_info *cmount, const char *path);
  * @param fh the open file descriptor referring to the file to get the pool information of.
  * @returns the ceph pool id that the file is in
  */
+// 返回已打开文件布局中指定的数据池编号。
 int ceph_get_file_pool(struct ceph_mount_info *cmount, int fh);
 
 /**
@@ -1849,6 +2036,7 @@ int ceph_get_file_pool(struct ceph_mount_info *cmount, int fh);
  * @param path the path of the file/directory get the pool information of.
  * @returns the ceph pool id that the file is in
  */
+// 从路径解析出的布局读取池编号，文件可使用非默认池。
 int ceph_get_path_pool(struct ceph_mount_info *cmount, const char *path);
 
 /**
@@ -1863,6 +2051,7 @@ int ceph_get_path_pool(struct ceph_mount_info *cmount, const char *path);
  * @param buflen size of the buffer
  * @returns length in bytes of the pool name, or -ERANGE if the buffer is not large enough.
  */
+// 先由描述符查池号再取池名，若需结尾空字符应比返回长度多留一字节。
 int ceph_get_file_pool_name(struct ceph_mount_info *cmount, int fh, char *buf, size_t buflen);
 
 /**
@@ -1876,6 +2065,7 @@ int ceph_get_file_pool_name(struct ceph_mount_info *cmount, int fh, char *buf, s
  * @param buflen size of the buffer
  * @returns length in bytes of the pool name, or -ERANGE if the buffer is not large enough
  */
+// 缓冲区长度为零时仅查询名称长度，容量小于名称长度返回 -ERANGE。
 int ceph_get_pool_name(struct ceph_mount_info *cmount, int pool, char *buf, size_t buflen);
 
 /**
@@ -1890,6 +2080,7 @@ int ceph_get_pool_name(struct ceph_mount_info *cmount, int pool, char *buf, size
  * @param buflen size of the buffer
  * @returns length in bytes of the pool name, or -ERANGE if the buffer is not large enough.
  */
+// 用默认凭据查路径布局，按返回字节数读取池名。
 int ceph_get_path_pool_name(struct ceph_mount_info *cmount, const char *path, char *buf, size_t buflen);
 
 /**
@@ -1901,6 +2092,7 @@ int ceph_get_path_pool_name(struct ceph_mount_info *cmount, const char *path, ch
  * @param buflen size of the buffer
  * @returns length in bytes of the pool name, or -ERANGE if the buffer is not large enough.
  */
+// 查询文件系统默认数据池名称，具体文件仍应以自身布局为准。
 int ceph_get_default_data_pool_name(struct ceph_mount_info *cmount, char *buf, size_t buflen);
 
 /**
@@ -1914,6 +2106,7 @@ int ceph_get_default_data_pool_name(struct ceph_mount_info *cmount, char *buf, s
  * @param pg_pool where to store the ceph pool id that the file is in
  * @returns 0 on success or a negative error code on failure.
  */
+// 一次取得同一份文件布局，四个输出指针可分别传空以跳过该项。
 int ceph_get_file_layout(struct ceph_mount_info *cmount, int fh, int *stripe_unit, int *stripe_count, int *object_size, int *pg_pool);
 
 /**
@@ -1927,6 +2120,7 @@ int ceph_get_file_layout(struct ceph_mount_info *cmount, int fh, int *stripe_uni
  * @param pg_pool where to store the ceph pool id that the file is in
  * @returns 0 on success or a negative error code on failure.
  */
+// 路径布局查询成功后才写入非空输出，单元大小和对象大小均按字节计。
 int ceph_get_path_layout(struct ceph_mount_info *cmount, const char *path, int *stripe_unit, int *stripe_count, int *object_size, int *pg_pool);
 
 /**
@@ -1936,6 +2130,7 @@ int ceph_get_path_layout(struct ceph_mount_info *cmount, const char *path, int *
  * @param fh the open file descriptor referring to the file to get the replication information of.
  * @returns the replication factor of the file.
  */
+// 先查文件的数据池，再返回该池配置的大小，不能据此判断当前可用副本数。
 int ceph_get_file_replication(struct ceph_mount_info *cmount, int fh);
 
 /**
@@ -1945,6 +2140,7 @@ int ceph_get_file_replication(struct ceph_mount_info *cmount, int fh);
  * @param path the path of the file/directory get the replication information of.
  * @returns the replication factor of the file.
  */
+// 由路径布局选择池，再从当前 OSD 映射读取池配置。
 int ceph_get_path_replication(struct ceph_mount_info *cmount, const char *path);
 
 /**
@@ -1954,6 +2150,7 @@ int ceph_get_path_replication(struct ceph_mount_info *cmount, const char *path);
  * @param pool_name the name of the pool.
  * @returns the pool id, or a negative error code on failure.
  */
+// 把池名解析为布局和位置查询使用的池编号。
 int ceph_get_pool_id(struct ceph_mount_info *cmount, const char *pool_name);
 
 /**
@@ -1963,6 +2160,7 @@ int ceph_get_pool_id(struct ceph_mount_info *cmount, const char *pool_name);
  * @param pool_id the pool id to look up
  * @returns the replication factor, or a negative error code on failure.
  */
+// 返回池配置中的 size，当前映射中不存在该池时返回 -ENOENT。
 int ceph_get_pool_replication(struct ceph_mount_info *cmount, int pool_id);
 
 /**
@@ -1977,6 +2175,7 @@ int ceph_get_pool_replication(struct ceph_mount_info *cmount, int pool_id);
  * @returns the size of the addressed filled into the @e addr parameter, or a negative
  *	error code on failure.
  */
+// 地址容量为零时查询数量，容量不足时可能已写入部分地址再返回 -ERANGE。
 int ceph_get_file_stripe_address(struct ceph_mount_info *cmount, int fd, int64_t offset,
 				 struct sockaddr_storage *addr, int naddr);
 
@@ -1993,6 +2192,8 @@ int ceph_get_file_stripe_address(struct ceph_mount_info *cmount, int fd, int64_t
  * @returns the number of items stored in the output array, or -ERANGE if the
  * array is not large enough.
  */
+// 映射偏移处一个字节以确定实际服务的 OSD 集合，可选长度只到本条带单元末尾。
+// 先传零容量取得数量，若两次查询之间集合变大导致 -ERANGE，应重新查询并分配数组。
 int ceph_get_file_extent_osds(struct ceph_mount_info *cmount, int fd,
                               int64_t offset, int64_t *length, int *osds, int nosds);
 
@@ -2010,6 +2211,7 @@ int ceph_get_file_extent_osds(struct ceph_mount_info *cmount, int fd,
  * @returns the amount of bytes written into the buffer, or -ERANGE if the
  * array is not large enough.
  */
+// 将各层类型和名称分别以空字符结尾连续写入，零容量可查询总字节数。
 int ceph_get_osd_crush_location(struct ceph_mount_info *cmount,
     int osd, char *path, size_t len);
 
@@ -2021,6 +2223,7 @@ int ceph_get_osd_crush_location(struct ceph_mount_info *cmount,
  * @param addr the OSD network address.
  * @returns zero on success, other returns a negative error code.
  */
+// 按 OSD 编号查询地址，接收地址的指针不能为空。
 int ceph_get_osd_addr(struct ceph_mount_info *cmount, int osd,
     struct sockaddr_storage *addr);
 
@@ -2029,6 +2232,7 @@ int ceph_get_osd_addr(struct ceph_mount_info *cmount, int osd,
  * @param cmount the ceph mount handle.
  * @returns the stripe unit granularity or a negative error code on failure.
  */
+// 返回布局允许的最小条带单元粒度，具体文件可能选用更大的值。
 int ceph_get_stripe_unit_granularity(struct ceph_mount_info *cmount);
 
 /** @} filelayout */
@@ -2037,6 +2241,7 @@ int ceph_get_stripe_unit_granularity(struct ceph_mount_info *cmount);
  * No longer available.  Do not use.
  * These functions will return -EOPNOTSUPP.
  */
+// 以下五个旧设置入口均返回 -EOPNOTSUPP，新建文件可通过 ceph_open_layout 指定布局。
 int ceph_set_default_file_stripe_unit(struct ceph_mount_info *cmount, int stripe);
 int ceph_set_default_file_stripe_count(struct ceph_mount_info *cmount, int count);
 int ceph_set_default_object_size(struct ceph_mount_info *cmount, int size);
@@ -2051,6 +2256,7 @@ int ceph_set_default_file_replication(struct ceph_mount_info *cmount, int replic
  *     for reads.
  * @returns 0
  */
+// 非零值启用优先本地读取的请求标志，实际副本选择仍取决于对象映射。
 int ceph_localize_reads(struct ceph_mount_info *cmount, int val);
 
 /**
@@ -2060,6 +2266,7 @@ int ceph_localize_reads(struct ceph_mount_info *cmount, int val);
  * @returns the osd (if any) local to the node where this call is made, otherwise
  *	-1 is returned.
  */
+// 查询本机对应的 OSD 编号，不能据此断定某个文件条带存放在本机。
 int ceph_get_local_osd(struct ceph_mount_info *cmount);
 
 /** @} default_filelayout */
@@ -2094,6 +2301,7 @@ int ceph_debug_get_file_caps(struct ceph_mount_info *cmount, const char *path);
  * @param user user id
  * @returns zero on success, other returns a negative error code.
  */
+// 为指定用户向内存密钥管理器添加密钥，输出缓冲区接收其标识。
 int ceph_add_fscrypt_key(struct ceph_mount_info *cmount,
                          const char *key_data, int key_len,
                          char* out_keyid, int user);
@@ -2106,6 +2314,7 @@ int ceph_add_fscrypt_key(struct ceph_mount_info *cmount,
  * @param user user id
  * @returns zero on success, other returns a negative error code.
  */
+// 按标识和用户请求移除密钥，目录上的加密策略另行管理。
 int ceph_remove_fscrypt_key(struct ceph_mount_info *cmount,
                             struct fscrypt_remove_key_arg *kid,
 			    int user);
@@ -2117,6 +2326,7 @@ int ceph_remove_fscrypt_key(struct ceph_mount_info *cmount,
  * @param arg pointer to the key status for specified key
  * @returns zero on success, other returns a negative error code.
  */
+// 用参数结构中的标识查询内存密钥状态，成功后从同一结构读取结果。
 int ceph_get_fscrypt_key_status(struct ceph_mount_info *cmount,
                                 struct fscrypt_get_key_status_arg *arg);
 
@@ -2128,6 +2338,7 @@ int ceph_get_fscrypt_key_status(struct ceph_mount_info *cmount,
  * @param policy pointer to to the fscrypt v2 policy
  * @returns zero on success, other returns a negative error code.
  */
+// 通过已打开的目录描述符设置第二版加密策略。
 int ceph_set_fscrypt_policy_v2(struct ceph_mount_info *cmount,
                                int fd, const struct fscrypt_policy_v2 *policy);
 
@@ -2139,6 +2350,7 @@ int ceph_set_fscrypt_policy_v2(struct ceph_mount_info *cmount,
  * @param enctag, if set on dir, will return non-nullptr
  * @returns zero on success, other returns a negative error code.
  */
+// 已加密时返回一并尝试读取子卷标签，未加密时返回 -EINVAL。
 int ceph_is_encrypted(struct ceph_mount_info *cmount,
                       int fd, char* enctag);
 
@@ -2150,16 +2362,20 @@ int ceph_is_encrypted(struct ceph_mount_info *cmount,
  * @param policy pointer to to the fscrypt v2 policy
  * @returns zero on success, other returns a negative error code.
  */
+// 将目录当前策略写入调用方结构，不返回密钥内容。
 int ceph_get_fscrypt_policy_v2(struct ceph_mount_info *cmount,
                                int fd, struct fscrypt_policy_v2 *policy);
 
 /* Low Level */
+// 仅查本地缓存，命中后增加低层引用，返回空指针不能断定远端文件不存在。
 struct Inode *ceph_ll_get_inode(struct ceph_mount_info *cmount,
 				vinodeno_t vino);
 
+// 按 inode 号和快照号先查缓存，未命中时用默认凭据查找，保留编号返回 -ESTALE。
 int ceph_ll_lookup_vino(struct ceph_mount_info *cmount, vinodeno_t vino,
 			Inode **inode);
 
+// 只给 inode 号时固定查询当前视图，快照内的对象应传完整标识。
 int ceph_ll_lookup_inode(
     struct ceph_mount_info *cmount,
     struct inodeno_t ino,
@@ -2172,46 +2388,67 @@ int ceph_ll_lookup_inode(
  * @param parent pointer to pointer to Inode struct. Pointer to root inode will be returned
  * @returns 0 if all good
  */
+// 从已挂载客户端取得根目录并增加低层引用。
 int ceph_ll_lookup_root(struct ceph_mount_info *cmount,
                   Inode **parent);
+// 启用本地权限检查时先检查父目录搜索权限，查找不跟随末级链接，成功才取得引用。
 int ceph_ll_lookup(struct ceph_mount_info *cmount, Inode *parent,
 		   const char *name, Inode **out, struct ceph_statx *stx,
 		   unsigned want, unsigned flags, const UserPerm *perms);
+// 在客户端锁内增加低层引用，首次持有时还会固定 inode 以及目录已有的父目录项。
 void ceph_ll_get(struct ceph_mount_info *cmount, struct Inode *in);
+// 等价于归还一次低层引用，普通 inode 最后一次归还时解除固定。
 int ceph_ll_put(struct ceph_mount_info *cmount, struct Inode *in);
+// 批量归还查找引用，超过现有计数时只扣到零，编号一的根节点例外。
 int ceph_ll_forget(struct ceph_mount_info *cmount, struct Inode *in,
 		   int count);
+// 按路径和显式凭据查找，默认跟随末级链接，路径遍历失败时清空输出引用和属性掩码。
 int ceph_ll_walk(struct ceph_mount_info *cmount, const char* name, Inode **i,
 		 struct ceph_statx *stx, unsigned int want, unsigned int flags,
 		 const UserPerm *perms);
+// 持锁检查所需共享能力，缺少能力才补查属性，指定不刷新时直接填入缓存值。
 int ceph_ll_getattr(struct ceph_mount_info *cmount, struct Inode *in,
 		    struct ceph_statx *stx, unsigned int want, unsigned int flags,
 		    const UserPerm *perms);
+// 按更新掩码修改属性，成功时用当前已获能力覆盖输入结构并返回新属性。
 int ceph_ll_setattr(struct ceph_mount_info *cmount, struct Inode *in,
 		    struct ceph_statx *stx, int mask, const UserPerm *perms);
+// 只打开已有 inode，不能带 O_CREAT，启用本地检查时会按请求凭据核验打开权限。
 int ceph_ll_open(struct ceph_mount_info *cmount, struct Inode *in, int flags,
 		 struct Fh **fh, const UserPerm *perms);
+// 调整这一次打开的文件位置，其他独立打开的句柄各自保留位置。
 off_t ceph_ll_lseek(struct ceph_mount_info *cmount, struct Fh* filehandle,
 		     off_t offset, int whence);
+// 读取成功后才把结果复制到调用方缓冲区，返回实际复制字节数。
 int ceph_ll_read(struct ceph_mount_info *cmount, struct Fh* filehandle,
 		 int64_t off, uint64_t len, char* buf);
+// 同步句柄关联的文件，本次同步报错时也会清除句柄记录的异步错误。
 int ceph_ll_fsync(struct ceph_mount_info *cmount, struct Fh *fh,
 		  int syncdataonly);
+// 直接同步所持 inode，无需另开文件，非零参数仅要求同步数据。
 int ceph_ll_sync_inode(struct ceph_mount_info *cmount, struct Inode *in,
 		  int syncdataonly);
+// 用打开句柄指定字节区间，负偏移或非正长度返回 -EINVAL。
 int ceph_ll_fallocate(struct ceph_mount_info *cmount, struct Fh *fh,
 		      int mode, int64_t offset, int64_t length);
+// 按句柄写权限和文件能力选择写入路径，单次长度可能受返回类型或加密限制而缩短。
 int ceph_ll_write(struct ceph_mount_info *cmount, struct Fh* filehandle,
 		  int64_t off, uint64_t len, const char *data);
+// 确认句柄仍在打开集合内后读取，各段合计按实际返回字节数计。
 int64_t ceph_ll_readv(struct ceph_mount_info *cmount, struct Fh *fh,
 		      const struct iovec *iov, int iovcnt, int64_t off);
+// 按顺序收集各段后写入，调用方须检查短写再推进文件偏移。
 int64_t ceph_ll_writev(struct ceph_mount_info *cmount, struct Fh *fh,
 		       const struct iovec *iov, int iovcnt, int64_t off);
+// 异步错误也可在返回前回调，例如无效句柄会解锁后回报 -EBADF，提交返回零。
 int64_t ceph_ll_nonblocking_readv_writev(struct ceph_mount_info *cmount,
 					 struct ceph_ll_io_info *io_info);
+// 启动指定 inode 的同步状态机，返回零仅表示已启动，最终结果由回调交付。
 int64_t ceph_ll_nonblocking_fsync(struct ceph_mount_info *cmount,
 				  Inode *in, struct ceph_ll_io_info *io_info);
+// 从未关闭句柄集合移除并释放本次打开，另持的 inode 引用仍需归还。
 int ceph_ll_close(struct ceph_mount_info *cmount, struct Fh* filehandle);
+// 此处只声明按 inode 和模式关闭的入口，持有 Fh 的调用方应使用 ceph_ll_close。
 int ceph_ll_iclose(struct ceph_mount_info *cmount, struct Inode *in, int mode);
 /**
  * Get xattr value by xattr name.
@@ -2224,96 +2461,130 @@ int ceph_ll_iclose(struct ceph_mount_info *cmount, struct Inode *in, int mode);
  * @param perms pointer to UserPerms object
  * @returns size of returned buffer. Negative number in error case
  */
+// 按调用者凭据读取 inode 的具名属性，成功值是返回数据的字节数。
 int ceph_ll_getxattr(struct ceph_mount_info *cmount, struct Inode *in,
 		     const char *name, void *value, size_t size,
 		     const UserPerm *perms);
+// 用显式长度传递属性内容，创建或替换条件由标志指定。
 int ceph_ll_setxattr(struct ceph_mount_info *cmount, struct Inode *in,
 		     const char *name, const void *value, size_t size,
 		     int flags, const UserPerm *perms);
+// 成功时返回零并把名称列表总字节数写入 list_size，失败时直接返回负值。
 int ceph_ll_listxattr(struct ceph_mount_info *cmount, struct Inode *in,
                       char *list, size_t buf_size, size_t *list_size,
 		      const UserPerm *perms);
+// 以请求凭据移除所持 inode 上的一个属性。
 int ceph_ll_removexattr(struct ceph_mount_info *cmount, struct Inode *in,
 			const char *name, const UserPerm *perms);
+// 打开标志与属性查询标志分开传入，若接收 inode 则额外持有一次引用，与句柄分开释放。
 int ceph_ll_create(struct ceph_mount_info *cmount, Inode *parent,
 		   const char *name, mode_t mode, int oflags, Inode **outp,
 		   Fh **fhp, struct ceph_statx *stx, unsigned want,
 		   unsigned lflags, const UserPerm *perms);
+// 在父目录下创建设备等节点，模式决定类型，成功可同时取得属性。
 int ceph_ll_mknod(struct ceph_mount_info *cmount, Inode *parent,
 		  const char *name, mode_t mode, dev_t rdev, Inode **out,
 		  struct ceph_statx *stx, unsigned want, unsigned flags,
 		  const UserPerm *perms);
+// 在指定父目录下建子目录，按请求掩码回填新目录属性。
 int ceph_ll_mkdir(struct ceph_mount_info *cmount, Inode *parent,
 		  const char *name, mode_t mode, Inode **out,
 		  struct ceph_statx *stx, unsigned want,
 		  unsigned flags, const UserPerm *perms);
+// 为已有 inode 在新父目录增加硬链接，名字由新目录解释。
 int ceph_ll_link(struct ceph_mount_info *cmount, struct Inode *in,
 		 struct Inode *newparent, const char *name,
 		 const UserPerm *perms);
+// 按显式凭据打开目录流，遍历结束后用低层释放接口收尾。
 int ceph_ll_opendir(struct ceph_mount_info *cmount, struct Inode *in,
 		    struct ceph_dir_result **dirpp, const UserPerm *perms);
+// 释放目录遍历状态及其缓存，调用方原持有的目录引用另行管理。
 int ceph_ll_releasedir(struct ceph_mount_info *cmount,
 		       struct ceph_dir_result* dir);
+// 源和目标分别由父目录引用及名字定位，可跨目录移动条目。
 int ceph_ll_rename(struct ceph_mount_info *cmount, struct Inode *parent,
 		   const char *name, struct Inode *newparent,
 		   const char *newname, const UserPerm *perms);
+// 传入的是包含该名字的目录，解除的是其中一条链接。
 int ceph_ll_unlink(struct ceph_mount_info *cmount, struct Inode *in,
 		   const char *name, const UserPerm *perms);
+// 以给定 inode 为查询起点取得文件系统空间统计。
 int ceph_ll_statfs(struct ceph_mount_info *cmount, struct Inode *in,
 		   struct statvfs *stbuf);
+// 从链接 inode 读取目标文本，非链接对象返回 -EINVAL。
 int ceph_ll_readlink(struct ceph_mount_info *cmount, struct Inode *in,
 		     char *buf, size_t bufsize, const UserPerm *perms);
+// 在给定目录创建名为 name 的链接，value 保存目标文本。
 int ceph_ll_symlink(struct ceph_mount_info *cmount,
 		    Inode *in, const char *name, const char *value,
 		    Inode **out, struct ceph_statx *stx,
 		    unsigned want, unsigned flags,
 		    const UserPerm *perms);
+// 按父目录和子目录名移除目录，不能用目标 inode 代替父目录。
 int ceph_ll_rmdir(struct ceph_mount_info *cmount, struct Inode *in,
 		  const char *name, const UserPerm *perms);
+// 在客户端锁内读取 inode 布局中的条带单元字节数。
 uint32_t ceph_ll_stripe_unit(struct ceph_mount_info *cmount,
 			     struct Inode *in);
+// 锁内复制当前布局再转换成旧结构，返回值表示状态，布局从输出指针读取。
 uint32_t ceph_ll_file_layout(struct ceph_mount_info *cmount,
 			     struct Inode *in,
 			     struct ceph_file_layout *layout);
+// 读取 inode 所在快照域的序列号，供构造写入快照上下文使用。
 uint64_t ceph_ll_snap_seq(struct ceph_mount_info *cmount,
 			  struct Inode *in);
+// 按条带块号定位主 OSD 需要有效布局，当前封装先传默认构造的布局，调用后才写出旧格式。
 int ceph_ll_get_stripe_osd(struct ceph_mount_info *cmount,
 			   struct Inode *in,
 			   uint64_t blockno,
 			   struct ceph_file_layout* layout);
+// 从当前 OSD 映射取得数量，不能用它推断某个对象的副本位置。
 int ceph_ll_num_osds(struct ceph_mount_info *cmount);
+// 将首个地址的 IPv4 部分转为主机字节序，映射中没有该 OSD 时返回负一。
 int ceph_ll_osdaddr(struct ceph_mount_info *cmount,
 		    int osd, uint32_t *addr);
+// 块号对每对象可容纳的条带单元数取余，再乘单元字节数得到对象内偏移。
 uint64_t ceph_ll_get_internal_offset(struct ceph_mount_info *cmount,
 				     struct Inode *in, uint64_t blockno);
+// 以 blockid 直接构造对象名并按快照读取对象内区间，封装没有从传入布局导入池号。
 int ceph_ll_read_block(struct ceph_mount_info *cmount,
 		       struct Inode *in, uint64_t blockid,
 		       char* bl, uint64_t offset, uint64_t length,
 		       struct ceph_file_layout* layout);
+// 对象写采用传入的快照序列，封装与块读一样没有从旧布局导入池号。
+// 当前即使 sync 为零也等待对象写完成，零长度返回 -EINVAL。
 int ceph_ll_write_block(struct ceph_mount_info *cmount,
 			struct Inode *in, uint64_t blockid,
 			char* buf, uint64_t offset,
 			uint64_t length, struct ceph_file_layout* layout,
 			uint64_t snapseq, uint32_t sync);
+// 当前实现直接返回零，没有为给定范围建立额外的写回屏障。
 int ceph_ll_commit_blocks(struct ceph_mount_info *cmount,
 			  struct Inode *in, uint64_t offset, uint64_t range);
 
 
+// 以打开句柄和锁所有者查询记录锁冲突，查询本身不占用该区间。
 int ceph_ll_getlk(struct ceph_mount_info *cmount,
 		  Fh *fh, struct flock *fl, uint64_t owner);
+// 等待型请求可安装中断回调，等待结束后撤下并检查锁操作是否已被撤销。
 int ceph_ll_setlk(struct ceph_mount_info *cmount,
 		  Fh *fh, struct flock *fl, uint64_t owner, int sleep);
+// 根据操作选择共享、独占或解锁，LOCK_NB 使请求不等待冲突解除。
 int ceph_ll_flock(struct ceph_mount_info *cmount,
 		  Fh *fh, int operation, uint64_t owner);
 
+// 在客户端锁内切换该句柄的延迟一致性模式。
 int ceph_ll_lazyio(struct ceph_mount_info *cmount, Fh *fh, int enable);
 
+// 已挂载时可直接为目录 inode 设置第二版加密策略。
 int ceph_ll_set_fscrypt_policy_v2(struct ceph_mount_info *cmount,
                                Inode *in, const struct fscrypt_policy_v2 *policy);
 
+// 从指定 inode 读取策略到调用者提供的结构，未挂载返回 -ENOTCONN。
 int ceph_ll_get_fscrypt_policy_v2(struct ceph_mount_info *cmount,
                                Inode *in, struct fscrypt_policy_v2 *policy);
 
+// 已加密时返回一，即使没有子卷加密标签也可能成立。
 int ceph_ll_is_encrypted(struct ceph_mount_info *cmount, Inode *in, char* enctag);
 
 /*
@@ -2341,6 +2612,7 @@ int ceph_ll_is_encrypted(struct ceph_mount_info *cmount, Inode *in, char* enctag
  */
 
 /* Commands for manipulating delegation state */
+// 读写委托允许应用暂存相应状态，收到召回后用 NONE 归还。
 #ifndef CEPH_DELEGATION_NONE
 # define CEPH_DELEGATION_NONE	0
 # define CEPH_DELEGATION_RD	1
@@ -2358,6 +2630,7 @@ int ceph_ll_is_encrypted(struct ceph_mount_info *cmount, Inode *in, char* enctag
  * This call returns the cap return timeout (in seconds) for this cmount, or
  * zero if it's not mounted.
  */
+// 返回 MDS 会话自动关闭期限的秒数，未挂载时返回零。
 uint32_t ceph_get_cap_return_timeout(struct ceph_mount_info *cmount);
 
 /**
@@ -2378,6 +2651,7 @@ uint32_t ceph_get_cap_return_timeout(struct ceph_mount_info *cmount);
  * can fail with -EINVAL if the timeout value is too long. Delegations can be
  * disabled again by setting the timeout to 0.
  */
+// 委托超时必须严格短于会话自动关闭期限，设为零可禁用委托。
 int ceph_set_deleg_timeout(struct ceph_mount_info *cmount, uint32_t timeout);
 
 /**
@@ -2392,12 +2666,15 @@ int ceph_set_deleg_timeout(struct ceph_mount_info *cmount, uint32_t timeout);
  * and other error codes if there is a fatal error of some sort (e.g. -ENOMEM,
  * -ETIME)
  */
+// 按打开句柄申请或归还委托，遇冲突可稍后重试，召回时回传私有指针。
 int ceph_ll_delegation(struct ceph_mount_info *cmount, Fh *fh,
 		       unsigned int cmd, ceph_deleg_cb_t cb, void *priv);
 
+// 设置挂载回调读取的创建掩码，当前实现返回刚设置的值。
 mode_t ceph_umask(struct ceph_mount_info *cmount, mode_t mode);
 
 /* state reclaim */
+// 请求重置指定身份的会话，找不到该身份时可返回 -ENOENT。
 #define CEPH_RECLAIM_RESET 	1
 
 /**
@@ -2407,6 +2684,7 @@ mode_t ceph_umask(struct ceph_mount_info *cmount, mode_t mode);
  *
  * Must be called before mount.
  */
+// 初始化后、挂载前设置本客户端用于会话恢复的身份。
 void ceph_set_uuid(struct ceph_mount_info *cmount, const char *uuid);
 
 /**
@@ -2416,6 +2694,7 @@ void ceph_set_uuid(struct ceph_mount_info *cmount, const char *uuid);
  *
  * Must be called before mount.
  */
+// 在挂载前将超时写入会话元数据，零表示不设期限。
 void ceph_set_session_timeout(struct ceph_mount_info *cmount, unsigned timeout);
 
 /**
@@ -2428,6 +2707,7 @@ void ceph_set_session_timeout(struct ceph_mount_info *cmount, unsigned timeout);
  * -ENOENT if CEPH_RECLAIM_RESET is specified and there is no client
  * with the given uuid, -ENOTRECOVERABLE in all other error cases.
  */
+// 必要时先初始化，再按所选文件系统和目标客户端标识发起状态接管。
 int ceph_start_reclaim(struct ceph_mount_info *cmount,
 		       const char *uuid, unsigned flags);
 
@@ -2435,6 +2715,7 @@ int ceph_start_reclaim(struct ceph_mount_info *cmount,
  * finish reclaiming states of other client (
  * @param cmount the ceph mount handle to use.
  */
+// 清除各会话的接管状态，存在待接管身份时向各 MDS 发送结束通知并更新本地身份。
 void ceph_finish_reclaim(struct ceph_mount_info *cmount);
 
 /**
@@ -2448,6 +2729,7 @@ void ceph_finish_reclaim(struct ceph_mount_info *cmount);
  * Any fields set to NULL will be ignored. There currently is no way to
  * unregister these callbacks, so this is a one-way change.
  */
+// 旧入口断言客户端不在挂载、已挂载或卸载状态，调用时机不符会触发断言。
 void ceph_ll_register_callbacks(struct ceph_mount_info *cmount,
 				struct ceph_client_callback_args *args);
 
@@ -2461,6 +2743,7 @@ void ceph_ll_register_callbacks(struct ceph_mount_info *cmount,
  *
  * Returns 0 on success or -EBUSY if the cmount is mounting or already mounted.
  */
+// 新入口对上述忙碌状态返回 -EBUSY，传空函数指针不能注销已有回调。
 int ceph_ll_register_callbacks2(struct ceph_mount_info *cmount,
 				struct ceph_client_callback_args *args);
 
@@ -2472,6 +2755,7 @@ int ceph_ll_register_callbacks2(struct ceph_mount_info *cmount,
  *        absolute path or a relative path off of the current working directory.
  * @returns 0 on success or a negative return code on error.
  */
+// 查询快照编号并复制各键值，复制中途分配失败时库会回收已分配的部分。
 int ceph_get_snap_info(struct ceph_mount_info *cmount,
                        const char *path, struct snap_info *snap_info);
 
@@ -2480,6 +2764,7 @@ int ceph_get_snap_info(struct ceph_mount_info *cmount,
  *
  * @param snap_info snapshot info struct (fetched via call to ceph_get_snap_info()).
  */
+// 每对键值共用一块分配，统一释放后原结构中的指针不能再使用。
 void ceph_free_snap_info_buffer(struct snap_info *snap_info);
 
 /**
@@ -2498,6 +2783,7 @@ void ceph_free_snap_info_buffer(struct snap_info *snap_info);
  */
 int ceph_get_perf_counters(struct ceph_mount_info *cmount, char **perf_dump);
 
+// 按源类型复制普通文件或重建符号链接，目录分支只创建目标目录。
 int ceph_fcopyfile(struct ceph_mount_info *cmount, const char *spath, const char *dpath, mode_t mode);
 
 #if __GNUC__ >= 4

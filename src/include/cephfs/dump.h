@@ -102,10 +102,14 @@ inline void vinodeno_t::dump(ceph::Formatter *f) const {
   f->dump_unsigned("snapid", snapid);
 }
 
+// MDS 读取 ceph.dir.charmap 虚拟属性时，将目录已有的名称规则写成 JSON 返回。
 template<template<typename> class Allocator>
 void charmap_md_t<Allocator>::dump(ceph::Formatter* f) const {
+  // 表明比较目录项名称时是否区分大小写。
   f->dump_bool("casesensitive", casesensitive);
+  // 指明名称采用的规范化形式，供调用方解释等价字符。
   f->dump_string("normalization", normalization);
+  // 返回名称的字符编码，与规范化形式分别表示。
   f->dump_string("encoding", encoding);
 }
 
