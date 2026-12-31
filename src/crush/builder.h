@@ -3,9 +3,13 @@
 
 #include "include/int_types.h"
 
+// 桶以公共头交给构建接口，实际布局取决于算法。
 struct crush_bucket;
+// 覆盖参数与图分开管理，按桶槽索引。
 struct crush_choose_arg;
+// 图持有已挂接的桶和规则。
 struct crush_map;
+// 规则头后紧跟定长步骤区。
 struct crush_rule;
 
 /** @ingroup API
@@ -21,6 +25,7 @@ struct crush_rule;
  *
  * @returns a pointer to the newly created crush_map or NULL
  */
+// 创建空图，成功后由持有者负责调用 crush_destroy。
 extern struct crush_map *crush_create();
 /** @ingroup API
  *
@@ -31,6 +36,7 @@ extern struct crush_map *crush_create();
  *
  * @param map the crush_map
  */
+// 修改拓扑后、分配映射工作区前须重新统计容量。
 extern void crush_finalize(struct crush_map *map);
 
 /* rules */
@@ -49,6 +55,7 @@ extern void crush_finalize(struct crush_map *map);
  *
  * @returns a pointer to the newly created rule or NULL
  */
+// 分配指定步数的规则，调用方仍需逐步填入指令。
 extern struct crush_rule *crush_make_rule(int len, int type);
 /** @ingroup API
  *
@@ -118,6 +125,7 @@ extern struct crush_rule *crush_make_rule(int len, int type);
  * @param arg1 first argument for __op__
  * @param arg2 second argument for __op__
  */
+// 按零基下标写入，普通 CHOOSE 的非正数量实际按输出上限加该值解释。
 extern void crush_rule_set_step(struct crush_rule *rule, int pos, int op, int arg1, int arg2);
 /** @ingroup API
  *
@@ -136,9 +144,11 @@ extern void crush_rule_set_step(struct crush_rule *rule, int pos, int op, int ar
  *
  * @returns the rule unique identifier on success, < 0 on error
  */
+// 负号请求自动分配，显式规则号须自行检查范围与占用，成功后图接管规则。
 extern int crush_add_rule(struct crush_map *map, struct crush_rule *rule, int ruleno);
 
 /* buckets */
+// 查询首个空槽对应的负编号，不预留槽位。
 extern int crush_get_next_bucket_id(struct crush_map *map);
 /** @ingroup API
  *
@@ -160,6 +170,7 @@ extern int crush_get_next_bucket_id(struct crush_map *map);
  *
  * @returns 0 on success, < 0 on error
  */
+// 零号请求自动分配，可用非空输出指针接收最终桶号。
 extern int crush_add_bucket(struct crush_map *map,
 			    int bucketno,
 			    struct crush_bucket *bucket, int *idout);
@@ -188,8 +199,11 @@ extern int crush_add_bucket(struct crush_map *map,
  *
  * @returns a pointer to the newly created bucket or NULL
  */
+// 按算法复制子项数据，旧式 straw 还要从图读取签长版本。
 struct crush_bucket *crush_make_bucket(struct crush_map *map, int alg, int hash, int type, int size, int *items, int *weights);
+// 按 straw2 布局复制各桶的编号和每个输出位置的基础权重。
 extern struct crush_choose_arg *crush_make_choose_args(struct crush_map *map, int num_positions);
+// 只用于成块分配的覆盖参数，不能逐个释放内部数组。
 extern void crush_destroy_choose_args(struct crush_choose_arg *args);
 /** @ingroup API
  *
@@ -208,6 +222,7 @@ extern void crush_destroy_choose_args(struct crush_choose_arg *args);
  *
  * @returns 0 on success, < 0 on error
  */
+// 用定点权重追加子项，发生错误时部分数组可能已调整。
 extern int crush_bucket_add_item(struct crush_map *map, struct crush_bucket *bucket, int item, int weight);
 /** @ingroup API
  *
@@ -225,6 +240,7 @@ extern int crush_bucket_add_item(struct crush_map *map, struct crush_bucket *buc
  *
  * @returns the difference between the new weight and the former weight
  */
+// 返回桶重变化量，负值也可能表示正常降权。
 extern int crush_bucket_adjust_item_weight(struct crush_map *map, struct crush_bucket *bucket, int item, int weight);
 /** @ingroup API
  *
@@ -239,6 +255,7 @@ extern int crush_bucket_adjust_item_weight(struct crush_map *map, struct crush_b
  * @param bucket the root of the tree to reweight
  * @returns 0 on success, < 0 on error
  */
+// 从指定桶递归重算，当前层的成功返回不能证明下层均成功。
 extern int crush_reweight_bucket(struct crush_map *map, struct crush_bucket *bucket);
 /** @ingroup API
  *
@@ -250,6 +267,7 @@ extern int crush_reweight_bucket(struct crush_map *map, struct crush_bucket *buc
  * @param bucket the bucket to remove from __map__
  * @returns 0
  */
+// 先从所有父桶移除引用，再摘除并销毁桶本身。
 extern int crush_remove_bucket(struct crush_map *map, struct crush_bucket *bucket);
 /** @ingroup API
  *
@@ -265,27 +283,34 @@ extern int crush_remove_bucket(struct crush_map *map, struct crush_bucket *bucke
  * @param item the item to remove from __bucket__
  * @returns 0 on success, < 0 on error
  */
+// 按编号移除桶内首个匹配项，缺项返回负的 ENOENT。
 extern int crush_bucket_remove_item(struct crush_map *map, struct crush_bucket *bucket, int item);
 
+// 等权桶的所有子项共享一个定点权重。
 struct crush_bucket_uniform *
 crush_make_uniform_bucket(int hash, int type, int size,
 			  int *items,
 			  int item_weight);
+// 列表按输入次序生成包含当前项的前缀和。
 struct crush_bucket_list*
 crush_make_list_bucket(int hash, int type, int size,
 		       int *items,
 		       int *weights);
+// 树以输入位置作为叶序，内部节点由构造器补齐。
 struct crush_bucket_tree*
 crush_make_tree_bucket(int hash, int type, int size,
 		       int *items,    /* in leaf order */
 		       int *weights);
+// 旧式抽签按图的计算版本生成每个子项的签长。
 struct crush_bucket_straw *
 crush_make_straw_bucket(struct crush_map *map,
 			int hash, int type, int size,
 			int *items,
 			int *weights);
 
+// 非零返回表示两个权重之和超出无符号三十二位范围。
 extern int crush_addition_is_unsafe(__u32 a, __u32 b);
+// 第一项为数量，数量非零且单重为零时也会判为不安全。
 extern int crush_multiplication_is_unsafe(__u32  a, __u32 b);
 
 /** @ingroup API
@@ -306,6 +331,7 @@ extern int crush_multiplication_is_unsafe(__u32  a, __u32 b);
  *
  * @param map a crush_map
  */
+// 恢复历史重试策略、签长版本和允许的桶算法集合。
 extern void set_legacy_crush_map(struct crush_map *map);
 /** @ingroup API
  *
@@ -327,6 +353,7 @@ extern void set_legacy_crush_map(struct crush_map *map);
  *
  * @param map a crush_map
  */
+// 使用当前构建器的选择默认值，调用方仍需按兼容要求核对图参数。
 extern void set_optimal_crush_map(struct crush_map *map);
 
 #endif
