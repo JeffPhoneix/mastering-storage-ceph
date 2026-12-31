@@ -24,13 +24,16 @@ import java.io.IOException;
 /**
  * Exception related to Ceph pool.
  */
+// CephMount 将按名称或编号查池时的 FileNotFoundException 转成此异常。
 public class CephPoolException extends IOException {
 
+  // 用固定版本号标识可反序列化的存储池异常。
   private static final long serialVersionUID = 1L;
 
   /**
    * Construct CephPoolException.
    */
+  // 没有查询条件可附带时仍可单独报告存储池错误。
   public CephPoolException() {
     super();
   }
@@ -38,6 +41,7 @@ public class CephPoolException extends IOException {
   /**
    * Construct CephPoolException with message.
    */
+  // 两种查池入口把未命中的池名或编号写入消息，未传递原异常对象。
   public CephPoolException(String s) {
     super(s);
   }

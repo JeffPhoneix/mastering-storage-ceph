@@ -24,13 +24,16 @@ import java.io.IOException;
 /**
  * Ceph file/directory already exists.
  */
+// JNI 将 EEXIST 映射到此类型，独占创建遇到已有路径时可单独捕获。
 public class CephFileAlreadyExistsException extends IOException {
 
+  // 序列化时用此版本号标识名称冲突异常的兼容性。
   private static final long serialVersionUID = 1L;
 
   /**
    * Construct CephFileAlreadyExistsException.
    */
+  // 只需报告名称已占用时可省略路径说明。
   public CephFileAlreadyExistsException() {
     super();
   }
@@ -38,6 +41,7 @@ public class CephFileAlreadyExistsException extends IOException {
   /**
    * Construct CephFileAlreadyExistsException with message.
    */
+  // 通用错误映射传入空串，消息中未必包含冲突路径。
   public CephFileAlreadyExistsException(String s) {
     super(s);
   }

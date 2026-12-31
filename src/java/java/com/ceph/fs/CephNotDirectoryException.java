@@ -24,13 +24,16 @@ import java.io.IOException;
 /**
  * Component of path is not a directory.
  */
+// JNI 用此类型传递 ENOTDIR，路径分量存在但无法作为目录继续解析。
 public class CephNotDirectoryException extends IOException {
 
+  // 固定路径类型异常的序列化版本，便于读取已有异常对象。
   private static final long serialVersionUID = 1L;
 
   /**
    * Construct CephNotDirectoryException.
    */
+  // 无需指出具体路径分量时可以只传递异常类型。
   public CephNotDirectoryException() {
     super();
   }
@@ -38,6 +41,7 @@ public class CephNotDirectoryException extends IOException {
   /**
    * Construct CephNotDirectoryException with message.
    */
+  // JNI 映射 ENOTDIR 时传入空串，调用方需自行保留查询路径。
   public CephNotDirectoryException(String s) {
     super(s);
   }

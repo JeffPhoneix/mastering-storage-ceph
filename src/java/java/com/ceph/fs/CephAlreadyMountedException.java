@@ -24,13 +24,16 @@ import java.io.IOException;
 /**
  * Ceph is already mounted.
  */
+// 同一挂载上下文已激活时，JNI 在调用 ceph_mount 前拒绝再次挂载。
 public class CephAlreadyMountedException extends IOException {
 
+  // 固定重复挂载异常的序列化版本，供反序列化时核对。
   private static final long serialVersionUID = 1L;
 
   /**
    * Construct CephAlreadyMountedException.
    */
+  // 调用方无需附加挂载信息时可仅按异常类型报告冲突。
   public CephAlreadyMountedException() {
     super();
   }
@@ -38,6 +41,7 @@ public class CephAlreadyMountedException extends IOException {
   /**
    * Construct CephAlreadyMountedException with message.
    */
+  // JNI 的重复挂载分支传入空串，捕获方应按类型判断。
   public CephAlreadyMountedException(String s) {
     super(s);
   }

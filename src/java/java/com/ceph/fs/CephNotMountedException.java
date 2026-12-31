@@ -24,13 +24,16 @@ import java.io.IOException;
 /**
  * Ceph is not mounted.
  */
+// 使用 CHECK_MOUNTED 的 JNI 入口发现上下文尚未挂载时提前抛出此异常。
 public class CephNotMountedException extends IOException {
 
+  // 该版本号用于校验未挂载异常的序列化兼容性。
   private static final long serialVersionUID = 1L;
 
   /**
    * Construct CephNotMountedException.
    */
+  // 无附加说明时仍可按类型区分挂载状态错误。
   public CephNotMountedException() {
     super();
   }
@@ -38,6 +41,7 @@ public class CephNotMountedException extends IOException {
   /**
    * Construct CephNotMountedException with message.
    */
+  // JNI 的挂载检查通过此构造器传入固定消息“not mounted”。
   public CephNotMountedException(String s) {
     super(s);
   }
