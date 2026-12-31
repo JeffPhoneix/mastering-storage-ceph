@@ -195,9 +195,9 @@ void Graylog::log_log_entry(LogEntry const * const e)
       // 每条消息使用局部套接字，成功或抛出异常都会离开其作用域。
       boost::asio::ip::udp::socket socket(m_io_service);
       socket.open(m_endpoint.protocol());
-      // 一次同步调用借用整块压缩数据，不等待接收端确认。
+      // str() 返回临时副本，缓冲视图只借用到同步发送结束，接收端无需回执。
       socket.send_to(boost::asio::buffer(m_ostream_compressed.str()), m_endpoint);
-    // 报告系统错误后结束本条发送，监视器队列的确认不受影响。
+    // 只报告本次套接字错误，下一条仍用原端点，当前数据报不入重试队列。
     } catch (boost::system::system_error const& e) {
       cerr << "Error sending graylog message: " << e.what() << std::endl;
     }

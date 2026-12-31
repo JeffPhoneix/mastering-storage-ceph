@@ -209,7 +209,7 @@ namespace ceph {
     ba.vprintf(msg, args);
     va_end(args);
     ba.printf("\n");
-    // 在常规日志可用性判断之前先输出完整消息。
+    // 先紧急输出缓冲中实际保留的内容，过长的详情可能已被截断。
     dout_emergency(g_assert_msg);
 
     // TODO: get rid of this memory allocation.

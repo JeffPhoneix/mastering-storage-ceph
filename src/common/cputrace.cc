@@ -205,13 +205,13 @@ void HW_init(HW_ctx* ctx, cputrace_flags flags) {
 
   // 只有组长成功打开才能统一控制事件组。
   if (parent_fd != -1) {
-    // 先将全组计数清零，再以相同边界开始累计。
+    // 请求整组清零并启用，两次控制调用都未检查返回值。
     ioctl(parent_fd, PERF_EVENT_IOC_RESET, PERF_IOC_FLAG_GROUP);
     ioctl(parent_fd, PERF_EVENT_IOC_ENABLE, PERF_IOC_FLAG_GROUP);
   }
 }
 
-// 逐个关闭成员，组长就是其中之一，清理后不可再靠旧组长编号读取。
+// 组长随对应成员关闭，parent_fd 仍保留旧数值，清理后不能再用它读取。
 void HW_clean(HW_ctx* ctx) {
   close_perf_fd(ctx->fd_swi);
   close_perf_fd(ctx->fd_cyc);
@@ -233,7 +233,7 @@ void HW_read(HW_ctx* ctx, sample_t* measure) {
   char buf[BUFFER_SIZE];
 
   struct read_format* rf = (struct read_format*)buf;
-  // 只在读到正字节数时解析，读取失败不会重试或改写结果。
+  // 读取失败不重试也不改写结果，调用方若用零值作结束读数，减去非零起点会回绕。
   if (read(ctx->parent_fd, buf, sizeof(buf)) > 0) {
     // 循环信任内核返回的项数，按编号分派而非依赖固定位置。
     for (uint64_t i = 0; i < rf->nr; i++) {

@@ -23,7 +23,7 @@ void ClibBackTrace::print(std::ostream& out) const
   }
 }
 
-// 向崩溃记录写入帧数组，格式化器由外层继续使用。
+// 崩溃记录复用先前打印的栈快照，写数组时不再采集当前调用栈。
 void ClibBackTrace::dump(Formatter *f) const
 {
   // 即使没有可见帧也保留空数组。
@@ -42,7 +42,7 @@ void ClibBackTrace::dump(Formatter *f) const
 std::string ClibBackTrace::demangle(const char* name)
 {
   // find the parentheses and address offset surrounding the mangled name
-// 起始分隔符在不同平台分别为尖括号或圆括号。
+  // FreeBSD 从左尖括号后取名，其他平台从左圆括号后取名。
 #ifdef __FreeBSD__
   static constexpr char OPEN = '<';
 #else
@@ -89,7 +89,7 @@ std::string ClibBackTrace::demangle(const char* name)
     return mangled + "()";
   } else {
     // didn't find the mangled name, just print the whole line
-    // 边界不完整时保留整行，仍可查看原始地址。
+    // 找不到边界或名称为空时保留整行，例如只有偏移的 (+0x20)。
     return name;
   }
 }

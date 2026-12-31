@@ -263,7 +263,7 @@ ceph::ref_t<Message> LogClient::get_mon_log_message(bool flush)
     if (log_queue.empty())
       return nullptr;
     // reset session
-    // 后续使用严格大于比较，因此此次不会选中队首本身。
+    // 会话建立后只重选队首之后的条目，若仅剩队首，本次不会发出消息。
     last_log_sent = log_queue.front().seq;
   }
   // 返回消息交给调用方发送，空结果表示本轮无需交给消息器。
@@ -301,7 +301,7 @@ ceph::ref_t<Message> LogClient::_get_mon_log_message()
   // last_log - last_log_sent is therefore not a count of queued entries
   // that we have yet to send: find the first unsent entry -- if any --
   // by walking the (seq-ordered) queue instead.
-  // 按实际队列顺序找到首个超过游标的条目，跳过仍待确认的前缀。
+  // 严格按游标选取，刷新后曾经组包的条目也可能再次入选。
   auto p = std::find_if(log_queue.begin(), log_queue.end(),
 			[this](const LogEntry& e) {
 			  return e.seq > last_log_sent;
@@ -377,7 +377,7 @@ void LogClient::reset()
 {
   // 与组包和确认互斥，避免遍历过程中清空队列。
   std::lock_guard l(log_lock);
-  // 未发送和已发送未确认的副本都会被移除。
+  // 清空本地副本不会撤回已经移交给消息器的 MLog。
   if (log_queue.size()) {
     log_queue.clear();
   }
@@ -411,14 +411,15 @@ const EntityName& LogClient::get_myname()
   return cct->_conf->name;
 }
 
-// 按回执携带的末序号释放已确认前缀。
+// 借用回执删除队列前缀，MonClient 在返回后释放消息并按需发送下一批。
 bool LogClient::handle_log_ack(MLogAck *m)
 {
   // 在客户端锁内遍历和删除，组包路径不会同时持有失效的迭代器。
   std::lock_guard l(log_lock);
   ldout(cct,10) << "handle_log_ack " << *m << dendl;
 
-  // 这里直接采用回执上界，未按通道分别确认。
+  // LogMonitor 的提交回调收到 -EAGAIN 也会尝试回执，不能据此推断每条日志已持久化。
+  // 上界取自原消息末条的发送序号，跨通道生效，和监视器按时间排序的次序无关。
   version_t last = m->last;
 
   auto q = log_queue.begin();

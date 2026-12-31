@@ -395,10 +395,10 @@ void LogSummary::decode(bufferlist::const_iterator& bl)
   decode(version, bl);
   decode(seq, bl);
   decode(tail_by_channel, bl);
-  // 只在第四版及以后消费新增字段，旧记录没有这段数据。
+  // 第四版才加入这两个字段，读更早版本时已有的通道范围和近期键保持原样。
   if (struct_v >= 4) {
     decode(channel_info, bl);
-    // 近期集合自行解码键，与后面从整条日志重建键的路径不同。
+    // LRUSet 解码后插入的键仍缓存零散列值，用条目新建的键查重时可能落入不同的桶。
     recent_keys.decode(bl);
   }
   DECODE_FINISH(bl);

@@ -47,9 +47,9 @@ void EventTrace::init_tp(CephContext *_ctx)
 
   // 这里的普通布尔检查不提供并发互斥，单例查找另有上下文锁。
   if (unlikely(!tpinit)) {
-    // 注册配置观察者后，是否打开库取决于配置和编译选项。
+    // 仅编入 LTTng 时才在本次传入的上下文中查找或创建配置观察者。
     TracepointProvider::initialize<event_tracepoint_traits>(_ctx);
-    // 初始化入口返回就置位，后续配置变化由已注册的观察者接收。
+    // 标记由所有上下文共用，即使初始化为空操作，后续调用也会跳过它。
     tpinit = true;
   }
 }
@@ -60,7 +60,7 @@ void EventTrace::set_message_attrs(const Message *m, string& oid, string& contex
   // arg1 = oid, arg2 = message type, arg3 = source!source_addr!tid!sequence
   // 空消息或其他消息类型不改输出，两个包装入口传入的初值均为空。
   if (m && (m->get_type() == CEPH_MSG_OSD_OP || m->get_type() == CEPH_MSG_OSD_OPREPLY)) {
-    // 不需要对象名时只读消息公共字段，避免访问尚未完整解码的请求对象。
+    // MOSDOp::get_oid 要求完成最终解码，协议接收路径传 false 时只读公共字段。
     if (incl_oid) {
       // 请求和回复各自按消息类型转换后读取对象名。
       if (m->get_type() == CEPH_MSG_OSD_OP)
@@ -112,8 +112,9 @@ EventTrace::~EventTrace()
 // 计算相邻采样点间的耗时，连续调用得到各自的分段值。
 void EventTrace::log_event_latency(const char *event)
 {
-  // 这里读取墙钟时间，若时钟回拨，后面的无符号纳秒差会回绕。
+  // 此处不检查 ctx，首段计时依赖构造时已采样。
   utime_t now = ceph_clock_now();
+  // 墙钟回拨时，无符号纳秒差会回绕。
   // 纳秒差先做整数除法再转为浮点微秒，不足一微秒的余数被舍去。
   double usecs = (now.to_nsec()-last_ts.to_nsec())/1000;
   // 此宏在计时函数内展开，记录的是这里的位置，事件名由调用方提供。
@@ -155,7 +156,7 @@ void EventTrace::trace_oid_elapsed(const char *oid, const char *event, const cha
     return;
   // 耗时入口可独立于普通事件首次使用。
   init_tp(g_ceph_context);
-  // 耗时值原样传递，单位取决于上游计算。
+  // 协议接收路径传入的微秒数可带小数，这里不再截断或换算。
   tracepoint(eventtrace, oid_elapsed, oid, event, context, elapsed, file, func, line);
 }
 
