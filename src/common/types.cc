@@ -14,6 +14,7 @@
  *  version 2.1 of the License, or (at your option) any later version.
  * 
  */
+// 先引入公共类型头，仅在仍未定义 UINT8_MAX 时为本编译单元补上八位无符号数的上限。
 #ifndef __CEPH_TYPES_H
 #define __CEPH_TYPES_H
 
