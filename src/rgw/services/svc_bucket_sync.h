@@ -32,7 +32,7 @@ public:
   // 框架提供上下文，具体存储依赖由实现装配。
   RGWSI_Bucket_Sync(CephContext *cct) : RGWServiceInstance(cct) {}
 
-  // 省略桶时查询区域策略，传入桶时解析该实例的同步规则。
+  // 省略桶时查询区域策略，未知区域可能成功返回空指针，指定桶却找不到父策略时返回 -ENOENT。
   virtual int get_policy_handler(std::optional<rgw_zone_id> zone,
                                  std::optional<rgw_bucket> bucket,
                                  RGWBucketSyncPolicyHandlerRef *handler,

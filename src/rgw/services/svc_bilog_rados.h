@@ -57,14 +57,14 @@ public:
                        const RGWBucketInfo& bucket_info,
                        const rgw::bucket_log_layout_generation& log_layout,
                        int shard_id) = 0;
-  // 按后端解释裁剪边界，FIFO 只使用终点。
+  // 索引内裁剪排除起点并包含终点，缺少终点时删至日志末尾，FIFO 忽略起点并跳过无终点的片。
   virtual int log_trim(const DoutPrefixProvider *dpp, optional_yield y,
                        const RGWBucketInfo& bucket_info,
                        const rgw::bucket_log_layout_generation& log_layout,
                        int shard_id,
                        std::string_view start_marker,
                        std::string_view end_marker) = 0;
-  // 从输入游标续读至多 max 条，成功后用回填的游标翻页。
+  // 从输入游标续读至多 max 条，回填格式取决于后端和分片选择，可能与末条标识不同。
   virtual int log_list(const DoutPrefixProvider *dpp, optional_yield y,
                        const RGWBucketInfo& bucket_info,
                        const rgw::bucket_log_layout_generation& log_layout,
@@ -204,7 +204,7 @@ public:
                  std::string_view marker,
                  librados::AioCompletion* c) override;
 
-  // 异步删除退役代各队列及其分段对象。
+  // 返回负值时未提交，返回零后由完成对象报告退役代清理协程的结果。
   int remove_log_shards(const DoutPrefixProvider* dpp,
                         const RGWBucketInfo& bucket_info,
                         const rgw::bucket_log_layout_generation& log_layout,

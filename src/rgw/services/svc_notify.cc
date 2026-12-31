@@ -123,7 +123,7 @@ public:
       // 注销错误会影响是否继续重建。
       if (ret < 0) {
         ldout(cct, 0) << "ERROR: unregister_watch() returned ret=" << ret << dendl;
-	// 返回值为负二表示旧监听不存在，本次恢复直接结束。
+	// 注销路径返回 -ENOENT 时直接结束本任务，跳过下方重新注册。
 	if (-2 == ret) {
 	  // Going down there is no such watch.
 	  return;
@@ -408,7 +408,7 @@ void RGWSI_Notify::shutdown()
   // 队列排空后停止后台线程。
   finisher.stop();
 
-  // 此时才销毁保存回调地址的监听器。
+  // 此处销毁监听器，排空恢复队列后没有再次检查重建期间新注册的句柄。
   watchers.clear();
 
   // 记录本次关停已走完，供后续重复调用检查。
@@ -643,7 +643,7 @@ int RGWSI_Notify::robust_notify(const DoutPrefixProvider *dpp,
       }
     }
   }
-  // 返回最后一次发送结果，重试成功表示失效广播成功。
+  // 返回最后一次广播结果，空应答不携带缓存回调的错误，无法据此确认各端均已失效。
   return r;
 }
 

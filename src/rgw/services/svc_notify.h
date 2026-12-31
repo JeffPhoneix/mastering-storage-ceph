@@ -36,7 +36,7 @@ private:
   // 在独立工作线程上重建出错的监听，关停时先排空队列。
   Finisher finisher;
 
-  // 保护运行期的监听集合、缓存开关和回调指针，通知派发持共享锁。
+  // 运行期增删活跃编号、切换缓存和更换回调持独占锁，派发持共享锁，关停遍历另行处理。
   ceph::shared_mutex watchers_lock = ceph::make_shared_mutex("watchers_lock");
   // 本区域网关用于交换缓存通知的控制池。
   rgw_pool control_pool;
@@ -131,7 +131,7 @@ public:
       virtual void set_enabled(bool status) = 0;
   };
 
-  // 按键分发通知，控制对象尚未初始化时直接返回成功。
+  // 按键分发通知，仅在监听数量尚为零时跳过发送，不检查活跃集合是否齐全。
   int distribute(const DoutPrefixProvider *dpp, const std::string& key, const RGWCacheNotifyInfo& bl,
 		 optional_yield y);
 

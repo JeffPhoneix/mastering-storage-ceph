@@ -308,7 +308,7 @@ int RGWSI_Bucket_Sync_SObj::do_get_policy_handler(std::optional<rgw_zone_id> zon
     return r;
   }
 
-  // 先登记自身再解析对端，让环路回到此处时能复用现有处理器。
+  // 先登记自身以截断同键递归，临时表保留原始区域参数，省略区域与显式本地不共用键。
   temp_map.emplace(optional_zone_bucket{zone, bucket}, e.handler);
 
   // 为管道匹配补齐默认的本地区域号。
@@ -799,7 +799,7 @@ int RGWSI_BS_SObj_HintIndexObj::flush(const DoutPrefixProvider *dpp, optional_yi
     // 编码全部实例，保留本次没有涉及的关系。
     encode(info, bl);
 
-    // 用读到的对象版本约束写回，冲突交给更新循环处理。
+    // 读版本非零才会校验旧版本，缺失后首次写入没有独占创建条件。
     r = sysobj.wop()
       .set_objv_tracker(&ot) /* forcing read of current version */
       .write(dpp, bl, y);
@@ -971,7 +971,7 @@ int RGWSI_Bucket_Sync_SObj_HintIndexManager::update_hints(const DoutPrefixProvid
   return 0;
 }
 
-// 实例删除后依据旧策略撤销双向提示，桶服务会记录清理错误并返回成功。
+// 非向量桶实例删除成功或已不存在时都尝试撤销提示，桶服务只记录清理错误。
 int RGWSI_Bucket_Sync_SObj::handle_bi_removal(const DoutPrefixProvider *dpp, 
                                               const RGWBucketInfo& bucket_info,
                                               optional_yield y)
@@ -1014,7 +1014,7 @@ int RGWSI_Bucket_Sync_SObj::handle_bi_removal(const DoutPrefixProvider *dpp,
                                       y);
 }
 
-// 桶实例写入并完成元数据记账后才更新提示，此时出错不会撤销实例写入。
+// 非向量桶实例写入且 complete_entry 成功后才更新提示，提示失败会向上报错，已写实例仍保留。
 int RGWSI_Bucket_Sync_SObj::handle_bi_update(const DoutPrefixProvider *dpp, 
                                              RGWBucketInfo& bucket_info,
                                              RGWBucketInfo *orig_bucket_info,
@@ -1051,7 +1051,7 @@ int RGWSI_Bucket_Sync_SObj::handle_bi_update(const DoutPrefixProvider *dpp,
   
   std::vector<rgw_bucket> removed_dests;
   std::vector<rgw_bucket> added_dests;
-  // 来源有变化时逻辑或会短路，目标差集不计算，已移除目标列表仍为空。
+  // 来源有变化时短路跳过目标差集，若同时撤销目标，旧目标及其反向提示可能残留。
   found = found || diff_sets(orig_dests, dests, &added_dests, &removed_dests);
 
   ldpp_dout(dpp, 20) << __func__ << "(): bucket=" << bucket_info.bucket << ": orig_dests=" << orig_dests << " new_dests=" << dests << dendl;

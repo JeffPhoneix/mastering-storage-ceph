@@ -125,7 +125,7 @@ public:
 
   /// try to advance the oldest log period when the given period is trimmed,
   /// using a rados lock to provide atomicity
-  // 上层清理分片后调用，内部重读并按对象版本推进至下一纪元。
+  // 上层清理分片后传入仍有后继的周期和读版本，协程重读历史并尝试写入该周期的后继。
   RGWCoroutine* trim_log_period_cr(const DoutPrefixProvider *dpp, 
                                    RGWPeriodHistory::Cursor period,
                                    RGWObjVersionTracker *objv) const;
@@ -141,7 +141,7 @@ public:
   int add_entry(const DoutPrefixProvider *dpp, const std::string& hash_key, const std::string& section, const std::string& key, bufferlist& bl, optional_yield y);
 
   // encode a RGWMetadataLogData with MDLOG_STATUS_COMPLETE and add it
-  // 可附带元数据读写版本，记录操作已完成的状态。
+  // 可附带元数据读写版本，区域无需记日志时也返回成功。
   int complete_entry(const DoutPrefixProvider* dpp, optional_yield y,
                      const std::string& section, const std::string& key,
                      const RGWObjVersionTracker* objv);

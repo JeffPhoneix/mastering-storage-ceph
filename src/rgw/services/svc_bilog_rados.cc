@@ -40,7 +40,7 @@ struct TrimWriter : rgwrados::shard_io::RadosWriter {
   {}
   // 首次发送和重新排队后都用同一对边界构造请求。
   void prepare_write(int shard, librados::ObjectWriteOperation& op) override {
-    // 对象类从起点之后找首键，并在非空终点后补零以包含该终点。
+    // 对象类从起点之后找首键，非空终点补零后作为开上界，缺少该片终点则一直删到日志区末尾。
     cls_rgw_bilog_trim(op, start.get(shard, ""), end.get(shard, ""));
   }
   // 完成码决定这一片退出、报错或重新进入发送队列。
@@ -53,7 +53,7 @@ struct TrimWriter : rgwrados::shard_io::RadosWriter {
     } else if (ec) {
       return Result::Error;
     } else {
-      // 本轮删除成功后再探测一次，避免把成功写入等同于已无可删键。
+      // 返回零只说明本轮删除成功，调度器把该片放回队尾，按原边界再探测。
       return Result::Retry;
     }
   }
@@ -62,7 +62,7 @@ struct TrimWriter : rgwrados::shard_io::RadosWriter {
   }
 };
 
-// 恢复同步只需一次对象类写入，沿用普通写完成判定。
+// 恢复和停止都沿用普通写判定，成功即结束该片，失败也不由分片调度器重发。
 struct StartWriter : rgwrados::shard_io::RadosWriter {
   // 使用本批次的执行器和索引池上下文。
   StartWriter(const DoutPrefixProvider& dpp,
@@ -465,7 +465,7 @@ int RGWSI_BILog_RADOS_InIndex::log_list(
   // Refresh marker, if there are multiple shards, the output will look like
   // '{shard_oid_1}#{shard_marker_1},{shard_oid_2}#{shard_marker_2}...',
   // if there is no sharding, then simply marker (without oid) is returned
-  // 显式分片时序列化位置表，值中可能已经带有分片前缀。
+  // 显式查询第 3 片时，条目 3#x 会序列化为 3#3#x，REST 列举随后用末条的 3#x 覆盖它。
   if (has_shards) {
     marker_mgr.to_string(&marker);
   // 未指定分片时只取末条标识，空页保留输入游标。
@@ -679,7 +679,7 @@ int RGWSI_BILog_RADOS_FIFO::log_stop(
     } catch (const boost::system::system_error& e) {
       ldpp_dout(dpp, 1) << __func__ << ": FIFO push SYNCSTOP on " << fifo_oid
                         << " shard=" << sid << " failed: " << e.what() << dendl;
-      // 返回最后一次失败，便于调用方识别部分成功。
+      // 只保留最后一个错误码，调用方无法由此区分哪些分片已成功。
       ret = ceph::from_error_code(e.code());
     }
   }
@@ -780,7 +780,7 @@ int RGWSI_BILog_RADOS_FIFO::log_trim(
   return ret;
 }
 
-// 上层已按对端进度筛出有效位置，这里异步裁剪一个指定分片。
+// 周期裁剪跳过空位置和最大值哨兵，这里按传入位置异步裁剪单片，不再拆分复合游标。
 int RGWSI_BILog_RADOS_FIFO::trim_shard(
     const DoutPrefixProvider* dpp,
     const RGWBucketInfo& bucket_info,
@@ -813,9 +813,9 @@ int RGWSI_BILog_RADOS_FIFO::trim_shard(
         co_return co_await lf->trim(dpp, marker_str, false);
       // 把借用的字符串视图复制成协程持有的字符串。
       }(lf, dpp, std::string{marker}),
-      // 完成适配器把最终结果送到 librados 完成对象。
+      // 适配器持有完成对象的内部引用，协程结束时先写入结果，再回调并释放引用。
       c);
-  // 零只表示已提交，回收协程还要读取完成码。
+  // 零只表示已提交，父协程收集完成码时容忍分片已不存在，其他错误需排空子任务后上报。
   return 0;
 }
 
@@ -854,7 +854,7 @@ int RGWSI_BILog_RADOS_FIFO::remove_log_shards(
             false);
       }(*rados_neo, neo_loc, dpp,
         std::string{bucket_info.bucket.bucket_id}, log_layout.gen, n),
-      // 通知器传回清理协程的结果，底层逐片操作的错误可能被后续结果覆盖。
+      // log_remove 复用错误码，后续删除成功可能覆盖分段删除错误，完成通知只反映协程最终结果。
       c);
   // 此处返回时旧代对象可能仍在删除中。
   return 0;

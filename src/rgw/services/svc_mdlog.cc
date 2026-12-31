@@ -199,7 +199,7 @@ public:
   void request_cleanup() override {
     // 提交前或已经清理时无需操作。
     if (req) {
-      // 请求内部用锁协调通知与清理，尚未发出的回调会在此撤下。
+      // finish 与完成路径在同一把锁下争用通知器，先清理就撤下通知，随后释放协程持有的请求引用。
       req->finish();
       // 置空后析构不会二次释放。
       req = NULL;
@@ -211,7 +211,7 @@ public:
     // 只请求对象内容和版本，不读取属性或原始属性。
     req = new RGWAsyncGetSystemObj(dpp, this, stack->create_completion_notifier(), svc,
 				   objv_tracker, obj, false, false);
-    // 处理器关闭时也可能直接通知取消，提交返回值不代表读取成功。
+    // 正常入队会额外持有请求引用，入口已检测到关停时则直接通知 -ECANCELED。
     async_rados->queue(req);
     return 0;
   }
@@ -235,7 +235,7 @@ public:
       }
       try {
 	auto iter = req->bl.cbegin();
-	// 成功但内容为空与对象不存在分开判断，前者允许默认值。
+	// 异步读到零字节时交付默认值，区别于同步 read_history 删除空对象的路径。
 	if (iter.end()) {
 	  // allow successful reads with empty buffers. ReadSyncStatus
 	  // coroutines depend on this to be able to read without
@@ -311,7 +311,7 @@ public:
   void request_cleanup() override {
     // 只清理已经建立且仍由本协程持有的请求。
     if (req) {
-      // 与后台完成通知互斥地撤下尚未触发的通知器。
+      // 在请求锁下撤下未触发的通知器，释放本方引用不会取消队列持有的写请求。
       req->finish();
       // 标记清理完成，供析构路径复查。
       req = NULL;
@@ -502,18 +502,18 @@ class TrimHistoryCR : public RGWCoroutine {
   int operate(const DoutPrefixProvider *dpp) {
     reenter(this) {
       // read an existing history, and write the new history if it's newer
-      // 清理期间其他网关也可能推进历史，因此写前重新读取。
+      // 沿用清理前的版本跟踪器重读历史，底层版本检查可能在比较纪元之前就失败。
       yield call(new ReadHistoryCR(dpp, svc, &existing, objv, async_processor));
       // 无法确定已有起点时不提交覆盖。
       if (retcode < 0) {
         return set_cr_error(retcode);
       }
       // reject older trims with ECANCELED
-      // 已清理纪元小于当前起点说明请求过时，相等则仍可推进。
+      // 仅拒绝落后于现有起点的请求，不要求两者相等，逐周期清理由外层循环保证。
       if (cursor.get_epoch() < existing.get_epoch()) {
         ldpp_dout(dpp, 4) << "found oldest log epoch=" << existing.get_epoch()
             << ", rejecting trim at epoch=" << cursor.get_epoch() << dendl;
-        // 显式以取消报告过期请求，不在这里吞掉竞争结果。
+        // 外层 PurgePeriodLogsCR 仅把 -ENOENT 当作竞争已结束，-ECANCELED 仍按错误上报。
         return set_cr_error(-ECANCELED);
       }
       // overwrite with updated history
@@ -699,7 +699,7 @@ int RGWSI_MDLog::add_entry(const DoutPrefixProvider *dpp, const string& hash_key
 {
   // 需要先由启动流程绑定当前日志。
   ceph_assert(current_log); // must have called init()
-  // 下层先判断区域是否需要记日志，再按散列键选片并追加时间日志。
+  // 区域无需记账时下层直接返回零，否则先标记分片有变更再追加时间日志。
   return current_log->add_entry(dpp, hash_key, section, key, bl, y);
 }
 
