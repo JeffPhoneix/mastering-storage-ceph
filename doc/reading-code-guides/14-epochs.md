@@ -30,7 +30,7 @@ put_last_committed(t, pending_inc.epoch);
 
 ```cpp
 version_t version = get_last_committed();
-// 已追平时无需重复发布，正常回放不允许版本倒退。
+// 已追平就跳过本轮回放和订阅扫描，新订阅仍可在登记时单独取图。
 if (version == osdmap.epoch)
   return;
 ceph_assert(version > osdmap.epoch);
@@ -101,12 +101,12 @@ if (osdmap->get_epoch() == e-1 &&
 
 ```cpp
 if (sub->next <= osdmap.get_epoch()) {
-  // 正起点请求从该版补齐，增量单批限制由连接能力决定。
+  // 只有一次性订阅且连接支持 INCSUBOSDMAP 时，才限制为一批增量。
   if (sub->next >= 1)
     // 把增量单批选项传给发送器，正起点早于裁剪边界时仍可先收到全图。
     send_incremental(sub->next, sub->session, sub->incremental_onetime);
   else
-    // 零起点直接推送最新全图，跳过会话增量游标。
+    // 零起点直接发送最新全图，不经过 send_full 的设备准入检查，也不更新 osd_epoch。
     sub->session->con->send_message(build_latest_full(sub->session->con_features));
   // 无论发送器是否提前返回，这里都按订阅的一次性标志决定去留。
   if (sub->onetime)

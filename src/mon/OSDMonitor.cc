@@ -195,13 +195,13 @@ struct OSDMemCache : public PriorityCache::PriCache {
   int64_t cache_bytes[PriorityCache::Priority::LAST+1] = {0};
   // 保存最近一次按分配粒度调整后的字节数，供调整缓存上限时读取。
   int64_t committed_bytes = 0;
-  // 记录参与分配的相对份额，注册后再由服务设置。
+  // 注册前先分给数据库一份，两种映射缓存各取剩余权重的一半。
   double cache_ratio = 0;
 
   // 绑定实际提供用量统计的监视器。
   OSDMemCache(OSDMonitor *m) : osdmon(m) {};
 
-  // 由具体缓存报告当前占用的字节数。
+  // 按缓存中编码缓冲区的长度记账，不含索引和容器开销。
   virtual uint64_t _get_used_bytes() const = 0;
 
   // 只为第一优先级申报尚未覆盖的实际用量，本轮总预算不参与差额计算。
@@ -250,7 +250,7 @@ struct OSDMemCache : public PriorityCache::PriCache {
   virtual void add_cache_bytes(PriorityCache::Priority pri, int64_t bytes) {
     cache_bytes[pri] += bytes;
   }
-  // 按总缓存预算确定分配粒度，保留结果供后续应用。
+  // get_chunk 在各档合计值上加 64 MiB 余量，再按分配粒度向上取整。
   virtual int64_t commit_cache_size(uint64_t total_cache) {
     committed_bytes = PriorityCache::get_chunk(
         get_cache_bytes(), total_cache);
@@ -286,7 +286,7 @@ struct OSDMemCache : public PriorityCache::PriCache {
   virtual string get_cache_name() const = 0;
 };
 
-// 增量缓存只统计按版本差异编码的条目。
+// 增量缓存按版本和编码特性区分条目，增量内嵌的全图也计入其长度。
 struct IncCache : public OSDMemCache {
   // 沿用所属监视器的增量缓存。
   IncCache(OSDMonitor *m) : OSDMemCache(m) {};
@@ -889,7 +889,7 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
   load_osdmap_manifest();
 
   version_t version = get_last_committed();
-  // 已追平时无需重复发布，正常回放不允许版本倒退。
+  // 已追平就跳过本轮回放和订阅扫描，新订阅仍可在登记时单独取图。
   if (version == osdmap.epoch)
     return;
   ceph_assert(version > osdmap.epoch);
@@ -1039,7 +1039,7 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
     tx_size += full_bl.length();
 
     bufferlist orig_full_bl;
-    // 读取同版持久化全图，区分可直接核对的新格式和需补图的旧格式。
+    // 同版全图可能来自缓存、库中原图或固定点重建，这里按返回内容是否为空分支。
     get_version_full(osdmap.epoch, orig_full_bl);
     dout(20) << __func__ << " mon is running version: " << ceph_version_to_str() << dendl;
     // 已有对应全图时，用增量携带的校验值检查本地重建结果。
@@ -1160,7 +1160,7 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
   // 版本要求变化后同步调整连接协商所需的特性。
   update_msgr_features();
 
-  // 非主监视器在此启动映射，主监视器另有提案阶段的调度。
+  // 非主监视器在此启动放置计算，主监视器留到 on_active 再启动。
   if (!mon.is_leader()) {
     // will be called by on_active() on the leader, avoid doing so twice
     start_mapping();
@@ -1293,7 +1293,7 @@ int OSDMonitor::_set_cache_ratios()
 void OSDMonitor::start_mapping()
 {
   // initiate mapping job
-  // 替换任务前中止上一轮，避免旧结果继续更新创建队列。
+  // 中止时等旧分片归零，只有仍挂在作业上的回调才会收到取消通知。
   if (mapping_job) {
     dout(10) << __func__ << " canceling previous mapping_job " << mapping_job.get()
 	     << dendl;
@@ -1307,7 +1307,7 @@ void OSDMonitor::start_mapping()
 				       g_conf()->mon_osd_mapping_pgs_per_chunk);
     dout(10) << __func__ << " started mapping job " << mapping_job.get()
 	     << " at " << fin->start << dendl;
-    // 把创建任务重排和订阅检查交给映射完成事件。
+    // 若分片已归零就当场执行回调，否则交给最后退出的分片或中止作业的一方。
     mapping_job->set_finish_event(fin);
   } else {
     dout(10) << __func__ << " no pools, no mapping job" << dendl;
@@ -1721,16 +1721,16 @@ void OSDMonitor::maybe_prime_pg_temp()
     dout(10) << __func__ << " no pools, no pg_temp priming" << dendl;
   } else if (all) {
     PrimeTempJob job(next, this);
-    // 按配置分块投递，等待时间受提案阶段的预填预算限制。
+    // 队列借用栈上的作业，离开作用域前必须等所有分片退出。
     mapper.queue(&job, g_conf()->mon_osd_mapping_pgs_per_chunk, {});
-    // 全量预填允许等待的时长由配置限定，超时后中止未完成部分。
+    // 从作业启动时按秒计算期限，等待线程被唤醒后才会再次检查时间。
     if (job.wait_for(g_conf()->mon_osd_prime_pg_temp_max_time)) {
       dout(10) << __func__ << " done in " << job.get_duration() << dendl;
     } else {
       dout(10) << __func__ << " did not finish in "
 	       << g_conf()->mon_osd_prime_pg_temp_max_time
 	       << ", stopping" << dendl;
-      // 超时中止剩余工作，不让预填无限拖延提案。
+      // 超时后仍要等分片归零，已插入增量的临时放置不会回滚。
       job.abort();
     }
   } else {
@@ -2618,13 +2618,13 @@ bool OSDMonitor::is_pool_currently_all_bluestore(int64_t pool_id,
     pg_t pgid(ps, pool_id);
     osdmap.pg_to_up_acting_osds(pgid, up, acting);
     for (int osd : up) {
-      // 多个 PG 可能映射到同一设备，避免重复读库。
+      // 只查预期放置集合 up，多个 PG 命中同一设备时复用检查结果。
       if (checked_osds.find(osd) != checked_osds.end())
 	continue;
       string objectstore_type;
       int r = get_osd_objectstore_type(osd, &objectstore_type);
       // allow with missing metadata, e.g. due to an osd never booting yet
-      // 查不到元数据也会跳过，只有明确识别到其他后端才否决。
+      // 元数据读取或解码出错也跳过该设备，只有明确读到其他后端才否决。
       if (r < 0 || objectstore_type == "bluestore") {
 	checked_osds.insert(osd);
 	continue;
@@ -3312,7 +3312,7 @@ bool OSDMonitor::prepare_update(MonOpRequestRef op)
   return false;
 }
 
-// 决定本轮是否立即提交，普通增量沿用服务层合并等待策略。
+// 决定何时发起提案，普通增量沿用服务层的合并等待策略。
 bool OSDMonitor::should_propose(double& delay)
 {
   dout(10) << "should_propose" << dendl;
@@ -3647,7 +3647,7 @@ bool OSDMonitor::prepare_mark_me_dead(MonOpRequestRef op)
   }
   // 记录的是设备报告的死亡版本，与此后承载它的提案版本可以不同。
   pending_inc.new_xinfo[target_osd].dead_epoch = m->get_epoch();
-  // 提交回调捕获原请求，成功时调用无应答收尾，不发送确认消息。
+  // 回调持有请求，提交成功才做无应答收尾，负结果也不会在此重派。
   wait_for_commit(
     op,
     new LambdaContext(
@@ -3885,7 +3885,7 @@ bool OSDMonitor::check_failure(utime_t now, int target_osd, failure_info_t& fi)
   return false;
 }
 
-// 超过心跳宽限期与陈旧期限之和的报告可以遗忘。
+// 报告持续时间达到心跳宽限期与陈旧期限之和即可丢弃。
 bool OSDMonitor::is_failure_stale(utime_t now, failure_info_t& fi) const
 {
   // if it takes too long to either cancel the report to mark the osd down,
@@ -4402,7 +4402,7 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
     }
 
     // wait
-    // 提案完成后由启动回调补图，可重试结果重新分派。
+    // C_Booted 持有启动请求，成功后补图，遇到 -EAGAIN 重新分派，取消则不答复。
     wait_for_finished_proposal(op, new C_Booted(this, op));
   }
   return true;
@@ -4589,12 +4589,12 @@ bool OSDMonitor::prepare_alive(MonOpRequestRef op)
 
   // 请求下界用于预检查，写入的是消息携带的实际版本。
   update_up_thru(from, m->version); // set to the latest map the OSD has
-  // 把原请求和补图起点交给提案完成回调。
+  // 即使本轮已有更高进度也要等提案结束，C_ReplyMap 持有原请求和补图起点。
   wait_for_finished_proposal(op, new C_ReplyMap(this, op, m->version));
   return true;
 }
 
-// 统一将需要答图的完成事件转为会话补图请求。
+// 重复报告可直接走这里，C_ReplyMap 遇到 -EAGAIN 会重派原请求，取消则不补图。
 void OSDMonitor::_reply_map(MonOpRequestRef op, epoch_t e)
 {
   op->mark_osdmon_event(__func__);
@@ -5379,7 +5379,7 @@ bool OSDMonitor::prepare_remove_snaps(MonOpRequestRef op)
   if (HAVE_FEATURE(m->get_connection()->get_features(), SERVER_OCTOPUS)) {
     auto reply = make_message<MRemoveSnaps>();
     reply->snaps = m->snaps;
-    // 新协议确认必须等待删除记录提交。
+    // C_ReplyOp 持有回执，提交成功才移交发送，负结果不发送也不重派。
     wait_for_commit(op, new C_ReplyOp(this, op, reply));
   }
 
@@ -5399,7 +5399,7 @@ bool OSDMonitor::preprocess_get_purged_snaps(MonOpRequestRef op)
   auto it = mon.store->get_iterator(OSD_SNAP_PREFIX);
   it->upper_bound(k);
   unsigned long epoch = m->last;
-  // 按版本键逐条前进，越过请求上界或字节预算时结束。
+  // upper_bound 跳过起始版本，后续只收录不超过请求末版的记录。
   while (it->valid()) {
     // 离开版本索引前缀后停止，避免误读按池索引。
     if (it->key().find("purged_epoch_") != 0) {
@@ -5427,7 +5427,7 @@ bool OSDMonitor::preprocess_get_purged_snaps(MonOpRequestRef op)
       }
       n += 4 + v.size() * 16;
     }
-    // 估算大小超过一兆字节时结束本批，并非严格的编码长度上限。
+    // n 每轮由 sscanf 重新赋值，1 MiB 阈值只检查当前版本的估算量，不累计整批。
     if (n > 1048576) {
       // impose a semi-arbitrary limit to message size
       break;
@@ -5720,7 +5720,7 @@ void OSDMonitor::send_incremental(epoch_t first,
   if (first <= session->osd_epoch) {
     dout(10) << __func__ << " " << session->name << " should already have epoch "
 	     << session->osd_epoch << dendl;
-    // 已经发送过的版本不重复入队，订阅重置可由上游清除这个进度。
+    // 登记时仅在请求起点严格小于已发上界时清零进度，相等时仍跳过这一版。
     first = session->osd_epoch + 1;
   }
 
@@ -6104,12 +6104,12 @@ void OSDMonitor::check_osdmap_sub(Subscription *sub)
 	   << (sub->onetime ? " (onetime)":" (ongoing)") << dendl;
   // 未来版本尚不可读时保留订阅和原起点。
   if (sub->next <= osdmap.get_epoch()) {
-    // 正起点请求从该版补齐，增量单批限制由连接能力决定。
+    // 只有一次性订阅且连接支持 INCSUBOSDMAP 时，才限制为一批增量。
     if (sub->next >= 1)
       // 把增量单批选项传给发送器，正起点早于裁剪边界时仍可先收到全图。
       send_incremental(sub->next, sub->session, sub->incremental_onetime);
     else
-      // 零起点直接推送最新全图，跳过会话增量游标。
+      // 零起点直接发送最新全图，不经过 send_full 的设备准入检查，也不更新 osd_epoch。
       sub->session->con->send_message(build_latest_full(sub->session->con_features));
     // 无论发送器是否提前返回，这里都按订阅的一次性标志决定去留。
     if (sub->onetime)
@@ -6280,7 +6280,7 @@ void OSDMonitor::update_creating_pgs()
       const auto last_acting_primary = pgs_by_epoch.first;
       for (auto& pgs: pgs_by_epoch.second) {
 	if (pgs.second.count(spgid)) {
-	  // 目标未变时沿用原投递版本，换主时用新版本让新主收到任务。
+	  // 同主时先沿用旧投递版本，下面的 break 只退出该设备的版本循环。
 	  if (last_acting_primary == acting_primary) {
 	    mapped = pgs.first;
 	  } else {
@@ -6293,6 +6293,7 @@ void OSDMonitor::update_creating_pgs()
           break;
         } else {
 	  // newly creating
+	  // 当前分组未命中也会改用新版本，后续设备的分组仍可能覆盖先前选择。
 	  mapped = mapping.get_epoch();
 	}
       }
@@ -6386,6 +6387,7 @@ void OSDMonitor::tick()
   load_osdmap_manifest();
 
   // always tune priority cache manager memory on leader and peons
+  // 主从监视器都可调额，周期调节还要求使用 tcmalloc 且已开启自动调节。
   if (ceph_using_tcmalloc() && mon_memory_autotune) {
     // 与配置回调共用分配器锁，防止调额期间管理器被撤下。
     std::lock_guard l(balancer_lock);
@@ -6582,6 +6584,7 @@ void OSDMonitor::_set_new_cache_sizes()
     kv_alloc = rocksdb_binned_kv_cache->get_committed_size();
   }
 
+  // 两个上限都按字节生效，调低时立即淘汰超额条目，未取得分配结果时上限为零。
   inc_osd_cache.set_bytes(inc_alloc);
   full_osd_cache.set_bytes(full_alloc);
 
@@ -8779,7 +8782,7 @@ bool OSDMonitor::try_prune_purged_snaps()
 
   unsigned max_prune = cct->_conf.get_val<uint64_t>(
     "mon_max_snap_prune_per_epoch");
-  // 零额度关闭本轮清理。
+  // 配置为零时改用每版十万个快照的清理阈值。
   if (!max_prune) {
     max_prune = 100000;
   }
@@ -8822,6 +8825,7 @@ bool OSDMonitor::try_prune_purged_snaps()
 	end = pbegin;
       }
       to_prune.insert(begin, end - begin);
+      // 先计入整个区间再判断是否停下，最后一个区间可能让本批超过阈值。
       maybe_pruned += end - begin;
       if (maybe_pruned >= max_prune) {
 	break;
@@ -10599,7 +10603,7 @@ int OSDMonitor::prepare_new_pool(string& name,
   pi->type = pool_type;
   pi->fast_read = fread;
   pi->flags = g_conf()->osd_pool_default_flags;
-  // 显式批量池设置优先于集群默认标志。
+  // 请求或集群默认值任一开启就置位，传入 false 不能覆盖已开启的默认值。
   if (bulk) {
     pi->set_flag(pg_pool_t::FLAG_BULK);
   } else if (g_conf()->osd_pool_default_flag_bulk) {
@@ -12476,7 +12480,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       return -EINVAL;
     }
     stringstream err;
-    // 启用纠删码覆盖写前抽查当前放置设备的后端类型。
+    // 除非显式跳过检查，设置覆盖写开关时先抽查后端，再区分开启和关闭。
     if (!g_conf()->mon_debug_no_require_bluestore_for_ec_overwrites &&
 	!is_pool_currently_all_bluestore(pool, p, &err)) {
       ss << "pool must only be stored on bluestore for scrubbing to work: " << err.str();
@@ -19362,7 +19366,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 
  update:
   getline(ss, rs);
-  // 正常修改的成功回执绑定下一提交版本。
+  // 本服务版本前进且各服务完成刷新后才回复成功，-EAGAIN 交回监视器重派命令。
   wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 				    get_last_committed() + 1));
   return true;
@@ -19381,7 +19385,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
   // to be this way but it's a bit of work to fix that. For now,
   // trigger a proposal by returning true and then retry the command
   // to complete the operation.
-  // 将原请求交给完成回调，下一轮从分派入口重新校验。
+  // C_RetryMessage 持有原请求，提案成功或返回 -EAGAIN 都重新分派，取消则停止。
   wait_for_finished_proposal(op, new C_RetryMessage(this, op));
   return true;
 }
@@ -19852,7 +19856,7 @@ bool OSDMonitor::prepare_pool_op(MonOpRequestRef op)
   }
 
  out:
-  // 回调保存结果码、目标版本和返回数据，成功答复、取消放弃、可重试时重新分派。
+  // C_PoolOp 复制局部返回数据，提案成功才回复原业务结果，取消时丢弃，-EAGAIN 时重派。
   wait_for_finished_proposal(op, new OSDMonitor::C_PoolOp(this, op, ret, pending_inc.epoch, &reply_data));
   return true;
 }
@@ -21765,7 +21769,7 @@ struct CMonExitRecovery : public Context {
   bool force;
   // 将当前服务和强制选项绑定到一次等待回调。
   CMonExitRecovery(OSDMonitor *mon, bool f) : m(mon), force(f) {}
-  // 唤醒后重新检查角色与状态，不能沿用排队前的判断。
+  // 回调不区分唤醒结果，即使收到负值也从入口重新检查角色、模式和可读性。
   void finish(int r) {
     m->try_end_recovery_stretch_mode(force);
   }
