@@ -36,7 +36,7 @@ inline static void _key_encode_u32(uint32_t u, size_t pos, T *key) {
 #else
 # error wtf
 #endif
-  // 调用方预留四字节后可保留字段两侧的对象前缀和类型后缀。
+  // BlueStore 已检查键长和末尾的类型标记，只替换标记前的四字节偏移。
   key->replace(pos, sizeof(bu), (char*)&bu, sizeof(bu));
 }
 
@@ -59,7 +59,7 @@ inline static const char *_key_decode_u32(const char *key, uint32_t *pu) {
 // 将八字节无符号字段按大端追加，例如延迟写序号或对象快照号。
 template<typename T>
 inline static void _key_encode_u64(uint64_t u, T *key) {
-  // 只转换字节序，有符号池编号的排序偏移由构键方预先加入。
+  // 此处只转换字节序，BlueStore 构造对象键时先偏移池编号，构造池统计键时直接传入原值。
   uint64_t bu;
 #ifdef CEPH_BIG_ENDIAN
   bu = u;
@@ -68,7 +68,7 @@ inline static void _key_encode_u64(uint64_t u, T *key) {
 #else
 # error wtf
 #endif
-  // 固定宽度保留前导零，使相同前缀下的序号可按字节排序。
+  // 固定宽度保留前导零，延迟写记录可在同一前缀下按序号扫描，清理时按原序号重建键。
   key->append((char*)&bu, 8);
 }
 

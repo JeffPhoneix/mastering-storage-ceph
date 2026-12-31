@@ -234,7 +234,7 @@ public:
     // 创建、拆分或合并后集合使用的哈希位数。
     ceph_le32 split_bits;             //OP_SPLIT_COLLECTION2,OP_COLL_SET_BITS,
                                       //OP_MKCOLL
-    // 拆分时与指定位数配合选择迁往目标的对象。
+    // 记录拆分余数，BlueStore 迁移缓存时从目标 PG 取匹配值。
     ceph_le32 split_rem;              //OP_SPLIT_COLLECTION2
   } __attribute__ ((packed)) ;
 
@@ -330,9 +330,9 @@ private:
   // 按构造顺序排列定长操作，载荷由迭代器另行消费。
   ceph::buffer::list op_bl;
 
-  // 可读后交给异步队列的本地回调，不参加事务序列化。
+  // 异步可读回调留在本地，BlueStore 即使绕过干净缓存也能从在写缓冲读取新数据。
   std::list<Context *> on_applied;
-  // 持久提交后排队的回调，BlueStore 将它们移交给事务上下文。
+  // BlueStore 在解析操作前就移走提交回调，待 KV 批次同步完成后才将其排队。
   std::list<Context *> on_commit;
   // 可读时由执行线程直接完成，回调应短小且避免重入调用方的锁。
   std::list<Context *> on_applied_sync;
@@ -416,13 +416,13 @@ public:
   // 登记持久提交通知，未提供回调时不占用列表项。
   void register_on_commit(Context *c) {
     if (!c) return;
-    // 延迟写可由持久记录恢复时即可通知，目标数据块可能仍待写入。
+    // BlueStore 将延迟写记录与元数据一起提交，通知时目标数据块可能仍待写入。
     on_commit.push_back(c);
   }
   // 登记同步可读通知，可选回调为空时直接跳过。
   void register_on_applied_sync(Context *c) {
     if (!c) return;
-    // BlueStore 在推进状态机后由当前线程逐个完成此列表。
+    // BlueStore 首次驱动状态机返回后就同步通知可读，此时直接写仍可能在等待设备完成。
     on_applied_sync.push_back(c);
   }
   // 让同一回调等待异步可读和提交两个分支都释放引用。
@@ -444,7 +444,7 @@ public:
 	!on_applied_sync.empty();
   }
 
-  // 将一批事务按通知阶段分别收拢为至多三个可执行的上下文。
+  // 每个阶段至多交出一个上下文，MemStore 在执行完这批内存变更后调用此重载。
   static void collect_contexts(
     std::vector<Transaction>& t,
     Context **out_on_applied,
@@ -480,7 +480,7 @@ public:
     for (auto& i : t) {
 	// 异步可读列表留给集合的回调队列或 Finisher。
 	out_on_applied->splice(out_on_applied->end(), i.on_applied);
-	// 提交列表由 BlueStore 创建事务上下文时接管。
+	// 提交列表转入事务上下文，BlueStore 用同一把队列锁保护 flush_commit 追加回调和 KV_DONE 时移交列表。
 	out_on_commit->splice(out_on_commit->end(), i.on_commit);
 	// 同步列表保留给入队线程直接执行。
 	out_on_applied_sync->splice(out_on_applied_sync->end(),
@@ -961,7 +961,7 @@ public:
           bl.append(suffix);
         }
       } else {
-        // 没有完整页时从普通流读取全部写数据，长度取自操作记录。
+        // 没有完整页时 decode_nohead 会先清空输出，再按记录长度读取普通流。
         decode_nohead(op->len, bl, data_misaligned_bl_p);
       }
     }
@@ -985,7 +985,7 @@ public:
       using ceph::decode;
       decode(keys, data_misaligned_bl_p);
     }
-    // 连同键数取出原编码，BlueStore 可以在对象没有 OMAP 时跳过逐键删除。
+    // BlueStore 对已有但没有 OMAP 的对象跳过逐键删除，缺失对象则在取参前进入错误分支。
     void decode_keyset_bl(ceph::buffer::list *pbl){
       decode_str_set_to_bl(data_misaligned_bl_p, pbl);
     }
@@ -1181,7 +1181,7 @@ public:
   void write(const coll_t& cid, const ghobject_t& oid, uint64_t off, uint64_t len,
 	       const ceph::buffer::list& write_data, uint32_t flags = 0) {
     using ceph::encode;
-    // 先取得定长记录，再根据对象偏移决定变长数据的存放位置。
+    // 载荷可共享输入缓冲，使用 raw_static 的调用方须保持外部数据稳定直到提交回调结束。
     Op* _op = _get_next_op();
     // 计算距下一个页边界的字节数，恰好对齐时前缀为空。
     uint64_t alignstart = (0 - off) & ~CEPH_PAGE_MASK;
@@ -1192,7 +1192,7 @@ public:
     // 记录对象内字节范围，解码器还会用它推导无长度头片段的边界。
     _op->off = off;
     _op->len = len;
-    // 长度必须与载荷相等，否则后续操作的解码游标会错位。
+    // 声明长度必须与载荷相等，分流格式靠这个长度定位下一条操作的参数。
     ceph_assert(len == write_data.length());
     // 各次写入的建议按位合并，后端看到的是整笔事务的标志。
     data.fadvise_flags = data.fadvise_flags | flags;
@@ -1552,7 +1552,7 @@ public:
     data.ops = data.ops + 1;
   }
 
-  // 批量移除指定的 OMAP 键，载荷不含值。
+  // 批量移除指定的 OMAP 键，BlueStore 要求对象已存在，但不逐个查询键是否存在。
   /// Remove keys from oid omap
   void omap_rmkeys(
     const coll_t &cid,             ///< [in] Collection containing oid
@@ -1675,7 +1675,7 @@ public:
     // 两端分别登记集合编号，后端由编号取得对应的集合引用。
     _op->cid = _get_coll_id(cid);
     _op->dest_cid = _get_coll_id(destination);
-    // 位数和余数共同描述拆分条件，无需在事务中列举对象。
+    // BlueStore 等待同一序列的前序事务结束，再用目标集合的位数和 PG 编号筛选缓存对象。
     _op->split_bits = bits;
     _op->split_rem = rem;
     data.ops = data.ops + 1;

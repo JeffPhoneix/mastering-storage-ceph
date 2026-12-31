@@ -22,7 +22,7 @@ void decode_str_str_map_to_bl(bufferlist::const_iterator& p,
   // 保留计数字段的起点，调用方的游标则要越过本次操作的全部参数。
   auto start = p;
   __u32 n;
-  // 表头给出键值对数，空表也占四个字节。
+  // 空表也要交出四字节计数，BlueStore 可在读取计数前初始化对象的 OMAP。
   decode(n, p);
   unsigned len = 4;
   // 每轮依次跳过一个键和一个值，值可以包含任意二进制字节。
@@ -39,7 +39,7 @@ void decode_str_str_map_to_bl(bufferlist::const_iterator& p,
     // 把值的长度字段和内容一起计入，下一轮从下一个键开始。
     len += 4 + l;
   }
-  // 从副本向输出追加原缓冲片段，越界异常向上传递，不回退已推进的游标。
+  // 从保存的起点追加原缓冲片段，解析越界会抛出异常，这里不回滚游标或重试。
   start.copy(len, *out);
 }
 
@@ -53,7 +53,7 @@ void decode_str_set_to_bl(bufferlist::const_iterator& p,
   // 先消费键数，零个键时只转交四字节表头。
   decode(n, p);
   unsigned len = 4;
-  // 删除集合每项只有一个键，不能像键值表那样继续读取值长。
+  // 即使后端发现对象没有 OMAP 而跳过删除，这里也要逐键推进到下一条操作的参数。
   while (n--) {
     __u32 l;
     // 按字节跳过键，空键仍消耗长度字段。
@@ -68,7 +68,7 @@ void decode_str_set_to_bl(bufferlist::const_iterator& p,
 
 namespace ceph::os {
 
-// 跨区域纠删码写入在事务副本上将相对分片号换成目标的绝对分片号。
+// EC 写入遇到绝对分片号与相对号不同时，额外复制一份事务来换号。
 void Transaction::remap_shard(shard_id_t new_shard) {
   // 有序表的键不能就地修改，另建索引并保留操作记录引用的编号。
   std::map<ghobject_t, uint32_t> new_object_index;
@@ -99,7 +99,7 @@ void Transaction::remap_shard(shard_id_t new_shard) {
       new_coll_index[coll] = idx;
     }
   }
-  // 只替换索引，载荷和本地回调仍归当前事务。
+  // 换号不改载荷或回调列表，复制事务时拷贝的回调指针仍指向同一批上下文。
   coll_index = std::move(new_coll_index);
 }
 
