@@ -112,7 +112,7 @@ void ECCommon::RecoveryBackend::RecoveryOp::dump(Formatter *f) const {
 }
 
 
-// 将整批结果交给发起方，再撤下仍可能收到迟到回复的读事务。
+// rop 仍引用在途表中的操作，逐对象交付并完成整批收尾后才删表。
 void ECCommon::ReadPipeline::complete_read_op(ReadOp &&rop) {
   dout(20) << __func__ << " completing " << rop << dendl;
   // 两张有序表须保留同一组对象键，取消对象时也要成对删除。
@@ -124,7 +124,7 @@ void ECCommon::ReadPipeline::complete_read_op(ReadOp &&rop) {
     auto &hoid = req_iter->first;
     read_result_t &res = resiter->second;
     read_request_t &req = req_iter->second;
-    // 移交缓冲区，恢复完成器还可根据读回的对象大小修正请求。
+    // 完成器可移走结果中的缓冲区，恢复读还会按真实对象大小修正请求。
     rop.on_complete->finish_single_request(
       hoid, std::move(res), req);
   }
@@ -144,7 +144,7 @@ void ECCommon::ReadPipeline::complete_read_op(ReadOp &&rop) {
   tid_to_read_map.erase(rop.tid);
 }
 
-// PG 区间切换时丢弃旧读及回调，不走正常的成功通知。
+// PG 区间切换时直接撤销未交付的读，不调用正常完成回调。
 void ECCommon::ReadPipeline::on_change() {
   for (auto &rop: std::views::keys(tid_to_read_map)) {
     dout(10) << __func__ << ": cancelling " << rop << dendl;
@@ -273,7 +273,7 @@ void ECCommon::ReadPipeline::get_all_avail_shards(
       dout(10) << __func__ << ": checking backfill " << pg_shard
                << " (rel_shard=" << rel_shard << ")" << dendl;
       ceph_assert(!shards.count(rel_shard));
-      // 按该目标的进度判断，恰好等于边界的对象也不纳入。
+      // 回填进度按实际目标查询，不能借用同号分片在其他区域的游标。
       const pg_info_t &info = get_parent()->get_shard_info(pg_shard);
       // 对象必须严格排在回填游标之前，且没有单独记为缺失。
       if (hoid < info.last_backfill &&
@@ -536,7 +536,7 @@ int ECCommon::ReadPipeline::get_remaining_shards(
 
   /* fast-reads should already have scheduled reads to everything, so
    * this function is irrelevant. */
-  // 重试关闭冗余读，按原先是否为恢复读决定能否扩展来源。
+  // 补读只选最小输入，仍按原请求的恢复标志限制来源。
   const int r = get_min_avail_to_read_shards(
     hoid,
     for_recovery,
@@ -565,7 +565,7 @@ int ECCommon::ReadPipeline::get_remaining_shards(
     bool do_erase = false;
 
     // Ignore where shard has not been read at all.
-    // 只按该相对分片自己的完成记录扣减。
+    // 按已处理的请求范围扣减，短读时它可能大于实际返回的字节范围。
     if (read_result.processed_read_requests.contains(shard_id)) {
       shard_read.extents.subtract(
         read_result.processed_read_requests.at(shard_id));
@@ -817,7 +817,7 @@ void ECCommon::ReadPipeline::do_read_op(ReadOp &rop) {
       continue;
     }
 #endif
-    // 其余请求按目标实际分片号封装，区分同一编码位置的不同副本。
+    // 经典后端连本地读也封装成消息，Crimson 已把本地读单独留到最后处理。
     auto *msg = new MOSDECSubOpRead;
     msg->set_priority(priority);
     msg->pgid = spg_t(get_info().pgid.pgid, pg_shard.shard);
@@ -956,7 +956,7 @@ struct ClientReadCompleter final : ECCommon::ReadCompleter {
     extent_map result;
     // 只有回包阶段判定成功的对象才进入解码。
     if (res.r == 0) {
-      // 可容忍的来源错误应已由回包路径清除。
+      // 已能解码时，回包方按 osd_read_ec_check_for_errors 将来源错误转为对象错误或清空。
       ceph_assert(res.errors.empty());
       dout(30) << __func__ << ": before decode: "
                << res.buffers_read.debug_string(2048, 0)
@@ -1131,7 +1131,7 @@ void ECCommon::ReadPipeline::objects_read_and_reconstruct_for_rmw(
 }
 
 
-// 依据已有回复重建补读计划，实际重发由处理回复的一方统一触发。
+// 本轮回复收齐仍不满足需求时重算计划，只有非冗余读才会在规划成功后重发。
 int ECCommon::ReadPipeline::send_all_remaining_reads(
     const hobject_t &hoid,
     ReadOp &rop) {
@@ -1168,7 +1168,7 @@ int ECCommon::ReadPipeline::send_all_remaining_reads(
   // reset the old shard reads, we are going to read them again.
   // 清掉旧派发目标，保留结果表中的成功区间和失败来源。
   read_request.shard_reads.clear();
-  // 将原恢复标志传下去，补读不能擅自扩大普通读的来源范围。
+  // 返回值只表示能否补读，无法重发时回包方保留原先的解码或元数据错误。
   return get_remaining_shards(hoid, rop.complete.at(hoid), read_request,
                               rop.for_recovery, want_attrs, want_omap_header,
                               want_omap_keys);
@@ -1345,7 +1345,7 @@ void ECCommon::RMWPipeline::cache_ready(Op &op) {
      * As such we must never skip a transaction completely.  Note that if
      * should_send is false, then an empty transaction is sent.
      */
-    // 未强制全发且允许发数据时才可按后端策略跳过空事务。
+    // 只有未强制全发且目标能接收数据时才可省略空事务，否则仍要同步日志。
     if (!next_write_all_shards && should_send && op.skip_transaction(pending_roll_forward, pg_shard.shard, transaction)) {
       // Must be an empty transaction
       // 跳过的目标不得含实际写入，也不进入提交计数。
@@ -1608,7 +1608,7 @@ void ECCommon::RMWPipeline::on_change2() {
 void ECCommon::RMWPipeline::call_write_ordered(std::function<void(void)> &&cb) {
   // 下一次派发不得按空事务优化跳过分片。
   next_write_all_shards = true;
-  // 交给缓存按写入顺序触发，调用时机不依赖所有分片提交。
+  // 有等待项时挂到队尾操作的 write_done，触发时分片可能仍未提交。
   extent_cache.add_on_write(std::move(cb));
 }
 
@@ -1818,11 +1818,11 @@ void ECCommon::RecoveryBackend::handle_recovery_push_reply(
     const PushReplyOp &op,
     pg_shard_t from,
     RecoveryMessages *m) {
-  // 已取消或已清理对象的迟到回复直接丢弃。
+  // 这里只按对象查表，已无对应恢复操作时直接丢弃回复。
   if (!recovery_ops.count(op.soid))
     return;
   RecoveryOp &rop = recovery_ops[op.soid];
-  // 活跃批次要求回复来自尚在等待的目标，重复回复会触发断言。
+  // 同一批内已核销的来源再次应答会触发断言，回复本身不携带批次号。
   ceph_assert(rop.waiting_on_pushes.contains(from));
   rop.waiting_on_pushes.erase(from);
 
@@ -2093,7 +2093,7 @@ void ECCommon::RecoveryBackend::dispatch_recovery_messages(
     f->flush(*_dout);
     delete f;
     *_dout << dendl;
-    // 经典后端将回复挂到事务完成回调，再把事务交给 PG 排队。
+    // 经典后端把回复挂到事务完成回调，Crimson 在协程中等事务完成后再处理回复。
     commit_txn_send_replies(std::move(m.t), std::move(replies));
   }
 
@@ -2413,7 +2413,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
           // 全部目标确认末批后才通知 PG 整个对象已恢复。
           get_parent()->on_global_recover(op.hoid, stat, false);
           dout(10) << __func__ << ": WRITING return " << op << dendl;
-          // 删除恢复状态，此后相同对象的迟到确认会被忽略。
+          // 通知结束后删除当前对象的恢复状态，不能再使用 op 引用。
           recovery_ops.erase(op.hoid);
           return;
         } else {

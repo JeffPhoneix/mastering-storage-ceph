@@ -57,7 +57,7 @@ struct ECSubReadReply;
 struct PGLog;
 struct RecoveryMessages;
 
-// 优化版纠删后端共用的读写协调和恢复逻辑，经典 OSD 由池开关选择此实现。
+// 经典 OSD 的 ECSwitch 在池允许 EC 优化时将写交给 ECBackend，兼容路径另走 ECBackendL。
 struct ECCommon {
   // 由后端持有的 OMAP 日志，生成分片事务时一并传入。
   ECOmapJournal ec_omap_journal;
@@ -219,7 +219,7 @@ struct ECCommon {
     ECUtil::shard_extent_set_t zeros_for_decode;
     // 按相对编号保存实际来源和本轮要发出的区间，补读时重建。
     shard_id_map<shard_read_t> shard_reads;
-    // 本轮是否还需某个可担任主分片的来源返回属性。
+    // 组包时由首个可担任主分片的来源取属性，单要属性不会触发 OMAP 补选。
     bool want_attrs = false;
     // 指示本轮是否需要 OMAP 头，零长度头也可作为有效回复。
     bool want_omap_header = false;
@@ -327,11 +327,11 @@ struct ECCommon {
     std::optional<ceph::buffer::list> omap_header;
     // 本轮返回的键值集合，是否还有后续由独立标志给出。
     std::optional<std::map<std::string, ceph::buffer::list>> omap_entries;
-    // 来源确认键已读尽或无需读取时置位。
+    // 保存来源返回的结束标志，恢复操作另有跨批次的 OMAP 进度。
     bool omap_complete = false;
     // 按相对编号和片内字节偏移汇集解码输入。
     ECUtil::shard_extent_map_t buffers_read;
-    // 已处理的请求范围用于判定可解码性并从补读中扣除。
+    // 按相对分片累计成功处理的请求范围，来源报错时撤销该片记录。
     ECUtil::shard_extent_set_t processed_read_requests;
     // 记录已经回复但没有数据的分片，首读获知大小后再判断补零。
     shard_id_set zero_length_reads;
@@ -442,7 +442,7 @@ struct ECCommon {
     // of the available shards.
     // 恢复读可从符合进度条件的回填成员等额外位置取数。
     bool for_recovery;
-    // 事务独占完成器，取消时随事务释放。
+    // 事务独占完成器，区间切换时随表项销毁，单个对象取消时仍保留。
     std::unique_ptr<ReadCompleter> on_complete;
 
     // 向各分片子请求传递本次读取的跟踪上下文。
@@ -460,7 +460,7 @@ struct ECCommon {
 
     void dump(ceph::Formatter *f) const;
 
-    // 尚待回复的实际目标，冗余读提前结束时可非空。
+    // 普通读等这里清空再检查解码条件，冗余读可在仍有目标未回复时结束。
     std::set<pg_shard_t> in_progress;
 
     std::list<ECUtil::log_entry_t> debug_log;
@@ -547,7 +547,7 @@ struct ECCommon {
         F &&on_erase,
         G &&on_schedule_recovery);
 
-    // 消费各对象结果，执行整批收尾并撤销事务的在途索引。
+    // 消费各对象结果并撤销在途索引，返回后原表项引用失效。
     void complete_read_op(ReadOp &&rop);
 
     // 接管请求表和完成器，以新事务号启动首轮读。
@@ -561,7 +561,7 @@ struct ECCommon {
     // 按当前计划组包，首次读取与补读都要重新登记来源。
     void do_read_op(ReadOp &rop);
 
-    // 只生成指定对象的补读计划，成功后由回包方决定是否重发。
+    // 只重算指定对象的补读计划，返回零也不会让冗余读再发一轮。
     int send_all_remaining_reads(
         const hobject_t &hoid,
         ReadOp &rop);
@@ -586,7 +586,7 @@ struct ECCommon {
     // 借用 PG 布局换算对象、分片及区域坐标。
     const ECUtil::stripe_info_t &sinfo;
     // TODO: lay an interface down here
-    // 经监听器查询 PG 成员和缺失状态并发送消息，部分实现还持有本地直读入口。
+    // 借用监听器查询 PG 成员和缺失状态并发送消息，Crimson 另借用后端执行本地读。
     ECListener *parent;
 #ifdef WITH_CRIMSON
     ECCommon &ec_backend;
@@ -909,7 +909,7 @@ struct ECCommon {
       objects_read_async_no_cache(
         std::move(to_read),
         [this](ec_extents_t &&results) {
-          // 按对象把重建的片内数据交回缓存，唤醒依赖这些区间的操作。
+          // 此处只把分片映射交给缓存推进等待队列，没有向 read_done 传递 result.err。
           for (auto &&[oid, result]: results) {
             extent_cache.read_done(oid, std::move(result.shard_extent_map));
           }
@@ -926,7 +926,7 @@ struct ECCommon {
     std::list<OpRef> waiting_commit;
     // 已按序收尾操作所携带的最大既有提交边界。
     eversion_t completed_to;
-    // 已按序提交的最大写版本，用于后续写携带进度。
+    // 已按序提交的最大写版本，经典后端新写携带的提交边界另由 PG 传入。
     eversion_t committed_to;
     // 先登记写操作和对象依赖，再统一启动缓存准备。
     void start_rmw(OpRef op);
@@ -1004,7 +1004,7 @@ struct ECCommon {
     ECExtentCache extent_cache;
     // 构造时读取的写模式，传入每个对象的写计划。
     uint64_t ec_pdw_write_mode;
-    // 按序回调要求下一轮派发覆盖所有分片，派发后复位。
+    // 按序回调要求下一轮派发不能跳过空事务，派发后复位。
     bool next_write_all_shards = false;
 
     // Set by on_change, forces first write in each interval to be
@@ -1404,7 +1404,7 @@ void ECCommon::ReadPipeline::filter_read_op(
      *    the pull on the affected objects and pushes from in-memory buffers
      *    on any now complete unaffected objects.
      */
-    // 将收尾交给恢复工作队列，避免在处理映射变更时直接推进恢复。
+    // 经典后端只把事务号交给恢复工作队列，执行时再查表，避免在映射变更中推进恢复。
     on_schedule_recovery(op);
   }
 }
