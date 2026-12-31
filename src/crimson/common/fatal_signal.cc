@@ -25,6 +25,7 @@
 
 SET_SUBSYS(osd);
 
+// OSD 启动时一次登记需要接管的致命信号，包括断言中止触发的信号。
 FatalSignal::FatalSignal()
 {
   install_oneshot_signals_handler<SIGSEGV,
@@ -37,18 +38,21 @@ FatalSignal::FatalSignal()
                                   SIGSYS>();
 }
 
+// 将编译期信号列表逐项展开，每项单独注册。
 template <int... SigNums>
 void FatalSignal::install_oneshot_signals_handler()
 {
   (install_oneshot_signal_handler<SigNums>() , ...);
 }
 
+// 恢复系统默认动作后重新触发原信号，让系统按该信号终止进程。
 static void reraise_fatal(const int signum)
 {
   // use default handler to dump core
   ::signal(signum, SIG_DFL);
 
   // normally, we won't get here. if we do, something is very weird.
+  // 重新发送失败和发送后仍返回都会落到强制退出路径。
   if (::raise(signum)) {
     std::cerr << "reraise_fatal: failed to re-raise signal " << signum
               << std::endl;
@@ -57,28 +61,36 @@ static void reraise_fatal(const int signum)
               << " didn't terminate the process?" << std::endl;
   }
   std::cerr << std::flush;
+  // 默认动作未能终止时直接退出，跳过普通退出清理。
   ::_exit(1);
 }
 
+// 所有分片共用该入口，仅第一个抢到处理权的线程执行完整终止流程。
 [[gnu::noinline]] void FatalSignal::signal_entry(
   const int signum,
   siginfo_t* const info,
   void*)
 {
+  // 零表示尚无处理线程，进程终止前不再主动归零。
   static std::atomic<pid_t> handler_tid{0};
+  // 原子地认领处理权，失败时取得已登记的线程号。
   if (pid_t expected = 0;
       !handler_tid.compare_exchange_strong(expected, ceph_gettid())) {
+    // 同线程重入说明处理期间再次出错，为该信号恢复默认动作。
     if (expected == ceph_gettid()) {
       // the handler itself faulted: fall back to the default action (core dump)
       ::signal(signum, SIG_DFL);
     }
+    // 其他线程直接返回，避免重复执行终止流程。
     return;
   }
   assert(info);
+  // 首个线程处理完信号现场后重新发送原信号。
   FatalSignal::signaled(signum, *info);
   reraise_fatal(signum);
 }
 
+// 为单个信号设置带现场信息的回调，并核对系统注册结果。
 template <int SigNum>
 void FatalSignal::install_oneshot_signal_handler()
 {
@@ -86,11 +98,14 @@ void FatalSignal::install_oneshot_signal_handler()
   // it's a bad idea to use a lambda here. On GCC there are `operator()`
   // and `_FUN()`. Controlling their inlineability is hard (impossible?).
   sa.sa_sigaction = signal_entry;
+  // 不额外屏蔽其他信号，允许同一信号再次进入处理函数。
   sigemptyset(&sa.sa_mask);
   sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_NODEFER;
+  // 段错误可能发生在栈耗尽时，若已配置备用栈则在其上处理。
   if constexpr (SigNum == SIGSEGV) {
     sa.sa_flags |= SA_ONSTACK;
   }
+  // 替换进程对该信号的处置，不保存旧处理器。
   [[maybe_unused]] auto r = ::sigaction(SigNum, &sa, nullptr);
   assert(r == 0);
 }
