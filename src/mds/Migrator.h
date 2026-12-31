@@ -90,9 +90,9 @@ public:
   const static int IMPORT_LOGGINGSTART  = 5; // got import, logging EImportStart
   // 已进入应答阶段，若源端失联须由恢复协议判断归属。
   const static int IMPORT_ACKING        = 6; // logged EImportStart, sent ack, waiting for finish
-  // 客户端能力已接管，仍要等最终消息才能解冻。
+  // 非末次 Finish 已触发能力接管，收到末次消息或源端退出时再解冻。
   const static int IMPORT_FINISHING     = 7; // sent cap imports, waiting for finish
-  // 正在更正旁观者的权威视图，最后一份确认到达后解冻。
+  // 撤销期间等待旁观者应答，名单因应答或排名退出而清空后解冻。
   const static int IMPORT_ABORTING      = 8; // notifying bystanders of an abort before unfreezing
 
   // -- cons --
@@ -154,7 +154,7 @@ public:
   // 判断是否还有需要完成或回退的导入记录。
   bool is_importing() const { return !import_state.empty(); }
 
-  // 识别已开始记录导入且尚未退出交接或转入撤销的分片。
+  // 从记录导入开始到等待末次通知均返回真，进入撤销阶段后返回假。
   bool is_ambiguous_import(dirfrag_t df) const;
 
   // 要求分片存在导入记录，返回当前阶段。
@@ -276,7 +276,7 @@ public:
   // 已接收数据但交接未成立时恢复旧权威并撤销本端导入。
   void import_reverse(CDir *dir);
 
-  // 可代替旧端通知旁观者，只有最终一轮才删除记录并解冻。
+  // notify 控制是否代源端通知旁观者，恢复路径省略 last 时直接完成收尾并解冻。
   void import_finish(CDir *dir, bool notify, bool last=true);
 
   void dump_export_states(Formatter *f);
@@ -348,7 +348,7 @@ protected:
   void export_logged_finish(CDir *dir);
   // 按本端角色和当前阶段区分警告、提交与撤销确认。
   void handle_export_notify_ack(const cref_t<MExportDirNotifyAck> &m);
-  // 发出最终结束消息并完成本地副本转换。
+  // 目标可接收时才发末次 Finish，已经提交的本地降权照常完成。
   void export_finish(CDir *dir);
   // 最后一个子任务结束时检查原根是否可以重排。
   void child_export_finish(std::shared_ptr<export_base_t>& parent, bool success);

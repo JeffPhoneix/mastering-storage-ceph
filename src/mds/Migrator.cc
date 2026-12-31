@@ -84,14 +84,14 @@
 
 using namespace std;
 
-// 每个导出根独立记录交接进度，取消时按已经取得的资源倒序清理。
+// 每个导出根独立记录交接进度，取消时按阶段判断要释放哪些引用、是否还需等待旁观者。
 struct Migrator::export_state_t {
   // 新记录尚未计入任何阶段，首次切换才开始计时。
   export_state_t() {}
 
   // 离开旧阶段时结算耗时，再为新阶段记录起点。
   void set_state(int s) {
-    // 重复进入当前阶段会覆盖尚未结算的起点。
+    // 禁止原地切换，以免刚结算的耗时又被同一阶段的新记录覆盖。
     ceph_assert(s != state);
     // 初始取消态没有可结算的历史记录。
     if (state != EXPORT_CANCELLED) {
@@ -135,7 +135,7 @@ struct Migrator::export_state_t {
   // 估算的迁移字节数，取锁阶段尚未估算时为零。
   size_t approx_size = 0;
   // record the start time and time spent of each export state
-  // 阶段号对应进入时间和离开时累计的秒数。
+  // 每个阶段只记最近一次进入时间和该次耗时（秒），尚未离开时耗时栏为零。
   std::map<int, std::pair<utime_t, double> > state_history;
   // record the clients whose sessions need to be flushed
   // 汇集子树中持有能力的客户端，供发送目录前刷新会话。
@@ -167,7 +167,7 @@ struct Migrator::import_state_t {
   std::list<dirfrag_t> bound_ls;
   // 记录解码遇到的脏分散锁，登记更新时也会直接通知锁管理器。
   std::list<ScatterLock*> updated_scatterlocks;
-  // 客户端对应强制打开的会话及其序号，用于配对完成操作。
+  // 日志回调移交每个客户端的会话和状态序号，零表示本次没有发起打开。
   std::map<client_t,std::pair<Session*,uint64_t> > session_map;
   // 按本地索引节点和客户端暂存源端能力，供日志完成后接管。
   std::map<CInode*, std::map<client_t,Capability::Export> > peer_exports;
@@ -191,7 +191,7 @@ public:
   }
 };
 
-// 日志回调从外部完成路径进入时由基类取得排名主锁，再与消息处理串行更新迁移记录。
+// 日志批量完成时由 MDLog 持有排名主锁，单独完成时由 I/O 上下文取锁后再推进迁移。
 class MigratorLogContext : public MDSLogContextBase {
 protected:
   // 日志完成后通过原迁移器查找仍在进行的事务。
@@ -398,7 +398,7 @@ void Migrator::quiesce_overdrive_export(CDir *dir) {
   // 已进入准备阶段的迁移保留原有完成路径。
   if (state <= EXPORT_FREEZING) {
     dout(10) << "will try to cancel in state: (" << state << ") " << get_export_statename(state) << dendl;
-    // 对已发出发现消息的事务同时尝试通知接收方。
+    // 发现和冻结阶段可通知对端，取锁阶段尚无远端记录，已在撤销的事务继续等应答。
     export_try_cancel(dir, true);
   } else {
     dout(10) << "won't cancel in state: (" << state << ") " << get_export_statename(state) << dendl;
@@ -627,7 +627,7 @@ void Migrator::handle_mds_failure_or_stop(mds_rank_t who)
     //  - that are going to the failed node
     //  - that aren't frozen yet (to avoid auth_pin deadlock)
     //  - they havne't prepped yet (they may need to discover bounds to do that)
-    // 目标退出时尝试取消，早至准备阶段的导出即使退出的是其他排名也会尝试取消。
+    // 取锁至准备阶段可能依赖其他排名，任一排名退出都尝试取消；之后只在目标退出时尝试取消。
     if ((p->second.peer == who &&
 	 p->second.state != EXPORT_CANCELLING) ||
 	p->second.state == EXPORT_LOCKING ||
@@ -754,7 +754,7 @@ void Migrator::handle_mds_failure_or_stop(mds_rank_t who)
 	{
 	  set<CDir*> bounds;
 	  mdcache->get_subtree_bounds(dir, bounds);
-	  // 已回过确认，无法单凭失联判断源端是否记下导出，保留边界交给恢复协议裁决。
+	  // 保留边界供 handle_resolve 核对，旧权威仍声明管辖该根就回滚，否则完成接管。
 	  mdcache->add_ambiguous_import(dir, bounds);
 	}
 	break;
@@ -1428,7 +1428,7 @@ void Migrator::dispatch_export_dir(const MDRequestRef& mdr, int count)
       return;
     }
 
-    // 等待映射前释放请求锁及本地权威引用，避免阻塞其他请求。
+    // 等映射前释放请求持有的锁和本地权威引用，迁移器另持的根引用仍阻止冻结完成。
     mds->locker->drop_locks(mdr.get());
     mdr->drop_local_auth_pins();
 
@@ -1555,7 +1555,7 @@ void Migrator::dispatch_export_dir(const MDRequestRef& mdr, int count)
     // 先启动冻结，发起阶段保留的权威引用仍会阻止其完成。
     dir->freeze_tree();
     ceph_assert(dir->is_freezing_tree());
-    // 注册冻结回调，发现应答只负责放开最后一道引用限制。
+    // 发现成功只释放迁移器自己的权威引用，树内其他引用排空后才会收到冻结成功回调。
     dir->add_waiter(CDir::WAIT_FROZEN, new C_MDC_ExportFreeze(this, dir, it->second.tid));
     return;
   }
@@ -2051,7 +2051,7 @@ void Migrator::export_go(CDir *dir)
   dout(7) << *dir << " to " << it->second.peer << dendl;
 
   // first sync log to flush out e.g. any cap imports
-  // 先登记安全位置等待者，确保此前导入的能力等状态可恢复。
+  // 有待提交事件时把回调排在其后，否则直接等待日志刷出，避免先发走尚未记稳的能力状态。
   mds->mdlog->wait_for_safe(new C_M_ExportGo(this, dir, it->second.tid));
   // 主动推动日志刷出，真正的编码由回调执行。
   mds->mdlog->flush();
@@ -2692,7 +2692,7 @@ void Migrator::export_logged_finish(CDir *dir)
   ceph_assert(g_conf()->mds_kill_export_at != 11);
   
   // no notifies to wait for?
-  // 无需等待旁观者时直接发送最终结束消息。
+  // 名单为空就跳过非末次 Finish，直接进入源端收尾，由 export_finish 检查目标是否可达。
   if (stat.notify_ack_waiting.empty()) {
     export_finish(dir);  // skip notify/notify_ack stage.
   } else {
@@ -2716,7 +2716,7 @@ void Migrator::export_logged_finish(CDir *dir)
  *  i'll get an ack from each bystander.
  *  when i get them all, unfreeze and send the finish.
  */
-// 按当前角色、阶段和应答来源消除一项通知依赖。
+// 通知应答按分片、阶段和发送排名匹配，此处不比较事务号。
 void Migrator::handle_export_notify_ack(const cref_t<MExportDirNotifyAck> &m)
 {
   CDir *dir = mdcache->get_dirfrag(m->get_dirfrag());
@@ -2773,7 +2773,7 @@ void Migrator::handle_export_notify_ack(const cref_t<MExportDirNotifyAck> &m)
 	// 只允许仍在撤销名单内的旁观者确认。
 	ceph_assert(stat.bystanders.count(from));
 	stat.bystanders.erase(from);
-	// 等所有旁观者更正完权威后才解冻导入根。
+	// 名单清空即可解冻，旁观者即使没有缓存该分片也能应答。
 	if (stat.bystanders.empty())
 	  import_reverse_unfreeze(dir);
       }
@@ -3069,7 +3069,7 @@ void Migrator::import_reverse_prepping(CDir *dir, import_state_t& stat)
   import_reverse_final(dir);
 }
 
-// 按接收进度撤回源端取消的导入，普通取消只覆盖接收数据之前。
+// 普通取消按分片查找并按阶段回退，不核对消息的来源和事务号。
 void Migrator::handle_export_cancel(const cref_t<MExportDirCancel> &m)
 {
   dout(7) << "on " << m->get_dirfrag() << dendl;
@@ -3476,7 +3476,7 @@ void Migrator::handle_export_dir(const cref_t<MExportDir> &m)
   decode(client_map, cmp);
   decode(client_metadata_map, cmp);
   ceph_assert(cmp.end());
-  // 预备强制打开会话，把预期会话表版本写入导入事件。
+  // 过滤被封禁的客户端后预备会话，日志回调保存各会话的状态序号，导入事件记录会话表版本。
   le->cmapv = mds->server->prepare_force_open_sessions(client_map, client_metadata_map,
 						       onlogged->imported_session_map);
   // 将会话恢复所需信息与目录变更写进同一个事件。
@@ -3745,13 +3745,13 @@ void Migrator::import_reverse(CDir *dir)
     }
   }
 
-  // 按当前导入记录里保存的会话逐个结束导入计数。
+  // 这里只能递减已移交给导入记录的会话计数，LOGGINGSTART 时会话表还在日志回调中。
   if (stat.state == IMPORT_LOGGINGSTART || stat.state == IMPORT_ACKING) {
     for (auto& p : stat.session_map) {
       Session *session = p.second.first;
       session->dec_importing();
     }
-    // 尝试关闭为这次失败交接强制打开的会话。
+    // 仅关闭本次强制打开、状态序号未变且客户端未主动打开的会话。
     mds->server->close_forced_opened_sessions(stat.session_map);
   }
 	 
@@ -3877,7 +3877,7 @@ void Migrator::import_logged_start(dirfrag_t df, CDir *dir, mds_rank_t from,
 
   map<dirfrag_t, import_state_t>::iterator it = import_state.find(dir->dirfrag());
   ceph_assert(it != import_state.end());
-  // 状态已离开等待日志阶段时不能再发送成功确认。
+  // 此处要求导入记录仍在，若已转入撤销阶段就跳过会话移交和成功应答。
   if (it->second.state != IMPORT_LOGGINGSTART) {
     dout(7) << "import " << df << " must have aborted" << dendl;
     return;
@@ -3890,7 +3890,7 @@ void Migrator::import_logged_start(dirfrag_t df, CDir *dir, mds_rank_t from,
   ceph_assert(g_conf()->mds_kill_import_at != 7);
 
   // force open client sessions and finish cap import
-  // 完成会话打开但暂不递减导入计数，交由最终接管或撤销处理。
+  // false 保留会话导入计数，首次接管能力或回滚时再递减。
   mds->server->finish_force_open_sessions(imported_session_map, false);
   
   map<inodeno_t,map<client_t,Capability::Import> > imported_caps;
@@ -3995,7 +3995,7 @@ void Migrator::import_finish(CDir *dir, bool notify, bool last)
     }
   }
 
-  // 非最终消息只完成能力交接，保留冻结和统计锁。
+  // 非末次 Finish 后保留冻结和统计锁，等末次消息或源端退出时再收尾。
   if (!last) {
     ceph_assert(it->second.state == IMPORT_ACKING);
     it->second.state = IMPORT_FINISHING;
@@ -4282,7 +4282,7 @@ void Migrator::finish_import_inode_caps(CInode *in, mds_rank_t peer, bool auth_c
     dout(10) << "for client." << it.first << " on " << *in << dendl;
 
     auto p = session_map.find(it.first);
-    // 缺失会话时返回默认导入记录，使源端知道没有可接续的新能力号。
+    // 被封禁的客户端可能没有会话，仍留一条默认结果供源端清理旧能力。
     if (p == session_map.end()) {
       dout(10) << " no session for client." << it.first << dendl;
       (void)import_map[it.first];
@@ -4318,7 +4318,7 @@ void Migrator::finish_import_inode_caps(CInode *in, mds_rank_t peer, bool auth_c
     // For non-auth caps, ask exporter mds to send cap export messages to
     // clients who haven't opened sessions. The cap export messages will
     // make clients open sessions.
-    // 权威能力总要回传接续信息，副本能力仅在会话无连接时需要源端协助通知。
+    // 已有会话时，权威迁移总回传新能力标识，副本交回仅在会话无连接时回传。
     if (auth_cap || !session->get_connection()) {
       Capability::Import& im = import_map[it.first];
       im.cap_id = cap->get_cap_id();
