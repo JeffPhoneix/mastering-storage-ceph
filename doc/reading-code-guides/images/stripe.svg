@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="570" viewBox="0 0 1120 570" role="img" aria-labelledby="name"><title id="name">20   三个文件片段如何组成两次对象区间读取</title>
+<style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei","PingFang SC",sans-serif}</style>
+<defs><marker id="d" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#006d69"/></marker></defs>
+<defs><marker id="c" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#2458a3"/></marker></defs>
+<defs><marker id="r" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#a74e12"/></marker></defs>
+<rect x="0" y="0" width="1120" height="570" rx="0" fill="#f3f7fa"/>
+<text x="32" y="46" font-size="25" fill="#102e43" text-anchor="start" font-weight="700">20   三个文件片段如何组成两次对象区间读取</text>
+<path d="M762 37 L801 37" stroke="#006d69" stroke-width="3" marker-end="url(#d)"/>
+<text x="810" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">数据</text>
+<path d="M876 37 L915 37" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
+<text x="924" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">控制</text>
+<path d="M990 37 L1029 37" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
+<text x="1038" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">结果</text>
+<rect x="28" y="72" width="172" height="40" rx="6" fill="#102e43"/>
+<text x="114" y="99" font-size="17" fill="#ffffff" text-anchor="middle" font-weight="500">应用与网关</text>
+<rect x="206" y="72" width="172" height="40" rx="6" fill="#102e43"/>
+<text x="292" y="99" font-size="17" fill="#ffffff" text-anchor="middle" font-weight="500">定位与传输</text>
+<rect x="384" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
+<text x="470" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">集群控制</text>
+<rect x="562" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
+<text x="648" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">分片与复制</text>
+<rect x="740" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
+<text x="826" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">存储引擎</text>
+<rect x="918" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
+<text x="1004" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">恢复与后台</text>
+<text x="38" y="198" font-size="19" fill="#102e43" text-anchor="start" font-weight="700">文件偏移</text>
+<rect x="197" y="155" width="280" height="71" rx="8" fill="#d7eeea"/>
+<text x="337" y="199" font-size="21" fill="#006d69" text-anchor="middle" font-weight="700">60 — 64</text>
+<path d="M337 227 L337 280" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
+<rect x="495" y="155" width="280" height="71" rx="8" fill="#e1ebf5"/>
+<text x="635" y="199" font-size="21" fill="#2458a3" text-anchor="middle" font-weight="700">64 — 128</text>
+<path d="M635 227 L635 280" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
+<rect x="793" y="155" width="280" height="71" rx="8" fill="#d7eeea"/>
+<text x="933" y="199" font-size="21" fill="#006d69" text-anchor="middle" font-weight="700">128 — 132</text>
+<path d="M933 227 L933 280" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
+<text x="38" y="324" font-size="19" fill="#102e43" text-anchor="start" font-weight="700">对象内偏移</text>
+<rect x="197" y="281" width="280" height="71" rx="8" fill="#d7eeea"/>
+<text x="337" y="325" font-size="21" fill="#006d69" text-anchor="middle" font-weight="700">0  /  60 — 64</text>
+<path d="M337 353 L337 406" stroke="#006d69" stroke-width="3" marker-end="url(#d)"/>
+<rect x="495" y="281" width="280" height="71" rx="8" fill="#e1ebf5"/>
+<text x="635" y="325" font-size="21" fill="#2458a3" text-anchor="middle" font-weight="700">1  /  0 — 64</text>
+<path d="M635 353 L635 406" stroke="#006d69" stroke-width="3" marker-end="url(#d)"/>
+<rect x="793" y="281" width="280" height="71" rx="8" fill="#d7eeea"/>
+<text x="933" y="325" font-size="21" fill="#006d69" text-anchor="middle" font-weight="700">0  /  64 — 68</text>
+<path d="M933 353 L933 406" stroke="#006d69" stroke-width="3" marker-end="url(#d)"/>
+<text x="38" y="450" font-size="19" fill="#102e43" text-anchor="start" font-weight="700">缓冲区偏移</text>
+<rect x="197" y="407" width="280" height="71" rx="8" fill="#d7eeea"/>
+<text x="337" y="451" font-size="21" fill="#006d69" text-anchor="middle" font-weight="700">0 — 4</text>
+<rect x="495" y="407" width="280" height="71" rx="8" fill="#e1ebf5"/>
+<text x="635" y="451" font-size="21" fill="#2458a3" text-anchor="middle" font-weight="700">4 — 68</text>
+<rect x="793" y="407" width="280" height="71" rx="8" fill="#d7eeea"/>
+<text x="933" y="451" font-size="21" fill="#006d69" text-anchor="middle" font-weight="700">68 — 72</text>
+<text x="38" y="531" font-size="17" fill="#426178" text-anchor="start" font-weight="500">单位为 KiB，左闭右开。中间行斜杠前为对象号。两块绿色区间在对象内相邻，回填位置分离。</text>
+</svg>

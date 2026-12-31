@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="674" viewBox="0 0 1120 674" role="img" aria-labelledby="name"><title id="name">Ceph   /   从对象区间到一次提交</title>
+<style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei","PingFang SC",sans-serif}</style>
+<defs><marker id="d" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#006d69"/></marker></defs>
+<defs><marker id="c" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#2458a3"/></marker></defs>
+<defs><marker id="r" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#a74e12"/></marker></defs>
+<rect x="0" y="0" width="1120" height="674" rx="0" fill="#f3f7fa"/>
+<text x="32" y="46" font-size="25" fill="#102e43" text-anchor="start" font-weight="700">Ceph   /   从对象区间到一次提交</text>
+<path d="M762 37 L801 37" stroke="#006d69" stroke-width="3" marker-end="url(#d)"/>
+<text x="810" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">数据</text>
+<path d="M876 37 L915 37" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
+<text x="924" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">控制</text>
+<path d="M990 37 L1029 37" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
+<text x="1038" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">结果</text>
+<rect x="28" y="72" width="172" height="40" rx="6" fill="#102e43"/>
+<text x="114" y="99" font-size="17" fill="#ffffff" text-anchor="middle" font-weight="500">应用与网关</text>
+<rect x="206" y="72" width="172" height="40" rx="6" fill="#102e43"/>
+<text x="292" y="99" font-size="17" fill="#ffffff" text-anchor="middle" font-weight="500">定位与传输</text>
+<rect x="384" y="72" width="172" height="40" rx="6" fill="#102e43"/>
+<text x="470" y="99" font-size="17" fill="#ffffff" text-anchor="middle" font-weight="500">集群控制</text>
+<rect x="562" y="72" width="172" height="40" rx="6" fill="#102e43"/>
+<text x="648" y="99" font-size="17" fill="#ffffff" text-anchor="middle" font-weight="500">分片与复制</text>
+<rect x="740" y="72" width="172" height="40" rx="6" fill="#102e43"/>
+<text x="826" y="99" font-size="17" fill="#ffffff" text-anchor="middle" font-weight="500">存储引擎</text>
+<rect x="918" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
+<text x="1004" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">恢复与后台</text>
+<text x="28" y="159" font-size="18" fill="#426178" text-anchor="start" font-weight="600">01   接入</text>
+<text x="406" y="159" font-size="18" fill="#426178" text-anchor="start" font-weight="600">02 — 05   找到执行者</text>
+<text x="784" y="159" font-size="18" fill="#426178" text-anchor="start" font-weight="600">06 — 09   等到提交</text>
+<rect x="28" y="177" width="308" height="91" rx="8" fill="#d7eeea"/>
+<text x="182" y="211" font-size="21" fill="#102e43" text-anchor="middle" font-weight="700">librados</text>
+<text x="182" y="242" font-size="16" fill="#426178" text-anchor="middle" font-weight="500">ledger  ·  [8192, 12288)</text>
+<rect x="406" y="177" width="308" height="91" rx="8" fill="#d7eeea"/>
+<text x="560" y="211" font-size="21" fill="#102e43" text-anchor="middle" font-weight="700">Objecter  /  Messenger</text>
+<text x="560" y="242" font-size="16" fill="#426178" text-anchor="middle" font-weight="500">定位 PG、记录尝试号、发包</text>
+<rect x="784" y="177" width="308" height="91" rx="8" fill="#d7eeea"/>
+<text x="938" y="211" font-size="21" fill="#102e43" text-anchor="middle" font-weight="700">主 OSD  /  PrimaryLogPG</text>
+<text x="938" y="242" font-size="16" fill="#426178" text-anchor="middle" font-weight="500">请求去重、生成版本、提交事务</text>
+<path d="M336 212 L406 212" stroke="#006d69" stroke-width="3" marker-end="url(#d)"/>
+<path d="M406 239 L336 239" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
+<path d="M714 212 L784 212" stroke="#006d69" stroke-width="3" marker-end="url(#d)"/>
+<path d="M784 239 L714 239" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
+<rect x="28" y="344" width="308" height="91" rx="8" fill="#e1ebf5"/>
+<text x="182" y="378" font-size="21" fill="#102e43" text-anchor="middle" font-weight="700">MON  /  MGR</text>
+<text x="182" y="409" font-size="16" fill="#426178" text-anchor="middle" font-weight="500">13 — 16   集群视图与决策</text>
+<rect x="406" y="344" width="308" height="91" rx="8" fill="#e1ebf5"/>
+<text x="560" y="378" font-size="21" fill="#102e43" text-anchor="middle" font-weight="700">OSDMap  /  CRUSH</text>
+<text x="560" y="409" font-size="16" fill="#426178" text-anchor="middle" font-weight="500">03   映射与放置</text>
+<rect x="784" y="344" width="308" height="91" rx="8" fill="#e1ebf5"/>
+<text x="938" y="378" font-size="21" fill="#102e43" text-anchor="middle" font-weight="700">ReplicatedBackend</text>
+<text x="938" y="409" font-size="16" fill="#426178" text-anchor="middle" font-weight="500">07   本地与同伴分别确认</text>
+<path d="M336 390 L406 390" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
+<path d="M560 344 L560 268" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
+<path d="M913 268 L913 344" stroke="#006d69" stroke-width="3" marker-end="url(#d)"/>
+<path d="M963 344 L963 268" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
+<rect x="28" y="512" width="308" height="91" rx="8" fill="#f4e7d9"/>
+<text x="182" y="546" font-size="21" fill="#102e43" text-anchor="middle" font-weight="700">Peering  /  恢复</text>
+<text x="182" y="577" font-size="16" fill="#426178" text-anchor="middle" font-weight="500">10 — 11   对齐历史再补数据</text>
+<rect x="406" y="512" width="308" height="91" rx="8" fill="#f4e7d9"/>
+<text x="560" y="546" font-size="21" fill="#102e43" text-anchor="middle" font-weight="700">同伴 OSD  ·  B、C</text>
+<text x="560" y="577" font-size="16" fill="#426178" text-anchor="middle" font-weight="500">各自在本地存储上提交</text>
+<rect x="784" y="512" width="308" height="91" rx="8" fill="#f4e7d9"/>
+<text x="938" y="546" font-size="21" fill="#102e43" text-anchor="middle" font-weight="700">本地 BlueStore  ·  A</text>
+<text x="938" y="577" font-size="16" fill="#426178" text-anchor="middle" font-weight="500">08 — 09   事务、数据与日志</text>
+<path d="M913 435 L913 512" stroke="#006d69" stroke-width="3" marker-end="url(#d)"/>
+<path d="M963 512 L963 435" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
+<path d="M784 408 L692 512" stroke="#006d69" stroke-width="3" marker-end="url(#d)"/>
+<path d="M654 512 L784 371" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
+<path d="M182 435 L182 512" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
+<text x="28" y="647" font-size="17" fill="#426178" text-anchor="start" font-weight="500">实线跟踪数据与控制。虚线沿应答返回。橙色区域分别表示恢复任务、远端和本地持久化。</text>
+</svg>

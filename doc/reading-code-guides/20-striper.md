@@ -1,0 +1,125 @@
+# 20　一次文件读取经过三个条带，为什么只需要两个对象区间？
+
+上一篇 [19 块镜像与日志复制](19-mirror.md)　·　[目录](README.md)　·　下一篇 [21 MDS 请求、缓存与锁](21-mds.md)
+
+选择绕过客户端文件缓存的同步读路径。设布局的条带单元为 64 KiB、条带数为 2、对象大小为 4 MiB。在文件偏移 60 KiB 开始读 72 KiB。文件区间结束于 132 KiB，跨过 64 和 128 两个边界。
+
+![CephFS 客户端和文件条带](images/striper.svg)
+
+图中从 01「文件区间与截断信息」读到 05「按原位置交还结果」。用文件区间、对象区间和接收缓冲区间三列核对每一段。
+
+## 从文件坐标算到对象坐标
+
+**[用条带号和槽位计算对象号 · Striper.cc L267–279](../../src/osdc/Striper.cc#L267)**
+
+<a href="../../src/osdc/Striper.cc#L267">
+
+```cpp
+uint64_t blockno = cur / su; // which block
+// which horizontal stripe (Y)
+// 组内所有对象各分到一个单元后，行号增加一。
+uint64_t stripeno = blockno / stripe_count;
+// which object in the object set (X)
+// 余数选出该行内承接当前单元的对象列。
+uint64_t stripepos = blockno % stripe_count;
+// which object set
+// 一组的所有行填满后，下一行从新的一组对象开始。
+uint64_t objectsetno = stripeno / stripes_per_object;
+// object id
+// 跳过前面各组的全部对象，再加当前列得到全局对象号。
+uint64_t objectno = objectsetno * stripe_count + stripepos;
+```
+
+</a>
+
+每对象容纳 64 个条带单元。同一对象组内，连续的文件条带轮流归属对象 0 和 1。先把每一段列出来，所有数值均用 KiB。
+
+| 文件区间 | 对象编号 | 对象区间 | 调用者缓冲区间 |
+|---|---:|---|---|
+| [60,64) | 0 | [60,64) | [0,4) |
+| [64,128) | 1 | [0,64) | [4,68) |
+| [128,132) | 0 | [64,68) | [68,72) |
+
+![对象内连续与接收区间分离](images/stripe.svg)
+
+**[不同对象或不连续范围新建一项 · Striper.cc L313–320](../../src/osdc/Striper.cc#L313)**
+
+<a href="../../src/osdc/Striper.cc#L313">
+
+```cpp
+if (rev_it == object_extents->rend() ||
+    rev_it->object_no != objectno ||
+    rev_it->offset + rev_it->length != x_offset) {
+  // expect up to "stripe-width - 1" vector shifts in the worst-case
+  // 在同号记录之后插入新段，并将文件截断点换算为该对象的保留长度。
+  ex = &(*object_extents->emplace(
+    it, objectno, x_offset, x_len,
+    object_truncate_size(cct, layout, objectno, trunc_size)));
+```
+
+</a>
+
+第一段与第三段在文件里不相邻，在对象 0 里却首尾相接。程序可以[增加已有区间的长度](../../src/osdc/Striper.cc#L330)，让对象 0 只读 [60,68)。此时千万别把它当成一个连续的用户缓冲区。
+
+**[单独保存每段的缓冲区目标 · Striper.cc L334–334](../../src/osdc/Striper.cc#L334)**
+
+<a href="../../src/osdc/Striper.cc#L334">
+
+```cpp
+ex->buffer_extents.emplace_back(cur - offset + buffer_offset, x_len);
+```
+
+</a>
+
+对象 0 的 8 KiB 要分给用户缓冲区的首尾两处，对象 1 再填中间。[Filer 交给 Objecter](../../src/osdc/Filer.cc#L86) 时还携带截断边界与序号，避免把一次布局换算当成读取的全部约束。
+
+## 某一段没有对象怎么办？
+
+**[等待读取结果并单独处理不存在 · Client.cc L13370–13378](../../src/client/Client.cc#L13370)**
+
+<a href="../../src/client/Client.cc#L13370">
+
+```cpp
+auto wait_and_copy = [&](C_SaferCond &onfinish, bufferlist &tbl, int wanted) {
+  int r = onfinish.wait();
+
+  // if we get ENOENT from OSD, assume 0 bytes returned
+  // 缺少对象视作本轮没有读到数据，其余对象错误直接传播。
+  if (r == -ENOENT)
+    r = 0;
+  if (r < 0)
+    return r;
+```
+
+</a>
+
+这里把 -ENOENT 当成零长度再判断，其他负值直接返回。若出现短读，还要看[当前有效文件长度](../../src/client/Client.cc#L13390)。只凭对象缺失不能区分空洞和文件末尾。
+
+**[保留已读前缀，重新取文件长度 · Client.cc L13031–13040](../../src/client/Client.cc#L13031)**
+
+<a href="../../src/client/Client.cc#L13031">
+
+```cpp
+if (checkeof) {
+  offset += rc;
+  size -= rc;
+
+  // 等待 MDS 核对长度之前放下读引用，并清空标志避免重复归还。
+  put_cap_ref(in, CEPH_CAP_FILE_RD);
+  have = 0;
+  // reverify size
+  {
+    auto r = _getattr(in, CEPH_STAT_CAP_SIZE, f->actor_perms);
+```
+
+</a>
+
+需要核对 EOF 时，把偏移前移、剩余长度扣掉已经收到的部分，再查属性。[更新后仍在文件内](../../src/client/Client.cc#L13049) 时可以继续读取。若从原始偏移再读一次，就会错算已交付的前缀。
+
+## 顺着源码复盘
+
+[用条带号和槽位计算对象号](../../src/osdc/Striper.cc#L267) → [不同对象或不连续范围新建一项](../../src/osdc/Striper.cc#L313) → [单独保存每段的缓冲区目标](../../src/osdc/Striper.cc#L334) → [等待读取结果并单独处理不存在](../../src/client/Client.cc#L13370) → [保留已读前缀，重新取文件长度](../../src/client/Client.cc#L13031)
+
+若只把条带数改为 1，还能按原表演算吗？先看 [单条带的特殊处理](../../src/osdc/Striper.cc#L249)，此时会把计算用的单元大小改成对象大小。
+
+上一篇 [19 块镜像与日志复制](19-mirror.md)　·　[目录](README.md)　·　下一篇 [21 MDS 请求、缓存与锁](21-mds.md)

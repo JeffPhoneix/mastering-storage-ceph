@@ -1,0 +1,206 @@
+# 08　BlueStore 在什么位置交回本地提交？
+
+上一篇 [07 副本提交与回包](07-replication.md)　·　[目录](README.md)　·　下一篇 [09 BlueFS、键值存储和空间分配](09-bluefs.md)
+
+将第 7 章的 A 放大。只讨论经典 OSD 采用 BlueStore 且没有开启跳过 KV 提交的调试选项。4096 字节是用户请求长度，不能据此判定实际设备操作次数、分配长度或是否采用延迟写。
+
+![对象事务与 BlueStore](images/bluestore.svg)
+
+图中从 01「交入对象事务」读到 05「执行本地通知」。延迟记录可以伴随元数据先提交。回调入队和实际运行仍有间隔。
+
+## 三组回调为什么从入口就分开？
+
+**[分离应用与提交处理 · BlueStore.cc L13099–13102](../../src/os/bluestore/BlueStore.cc#L13099)**
+
+<a href="../../src/os/bluestore/BlueStore.cc#L13099">
+
+```cpp
+list<Context *> on_applied, on_commit, on_applied_sync;
+// 按输入顺序移走三类回调，提交回调随事务上下文继续流转。
+ObjectStore::Transaction::collect_contexts(
+  tls, &on_applied, &on_commit, &on_applied_sync);
+```
+
+</a>
+
+[建立事务上下文](../../src/os/bluestore/BlueStore.cc#L13113) 时传入 on_commit。另一边，入口在[驱动状态机后](../../src/os/bluestore/BlueStore.cc#L13190) 会直接调用同步应用处理，并把其他应用处理交给队列。第 7 章等待的是提交链路。把 applied 当作已完成副本提交，会过早移去等待集合中的 A。
+
+## 后续还要写的数据，提交前靠什么保存？
+
+**[写入器的延迟写选择 · BlueStore.cc L14807–14815](../../src/os/bluestore/BlueStore.cc#L14807)**
+
+<a href="../../src/os/bluestore/BlueStore.cc#L14807">
+
+```cpp
+    if (!g_conf()->bluestore_debug_omit_block_device_write) {
+      // 比较本次写计划的总数据量与阈值，不能只凭当前片段长度判断。
+      if (data_size < prefer_deferred_size_snapshot) {
+	dout(20) << __func__ << " deferring 0x" << std::hex
+		 << l->length()  << " write via deferred, pds=0x"
+                 << prefer_deferred_size_snapshot
+                 << std::dec<< dendl;
+	bluestore_deferred_op_t *op = _get_deferred_op(txc, l->length());
+	op->op = bluestore_deferred_op_t::OP_WRITE;
+```
+
+</a>
+
+在这里选取的分支里，先排除调试选项，再将 data_size 与当时取到的阈值严格比较。即便比较值恰好为 4096，阈值若也是 4096，就不会从这个分支创建延迟操作。
+
+**[给延迟事务编号并编码进键值事务 · BlueStore.cc L13132–13138](../../src/os/bluestore/BlueStore.cc#L13132)**
+
+<a href="../../src/os/bluestore/BlueStore.cc#L13132">
+
+```cpp
+txc->deferred_txn->seq = ++deferred_seq;
+bufferlist bl;
+encode(*txc->deferred_txn, bl);
+string key;
+get_deferred_key(txc->deferred_txn->seq, &key);
+// 恢复时可以从同一条记录取回目标物理区间与对应写入内容。
+txc->t->set(PREFIX_DEFERRED, key, bl);
+```
+
+</a>
+
+假定本次选择了延迟写。新的序号构成记录键，内容跟随元数据事务一起保存。重新打开存储时还可从 [延迟记录迭代器](../../src/os/bluestore/BlueStore.cc#L12948) 追查需要重放的工作。没有这种记录，单凭已发布的对象地址无法重建尚未写完的内容。
+
+**[有待提交的异步 I/O 时先进入等待 · BlueStore.cc L11524–11528](../../src/os/bluestore/BlueStore.cc#L11524)**
+
+<a href="../../src/os/bluestore/BlueStore.cc#L11524">
+
+```cpp
+    case TransContext::STATE_PREPARE:
+      throttle.log_state_latency(*txc, logger, l_bluestore_state_prepare_lat);
+      // 有待发的直接写时先发布等待状态，设备回调才能从正确位置继续。
+      if (txc->ioc.has_pending_aios()) {
+	txc->set_state(TransContext::STATE_AIO_WAIT);
+```
+
+</a>
+
+接着看 [交给设备后返回](../../src/os/bluestore/BlueStore.cc#L11537)。不能从一次函数调用顺着文本一路读到结束。这里有异步边界，之后还要经过 KV 的提交与批次同步。对照 [普通提交](../../src/os/bluestore/BlueStore.cc#L11851) 和 [同步提交](../../src/os/bluestore/BlueStore.cc#L12492)，再追到完成批次。
+
+## 条件已经满足，回调就已经运行了吗？
+
+**[从本轮完成列表重新驱动状态机 · BlueStore.cc L12633–12638](../../src/os/bluestore/BlueStore.cc#L12633)**
+
+<a href="../../src/os/bluestore/BlueStore.cc#L12633">
+
+```cpp
+      while (!kv_committed.empty()) {
+	TransContext *txc = kv_committed.front();
+	ceph_assert(txc->get_state() == TransContext::STATE_KV_SUBMITTED);
+	// 从已提交状态进入提交回调分发，可能继续排队延迟写。
+	_txc_state_proc(txc);
+	kv_committed.pop_front();
+```
+
+</a>
+
+此时断言检查 STATE_KV_SUBMITTED。沿 [这个状态的分支](../../src/os/bluestore/BlueStore.cc#L11622) 进入 _txc_committed_kv，核对它怎样把控制权交还给上层。
+
+**[设置 KV_DONE 并选择回调队列 · BlueStore.cc L11904–11912](../../src/os/bluestore/BlueStore.cc#L11904)**
+
+<a href="../../src/os/bluestore/BlueStore.cc#L11904">
+
+```cpp
+std::lock_guard l(txc->osr->qlock);
+// 同一把锁下检查提交状态的后来者会直接看到已完成，无需再追加回调。
+txc->set_state(TransContext::STATE_KV_DONE);
+// 优先使用集合指定的回调队列，未配置时由存储实例的完成线程接管。
+if (txc->ch->commit_queue) {
+  // 这里只交出回调列表，实际执行时间由接收队列决定。
+  txc->ch->commit_queue->queue(txc->oncommits);
+} else {
+  finisher.queue(txc->oncommits);
+```
+
+</a>
+
+若存在集合级队列就用它，否则进入 finisher。队列接走的是回调，执行时才能进入第 7 章的本地确认。另看 [延迟操作的后续分支](../../src/os/bluestore/BlueStore.cc#L11629)，KV_DONE 后仍可能向延迟写队列交付工作。不能从这些语句单独判断设备每个物理扇区在哪一刻完成写入。
+
+## 同一对象的 4096 字节怎样读回来？
+
+**[区分对象缺失和正常读取 · BlueStore.cc L9515–9524](../../src/os/bluestore/BlueStore.cc#L9515)**
+
+<a href="../../src/os/bluestore/BlueStore.cc#L9515">
+
+```cpp
+if (!o || !o->exists) {
+  r = -ENOENT;
+  goto out;
+}
+
+// 起点和长度同时为零约定为读取整个对象。
+if (offset == length && offset == 0)
+  length = o->onode.size;
+
+r = _do_read(c, o, offset, length, bl, op_flags);
+```
+
+</a>
+
+沿第 6 章的普通复制池路径进入。没有有效 Onode 时返回 -ENOENT。若对象存在而[起点已经越过末尾](../../src/os/bluestore/BlueStore.cc#L9914)，则在清空输出后返回零。两种情形都没有数据，调用者收到的状态却不同。
+
+**[再按本地大小裁剪并调入范围映射 · BlueStore.cc L9933–9939](../../src/os/bluestore/BlueStore.cc#L9933)**
+
+<a href="../../src/os/bluestore/BlueStore.cc#L9933">
+
+```cpp
+if (offset + length > o->onode.size) {
+  length = o->onode.size - offset;
+}
+
+auto start = mono_clock::now();
+// 根据逻辑范围载入需要的映射分片。
+o->extent_map.fault_range(db, offset, length);
+```
+
+</a>
+
+假设请求仍是 [8192, 12288)，对象足够长，前 1024 字节命中缓存，后 3072 字节需要另取。下面只按逻辑区间计数，物理读取还受压缩、对齐和校验块影响。
+
+**[把就绪区间和待读数据分别收集 · BlueStore.cc L9956–9961](../../src/os/bluestore/BlueStore.cc#L9956)**
+
+<a href="../../src/os/bluestore/BlueStore.cc#L9956">
+
+```cpp
+ready_regions_t ready_regions;
+blobs2read_t blobs2read;
+// 区分已就绪的缓存片段与仍需读取的物理范围。
+_read_cache(o, offset, length, read_cache_policy, ready_regions, blobs2read);
+
+bool is_miss = !blobs2read.empty();
+```
+
+</a>
+
+[准备设备请求](../../src/os/bluestore/BlueStore.cc#L9972)后，只有[存在待发异步操作](../../src/os/bluestore/BlueStore.cc#L9979)才会[提交并等候设备](../../src/os/bluestore/BlueStore.cc#L9987)。即使上层调用的是 objects_read_sync，内部仍可以并行提交多笔 I/O。全部命中时也不要求再发一笔读取来凑足请求次数。
+
+**[用两类来源合成返回缓冲 · BlueStore.cc L10034–10041](../../src/os/bluestore/BlueStore.cc#L10034)**
+
+<a href="../../src/os/bluestore/BlueStore.cc#L10034">
+
+```cpp
+bool csum_error = false;
+// 拼装时同时传入回填策略和独立的校验错误标志。
+r = _generate_read_result_bl(o, offset, length, ready_regions,
+                            compressed_blob_bls, blobs2read,
+                            buffered && !ioc.skip_cache(),
+                            &csum_error, bl);
+// 这里依据校验标志决定重试，其他拼装错误没有进入该分支。
+if (csum_error) {
+```
+
+</a>
+
+若校验失败，[重读上限](../../src/os/bluestore/BlueStore.cc#L10048)决定返回 -EIO 还是把计数加一后重新读取。正常分支取[最终缓冲长度](../../src/os/bluestore/BlueStore.cc#L10054)，而非仅把读设备的 3072 字节返回。带着这个区别回到第 1 章的用户缓冲。
+
+## 顺着源码复盘
+
+[分离应用与提交处理](../../src/os/bluestore/BlueStore.cc#L13099) → [写入器的延迟写选择](../../src/os/bluestore/BlueStore.cc#L14807) → [给延迟事务编号并编码进键值事务](../../src/os/bluestore/BlueStore.cc#L13132) → [有待提交的异步 I/O 时先进入等待](../../src/os/bluestore/BlueStore.cc#L11524) → [从本轮完成列表重新驱动状态机](../../src/os/bluestore/BlueStore.cc#L12633) → [设置 KV_DONE 并选择回调队列](../../src/os/bluestore/BlueStore.cc#L11904) → [区分对象缺失和正常读取](../../src/os/bluestore/BlueStore.cc#L9515) → [再按本地大小裁剪并调入范围映射](../../src/os/bluestore/BlueStore.cc#L9933) → [把就绪区间和待读数据分别收集](../../src/os/bluestore/BlueStore.cc#L9956) → [用两类来源合成返回缓冲](../../src/os/bluestore/BlueStore.cc#L10034)
+
+如果 A 上已经看到 STATE_KV_DONE，客户端仍在等待，下一步查什么？依次确认本地回调是否执行、同伴是否逐个确认、主 PG 有没有中止，以及应答是否到达客户端。
+
+上一篇 [07 副本提交与回包](07-replication.md)　·　[目录](README.md)　·　下一篇 [09 BlueFS、键值存储和空间分配](09-bluefs.md)

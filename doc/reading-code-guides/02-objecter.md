@@ -1,0 +1,120 @@
+# 02　同一笔写换了目标，迟到的回复还算数吗？
+
+上一篇 [01 RADOS 客户端提交与异步完成](01-aio.md)　·　[目录](README.md)　·　下一篇 [03 CRUSH 放置与 OSDMap](03-placement.md)
+
+继续追踪 ledger 的 4096 字节。现在把两张纸放在一起，一张记对象和不可随重发改变的写入范围，另一张记本次路由、会话、请求标识与尝试号。映射可能变化，旧连接也可能迟到。
+
+![Objecter 路由、重发与响应](images/objecter.svg)
+
+图中从 01「交入写操作」读到 06「调用完成处理」。把同一个在途请求与一次具体的发包尝试分开看。
+
+## 在锁外换了图，能继续用刚才选的连接吗？
+
+**[普通写进入目标计算 · Objecter.cc L4008–4015](../../src/osdc/Objecter.cc#L4008)**
+
+<a href="../../src/osdc/Objecter.cc#L4008">
+
+```cpp
+if ((op->target.flags & CEPH_OSD_FLAG_EC_DIRECT_READ) == 0 ||
+    op->target.epoch != osdmap->get_epoch()) {
+  r = _calc_target(&op->target, op->snapid);
+  switch(r) {
+  // 本地看不到池可能只是映射落后，待登记后再向监视器核实。
+  case RECALC_OP_TARGET_POOL_DNE:
+    check_for_latest_map = true;
+    break;
+```
+
+</a>
+
+本章不启用 EC 直接读。映射结果说池消失时，代码设置检查最新映射的标志。[池错误分支](../../src/osdc/Objecter.cc#L4017) 却会完成操作并清理未发出的请求。池不存在与当前不能读写，处理动作各自不同。
+
+**[再拿锁后比较 epoch · Objecter.cc L4044–4054](../../src/osdc/Objecter.cc#L4044)**
+
+<a href="../../src/osdc/Objecter.cc#L4044">
+
+```cpp
+    if (orig_epoch != osdmap->get_epoch()) {
+      // map changed; recalculate mapping
+      ldout(cct, 10) << __func__ << " relock raced with osdmap, recalc target"
+		     << dendl;
+      check_for_latest_map = _calc_target(&op->target, op->snapid)
+	== RECALC_OP_TARGET_POOL_DNE;
+      // 丢弃旧图下取得的临时引用，强制下方按新目标查找。
+      if (s) {
+	put_session(s);
+	s = NULL;
+	r = -EAGAIN;
+```
+
+</a>
+
+假设进入时为 epoch 91，[解锁换锁](../../src/osdc/Objecter.cc#L4037) 时发布了 92。旧映射算出主 OSD 为 A，新映射却要求发给 B。重算后若还拿着旧会话，代码会放掉这份引用，把结果改成 -EAGAIN。这里的重试用于内部选择会话，还没有证据证明业务数据包已发到 A。
+
+## 关联到了 tid，为什么还要核对轮次？
+
+**[给报文填写本次尝试号 · Objecter.cc L5408–5408](../../src/osdc/Objecter.cc#L5408)**
+
+<a href="../../src/osdc/Objecter.cc#L5408">
+
+```cpp
+m->set_retry_attempt(op->attempts++);
+```
+
+</a>
+
+假定计数从 0 开始。第一次报文带 0，发送端计数变成 1。若同一操作随后再发，第二个报文带 1，本地计数为 2。此时旧报文的回复先到。
+
+**[拦下带有旧尝试号的回复 · Objecter.cc L5788–5797](../../src/osdc/Objecter.cc#L5788)**
+
+<a href="../../src/osdc/Objecter.cc#L5788">
+
+```cpp
+  if (m->get_retry_attempt() >= 0) {
+    // 发包后计数已加一，旧轮次不得覆盖新尝试的输出。
+    if (m->get_retry_attempt() != (op->attempts - 1)) {
+      ldout(cct, 7) << " ignoring reply from attempt "
+		    << m->get_retry_attempt()
+		    << " from " << m->get_source_inst()
+		    << "; last attempt " << (op->attempts - 1) << " sent to "
+		    << op->session->con->get_peer_addr() << dendl;
+      sl.unlock();
+      return;
+```
+
+</a>
+
+当前期望为 2 − 1 = 1。回复里的 0 不匹配，释放锁后直接退出。这个比较有前提，只有回复携带非负尝试号才进入这里。后面还有[重置 tid 的分支](../../src/osdc/Objecter.cc#L5972)，不能假设所有重定向和重新提交都沿用最初的编号。
+
+## 操作从表中消失就表示用户回调已运行吗？
+
+**[取出完成处理，再收尾操作 · Objecter.cc L6091–6102](../../src/osdc/Objecter.cc#L6091)**
+
+<a href="../../src/osdc/Objecter.cc#L6091">
+
+```cpp
+if (op->has_completion()) {
+  num_in_flight--;
+  onfinish = std::move(op->onfinish);
+  op->onfinish = nullptr;
+}
+/* get it before we call _finish_op() */
+// 请求销毁前根据基础对象名选好延迟加锁的锁槽。
+auto completion_lock = s->get_lock(op->target.base_oid);
+
+ldout(cct, 15) << "handle_osd_op_reply completed tid " << op->tid << dendl;
+// 此处零值用于正常回收，交付给调用方的结果仍是原返回码。
+_finish_op(op, 0);
+```
+
+</a>
+
+完成处理已经被移到局部变量。继续读 [释放会话锁](../../src/osdc/Objecter.cc#L6112)，再看 [把结果交给上层](../../src/osdc/Objecter.cc#L6116)。即使远端返回成功，处理回复时发生的 handler_error 也可能使上层得到 -EIO。只看 _finish_op 的第二个实参会遗漏这条路径。
+
+## 顺着源码复盘
+
+[普通写进入目标计算](../../src/osdc/Objecter.cc#L4008) → [再拿锁后比较 epoch](../../src/osdc/Objecter.cc#L4044) → [给报文填写本次尝试号](../../src/osdc/Objecter.cc#L5408) → [拦下带有旧尝试号的回复](../../src/osdc/Objecter.cc#L5788) → [取出完成处理，再收尾操作](../../src/osdc/Objecter.cc#L6091)
+
+为什么不能在换图时简单清空全部在途请求？已发出的写可能在旧目标上完成。客户端需要重新选择目的地，服务端还得根据请求身份处理重复到达。下一章先解释新目标从何而来。
+
+上一篇 [01 RADOS 客户端提交与异步完成](01-aio.md)　·　[目录](README.md)　·　下一篇 [03 CRUSH 放置与 OSDMap](03-placement.md)

@@ -1,0 +1,104 @@
+# 14　集群已发布新图，客户端为什么还按旧图发包？
+
+上一篇 [13 Monitor 选举与 Paxos](13-quorum.md)　·　[目录](README.md)　·　下一篇 [15 认证、会话与授权](15-caps.md)
+
+假设客户端持有 epoch 91，服务端已经走到 93。一次对象操作从计算目标到发出消息之间，也可能正好遇到映射更新。把待议变更、服务端已提交版本、客户端当前版本分别记下来。
+
+![集群映射变更与订阅](images/epochs.svg)
+
+图中从 01「记录映射增量」读到 05「采用新版本」。把服务端产生新版本与每个参与者实际采纳新版本分开画。
+
+## 谁把变更变成可以按版本查找的内容？
+
+**[在同一事务中登记增量和版本 · OSDMonitor.cc L2474–2476](../../src/mon/OSDMonitor.cc#L2474)**
+
+<a href="../../src/mon/OSDMonitor.cc#L2474">
+
+```cpp
+put_version(t, pending_inc.epoch, bl);
+// 记录本服务最新版本的写操作仍属于同一个未提交事务。
+put_last_committed(t, pending_inc.epoch);
+```
+
+</a>
+
+这两行处在 [编码待提交变更](../../src/mon/OSDMonitor.cc#L1837) 的路径里。参数 t 仍是一笔待提交事务，放进 t 的内容不能当作已经通过第 13 章的确认。
+
+**[比较持久版本与手中的映射 · OSDMonitor.cc L891–895](../../src/mon/OSDMonitor.cc#L891)**
+
+<a href="../../src/mon/OSDMonitor.cc#L891">
+
+```cpp
+version_t version = get_last_committed();
+// 已追平时无需重复发布，正常回放不允许版本倒退。
+if (version == osdmap.epoch)
+  return;
+ceph_assert(version > osdmap.epoch);
+```
+
+</a>
+
+版本相等时直接退出。落后时还得把内存状态追上来。沿 [应用增量](../../src/mon/OSDMonitor.cc#L1017) 看如何把编码的记录变成可用的映射。在这里前进的首先是服务端自己的状态。
+
+## 客户端先收到 93 的增量，能跨过 92 吗？
+
+**[应用增量先核对相邻关系 · Objecter.cc L1781–1787](../../src/osdc/Objecter.cc#L1781)**
+
+<a href="../../src/osdc/Objecter.cc#L1781">
+
+```cpp
+if (osdmap->get_epoch() == e-1 &&
+    m->incremental_maps.count(e)) {
+  ldout(cct, 3) << "handle_osd_map decoding incremental epoch " << e
+		<< dendl;
+  OSDMap::Incremental inc(m->incremental_maps[e]);
+  // 增量直接修改当前图，新增屏蔽事件可从增量中取得。
+  osdmap->apply_incremental(inc);
+```
+
+</a>
+
+令 e 为正在处理的目标版本。要用 93 的增量，本地必须已有 92，而且消息中要有这份增量。若从 91 开始，需要先处理 92，或者找到可以独立解码的完整映射。
+
+**[完整映射可以替换现有对象 · Objecter.cc L1794–1801](../../src/osdc/Objecter.cc#L1794)**
+
+<a href="../../src/osdc/Objecter.cc#L1794">
+
+```cpp
+	else if (m->maps.count(e)) {
+	  ldout(cct, 3) << "handle_osd_map decoding full epoch " << e << dendl;
+          auto new_osdmap = std::make_unique<OSDMap>();
+          new_osdmap->decode(m->maps[e]);
+
+          // 替换前比较新旧屏蔽集合，保留新增事件。
+          emit_blocklist_events(*osdmap, *new_osdmap);
+          osdmap = std::move(new_osdmap);
+```
+
+</a>
+
+完整图和增量的使用前提不同。只收到未来版本的增量，不能直接把本地计数改到那个版本。再看下面的缺口处理。
+
+**[缺失版本仍在可请求范围内时补取 · Objecter.cc L1807–1811](../../src/osdc/Objecter.cc#L1807)**
+
+<a href="../../src/osdc/Objecter.cc#L1807">
+
+```cpp
+  if (e >= m->cluster_osdmap_trim_lower_bound) {
+    ldout(cct, 3) << "handle_osd_map requesting missing epoch "
+		  << osdmap->get_epoch()+1 << dendl;
+    _maybe_request_map();
+    break;
+```
+
+</a>
+
+当缺失的 e 不低于消息给出的裁剪下界，请求更多映射并退出本次循环。低于下界时还需读后面的处理，不能保证任意老的增量都保留在集群里。
+
+## 顺着源码复盘
+
+[在同一事务中登记增量和版本](../../src/mon/OSDMonitor.cc#L2474) → [比较持久版本与手中的映射](../../src/mon/OSDMonitor.cc#L891) → [应用增量先核对相邻关系](../../src/osdc/Objecter.cc#L1781) → [完整映射可以替换现有对象](../../src/osdc/Objecter.cc#L1794) → [缺失版本仍在可请求范围内时补取](../../src/osdc/Objecter.cc#L1807)
+
+收到 93 的报文足以证明所有在途写已经发给新主节点吗？先看客户端实际装入哪个 epoch，再查第 2 章换锁后的重算和重发。先前已经发出的消息不会因新的映射到达而消失。
+
+上一篇 [13 Monitor 选举与 Paxos](13-quorum.md)　·　[目录](README.md)　·　下一篇 [15 认证、会话与授权](15-caps.md)

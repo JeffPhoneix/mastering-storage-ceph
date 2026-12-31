@@ -1,0 +1,93 @@
+# 09　BlueFS 同步一个文件，要等到哪一版日志？
+
+上一篇 [08 对象事务与 BlueStore](08-bluestore.md)　·　[目录](README.md)　·　下一篇 [10 Peering、日志与恢复](10-peering.md)
+
+第 8 章讨论对象事务，这里缩小到采用 BlueRocksEnv 的本地 KV 文件。假设一次文件写使文件元数据发生变化。待解决的问题是文件内容和描述它的元数据分别在哪一步被处理。
+
+![BlueFS、键值存储和空间分配](images/bluefs.svg)
+
+图中从 01「发起 Sync」读到 06「返回调用者」。分别标出文件数据的刷新与文件系统日志的同步目标。
+
+## 两个名字接近的接口
+
+**[对照 Flush 与 Sync · BlueRocksEnv.cc L298–308](../../src/os/bluestore/BlueRocksEnv.cc#L298)**
+
+<a href="../../src/os/bluestore/BlueRocksEnv.cc#L298">
+
+```cpp
+rocksdb::Status Flush() override {
+  // 默认不强制写回，缓冲小于最小写回阈值时可以原样保留。
+  fs->flush(h);
+  return rocksdb::Status::OK();
+}
+
+// 强制提交缓冲数据，等待设备写入并按文件的脏序号决定是否同步日志。
+rocksdb::Status Sync() override { // sync data
+  // 异步写模式下由 BlueFS 等待在途请求再刷设备，本层未转交同步错误码。
+  fs->fsync(h);
+  return rocksdb::Status::OK();
+```
+
+</a>
+
+同一个文件句柄可以走不同入口。Flush 调用 flush，Sync 调用 fsync。在这个适配函数内，两条路径最后都直接构造 OK。下一段里即使有整数错误返回，也不能假定它已经被这个包装函数翻译进 Status。静态阅读到这里，尚不能据此判断某种设备错误在真实部署中如何到达用户。
+
+**[写句柄加锁后走普通同步 · BlueFS.cc L5163–5164](../../src/os/bluestore/BlueFS.cc#L5163)**
+
+<a href="../../src/os/bluestore/BlueFS.cc#L5163">
+
+```cpp
+std::unique_lock hl(h->lock);
+return _fsync(h, false);
+```
+
+</a>
+
+这里 force_dirty 为假。再看 [内部刷新](../../src/os/bluestore/BlueFS.cc#L5177) 的另一个 true，它属于 _flush_F。不要把两个参数混成同一开关。
+
+## 数据刷新后还欠谁一次通知？
+
+**[先处理数据再登记脏元数据 · BlueFS.cc L5177–5187](../../src/os/bluestore/BlueFS.cc#L5177)**
+
+<a href="../../src/os/bluestore/BlueFS.cc#L5177">
+
+```cpp
+int r = _flush_F(h, true);
+if (r < 0)
+  return r;
+// 等待在途数据写并刷新实际写过的设备。
+_flush_bdev(h);
+// 封装文件关闭时即使没有新分配，也要强制记录结束状态。
+if (h->file->is_dirty || force_dirty) {
+  // 文件数据已完成刷新，此时才允许日志同步者收集该节点。
+  _signal_dirty_to_log_D(h);
+  // 变更已移交脏批次，清除本地标志不代表日志已稳定。
+  h->file->is_dirty = false;
+```
+
+</a>
+
+文件刷新返回负值时提前返回。其余情况先刷新相关设备，文件仍脏或被强制标脏时把变更交给日志。留意 is_dirty 已经被清零，下面却还有一段序号比较。
+
+**[比较已经稳定的序号与文件目标 · BlueFS.cc L5191–5194](../../src/os/bluestore/BlueFS.cc#L5191)**
+
+<a href="../../src/os/bluestore/BlueFS.cc#L5191">
+
+```cpp
+      std::lock_guard dl(dirty.lock);
+      if (dirty.seq_stable < h->file->dirty_seq) {
+	// 记住本次必须等到的序号，释放脏集合锁后再走日志锁路径。
+	old_dirty_seq = h->file->dirty_seq;
+```
+
+</a>
+
+假定稳定序号为 51，这个文件为 53。当前线程记住 53，在离开 dirty.lock 的保护范围后才[进入日志同步](../../src/os/bluestore/BlueFS.cc#L5203)。如果另一线程已经把进度推到 54，[内部再次检查](../../src/os/bluestore/BlueFS.cc#L4411) 就有机会省掉一次重复工作。若最初看到的进度已经足够，old_dirty_seq 则保持为零。
+
+## 顺着源码复盘
+
+[对照 Flush 与 Sync](../../src/os/bluestore/BlueRocksEnv.cc#L298) → [写句柄加锁后走普通同步](../../src/os/bluestore/BlueFS.cc#L5163) → [先处理数据再登记脏元数据](../../src/os/bluestore/BlueFS.cc#L5177) → [比较已经稳定的序号与文件目标](../../src/os/bluestore/BlueFS.cc#L5191)
+
+文件的 is_dirty 为假，能断言对应日志已经稳定吗？不能。还需要比较两个序号。上层的对象提交、这里的文件同步、底层每种设备的持久化行为，分别需要各自的证据。
+
+上一篇 [08 对象事务与 BlueStore](08-bluestore.md)　·　[目录](README.md)　·　下一篇 [10 Peering、日志与恢复](10-peering.md)

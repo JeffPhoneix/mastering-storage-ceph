@@ -1,0 +1,143 @@
+# 26　全量同步已经遍历最后一个键，为什么还不能切到增量？
+
+上一篇 [25 对象网关写入与索引](25-put.md)　·　[目录](README.md)　·　下一篇 [27 对象类与服务端扩展](27-cls.md)
+
+沿一个数据同步分片的全量阶段阅读。区分已扫描的键、已完成的任务以及下一阶段可恢复的起点。它们的数值可能恰好相同，却在不同位置更新。
+
+![网关多站点同步与回收](images/multisite.svg)
+
+图中从 01「登记待处理键」读到 05「写增量起点」。最后一个键已扫描时，前面的协程仍可能没有结束。
+
+## 让后一个键先完成
+
+**[解析失败时尝试更新高水位后跳过 · rgw_data_sync.cc L2256–2262](../../src/rgw/driver/rados/rgw_data_sync.cc#L2256)**
+
+<a href="../../src/rgw/driver/rados/rgw_data_sync.cc#L2256">
+
+```cpp
+          retcode = parse_bucket_key(iter->first, source_bs);
+          if (retcode < 0) {
+            tn->log(1, SSTR("failed to parse bucket shard: " << iter->first));
+            // 坏键只登记可跳过位置，仍不能越过更早的在途任务。
+            marker_tracker->try_update_high_marker(iter->first, 0,
+						   entry_timestamp);
+            continue;
+```
+
+</a>
+
+这一支直接 continue。看到高水位移动，不能反推每个键都启动了同步。正常键要先登记，登记失败的条目也不会走派发分支。
+
+**[由跟踪器登记，再按并发窗口启动协程 · rgw_data_sync.cc L2266–2279](../../src/rgw/driver/rados/rgw_data_sync.cc#L2266)**
+
+<a href="../../src/rgw/driver/rados/rgw_data_sync.cc#L2266">
+
+```cpp
+          total_entries++;
+          if (!marker_tracker->start(iter->first, total_entries,
+				     entry_timestamp)) {
+            tn->log(0, SSTR("ERROR: cannot start syncing " << iter->first
+			    << ". Duplicate entry?"));
+          } else {
+            tn->log(10, SSTR("timestamp for " << iter->first << " is :" << entry_timestamp));
+            // 用动态并发窗口限制同时展开的桶数。
+            yield_spawn_window(new RGWDataFullSyncSingleEntryCR(
+				 sc, pool, source_bs, iter->first, sync_status,
+				 error_repo, entry_timestamp, lease_cr,
+				 bucket_shard_cache, bucket_gen_cache, &*marker_tracker, tn),
+			       sc->lcc.adj_concurrency(cct->_conf->rgw_data_sync_spawn_window),
+             std::nullopt);
+```
+
+</a>
+
+设 A 和 B 依次派发，B 先完成。[遍历位置](../../src/rgw/driver/rados/rgw_data_sync.cc#L2282)可以已经指向 B，A 仍在处理。这里没有用遍历位置直接证明任务已完成。
+
+## 遍历结束后检查所有权
+
+**[收回在途任务后选择如何保存进度 · rgw_data_sync.cc L2290–2302](../../src/rgw/driver/rados/rgw_data_sync.cc#L2290)**
+
+<a href="../../src/rgw/driver/rados/rgw_data_sync.cc#L2290">
+
+```cpp
+drain_all();
+
+tn->unset_flag(RGW_SNS_FLAG_ACTIVE);
+
+// 竞标落后时仅刷新可提交前缀，保留全量阶段。
+if (lost_bid) {
+  yield call(marker_tracker->flush());
+// 未记录失租且未让出竞标时，进入增量切换分支。
+} else if (!lost_lock) {
+  /* update marker to reflect we're done with full sync */
+  sync_marker.state = rgw_data_sync_marker::IncrementalSync;
+  // 用建表前保存的日志尾标替换全量索引键，随后清空过渡字段。
+  sync_marker.marker = sync_marker.next_step_marker;
+```
+
+</a>
+
+若 lost_bid 为真，调用跟踪器的 flush。否则还须未丢锁才会切换状态，并取 next_step_marker 作为增量起点。[写状态对象](../../src/rgw/driver/rados/rgw_data_sync.cc#L2305)本身也可能报错，内存里换了状态并不足以证明下次能从这里恢复。
+
+## 元数据日志已经裁剪怎么办？
+
+**[本地历史早于远端保留范围时回到初始化 · rgw_sync.cc L3121–3124](../../src/rgw/driver/rados/rgw_sync.cc#L3121)**
+
+<a href="../../src/rgw/driver/rados/rgw_sync.cc#L3121">
+
+```cpp
+if (sync_status.sync_info.period.empty() ||
+    sync_status.sync_info.realm_epoch < mdlog_info.realm_epoch) {
+  // 回到初始化阶段，重新采集位置并构建全量索引。
+  sync_status.sync_info.state = rgw_meta_sync_info::StateInit;
+```
+
+</a>
+
+这里切到另一条路径，跟踪非主区的元数据同步。[元数据主区在入口直接返回](../../src/rgw/driver/rados/rgw_sync.cc#L3064)。在远端有可用周期的前提下，若本地保存的 realm_epoch 是 18，远端最早只剩 21，一味重试旧位置也取不回中间的历史。此处还会处理本地周期为空的情形。
+
+**[初始化遇忙时退避重来 · rgw_sync.cc L3152–3156](../../src/rgw/driver/rados/rgw_sync.cc#L3152)**
+
+<a href="../../src/rgw/driver/rados/rgw_sync.cc#L3152">
+
+```cpp
+r = run(dpp, new RGWInitSyncStatusCoroutine(&sync_env, sync_status.sync_info));
+// 初始化忙时先退避，下轮重读其他实例可能已写入的状态。
+if (r == -EBUSY) {
+  backoff.backoff_sleep();
+  continue;
+```
+
+</a>
+
+上面的数据分片在遍历完成后选择增量起点，这里的元数据循环先判断历史是否还在。保留检查点只解决了从哪里继续的问题，能否继续还取决于日志保留范围。
+
+## 对照另一种后台工作
+
+**[回收链带标签与最小等待时间入队 · rgw_gc.cc L156–164](../../src/rgw/driver/rados/rgw_gc.cc#L156)**
+
+<a href="../../src/rgw/driver/rados/rgw_gc.cc#L156">
+
+```cpp
+cls_rgw_gc_obj_info info;
+// 一条记录同时携带尾对象位置和释放引用时要匹配的标签。
+info.chain = chain;
+info.tag = tag;
+// 将最短等待秒数写入入队请求，后台只扫描到期项时据此筛选。
+gc_log_enqueue2(op, cct->_conf->rgw_gc_obj_min_wait, info);
+
+// 按标签选回收分片，尾对象本身可以位于不同数据池。
+int i = tag_index(tag);
+```
+
+</a>
+
+回收有独立队列。[首次操作返回后](../../src/rgw/driver/rados/rgw_gc.cc#L169)只有 -ECANCELED 或 -EPERM 会走另一种写入方式，其余结果直接返回。入队成功仍不代表数据已经被清理。图中只画同步流程，两者没有这里可以证明的先后关系。
+
+## 顺着源码复盘
+
+[解析失败时尝试更新高水位后跳过](../../src/rgw/driver/rados/rgw_data_sync.cc#L2256) → [由跟踪器登记，再按并发窗口启动协程](../../src/rgw/driver/rados/rgw_data_sync.cc#L2266) → [收回在途任务后选择如何保存进度](../../src/rgw/driver/rados/rgw_data_sync.cc#L2290) → [本地历史早于远端保留范围时回到初始化](../../src/rgw/driver/rados/rgw_sync.cc#L3121) → [初始化遇忙时退避重来](../../src/rgw/driver/rados/rgw_sync.cc#L3152) → [回收链带标签与最小等待时间入队](../../src/rgw/driver/rados/rgw_gc.cc#L156)
+
+如果在 drain_all 期间丢锁，且 lost_bid 为假，还会写入新的增量起点吗？回到 else if 的条件，失去锁时不进入这段写入。
+
+上一篇 [25 对象网关写入与索引](25-put.md)　·　[目录](README.md)　·　下一篇 [27 对象类与服务端扩展](27-cls.md)
