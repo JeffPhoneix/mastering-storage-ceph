@@ -23,9 +23,11 @@ namespace snapshot {
 
 template <typename> class StateBuilder;
 
+// 在本地映像打开后判断是否应交由外层重新同步。
 template <typename ImageCtxT>
 class PrepareReplayRequest : public BaseRequest {
 public:
+  // 调用方需保留两个布尔输出位置直至完成回调。
   static PrepareReplayRequest* create(
       const std::string& local_mirror_uuid,
       ProgressContext* progress_ctx,
@@ -38,6 +40,7 @@ public:
       syncing, on_finish);
   }
 
+  // 基类接管完成通知，状态对象由引导方继续持有。
   PrepareReplayRequest(
       const std::string& local_mirror_uuid,
       ProgressContext* progress_ctx,
@@ -53,6 +56,7 @@ public:
       m_syncing(syncing) {
   }
 
+  // 初始化输出并异步读取本地镜像元数据。
   void send() override;
 
 private:
@@ -71,13 +75,20 @@ private:
    * @endverbatim
    */
 
+  // 标识本地镜像站点，供元数据对象定位本站记录。
   std::string m_local_mirror_uuid;
+  // 保留引导传入的进度接口，本请求未主动上报阶段。
   ProgressContext* m_progress_ctx;
+  // 持有已打开的本地映像并接收新建的元数据对象。
   StateBuilder<ImageCtxT>* m_state_builder;
+  // 仅在读到重同步请求且远端为主时置真。
   bool* m_resync_requested;
+  // 本路径保持假，由快照回放器自行处理未完成的复制。
   bool* m_syncing;
 
+  // 为后续反复加载建立唯一的元数据对象。
   void load_local_image_meta();
+  // 区分记录缺失与读取失败，再交还引导流程。
   void handle_load_local_image_meta(int r);
 
 };
