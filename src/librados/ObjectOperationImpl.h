@@ -19,9 +19,13 @@
 namespace librados {
 
 // Wraps Objecter's ObjectOperation with storage for an optional mtime argument.
+// 把调用方逐项构建的复合操作和可选修改时间一起传给提交接口。
 struct ObjectOperationImpl {
+  // 子操作按加入顺序组成同一对象的请求，读结果可分别指定输出位置。
   ::ObjectOperation o;
+  // 保存从外部时间格式转换出的值，避免引用调用者的临时时间变量。
   ceph::real_time rt;
+  // 显式指定时间时指向上面的成员，留空则由写提交路径取当前时间。
   ceph::real_time *prt = nullptr;
 };
 
