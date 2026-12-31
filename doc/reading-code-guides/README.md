@@ -89,7 +89,7 @@
 | 0021 | crimson/osd · 对象操作 · recovery_backend、replicated_backend | 9 | [28 Crimson 的分片执行](28-crimson.md) | [replicated_backend.cc](../../src/crimson/osd/replicated_backend.cc#L175) |
 | 0022 | crimson/os/seastore · 事务执行 · transaction_manager | 2 | [29 SeaStore 的事务与回收](29-seastore.md) | [transaction_manager.cc](../../src/crimson/os/seastore/transaction_manager.cc#L833) |
 | 0023 | os/bluestore · 文件系统 · BlueFS | 1 | [09 BlueFS、键值存储和空间分配](09-bluefs.md) | [BlueFS.cc](../../src/os/bluestore/BlueFS.cc#L5163) |
-| 0024 | mon · 共识 · Monitor | 1 | [13 Monitor 选举与 Paxos](13-quorum.md) | [Monitor.cc](../../src/mon/Monitor.cc#L5291) |
+| 0024 | mon · 共识 · Monitor | 1 | [13 Monitor 选举与 Paxos](13-quorum.md) | [Monitor.cc](../../src/mon/Monitor.cc#L5292) |
 | 0025 | rgw · S3 接口 · rgw_rest_s3 | 1 | [24 RGW 协议入口与鉴权](24-gateway.md) | [rgw_rest_s3.cc](../../src/rgw/rgw_rest_s3.cc#L8032) |
 | 0026 | osd · PG | 2 | [10 Peering、日志与恢复](10-peering.md) | [PG.cc](../../src/osd/PG.cc#L2779) |
 | 0027 | mds · 锁与能力 · Locker | 2 | [21 MDS 请求、缓存与锁](21-mds.md) | [Locker.cc](../../src/mds/Locker.cc#L289) |

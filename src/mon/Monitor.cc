@@ -189,7 +189,7 @@ void Monitor::C_Command::_finish(int r) {
   // 收到显式取消时直接结束，不发送结果也不重新排队。
   else if (r == -ECANCELED)
     return;
-  // 原等待被打断时保留请求，重新分派以复查角色和可写性。
+  // C_MonOp 持有原请求，收到重试通知就直接重新分派，不能沿用旧提案的预存结果。
   else if (r == -EAGAIN)
     mon.dispatch_op(op);
   else
@@ -1271,8 +1271,9 @@ void Monitor::refresh_from_paxos(bool *need_bootstrap)
     // 服务先更新缓存的版本区间，再把本轮变更读入自己的内存状态。
     svc->refresh(need_bootstrap);
   }
-  // 所有服务先完成读取，再由各自的 post_refresh 在提交版本前进时唤醒命令等待者。
+  // 等所有服务读完再回包，避免客户端已收到 OSD 变更确认，认证服务却还没更新密钥。
   for (auto& svc : paxos_service) {
+    // 仅本服务版本前进才成功唤醒提交等待者，跟随者对剩余等待者返回重试。
     svc->post_refresh();
   }
   // 再读取已提交的成员元数据，供下次选举补齐缺席成员信息。
@@ -1355,7 +1356,7 @@ void Monitor::shutdown()
   // clean up
   // 先停止共享 Paxos，再逐个释放依赖它的服务等待者。
   paxos->shutdown();
-  // 服务关闭会结束尚未完成的提交等待，重入分派时会看到关闭状态。
+  // 服务关闭以 -EAGAIN 结束提交等待，重入 PaxosService::dispatch 时会因关闭而退出。
   for (auto& svc : paxos_service) {
     svc->shutdown();
   }
@@ -1396,12 +1397,12 @@ void Monitor::shutdown()
 // 在切换角色之前排空本机 Paxos 异步写队列。
 void Monitor::wait_for_paxos_write()
 {
-  // 普通提交和恢复上轮值的提交都会进入写入态，刷新回调自身则已离开该状态。
+  // 新提案和重提旧值都要等写完，回调先切到 REFRESH，避免重新引导时等待自身退出。
   if (paxos->is_writing() || paxos->is_writing_previous()) {
     dout(10) << __func__ << " flushing pending write" << dendl;
     // 提交完成回调也要获取主锁，持锁等待队列排空会相互阻塞。
     lock.unlock();
-    // 等的是本机存储执行队列及其完成回调，不在这里等待其他成员应答。
+    // 等本机写队列完成后端同步提交和回调，无需等待其他成员应用提交。
     store->flush();
     // 重新取得主锁后才继续重置角色，释放期间完成回调可能已推进提交版本。
     lock.lock();
@@ -2180,7 +2181,7 @@ void Monitor::sync_get_next_chunk()
   ceph_assert(g_conf()->mon_sync_requester_kill_at != 4);
 }
 
-// 核对会话后先应用传输事务，增量同步还要逐块推进服务视图。
+// 核对会话后先写入传输事务，增量同步逐块更新服务键，末块收尾时才统一刷新服务缓存。
 void Monitor::handle_sync_chunk(MonOpRequestRef op)
 {
   auto m = op->get_req<MMonSync>();
@@ -2629,7 +2630,7 @@ void Monitor::handle_probe_reply(MonOpRequestRef op)
   }
 }
 
-// 选举器推进并持久化轮次后回调这里，撤销旧角色而不再次发起投票。
+// 选举器把轮次和连通性评分写入本地库后回调这里，此时尚未确定新角色。
 void Monitor::join_election()
 {
   dout(10) << __func__ << dendl;
@@ -2656,7 +2657,7 @@ void Monitor::start_election()
   logger->inc(l_mon_election_call);
 
   clog->info() << "mon." << name << " calling monitor election";
-  // 选举期满时仍在自荐且获全表过半应答才能胜选，收齐全表可提前结束。
+  // 自荐时先计入本机，收齐全表可提前胜选，期满仍在自荐则要求支持者超过全表一半。
   elector.call_election();
 }
 
@@ -2752,7 +2753,7 @@ void Monitor::win_election(epoch_t epoch, const set<int>& active, uint64_t featu
   leader_since = ceph_clock_now();
   quorum_since = mono_clock::now();
   leader = rank;
-  // 本届集合由胜选应答者组成，多节点 Paxos 要等该集合全员接受才启动提交。
+  // 胜选时的支持者（含本机）构成本届 quorum，多成员提案要等接受集合与它相等才启动提交。
   quorum = active;
   // 保存本届共同连接特性、监视器特性及最低发行版，约束后续编码。
   quorum_con_features = features;
@@ -2769,7 +2770,7 @@ void Monitor::win_election(epoch_t epoch, const set<int>& active, uint64_t featu
   // 按共同能力选命令描述，让跟随者能按领导者支持的语法转发。
   set_leader_commands(get_local_commands(mon_features));
 
-  // 单成员直接激活，多成员先收集历史提案，必要时先重提上一轮已接受的值。
+  // 单成员直接激活，多成员等本届全员报告历史，若学到下一版未提交值就先重提它。
   paxos->leader_init();
   // NOTE: tell monmap monitor first.  This is important for the
   // bootstrap case to ensure that the very first paxos proposal
@@ -2799,7 +2800,7 @@ void Monitor::win_election(epoch_t epoch, const set<int>& active, uint64_t featu
     // FIXME: This is a bit sloppy because we aren't guaranteed to submit
     // a new transaction immediately after the election finishes.  We should
     // do that anyway for other reasons, though.
-    // 把汇总结果附到共享待提案事务，真正可见要等提交并刷新。
+    // 这里只把汇总结果附到共享事务，选举结束并不保证立即发起这笔提案。
     MonitorDBStore::TransactionRef t = paxos->get_pending_transaction();
     bufferlist bl;
     ::encode(m, bl);
@@ -2932,7 +2933,7 @@ void Monitor::finish_election()
   timecheck_finish();
   // 清除离组时间后再执行等待回调，避免重入时仍按离组处理。
   exited_quorum = utime_t();
-  // 唤醒明确等待入组和短暂保留的请求，两者都会重新检查当前状态。
+  // 此时角色已定，Paxos 可能仍在恢复，重试的版本查询还要检查服务是否可读。
   finish_contexts(g_ceph_context, waitfor_quorum);
   // 短期保留的请求也可由周期回调提前唤醒，因此这里只处理剩余项。
   finish_contexts(g_ceph_context, maybe_wait_for_quorum);
@@ -4257,9 +4258,9 @@ void Monitor::handle_command(MonOpRequestRef op)
     return;
   }
 
-  // 键值写入由 KVMonitor 准备变更并登记等待提交的命令回调。
+  // 配置键查询可在预处理阶段回复，写请求由服务检查领导者身份和可写性。
   if (module == "config-key") {
-    // 需要提交的写入会把目标服务版本保存在回调中，读取则可在预处理阶段结束。
+    // 有待写入的变更时，KVMonitor 将原请求和下一服务版本号封装为 C_Command，排队等提交。
     kvmon()->dispatch(op);
     return;
   }
@@ -5534,7 +5535,7 @@ void Monitor::dispatch_op(MonOpRequestRef op)
           return;
         }
 
-        // 轮次相符才交给 Paxos 按提案号和协议阶段继续判断。
+        // 同轮消息仍需角色已定，Paxos 会丢弃选举中的来信，跟随者还要求来源是本届领导者。
         paxos->dispatch(op);
       }
       return;
@@ -6207,7 +6208,7 @@ void Monitor::handle_get_version(MonOpRequestRef op)
 
   // 未知映射没有目标服务，此处不会构造版本回复。
   if (svc) {
-    // 入组并不保证目标服务已恢复，暂不可读时转交服务等待队列。
+    // 服务正在提案或尚无提交时等服务提案结束，否则等共享 Paxos 可读后重查。
     if (!svc->is_readable()) {
       svc->wait_for_readable(op, new C_RetryMessage(this, op));
       goto out;
@@ -7705,7 +7706,7 @@ void Monitor::set_elector_disallowed_leaders(bool allow_election)
   for (auto name : monmap->stretch_marked_down_mons) {
     dl.insert(monmap->get_rank(name));
   } // add the tiebreaker_mon incase it is not in monmap->disallowed_leaders
-  // 仲裁成员即使未显式列入名单也不能成为领导者。
+  // 表内仲裁成员即使未显式列出，也要补入选举器的禁选集合。
   if (!monmap->tiebreaker_mon.empty() &&
       monmap->contains(monmap->tiebreaker_mon)) {
       dl.insert(monmap->get_rank(monmap->tiebreaker_mon));
@@ -7831,7 +7832,7 @@ void Monitor::do_stretch_mode_election_work()
   }
 }
 
-// 服务恢复读写能力后从头核实降级前提。
+// 等待回调不区分成功和重试，每次都从头核实降级前提。
 struct CMonGoDegraded : public Context {
   Monitor *m;
   CMonGoDegraded(Monitor *mon) : m(mon) {}
@@ -8014,7 +8015,7 @@ void Monitor::trigger_healthy_stretch_mode()
   }
   if (!is_degraded_stretch_mode()) return;
   if (!is_leader()) return;
-  // 两个服务任一不可写就分别登记等待，返回后重新核对角色。
+  // 每次只在首个不可写的服务上登记等待，唤醒后重新核对角色和两边的可写性。
   if (!osdmon()->is_writeable()) {
     dout(20) << "osdmon is not writeable" << dendl;
     osdmon()->wait_for_writeable_ctx(new CMonGoHealthy(this));
