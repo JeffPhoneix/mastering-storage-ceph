@@ -176,7 +176,7 @@ cdef void completion_callback(int rc, const void* out, size_t outlen, const void
             # 两段缓冲区都只在回调期间借用，按各自长度复制以保留内嵌零字节。
             pyout = (<unsigned char*>out)[:outlen]
             pyouts = (<unsigned char*>outs)[:outslen]
-            # 将远端执行状态和输出一起交给等待结果的 Python 对象。
+            # 将汇总状态和输出交给等待者，连接重置等本地错误也会经此回调报告。
             (<object>ud).complete(rc, pyout, pyouts)
         # 回调线程无法把异常抛回已返回的提交栈。
         except:
@@ -347,7 +347,7 @@ class DirEntry(namedtuple('DirEntry',
     def is_symbol_file(self):
         return self.d_type == self.DT_LNK
 
-    # 普通文件才进入内容复制分支。
+    # 仅识别普通文件，树复制循环本身没有用这个判断过滤特殊文件。
     def is_file(self):
         return self.d_type == self.DT_REG
 
@@ -1124,15 +1124,16 @@ cdef class LibCephFS(object):
         :param syncdataonly: a boolean whether to synchronize metadata and data (0)
                              or just data (1).
         """
-        # 缓存回写由 ObjecterWriteback 转交 Objecter，提交回调经 Finisher 加锁后更新缓存状态。
         self.require_state("mounted")
         # 释放 GIL 让其他 Python 线程运行，描述符查找由 Client 在内部锁下完成。
         with nogil:
-            # 启用对象缓存时 Client 发起回写，等待完成通知前释放 client_lock，醒来后重新加锁。
+            # ObjecterWriteback 把缓存写交给 Objecter，Finisher 取回 client_lock 后执行提交回调。
+            # 启用对象缓存时 Client 放锁等待回写通知，否则等文件的缓冲写引用归还。
+            # syncdataonly 为零时还要等未确认安全的元数据请求，数据同步成功后再等本轮能力刷新确认。
             ret = ceph_fsync(self.cluster, fd, syncdataonly)
         # 本次回写成功后仍可能取出文件句柄记录的后台错误。
         if ret < 0:
-            # 若同步本身失败，Client 也会消费句柄中记录的异步错误，避免下次重复报告。
+            # 若 _fsync 失败，Client 返回该错误并清掉句柄上已记录的异步错误。
             raise make_ex(ret, "fsync failed")
 
     # 按描述符切换延迟一致性模式，由应用安排传播和重新同步。
@@ -1985,7 +1986,8 @@ cdef class LibCephFS(object):
 
         # 释放 GIL 后由库使用挂载的默认身份，Client 按配置区分父目录创建权限与已有文件访问权限。
         with nogil:
-            # 已有文件不截断且能力足够时可在路径授权通过后本地打开，否则 _open 构造 OPEN 元数据请求。
+            # _open 在不截断、能力足够且能构造绝对路径时就地检查授权，拒绝即返回错误。
+            # 不满足本地检查条件时才向 MDS 发送 OPEN 请求。
             ret = ceph_open(self.cluster, _path, _flags, _mode)
         # 仅负返回值表示失败，成功时返回客户端分配的描述符。
         if ret < 0:
@@ -2026,6 +2028,7 @@ cdef class LibCephFS(object):
         with nogil:
             # 等待客户端关闭结果，调用方需要的显式同步应在关闭前完成。
             ret = ceph_close(self.cluster, _fd)
+        # 若错误来自 _release_fh 取出的后台错误，Client 已回收描述符，不能按原编号重试关闭。
         if ret < 0:
             raise make_ex(ret, "error in close")
 
@@ -2059,16 +2062,19 @@ cdef class LibCephFS(object):
         # 先建立尚未对外可见的字节对象，供库直接写入。
         ret_s = PyBytes_FromStringAndSize(NULL, _length)
         try:
-            # 在持有对象引用期间借用其存储，避免额外复制整段数据。
+            # 借用字节对象的存储，Client 在 _read 成功后释放 client_lock，再从 bufferlist 复制到这里。
             ret_buf = PyBytes_AsString(ret_s)
             with nogil:
-                # Client 先核对读方式并取得读能力，非内联数据再按缓存条件选择对象读取路径。
+                # Client 先检查读模式，零长度直接返回，非空读取得读能力后优先取内联数据。
+                # 非内联读在未强制同步、启用对象缓存且有 CACHE 或 LAZYIO 能力时走缓存，O_DIRECT 屏蔽这两项能力。
+                # 这里没有传异步回调，_read_async 仅在缓存返回零表示尚未完成时放锁等待，醒来再加锁。
+                # 绕过缓存时由 _read_sync 等待 Filer，短读先在已知文件范围内补零，仍有余量才复查长度。
                 ret = ceph_read(self.cluster, _fd, ret_buf, _length, _offset)
-            # 先识别负错误码，不能把它用作结果长度。
+            # 复查后若仍在文件内，Client 会从已读前缀之后续读，绑定只检查整次调用的结果。
             if ret < 0:
                 raise make_ex(ret, "error in read")
 
-            # 短读时裁掉未填充的尾部，读到末尾时得到空字节串。
+            # 按实际字节数裁掉未填充的尾部，单次读取上限也可能造成短读。
             if ret != _length:
                 _PyBytes_Resize(&ret_s, ret)
 
@@ -2146,7 +2152,7 @@ cdef class LibCephFS(object):
         cdef:
             int _fd = fd
             char *_data = buf
-            # 负偏移写由 Client 在句柄位置锁下取起点，追加模式还会先定位到文件末尾。
+            # 负偏移写在句柄位置锁下取起点，追加时先找文件末尾，等待写能力前已释放位置锁。
             int64_t _offset = offset
 
             # 按字节串长度提交，Client 仍可能按单次写入上限缩短请求。
@@ -2154,7 +2160,8 @@ cdef class LibCephFS(object):
 
         # 启用对象缓存且持有缓冲或延迟写能力才可走缓存，O_DIRECT 会排除这两种能力。
         with nogil:
-            # 非内联数据由 ObjectCacher 或 Filer 调用 Striper 映射文件区间，绑定无须按对象拆分输入。
+            # Client 先把输入复制到 bufferlist，后续缓存回写不再借用 Python 字节串。
+            # 非内联数据由 ObjectCacher 或 Filer 调用 Striper 拆分，缓冲写带 O_SYNC 或 O_DSYNC 时还会刷新写入区间。
             ret = ceph_write(self.cluster, _fd, _data, length, _offset)
         # 非缓冲写在 Client 内释放 client_lock 等待 Filer 完成，重新加锁后才检查结果。
         if ret < 0:
@@ -3211,7 +3218,7 @@ cdef class LibCephFS(object):
             char *_inbuf = input_data
             size_t _inbuf_len = len(input_data)
 
-            # 将只尝试一次的选项交给客户端处理连接中断。
+            # 远端会话重置时，Client 以 EPIPE 结束该连接上的一次性命令，重发其余在途命令。
             int _one_shot = one_shot
 
 
@@ -3219,14 +3226,14 @@ cdef class LibCephFS(object):
             # 提交前额外持有结果对象，防止调用返回后回调只剩悬空指针。
             ref.Py_INCREF(result)
             with nogil:
-                # 库复制命令和输入并接管完成上下文，成功提交时本方法隐式返回 None。
+                # 库复制命令和输入，绑定提交成功返回 None，已选目标的子请求全部结束后由回调归还引用。
                 ret = ceph_mds_command2(self.cluster, _mds_spec,
                                         <const char **>_cmd, _cmdlen,
                                         <const char*>_inbuf, _inbuf_len,
                                         _one_shot,
                                         completion_callback,
                                         <void*>result)
-            # 同步拒绝不会移交完成回调，因此由提交方立即归还额外引用。
+            # 如所有目标均被标记为滞后，Client 同步返回 -ENOENT，不会回调，额外引用由提交方归还。
             if ret != 0:
                 ref.Py_DECREF(result)
                 raise make_ex(ret, "error in mds_command2")
@@ -3767,7 +3774,7 @@ cdef class LibCephFS(object):
 
         cdef:
             int _fd = fd
-            # 多对象轮换时每次连续映射一个条带单元，单对象布局可直接按对象大小切分。
+            # 条带单元以字节计，stripe_count 为 1 时 Striper 改用对象大小切分，查询值仍取自布局。
             int stripe_unit
             # 条带数表示一轮覆盖的对象数量，与副本数无关。
             int stripe_count
@@ -4677,7 +4684,7 @@ def copy_reg_file(fs, src_fd, dst_fd, file_name, should_sync_attrs=False):
 
         # 每轮读一块并写完该块，短读本身不终止复制。
         while True:
-            # 负偏移沿用源句柄位置，每次最多读取1 MiB。
+            # 负偏移沿用源句柄位置，每次最多读取 1 MiB。
             data = fs.read(src_file_fd, -1, 1 * 1024 * 1024)
             # 空结果表示已到文件末尾，转入属性和同步阶段。
             if not len(data):
