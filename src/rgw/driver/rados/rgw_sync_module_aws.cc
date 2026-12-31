@@ -1291,7 +1291,7 @@ public:
 
       // 等待转发协程分块读写并排空目标发送队列。
       yield call(new RGWStreamSpliceCR(cct, sc->env->http_manager, in_crf, out_crf));
-      // 任一端失败均使整对象复制返回错误。
+      // 这里仅检查转发协程的返回码，不另查源请求的最终状态或目标标签。
       if (retcode < 0) {
         return set_cr_error(retcode);
       }
@@ -1690,7 +1690,7 @@ public:
 
       ldpp_dout(dpp, 20) << "complete multipart result: location=" << result.location << " bucket=" << result.bucket << " key=" << result.key << " etag=" << result.etag << dendl;
 
-      // 请求和结果结构均通过后才允许父协程清除上传状态。
+      // 父协程据此走成功清理路径，失败时则先尝试中止会话再清理本地状态。
       return set_cr_done();
     }
 
@@ -1828,7 +1828,7 @@ public:
       yield call(new RGWSimpleRadosReadCR<rgw_sync_aws_multipart_upload_info>(
 		   dpp, sync_env->driver, status_obj, &status, false));
 
-      // 除不存在以外的读取错误直接返回，避免覆盖无法读取的进度。
+      // 读取失败且并非缺失时直接返回负值，未调用 set_cr_error，可能触发栈对未结束协程的非负返回值断言。
       if (retcode < 0 && retcode != -ENOENT) {
         ldpp_dout(dpp, 0) << "ERROR: failed to read sync status of object " << src_obj << " retcode=" << retcode << dendl;
         return retcode;
@@ -1853,7 +1853,7 @@ public:
         // 会话创建前一次性生成对象元数据和授权头。
         RGWAWSStreamPutCRF::init_send_attrs(dpp, sc->cct, rest_obj, src_properties, target.get(), &new_attrs);
 
-        // 输出地址指向会话标识，此处传入的状态大小尚未按本轮赋值，初始化协程也不使用该大小发请求。
+        // 初次读到 -ENOENT 时状态中的大小尚未初始化，子协程复制该值但不用于构造请求。
         yield call(new RGWAWSInitMultipartCR(sc, target->conn.get(), dest_obj, status.obj_size, std::move(new_attrs), &status.upload_id));
         // 初始化失败时不进入发片循环。
         if (retcode < 0) {
@@ -1880,7 +1880,7 @@ public:
           // 取出或新建当前片记录，重用片号时会改写原有范围。
           rgw_sync_aws_multipart_part_info& cur_part_info = status.parts[status.cur_part];
           cur_part_info.part_num = status.cur_part;
-          // 本片从当前字节偏移开始，末片长度按剩余字节截取。
+          // 仅当偏移未越过对象末尾时，无符号减法才表示剩余字节数。
           cur_part_info.ofs = status.cur_ofs;
           cur_part_info.size = std::min((uint64_t)status.part_size, status.obj_size - status.cur_ofs);
 
@@ -1911,7 +1911,7 @@ public:
           return set_cr_error(ret_err);
         }
 
-        // 写协程构造时就编码本片片号和下一片偏移，恢复时会用原片号读取新位置。
+        // 保存时片号尚未递增，若从首片进度续传，会用片号 1 从第二片的偏移开始读。
         yield call(new RGWSimpleRadosWriteCR<rgw_sync_aws_multipart_upload_info>(dpp, sync_env->driver, status_obj, status));
         // 保存失败只记日志，后续仍可用内存中的分片表继续上传。
         if (retcode < 0) {
@@ -1921,7 +1921,7 @@ public:
         ldpp_dout(dpp, 20) << "sync of object=" << src_obj << " via multipart upload, finished sending part #" << status.cur_part << " etag=" << pcur_part_info->etag << dendl;
       }
 
-      // 所有片已返回标签，向目标端提交按片号排序的合并清单。
+      // 片号超过计划总数后提交整张分片表，合并前不再核对各片的字节范围。
       yield call(new RGWAWSCompleteMultipartCR(sc, target->conn.get(), dest_obj, status.upload_id, status.parts));
       // 合并请求或响应解析失败都进入中止路径。
       if (retcode < 0) {
@@ -2156,7 +2156,7 @@ public:
                                                      target, dest_obj, size, src_properties, rest_obj));
         }
       }
-      // 两条上传路径的失败都通过查询回调返回。
+      // 上传协程交回的错误经查询回调上报，桶同步驱动会将前置条件失败和权限拒绝按跳过处理。
       if (retcode < 0) {
         return set_cr_error(retcode);
       }

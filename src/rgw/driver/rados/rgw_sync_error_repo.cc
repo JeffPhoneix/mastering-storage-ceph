@@ -82,7 +82,7 @@ int decode_key(std::string encoded,
     uint8_t prefix;
     // 空键连标记也读不出，会进入异常分支。
     decode(prefix, p);
-    // 读到其他前缀才提示增量同步尝试旧式桶键。
+    // 其他前缀提示扫描器改解旧文本键，返回时不会清空调用方原有的代号。
     if (prefix != binary_key_prefix) {
       return -EINVAL;
     }
@@ -111,7 +111,7 @@ ceph::real_time decode_value(const bufferlist& bl)
     // 按无符号整数读取自纪元以来的纳秒数。
     decode(value, bl);
   } catch (const buffer::error&) {
-    // 旧空值和其他解码异常在这里都退回到零，读取方无法据此区分两者。
+    // 本地都按零读取，但服务端只把空值当零，非空值解码失败时比较不成立。
     value = 0; // empty buffer = 0
   }
   return ceph::real_clock::zero() + ceph::timespan(value);
@@ -123,7 +123,7 @@ int write(librados::ObjectWriteOperation& op,
           ceph::real_time timestamp)
 {
   // overwrite the existing timestamp if value is greater
-  // 比较的是日志条目的时间，重试执行时间不参与排序。
+  // 按调用方给出的时间排序，补记旧代分片时可用纪元后 1 纳秒占位。
   const uint64_t value = timestamp.time_since_epoch().count();
   using namespace ::cls::cmpomap;
   // 缺键按零比较，因此时间为零也不会新建记录。
@@ -153,7 +153,7 @@ class RGWErrorRepoWriteCR : public RGWSimpleCoroutine {
   rgw_raw_obj raw_obj;
   // 保存编码后的键，调用者可直接传临时字符串。
   std::string key;
-  // 保存失败条目的原始时间供服务端比较。
+  // 保存本次任务的比较时间，异步提交时不重新取时。
   ceph::real_time timestamp;
 
   // 持有栈的完成通知器，恢复执行后还需从中取结果。
@@ -184,7 +184,7 @@ class RGWErrorRepoWriteCR : public RGWSimpleCoroutine {
 
     // 在提交前关联当前协程栈，允许完成通知唤醒等待者。
     cn = stack->create_completion_notifier();
-    // 返回的是提交结果，实际操作结果留给完成阶段。
+    // 提交失败直接结束，提交成功才等待通知，本协程默认只尝试一次。
     return ref.aio_operate(cn->completion(), &op);
   }
 
@@ -205,7 +205,7 @@ RGWCoroutine* write_cr(librados::Rados* rados,
 }
 
 
-// 重放完成后异步尝试清除本轮观察到的失败。
+// 重放成功或扫描到坏键时，按观察到的时间异步清理记录。
 class RGWErrorRepoRemoveCR : public RGWSimpleCoroutine {
   // 清理期间沿用驱动的连接，不接管其生命周期。
   librados::Rados* rados;

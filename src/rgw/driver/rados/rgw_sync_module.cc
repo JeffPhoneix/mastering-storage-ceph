@@ -88,11 +88,11 @@ int RGWCallStatRemoteObjCR::operate(const DoutPrefixProvider *dpp) {
       if (cb) {
         // 将两组属性的所有权移交给回调，保留标量的值副本。
         cb->set_result(mtime, size, etag, std::move(attrs), std::move(headers));
-        // 把回调交给当前栈执行，等待目标端操作返回。
+        // 当前栈接管回调引用，正常退栈时回填返回码，完成或取消时释放引用。
         call(cb);
       }
     }
-    // 即使源端查询成功，目标端失败仍向同步驱动传播。
+    // 回调错误原样交给桶同步驱动，由它判断是否跳过或重做同键任务。
     if (retcode < 0) {
       ldpp_dout(dpp, 10) << "RGWStatRemoteObjCR() callback returned " << retcode << dendl;
       return set_cr_error(retcode);

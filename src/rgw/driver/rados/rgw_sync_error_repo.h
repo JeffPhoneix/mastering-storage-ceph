@@ -32,13 +32,13 @@ std::string encode_key(const rgw_bucket_shard& bs,
                        std::optional<uint64_t> gen);
 
 // try to decode a key. returns -EINVAL if not in binary format
-// 仅前缀不匹配允许调用者回退到旧文本键，损坏的二进制键返回输入输出错误。
+// 失败时两个输出均不变，仅前缀不匹配返回 -EINVAL，回退解析旧键时需另行处理代号。
 int decode_key(std::string encoded,
                rgw_bucket_shard& bs,
                std::optional<uint64_t>& gen);
 
 // decode a timestamp as a uint64_t for CMPXATTR_MODE_U64
-// 将无符号纳秒计数还原为重试时间，解码异常时返回纪元起点。
+// 将无符号纳秒计数还原为条件更新用的时间戳，解码异常时返回纪元起点。
 ceph::real_time decode_value(const ceph::bufferlist& bl);
 
 // write an omap key iff the given timestamp is newer

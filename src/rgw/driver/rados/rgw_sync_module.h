@@ -16,7 +16,7 @@ struct rgw_obj_key;
 struct rgw_bucket_sync_pipe;
 
 
-// 数据同步驱动按桶日志操作选择协程，空任务由调用栈按成功处理。
+// 桶同步驱动只对已完成且对象名非空的条目分派操作，空任务由调用栈按成功处理。
 class RGWDataSyncModule {
 public:
   RGWDataSyncModule() {}
@@ -92,7 +92,7 @@ public:
 
   // indication whether the sync module start with full sync (default behavior)
   // incremental sync would follow anyway
-  // 控制初始阶段是否先做全量同步，后续增量同步仍可运行。
+  // 初始化桶同步时决定是否先做全量，走全量时还会用日志尾标初始化分片增量位置。
   virtual bool should_full_sync() const {
       return true;
   }
@@ -139,7 +139,7 @@ public:
     // 持锁完成两次映射更新，单项查找不会看到中间状态。
     std::lock_guard l{lock};
     modules[name] = module;
-    // 只有显式指定默认项才会更新空名映射。
+    // 注册非空名称时，只有指定默认项才同时更新空名映射。
     if (is_default) {
       modules[std::string()] = module;
     }

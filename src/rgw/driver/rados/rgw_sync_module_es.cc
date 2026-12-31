@@ -899,7 +899,7 @@ public:
           // 较早版本仍使用旧式字符串分词选项。
           index_conf.reset(new es_index_config<es_type_v2>(settings, conf->es_info.version));
         }
-        // 向索引根路径发起写入，并保留错误正文供恢复时判断。
+        // 写协程构造时就把局部映射编码到自有缓冲区，错误结果则回填到父协程成员。
         call(new RGWPutRESTResourceCR<es_index_config_base, int, _err_response> (sc->cct,
                                                              conf->conn.get(),
                                                              sync_env->http_manager,
@@ -1030,7 +1030,7 @@ public:
         // 文档构造会移走回调的属性集合。
         es_obj_metadata doc(sync_env->cct, conf, sync_pipe.dest_bucket_info, key, mtime, size, attrs, versioned_epoch);
 
-        // 仅提交元数据并等待请求结果，这里不等待搜索刷新。
+        // 构造写协程时即编码局部文档，随后等待请求应答，不等待搜索刷新。
         call(new RGWPutRESTResourceCR<es_obj_metadata, int>(sync_env->cct, conf->conn.get(),
                                                             sync_env->http_manager,
                                                             path, nullptr /* params */,
@@ -1038,7 +1038,7 @@ public:
                                                             doc, nullptr /* result */));
 
       }
-      // 写入失败经查询父协程回传至对象同步路径。
+      // 仅完成阶段的 -ERR_INTERNAL_ERROR 可由写协程重发，最多尝试 20 次，最终错误交给查询父协程。
       if (retcode < 0) {
         return set_cr_error(retcode);
       }
@@ -1108,7 +1108,7 @@ public:
                                          sync_env->http_manager,
                                          path, nullptr /* params */));
       }
-      // 删除错误直接交给外层同步驱动判定。
+      // 此处原样返回删除错误，桶同步驱动收到 -ENOENT 后仍可完成该条目。
       if (retcode < 0) {
         return set_cr_error(retcode);
       }
@@ -1135,13 +1135,13 @@ public:
     conf->init_instance(sc->env->svc->zone->get_realm(), instance_id);
   }
 
-  // 首次构建全量映射时安排版本探测及建索引。
+  // 处于构建全量映射阶段就探测版本并尝试建索引，重入该阶段时索引可能已存在。
   RGWCoroutine *init_sync(const DoutPrefixProvider *dpp, RGWDataSyncCtx *sc) override {
     ldpp_dout(dpp, 5) << conf->id << ": init" << dendl;
     return new RGWElasticInitConfigCBCR(sc, conf);
   }
 
-  // 每次开始同步都重新探测版本，恢复时也能选择正确的文档路径。
+  // 恢复到同步阶段时只重新探测版本，不补建索引，探测失败会阻止本轮启动分片。
   RGWCoroutine *start_sync(const DoutPrefixProvider *dpp, RGWDataSyncCtx *sc) override {
     ldpp_dout(dpp, 5) << conf->id << ": start_sync" << dendl;
     // try to get elastic search version
