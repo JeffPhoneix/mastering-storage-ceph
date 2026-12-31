@@ -18,6 +18,7 @@
 // The API version we're writing against, which can (and probably does) differ
 // from the installed version. This must be defined before the FoundationDB header
 // is included (see fdb_c_apiversion.g.h):
+// 在包含客户端头之前选定接口版本，运行时初始化也使用同一编号。
 #define FDB_API_VERSION 730
 #include <foundationdb/fdb_c.h>
 
@@ -52,6 +53,7 @@ namespace ceph::libfdb {
  * static_cast<fdb_error_code>(code) and std::to_underlying(). Messages and
  * retry predicates come from the loaded C client, not this table.
  */
+// 保留原生整数编号以便跨接口传递，未列出的编号仍可交给客户端解释。
 enum struct fdb_error_code : int {
  success                                           = 0,
  end_of_stream                                     = 1,
@@ -68,13 +70,16 @@ enum struct fdb_error_code : int {
  movekeys_conflict                                 = 1010,
  tlog_stopped                                      = 1011,
  server_request_queue_full                         = 1012,
+ // 此错误明确本轮未提交，重放前仍需等待原生恢复。
  not_committed                                     = 1020,
+ // 提交结果未知时写入可能已经生效，重放需考虑重复执行。
  commit_unknown_result                             = 1021,
  commit_unknown_result_fatal                       = 1022,
  transaction_cancelled                             = 1025,
  connection_failed                                 = 1026,
  coordinators_changed                              = 1027,
  new_coordinators_timed_out                        = 1028,
+ // 此码在监听等待中走异常路径，与操作取消事件分开。
  watch_cancelled                                   = 1029,
  request_maybe_delivered                           = 1030,
  transaction_timed_out                             = 1031,
@@ -132,6 +137,7 @@ enum struct fdb_error_code : int {
  data_move_conflict                                = 1086,
  consistency_check_urgent_duplicate_request        = 1087,
  broken_promise                                    = 1100,
+ // 监听结果返回此码时，事件接口会将它转为取消事件。
  operation_cancelled                               = 1101,
  future_released                                   = 1102,
  connection_leaked                                 = 1103,
@@ -399,24 +405,33 @@ enum struct fdb_error_code : int {
  pkey_encode_error                                 = 6005
 };
 
+// 封装层自身发现的失败使用独立类别，编号不参与原生重试判断。
 enum struct libfdb_error_code : int {
+ // 返回缓冲区、计数或版本戳长度不符合约定。
  invalid_result = 1,
+ // 全局网络已关闭，后续数据库创建被拒绝。
  client_shutdown = 2,
+ // 表示封装层操作失败，与原生同名错误分属不同类别。
  operation_failed = 3
 };
 
 namespace detail {
 
+// 原生错误保留客户端编号和消息查询能力。
 struct fdb_error_category final : std::error_category
 {
+ // 全部原生错误码共用此实例，供恢复入口按类别比较。
  static const fdb_error_category instance;
 
  private:
+ // 限制实例构造，避免出现同名但身份不同的类别。
  constexpr fdb_error_category() noexcept = default;
 
  public:
+ // 在标准错误接口中标明原生客户端来源。
  const char *name() const noexcept override { return "FoundationDB"; }
 
+ // 保留数值并向当前加载的客户端查询消息，兼容表外编号。
  std::string message(const int value) const override
  {
   return "FoundationDB error " + std::to_string(value) + ": " + fdb_get_error(value);
@@ -424,25 +439,34 @@ struct fdb_error_category final : std::error_category
 
 };
 
+// 封装层错误在本地解释，不把编号传给客户端。
 struct libfdb_error_category final : std::error_category
 {
+ // 共享单一类别实例，使相同整数可按错误来源区分。
  static const libfdb_error_category instance;
 
  private:
+ // 私有构造确保调用方通过共享实例取得类别。
  constexpr libfdb_error_category() noexcept = default;
 
  public:
+ // 用独立名称标识封装层自身报告的错误。
  const char *name() const noexcept override { return "libfdb"; }
 
+ // 按本地错误枚举选择消息，未知编号保留原值。
  std::string message(const int value) const override
  {
   switch (static_cast<libfdb_error_code>(value)) {
+    // 无匹配项时仍输出编号，便于调用方辨别新错误。
     default:
            return "Unknown libfdb error " + std::to_string(value);
+    // 原生返回内容未通过封装层校验。
     case libfdb_error_code::invalid_result:
            return "Invalid result returned by FoundationDB";
+    // 客户端生命周期已结束，无法再创建数据库。
     case libfdb_error_code::client_shutdown:
            return "FoundationDB client has shut down";
+    // 无更具体分类时使用封装层操作失败消息。
     case libfdb_error_code::operation_failed:
            return "libfdb operation failed";
   }
@@ -452,45 +476,57 @@ struct libfdb_error_category final : std::error_category
 
 // Inline instances preserve category identity across translation units and
 // RGW's shared-library boundaries, without initialization on each access:
+// 内联常量初始化让各编译单元引用同一原生错误类别。
 inline constinit const fdb_error_category fdb_error_category::instance;
+// 本地类别单独保存，避免与原生编号混淆。
 inline constinit const libfdb_error_category libfdb_error_category::instance;
 
 } // namespace detail
 
+// 返回重放入口和错误谓词共同识别的原生类别引用。
 [[nodiscard]] inline const std::error_category& fdb_error_category() noexcept
 {
  return detail::fdb_error_category::instance;
 }
 
+// 取得封装层类别，供本地错误构造标准错误码。
 [[nodiscard]] inline const std::error_category& libfdb_error_category() noexcept
 {
  return detail::libfdb_error_category::instance;
 }
 
+// 将原生枚举的底层整数原样绑定到客户端错误类别。
 [[nodiscard]] inline std::error_code make_error_code(const fdb_error_code code) noexcept
 {
  return {std::to_underlying(code), fdb_error_category()};
 }
 
+// 封装层枚举只绑定本地类别，不能用于原生错误恢复。
 [[nodiscard]] inline std::error_code make_error_code(const libfdb_error_code code) noexcept
 {
  return {std::to_underlying(code), libfdb_error_category()};
 }
 
+// 查询客户端是否允许重试，该判断本身不排除已经提交的可能。
 [[nodiscard]] inline bool retryable(const std::error_code code) noexcept
 {
+ // 先按类别短路，通用错误和本地错误不交给原生谓词。
  return fdb_error_category() == code.category() and
         fdb_error_predicate(FDB_ERROR_PREDICATE_RETRYABLE, code.value());
 }
 
+// 判断错误是否意味着提交结果不确定，供调用者评估重复写入风险。
 [[nodiscard]] inline bool maybe_committed(const std::error_code code) noexcept
 {
+ // 只让客户端解释自身的错误编号。
  return fdb_error_category() == code.category() and
         fdb_error_predicate(FDB_ERROR_PREDICATE_MAYBE_COMMITTED, code.value());
 }
 
+// 需要确认前次未提交时，查询同时满足可重试和未提交的谓词。
 [[nodiscard]] inline bool retryable_not_committed(const std::error_code code) noexcept
 {
+ // 非原生错误即使整数相同也不能作为未提交的依据。
  return fdb_error_category() == code.category() and
         fdb_error_predicate(FDB_ERROR_PREDICATE_RETRYABLE_NOT_COMMITTED, code.value());
 }
@@ -499,9 +535,11 @@ inline constinit const libfdb_error_category libfdb_error_category::instance;
 
 namespace std {
 
+// 使标准错误码构造能通过参数相关查找转换原生枚举。
 template <>
 struct is_error_code_enum<::ceph::libfdb::fdb_error_code> : true_type {};
 
+// 让封装层枚举走自己的错误码转换重载。
 template <>
 struct is_error_code_enum<::ceph::libfdb::libfdb_error_code> : true_type {};
 
@@ -509,15 +547,19 @@ struct is_error_code_enum<::ceph::libfdb::libfdb_error_code> : true_type {};
 
 namespace ceph::libfdb {
 
+// 统一承载库调用失败，保留标准错误码的类别和值。
 struct libfdb_exception final : std::system_error
 {
+ // 继承标准构造入口以接收带类别的错误码及可选上下文。
  using std::system_error::system_error;
 
+ // 本地参数等通用错误保留通用类别，并复制上下文文本。
  libfdb_exception(const std::errc code, const std::string_view context)
   : std::system_error(std::make_error_code(code), std::string(context))
  {}
 
  public:
+ // 根据异常携带的错误码判断重试资格，不依赖异常消息。
  [[nodiscard]] bool retryable() const noexcept
  {
   return ::ceph::libfdb::retryable(code());
@@ -525,6 +567,7 @@ struct libfdb_exception final : std::system_error
 
 };
 
+// 自由函数与成员接口共用同一套原生类别和谓词检查。
 [[nodiscard]] inline bool retryable(const libfdb_exception& error) noexcept
 {
  return retryable(error.code());

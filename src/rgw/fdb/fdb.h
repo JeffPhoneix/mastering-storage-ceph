@@ -16,8 +16,11 @@
 #ifndef CEPH_RGW_FDB_H
 #define CEPH_RGW_FDB_H
 
+// 汇集数据库和单键操作，提交策略取决于所选接口。
 #include "interface.h"
+// 扫描层管理范围查询的批次和结果缓冲区。
 #include "scan.h"
+// 内容层把分段键编码为上述接口接受的键和前缀区间。
 #include "content.h"
 
 #endif
