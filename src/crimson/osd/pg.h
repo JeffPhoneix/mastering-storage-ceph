@@ -133,7 +133,7 @@ class PG
   seastar::timer<seastar::lowres_clock> renew_lease_timer;
 
 public:
-  // 异步延续按启动版本检查区间变化及停机条件。
+  // 中断条件持有 PG 引用，启动版本早于当前区间起点或 PG 正在停止时中断延续。
   template <typename T = void>
   using interruptible_future =
     ::crimson::interruptible::interruptible_future<
@@ -599,7 +599,7 @@ public:
     LOG_PREFIX(PG::schedule_event_on_commit);
     SUBDEBUGDPP(osd, "on_commit {}", *this, on_commit->get_desc());
 
-    // 事务持有回调，回调接管事件引用直至提交。
+    // 事务持有回调，回调接管事件引用但只借用 PG，提交时再把事件移入本地操作。
     t.register_on_commit(
       make_lambda_context(
 	[this, on_commit=std::move(on_commit)](int) {
@@ -1058,7 +1058,7 @@ public:
   bool get_need_up_thru() const {
     return peering_state.get_need_up_thru();
   }
-  // 决定该对象向指定成员发送实际事务还是只送日志。
+  // 返回假时复制后端仍向该成员发送日志并等待确认。
   bool should_send_op(pg_shard_t peer, const hobject_t &hoid) final;
   // 返回当前对等区间起始映射版本。
   epoch_t get_same_interval_since() const {
@@ -1235,7 +1235,7 @@ public:
   // 本地错误日志成功后等待尚未确认的其他成员。
   interruptible_future<> complete_error_log(const ceph_tid_t& rep_tid,
                                        const eversion_t& version);
-  // 为需记录的失败请求分配版本并发起日志复制。
+  // 为失败写分配日志版本，本地提交后返回该版本，远端确认由 complete_error_log 收齐。
   interruptible_future<eversion_t> submit_error_log(
     Ref<MOSDOp> m,
     const OpInfo &op_info,
@@ -1275,7 +1275,7 @@ private:
     // 校验先取此锁再申请限流额度，避免与快照清理相互等待。
     interruptible_future<> lock() noexcept;
 
-    // 清理退出或校验释放占用范围时归还锁。
+    // 校验未登记范围就退出时由局部清理器解锁，登记后改由释放范围的路径解锁。
     void unlock() noexcept {
       mutex.unlock();
     }
@@ -1303,7 +1303,7 @@ private:
     const OpInfo &op_info,
     std::vector<OSDOp>& ops);
 
-  // 正常写和错误日志共用独占提交锁，保持本组编号与提交顺序一致。
+  // 对象写、错误日志、快照清理和校验摘要修正共用此锁，使版本分配与提交顺序一致。
   seastar::shared_mutex submit_lock;
   // 前一个信号允许释放提交锁，后一个供请求在应答前等待。
   using submit_executer_ret = std::tuple<
@@ -1314,7 +1314,7 @@ private:
   // 外层返回两个可分别等待的阶段信号。
   using submit_executer_fut = interruptible_future<
     submit_executer_ret>;
-  // 接管执行器，将解锁责任移入提交延续。
+  // 提交延续接管解锁责任，完成延续可能仍借用执行器，调用方须保留它直到完成。
   submit_executer_fut submit_executer(
     OpsExecuter &&ox,
     const std::vector<OSDOp>& ops);
@@ -1327,13 +1327,13 @@ private:
 
 public:
   int do_scrub_ls(const MOSDOp *m, OSDOp *osd_op) const;
-  // 后端将复制提交和全部完成拆为两个信号。
+  // 首个信号决定何时允许下一笔提交，第二个信号供调用者等待后端完成。
   using rep_op_fut_t = std::tuple<interruptible_future<>,
                                   interruptible_future<>>;
-  // 接管目标对象、可选克隆或回滚上下文以及本次事务和日志。
+  // 在提交锁内登记预计日志，再将事务及相关对象上下文转交池后端。
   interruptible_future<rep_op_fut_t>
   submit_transaction(
-    // 目标对象和可选的克隆、回滚来源及头对象上下文由后端接管。
+    // 普通客户端写不另传头对象，快照清理同时修改克隆和头对象时才传入 head_obc。
     ObjectContextRef&& obc,
     ObjectContextRef&& new_clone,
     ObjectContextRef&& rollback_to,
@@ -1628,7 +1628,7 @@ public:
     return *m;
   }
 
-  // 重复请求等待原写完成后可复用的应答信息。
+  // 重复请求可复用的版本和总返回码，不包含逐项输出。
   struct complete_op_t {
     // 客户端可见的用户版本。
     const version_t user_version;
@@ -1639,7 +1639,7 @@ public:
   };
   // 保存已分配但尚未转入正式日志的条目。
   ProjectedLog projected_log;
-  // 请求号未命中返回空值，命中则等待后端确认。
+  // 请求号未命中返回空值，命中后是否等待在途提交取决于池后端。
   interruptible_future<std::optional<complete_op_t>>
   already_complete(const osd_reqid_t& reqid);
   // 仅查日志并填充结果，不等待复制完成。

@@ -193,7 +193,7 @@ void PG::check_blocklisted_watchers()
       // 地址被封禁时走订阅超时路径，由该路径清理订阅。
       if (get_osdmap()->is_blocklisted(ea)) {
         logger().info("watch: Found blocklisted watcher for {}", ea);
-        // 超时请求在组内执行取消订阅，完成后再向原连接发送断开通知。
+        // 超时路径先留存连接再发起取消订阅，完成时有原连接才发送断开通知。
         watch->do_watch_timeout();
       }
     }
@@ -208,9 +208,9 @@ bool PG::try_flush_or_schedule_async() {
     shard_services.get_store(store_index),
     coll_ref, ceph::os::Transaction{}
   ).then(
-    // 捕获发起时的映射版本，完成时仍按原区间投递事件。
+    // 按值保存发起时的映射版本，避免把旧事务的完成通知算到新区间。
     [this, epoch=get_osdmap_epoch()]() {
-    // 只有事务成功才排入本地事件，区间已变时可识别过期通知。
+    // 空事务成功后才投递事件，若期间已重置，do_peering_event 会丢弃它。
     return shard_services.start_operation<LocalPeeringEvent>(
 	this,
 	pg_whoami,
@@ -816,7 +816,7 @@ PG::interruptible_future<seastar::stop_iteration> PG::trim_snap(
       return interruptor::make_ready_future<seastar::stop_iteration>(
         seastar::stop_iteration::no);
     }
-    // 普通快照等清除记录写入并共享后再处理下一项。
+    // 普通快照等本地记录写入并发起信息共享后再处理下一项。
     return mark_snap_purged(trimmed).then_interruptible([] {
       return seastar::stop_iteration::no;
     });
@@ -1659,10 +1659,11 @@ PG::submit_transaction(
     projected_log.add(entry);
   }
 
-  // 把参与副本、相关对象上下文、事务和日志交给池后端。
+  // 外层等待只取回两个阶段的信号，事务此时仍可能在途。
   auto [submitted, all_completed] = co_await backend->submit_transaction(
+      // 复制池按整个集合计数，包含本地和只收日志的回填或异步恢复目标。
       peering_state.get_acting_recovery_backfill(),
-      // 移交目标和可选的克隆、回滚及头对象上下文，未涉及的上下文可以为空。
+      // 复制后端用上下文更新属性缓存，纠删码后端将这些引用移入读改写操作。
       std::move(obc),
       std::move(new_clone),
       std::move(rollback_to),
@@ -1674,7 +1675,8 @@ PG::submit_transaction(
       map_epoch,
       std::move(log_entries),
       get_log());
-  // 复制池分别交还消息发送完成和本地及对端全部提交的信号。
+  // 复制池的首个信号只等远端发送完成，第二个信号汇合本地提交和远端确认。
+  // 纠删码池启动读改写后首个信号立即就绪，队首的提交和缓存操作都结束才触发完成回调。
   co_return std::make_tuple(
     std::move(submitted),
     std::move(all_completed)
@@ -1777,7 +1779,7 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
   const std::error_code e,
   ceph_tid_t rep_tid)
 {
-  // 用作用域清理器在本协程退出时释放提交锁。
+  // 错误日志持锁等到本地提交，退出协程后由 complete_error_log 汇集剩余确认。
   auto unlocker = seastar::defer([this] {
     submit_lock.unlock();
   });
@@ -1806,7 +1808,6 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
                                        -e.value()));
   // 客户端允许逐项返回时同时保存子操作结果。
   if (op_info.allows_returnvec()) {
-    // 将各子操作的返回值一并写入错误条目。
     log_entries.back().set_op_returns(m->ops);
   }
   ceph_assert(is_primary());
@@ -1960,7 +1961,7 @@ PG::run_executer_fut PG::run_executer(
     } else {
       // drop request
       INFODPP("full, dropping request (bad client)", *this);
-      // 未声明试写的普通请求返回可重试错误，退出时仍会回滚。
+      // EAGAIN 触发回滚且不记错误日志，ClientRequest 在客户端映射落后时先发增量映射再回错。
       co_await run_executer_fut(
 	crimson::ct_error::eagain::make());
     }
@@ -1993,7 +1994,8 @@ PG::submit_executer_fut PG::submit_executer(
     snap_mapper,
     osdriver
   );
-  // 解锁动作跟随第一个信号，第二个信号交给请求等待全部完成。
+  // 首个延续销毁时释放提交锁，后续写可在本次请求等待全部完成期间提交。
+  // 执行器若登记了操作副作用，第二个信号还要等它们在后端完成后逐项执行。
   co_return std::make_tuple(
     std::move(submitted).then_interruptible([unlocker=std::move(unlocker)] {}),
     std::move(completed));
@@ -2324,7 +2326,7 @@ void PG::log_operation(
                            async);
 }
 
-// 复制写入后按对象族清除共享快照集合的旧缓存。
+// 从副本在提交事务前清除共享快照集合的旧缓存。
 void PG::clear_repop_obc(
   const std::vector<pg_log_entry_t> &logv) {
   LOG_PREFIX(PG::clear_repop_obc);
@@ -2599,7 +2601,7 @@ seastar::future<> PG::stop()
   // 解除等待合并源的操作并释放已收集的源引用。
   reset_merge_rendezvous();
 
-  // 撤销本地和远端预约，防止停机后再获资源。
+  // 将本地和远端预约的撤销请求加入有序队列，此处不等待撤销完成。
   cancel_local_background_io_reservation();
   cancel_remote_recovery_reservation();
   // 取消读期限复查和续租定时器。
@@ -2633,7 +2635,7 @@ void PG::on_change(ceph::os::Transaction &t) {
   obc_loader.notify_on_change(is_primary());
   // 恢复后端可将清理操作追加到区间切换事务。
   recovery_backend->on_peering_interval_change(t);
-  // 数据后端按是否仍为主副本处理在途复制。
+  // 复制后端以 actingset_changed 唤醒共享等待者并清表，纠删码后端在此清空内存中的 omap 日志。
   backend->on_actingset_changed(is_primary());
   // 通过可排空的后台任务发布此刻的主副本身份。
   pg_mapping_notify_gate.dispatch_in_background(
@@ -2776,7 +2778,7 @@ bool PG::is_degraded_or_backfilling_object(const hobject_t& soid) const {
   return false;
 }
 
-// 决定是否向该副本发送实际对象事务，返回假仍可发送日志。
+// 初筛能否发送对象事务，复制后端创建克隆时还要确认对端不缺作为源的头对象。
 bool PG::should_send_op(
   pg_shard_t peer,
   const hobject_t &hoid)
@@ -2843,7 +2845,7 @@ void PG::op_applied(const eversion_t &applied_version)
 #endif
 }
 
-// 按请求号识别重试，原操作仍在复制时等待其完成再复用结果。
+// 按请求号识别重试，命中后由池后端决定何时可以复用结果。
 PG::interruptible_future<std::optional<PG::complete_op_t>>
 PG::already_complete(const osd_reqid_t& reqid)
 {
@@ -2860,7 +2862,7 @@ PG::already_complete(const osd_reqid_t& reqid)
       user_version,
       version,
       ret};
-    // 由后端判断是否仍需等待，不能仅凭日志命中就应答。
+    // 复制后端按版本找到仍缺确认的事务才共享其等待信号，纠删码后端在此直接返回就绪。
     return backend->request_committed(reqid, version).then([dupinfo] {
       return seastar::make_ready_future<std::optional<complete_op_t>>(dupinfo);
     });

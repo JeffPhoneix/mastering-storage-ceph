@@ -51,7 +51,7 @@ return peers->all_committed.get_shared_future();
 
 </a>
 
-这里假定两条远端回复已经通过 PG 的过滤，例如[来源已下线时的丢弃判断](../../src/crimson/osd/pg.cc#L2566)。进入后端后还要先[按事务号查找](../../src/crimson/osd/replicated_backend.cc#L363)，再核对来源。按每个远端正常回复一次推演，第一次变成 1，第二次变成 0。
+这里假定两条远端回复已经通过 PG 的过滤，例如[来源已下线时的丢弃判断](../../src/crimson/osd/pg.cc#L2568)。进入后端后还要先[按事务号查找](../../src/crimson/osd/replicated_backend.cc#L363)，再核对来源。按每个远端正常回复一次推演，第一次变成 1，第二次变成 0。
 
 **[记录分片落盘进度再判断是否结束 · replicated_backend.cc L373–383](../../src/crimson/osd/replicated_backend.cc#L373)**
 
