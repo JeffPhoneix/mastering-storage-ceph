@@ -86,138 +86,189 @@ namespace {
 
 TracepointProvider::Traits tracepoint_traits("librbd_tp.so", "rbd_tracing");
 
+// 借用写缓冲区时，把最后一个底层引用的释放与整笔请求的完成关联起来。
 struct UserBufferDeleter : public deleter::impl {
+  // 保存完成计数操作所用的日志上下文，析构时无需再从镜像取出。
   CephContext* cct;
+  // 同一笔向量写的各段共用这个完成对象，每个借用段持一份引用。
   librbd::io::AioCompletion* aio_completion;
 
+  // 在交出用户地址前登记占用，此时尚未设置对象子请求数。
   UserBufferDeleter(CephContext* cct, librbd::io::AioCompletion* aio_completion)
     : deleter::impl(deleter()), cct(cct), aio_completion(aio_completion) {
+   // 增加引用和待完成计数，即使对象先写完也不能通知调用方复用内存。
    aio_completion->block(cct);
   }
 
+  // 最后一个共享此段的引用消失时只解除占用，内存仍由调用方管理。
   ~UserBufferDeleter() override {
+    // 若本段扣掉最后一个待完成项，就排队收尾并放下借用期间的引用。
     aio_completion->unblock(cct);
   }
 };
 
+// 将 C 接口的一段写入数据包装成可随请求传递的底层缓冲区。
 static auto create_write_raw(librbd::ImageCtx *ictx, const char *buf,
                              size_t len,
                              librbd::io::AioCompletion* aio_completion) {
+  // 允许积压脏数据的缓存可禁用零拷贝，同步入口也没有可供延迟通知的完成对象。
   if (ictx->disable_zero_copy || aio_completion == nullptr) {
     // must copy the buffer if writeback/writearound cache is in-use (or using
     // non-AIO)
+    // 复制这段字节，使后续缓存或对象请求可以独立于用户内存存活。
     return buffer::copy(buf, len);
   }
 
   // avoid copying memory for AIO operations, but possibly delay completions
   // until the last reference to the user's memory has been released
+  // 异步借用时保留原地址，分片共享底层存储，调用方需保持内容不变直到完成。
   return ceph::unique_leakable_ptr<ceph::buffer::raw>(
     buffer::claim_buffer(
       len, const_cast<char*>(buf),
       deleter(new UserBufferDeleter(ictx->cct, aio_completion))));
 }
 
+// 为一次连续的镜像读写计算分散内存的总字节数。
 static int get_iovec_length(const struct iovec *iov, int iovcnt, size_t &len)
 {
+  // 先清零输出，失败时留下的部分和不能用来提交请求。
   len = 0;
 
+  // 至少要有一个描述符，单段长度为零仍可通过这项检查。
   if (iovcnt <= 0) {
     return -EINVAL;
   }
 
+  // 按数组顺序累加各段容量，段数与下游对象数无关。
   for (int i = 0; i < iovcnt; ++i) {
     const struct iovec &io = iov[i];
     // check for overflow
+    // 无符号和小于原值表示回绕，立即拒绝以免用缩短的范围发起读写。
     if (len + io.iov_len < len) {
       return -EINVAL;
     }
+    // 只有本段能完整计入时才推进总长度。
     len += io.iov_len;
   }
 
   return 0;
 }
 
+// 把已校验的向量串成一条逻辑字节流，保留各段的存储边界。
 static bufferlist iovec_to_bufferlist(librbd::ImageCtx *ictx,
                                       const struct iovec *iov,
                                       int iovcnt,
                                       librbd::io::AioCompletion* aio_completion)
 {
   bufferlist bl;
+  // 依次追加各段，后续按累计字节偏移切出对象所需的数据。
   for (int i = 0; i < iovcnt; ++i) {
     const struct iovec &io = iov[i];
+    // 每段独立选择复制或借用，借用时把占用计入同一笔异步写。
     bl.push_back(create_write_raw(ictx, static_cast<char*>(io.iov_base),
                                   io.iov_len, aio_completion));
   }
   return bl;
 }
 
+// 从存储池访问上下文取得所属客户端的运行环境。
 CephContext* get_cct(IoCtx &io_ctx) {
   return reinterpret_cast<CephContext*>(io_ctx.cct());
 }
 
+// 从公开句柄取回内部完成对象，这次转换本身不增加引用。
 librbd::io::AioCompletion* get_aio_completion(librbd::RBD::AioCompletion *comp) {
   return reinterpret_cast<librbd::io::AioCompletion *>(comp->pc);
 }
 
+// 将打开、关闭等状态操作的单个回调转换为公开异步完成通知。
 struct C_AioCompletion : public Context {
+  // 保存日志上下文，关闭完成时镜像上下文可能已被销毁。
   CephContext *cct;
+  // 标识操作种类，关闭或打开失败时完成路径要避开失效的镜像上下文。
   librbd::io::aio_type_t aio_type;
+  // 回调存续期间持有内部完成对象，供状态机返回时填入结果。
   librbd::io::AioCompletion* aio_comp;
 
+  // 在状态操作开始前绑定镜像和计时起点。
   C_AioCompletion(librbd::ImageCtx *ictx, librbd::io::aio_type_t aio_type,
                   librbd::io::AioCompletion* aio_comp)
     : cct(ictx->cct), aio_type(aio_type), aio_comp(aio_comp) {
+    // 记录操作类型，使完成时能选择相应的收尾路径。
     aio_comp->init_time(ictx, aio_type);
+    // 跨越异步等待持有引用，直到回调对象析构。
     aio_comp->get();
   }
+  // 状态机用完回调后归还为它保留的引用。
   virtual ~C_AioCompletion() {
+    // 用户句柄与回调各自释放所持的内部引用。
     aio_comp->put();
   }
 
+  // 将状态机的返回码传给等待者或用户回调。
   void finish(int r) override {
     ldout(cct, 20) << "C_AioCompletion::finish: r=" << r << dendl;
+    // 状态机返回负值时走失败分支，不能把错误当作成功通知。
     if (r < 0) {
+      // 保存原始错误，打开和关闭失败时完成路径会避开已销毁的镜像。
       aio_comp->fail(r);
     } else {
+      // 状态操作成功时直接通知，沿用完成对象初始的零结果。
       aio_comp->complete();
     }
   }
 };
 
+// 在发出打开通知前先更新调用方存放镜像句柄的位置。
 struct C_OpenComplete : public C_AioCompletion {
+  // 只有打开成功时才能交给读写接口的新上下文。
   librbd::ImageCtx *ictx;
+  // 指向调用方的输出槽，异步打开结束前该位置必须有效。
   void **ictxp;
+  // 把新上下文与输出槽一起保存到打开回调。
   C_OpenComplete(librbd::ImageCtx *ictx, librbd::io::AioCompletion* comp,
 		 void **ictxp)
     : C_AioCompletion(ictx, librbd::io::AIO_TYPE_OPEN, comp),
       ictx(ictx), ictxp(ictxp) {
   }
+  // 先发布句柄或清空输出，再允许用户通过回调访问它。
   void finish(int r) override {
     ldout(cct, 20) << "C_OpenComplete::finish: r=" << r << dendl;
+    // 打开失败时不能把已清理的上下文留给调用方。
     if (r < 0) {
       *ictxp = nullptr;
     } else {
+      // 成功后读写入口可从公开句柄取回同一个上下文。
       *ictxp = ictx;
     }
 
+    // 输出槽已经更新，此时才向外报告打开结果。
     C_AioCompletion::finish(r);
   }
 };
 
+// 复用已有镜像句柄时，将新镜像的打开串接在旧镜像关闭之后。
 struct C_OpenAfterCloseComplete : public Context {
+  // 保存尚未打开的新镜像，旧镜像由关闭路径负责。
   librbd::ImageCtx *ictx;
+  // 将调用方的完成对象留给下一阶段报告打开结果。
   librbd::io::AioCompletion* comp;
+  // 旧句柄清空后仍使用同一位置接收新句柄。
   void **ictxp;
+  // 关闭等待期间保存新镜像及其输出位置。
   C_OpenAfterCloseComplete(librbd::ImageCtx *ictx,
                            librbd::io::AioCompletion* comp,
 			   void **ictxp)
     : ictx(ictx), comp(comp), ictxp(ictxp) {
   }
+  // 即使旧镜像关闭返回错误，也继续尝试打开新镜像。
   void finish(int r) override {
     ldout(ictx->cct, 20) << "C_OpenAfterCloseComplete::finish: r=" << r
 			 << dendl;
+    // 先撤下旧上下文，避免打开期间继续暴露旧地址。
     *ictxp = nullptr;
 
+    // 由打开回调写回新句柄并决定最终通知的结果。
     ictx->state->open(0, new C_OpenComplete(ictx, comp, ictxp));
   }
 };
@@ -531,39 +582,48 @@ namespace librbd {
     rbd_version(major, minor, extra);
   }
 
+  // 未指定快照时按名称打开镜像当前版本。
   int RBD::open(IoCtx& io_ctx, Image& image, const char *name)
   {
     return open(io_ctx, image, name, NULL);
   }
 
+  // 仅给出镜像标识时也默认选择当前版本。
   int RBD::open_by_id(IoCtx& io_ctx, Image& image, const char *id)
   {
     return open_by_id(io_ctx, image, id, nullptr);
   }
 
+  // 按名称和可选快照建立后续读写共用的镜像上下文。
   int RBD::open(IoCtx& io_ctx, Image& image, const char *name,
 		const char *snap_name)
   {
+    // 未强制只读，但选中快照后写请求仍会被镜像分派层拒绝。
     ImageCtx *ictx = new ImageCtx(name, "", snap_name, io_ctx, false);
     TracepointProvider::initialize<tracepoint_traits>(get_cct(io_ctx));
     tracepoint(librbd, open_image_enter, ictx, ictx->name.c_str(), ictx->id.c_str(), ictx->snap_name.c_str(), ictx->read_only);
 
+    // 复用输出对象前先关闭旧镜像，后续打开失败也不会恢复旧句柄。
     if (image.ctx != NULL) {
       reinterpret_cast<ImageCtx*>(image.ctx)->state->close();
       image.ctx = NULL;
     }
 
+    // 等待打开流程按配置初始化缓存并完成镜像状态切换。
     int r = ictx->state->open(0);
+    // 错误直接返回，保留空句柄以免暴露未打开的上下文。
     if (r < 0) {
       tracepoint(librbd, open_image_exit, r);
       return r;
     }
 
+    // 仅在打开成功后向读写接口发布新上下文。
     image.ctx = (image_ctx_t) ictx;
     tracepoint(librbd, open_image_exit, 0);
     return 0;
   }
 
+  // 按镜像标识打开，名称留给打开流程解析。
   int RBD::open_by_id(IoCtx& io_ctx, Image& image, const char *id,
 		      const char *snap_name)
   {
@@ -572,22 +632,27 @@ namespace librbd {
     tracepoint(librbd, open_image_by_id_enter, ictx, ictx->id.c_str(),
                ictx->snap_name.c_str(), ictx->read_only);
 
+    // 先关闭并清空原句柄，旧镜像的关闭结果不替代新镜像的打开结果。
     if (image.ctx != nullptr) {
       reinterpret_cast<ImageCtx*>(image.ctx)->state->close();
       image.ctx = nullptr;
     }
 
+    // 等待指定标识对应的镜像及可选快照就绪。
     int r = ictx->state->open(0);
+    // 打开失败时退出，调用方不能继续使用原镜像。
     if (r < 0) {
       tracepoint(librbd, open_image_by_id_exit, r);
       return r;
     }
 
+    // 保存新上下文供后续按字节范围提交请求。
     image.ctx = (image_ctx_t) ictx;
     tracepoint(librbd, open_image_by_id_exit, 0);
     return 0;
   }
 
+  // 异步按名称打开，调用方须让输出对象存活到回调结束。
   int RBD::aio_open(IoCtx& io_ctx, Image& image, const char *name,
 		    const char *snap_name, RBD::AioCompletion *c)
   {
@@ -595,10 +660,12 @@ namespace librbd {
     TracepointProvider::initialize<tracepoint_traits>(get_cct(io_ctx));
     tracepoint(librbd, aio_open_image_enter, ictx, ictx->name.c_str(), ictx->id.c_str(), ictx->snap_name.c_str(), ictx->read_only, c->pc);
 
+    // 已有上下文时先排入关闭操作，在关闭回调里启动打开。
     if (image.ctx != NULL) {
       reinterpret_cast<ImageCtx*>(image.ctx)->state->close(
 	new C_OpenAfterCloseComplete(ictx, get_aio_completion(c), &image.ctx));
     } else {
+      // 空句柄可直接打开，由完成回调更新输出位置。
       ictx->state->open(0, new C_OpenComplete(ictx, get_aio_completion(c),
                                               &image.ctx));
     }
@@ -606,6 +673,7 @@ namespace librbd {
     return 0;
   }
 
+  // 异步按标识定位镜像，返回零只表示已启动操作。
   int RBD::aio_open_by_id(IoCtx& io_ctx, Image& image, const char *id,
 		          const char *snap_name, RBD::AioCompletion *c)
   {
@@ -614,10 +682,12 @@ namespace librbd {
     tracepoint(librbd, aio_open_image_by_id_enter, ictx, ictx->id.c_str(),
                ictx->snap_name.c_str(), ictx->read_only, c->pc);
 
+    // 若复用旧句柄，将打开动作交给旧镜像的关闭回调。
     if (image.ctx != nullptr) {
       reinterpret_cast<ImageCtx*>(image.ctx)->state->close(
 	new C_OpenAfterCloseComplete(ictx, get_aio_completion(c), &image.ctx));
     } else {
+      // 没有旧镜像时直接把新上下文交给打开状态机。
       ictx->state->open(0, new C_OpenComplete(ictx, get_aio_completion(c),
                                               &image.ctx));
     }
@@ -625,29 +695,36 @@ namespace librbd {
     return 0;
   }
 
+  // 按名称以只读方式打开，即使选择当前版本也禁止写入。
   int RBD::open_read_only(IoCtx& io_ctx, Image& image, const char *name,
 			  const char *snap_name)
   {
+    // 将只读约束保存在新上下文中，供分派写请求时检查。
     ImageCtx *ictx = new ImageCtx(name, "", snap_name, io_ctx, true);
     TracepointProvider::initialize<tracepoint_traits>(get_cct(io_ctx));
     tracepoint(librbd, open_image_enter, ictx, ictx->name.c_str(), ictx->id.c_str(), ictx->snap_name.c_str(), ictx->read_only);
 
+    // 关闭原镜像并移除旧地址，防止打开失败后仍沿用原访问权限。
     if (image.ctx != NULL) {
       reinterpret_cast<ImageCtx*>(image.ctx)->state->close();
       image.ctx = NULL;
     }
 
+    // 等待只读上下文初始化完毕再交给调用方。
     int r = ictx->state->open(0);
+    // 初始化失败时返回状态机错误，输出保持为空。
     if (r < 0) {
       tracepoint(librbd, open_image_exit, r);
       return r;
     }
 
+    // 后续读取通过该句柄使用选定版本。
     image.ctx = (image_ctx_t) ictx;
     tracepoint(librbd, open_image_exit, 0);
     return 0;
   }
 
+  // 按标识打开只读镜像，可同时指定要读取的快照。
   int RBD::open_by_id_read_only(IoCtx& io_ctx, Image& image, const char *id,
 			        const char *snap_name)
   {
@@ -656,22 +733,27 @@ namespace librbd {
     tracepoint(librbd, open_image_by_id_enter, ictx, ictx->id.c_str(),
                ictx->snap_name.c_str(), ictx->read_only);
 
+    // 即使目标标识相同也先关闭旧上下文。
     if (image.ctx != nullptr) {
       reinterpret_cast<ImageCtx*>(image.ctx)->state->close();
       image.ctx = nullptr;
     }
 
+    // 按新建上下文的只读设置执行打开流程。
     int r = ictx->state->open(0);
+    // 打开出错时不发布新地址。
     if (r < 0) {
       tracepoint(librbd, open_image_by_id_exit, r);
       return r;
     }
 
+    // 将只读上下文交给镜像对象管理。
     image.ctx = (image_ctx_t) ictx;
     tracepoint(librbd, open_image_by_id_exit, 0);
     return 0;
   }
 
+  // 异步建立按名称选择的只读视图。
   int RBD::aio_open_read_only(IoCtx& io_ctx, Image& image, const char *name,
 			      const char *snap_name, RBD::AioCompletion *c)
   {
@@ -679,10 +761,12 @@ namespace librbd {
     TracepointProvider::initialize<tracepoint_traits>(get_cct(io_ctx));
     tracepoint(librbd, aio_open_image_enter, ictx, ictx->name.c_str(), ictx->id.c_str(), ictx->snap_name.c_str(), ictx->read_only, c->pc);
 
+    // 旧句柄需要先关闭，新的只读视图在回调中打开。
     if (image.ctx != NULL) {
       reinterpret_cast<ImageCtx*>(image.ctx)->state->close(
 	new C_OpenAfterCloseComplete(ictx, get_aio_completion(c), &image.ctx));
     } else {
+      // 直接打开时仍由回调在通知前写回句柄。
       ictx->state->open(0, new C_OpenComplete(ictx, get_aio_completion(c),
                                               &image.ctx));
     }
@@ -690,6 +774,7 @@ namespace librbd {
     return 0;
   }
 
+  // 以镜像标识和可选快照异步建立只读上下文。
   int RBD::aio_open_by_id_read_only(IoCtx& io_ctx, Image& image, const char *id,
 	                            const char *snap_name, RBD::AioCompletion *c)
   {
@@ -698,10 +783,12 @@ namespace librbd {
     tracepoint(librbd, aio_open_image_by_id_enter, ictx, ictx->id.c_str(),
                ictx->snap_name.c_str(), ictx->read_only, c->pc);
 
+    // 复用输出槽时等旧镜像关闭后再更新该位置。
     if (image.ctx != nullptr) {
       reinterpret_cast<ImageCtx*>(image.ctx)->state->close(
 	new C_OpenAfterCloseComplete(ictx, get_aio_completion(c), &image.ctx));
     } else {
+      // 空槽无需等待关闭，打开结果由完成对象传回。
       ictx->state->open(0, new C_OpenComplete(ictx, get_aio_completion(c),
                                               &image.ctx));
     }
@@ -1574,42 +1661,54 @@ namespace librbd {
     return librbd::api::Config<>::list(io_ctx, options);
   }
 
+  // 将用户回调、参数和公开句柄绑定到一次异步操作。
   RBD::AioCompletion::AioCompletion(void *cb_arg, callback_t complete_cb)
   {
+    // 内部对象保留公开句柄，回调和事件轮询据此返回原句柄。
     auto aio_comp = librbd::io::AioCompletion::create(
       cb_arg, complete_cb, this);
+    // 标记为外部回调，常规镜像读写会串行调度用户回调。
     aio_comp->external_callback = true;
+    // 公开接口通过这个指针访问同一份完成状态。
     pc = reinterpret_cast<void*>(aio_comp);
   }
 
+  // 非阻塞查询完成标志，常规用户回调返回后才会置位。
   bool RBD::AioCompletion::is_complete()
   {
     librbd::io::AioCompletion *c = (librbd::io::AioCompletion *)pc;
     return c->is_complete();
   }
 
+  // 等待完成标志，等待成功返回零，操作结果须另行读取。
   int RBD::AioCompletion::wait_for_complete()
   {
     librbd::io::AioCompletion *c = (librbd::io::AioCompletion *)pc;
     return c->wait_for_complete();
   }
 
+  // 读取已汇总的返回值，此调用本身不会等待请求结束。
   ssize_t RBD::AioCompletion::get_return_value()
   {
     librbd::io::AioCompletion *c = (librbd::io::AioCompletion *)pc;
+    // 对象请求的正结果相加，除 EEXIST 外首个记入的负结果会在汇总时覆盖累计值。
     return c->get_return_value();
   }
 
+  // 取回创建完成对象时传入的用户参数，便于关联原请求。
   void *RBD::AioCompletion::get_arg()
   {
     librbd::io::AioCompletion *c = (librbd::io::AioCompletion *)pc;
     return c->get_arg();
   }
 
+  // 释放调用方持有的完成句柄，不能对同一公开对象重复释放。
   void RBD::AioCompletion::release()
   {
     librbd::io::AioCompletion *c = (librbd::io::AioCompletion *)pc;
+    // 先归还内部引用，在途回调仍可持有自己的引用。
     c->release();
+    // 公开包装对象立即销毁，此后不能再通过它查询结果。
     delete this;
   }
 
@@ -1681,34 +1780,43 @@ namespace librbd {
     Image
   */
 
+  // 新镜像对象尚未绑定上下文，打开成功后才能提交读写。
   Image::Image() : ctx(NULL)
   {
   }
 
+  // 析构时同步关闭仍由此对象管理的镜像。
   Image::~Image()
   {
     close();
   }
 
+  // 转移上下文时清空源对象，防止两个析构函数关闭同一镜像。
   Image::Image(Image&& rhs) noexcept : ctx{std::exchange(rhs.ctx, nullptr)}
   {
   }
 
+  // 移动赋值让临时对象接管目标原有的上下文。
   Image& Image::operator=(Image&& rhs) noexcept
   {
     Image tmp(std::move(rhs));
+    // 交换后临时对象会在离开作用域时关闭旧镜像。
     std::swap(ctx, tmp.ctx);
     return *this;
   }
 
+  // 同步关闭允许空句柄，重复关闭返回零。
   int Image::close()
   {
     int r = 0;
+    // 仅在仍持有镜像时进入关闭状态机。
     if (ctx) {
       ImageCtx *ictx = (ImageCtx *)ctx;
       tracepoint(librbd, close_image_enter, ictx, ictx->name.c_str(), ictx->id.c_str());
 
+      // 等待关闭前先清空公开句柄，即使关闭报错也不再恢复它。
       ctx = NULL;  // before initiating close
+      // 将关闭流程的最终状态返回给调用方。
       r = ictx->state->close();
 
       tracepoint(librbd, close_image_exit, r);
@@ -1716,8 +1824,10 @@ namespace librbd {
     return r;
   }
 
+  // 异步关闭提交后立即停止通过此对象访问镜像。
   int Image::aio_close(RBD::AioCompletion *c)
   {
+    // 空句柄在提交前就报错，不会触发完成通知。
     if (!ctx) {
       return -EINVAL;
     }
@@ -1725,7 +1835,9 @@ namespace librbd {
     ImageCtx *ictx = (ImageCtx *)ctx;
     tracepoint(librbd, aio_close_image_enter, ictx, ictx->name.c_str(), ictx->id.c_str(), c->pc);
 
+    // 在状态机可能完成之前先切断公开对象与上下文的关联。
     ctx = NULL;  // before initiating close
+    // 由关闭回调报告最终结果，期间内部完成对象仍有引用。
     ictx->state->close(new C_AioCompletion(ictx, librbd::io::AIO_TYPE_CLOSE,
                                            get_aio_completion(c)));
 
@@ -1997,10 +2109,12 @@ namespace librbd {
     return r;
   }
 
+  // 为镜像绑定异步完成事件的通知描述符。
   int Image::set_image_notification(int fd, int type)
   {
     ImageCtx *ictx = (ImageCtx *)ctx;
     tracepoint(librbd, set_image_notification_enter, ictx, fd, type);
+    // 内部先按需刷新镜像，已有有效通知描述符时返回参数错误。
     int r = librbd::set_image_notification(ictx, fd, type);
     tracepoint(librbd, set_image_notification_exit, ictx, r);
     return r;
@@ -2607,16 +2721,19 @@ namespace librbd {
     return r;
   }
 
+  // 切换后续请求访问的版本，空指针或空名称表示回到当前版本。
   int Image::snap_set(const char *snap_name)
   {
     ImageCtx *ictx = (ImageCtx *)ctx;
     tracepoint(librbd, snap_set_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only, snap_name);
+    // 只在用户快照命名空间查找，非空名称找不到时返回不存在错误。
     int r = librbd::api::Image<>::snap_set(
       ictx, cls::rbd::UserSnapshotNamespace(), snap_name);
     tracepoint(librbd, snap_set_exit, r);
     return r;
   }
 
+  // 已有快照标识时直接等待状态机切换版本，选中快照后写入会被拒绝。
   int Image::snap_set_by_id(uint64_t snap_id)
   {
     ImageCtx *ictx = (ImageCtx *)ctx;
@@ -2635,27 +2752,32 @@ namespace librbd {
     return librbd::api::Snapshot<>::get_id(ictx, snap_name, snap_id);
   }
 
+  // 同步读取镜像字节范围，将按逻辑顺序组装的结果交给调用方。
   ssize_t Image::read(uint64_t ofs, size_t len, bufferlist& bl)
   {
     ImageCtx *ictx = (ImageCtx *)ctx;
     tracepoint(librbd, read_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only, ofs, len);
 
+    // 以输出链表地址构造读目标，内部提交异步读并等待汇总字节数或错误。
     int r = api::Io<>::read(*ictx, ofs, len, io::ReadResult{&bl}, 0);
     tracepoint(librbd, read_exit, r);
     return r;
   }
 
+  // 带操作标志读取，使调用方能为这一次访问提供缓存提示。
   ssize_t Image::read2(uint64_t ofs, size_t len, bufferlist& bl, int op_flags)
   {
     ImageCtx *ictx = (ImageCtx *)ctx;
     tracepoint(librbd, read2_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(),
 		ictx->read_only, ofs, len, op_flags);
 
+    // 随机访问提示会让镜像读请求跳过顺序预读判断。
     int r = api::Io<>::read(*ictx, ofs, len, io::ReadResult{&bl}, op_flags);
     tracepoint(librbd, read_exit, r);
     return r;
   }
 
+  // 按条带周期分批读取，成功时保留累计读取字节数。
   int64_t Image::read_iterate(uint64_t ofs, size_t len,
 			      int (*cb)(uint64_t, size_t, const char *, void *),
 			      void *arg)
@@ -2663,11 +2785,13 @@ namespace librbd {
     ImageCtx *ictx = (ImageCtx *)ctx;
     tracepoint(librbd, read_iterate_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only, ofs, len);
 
+    // 每批回调收到相对本次起点的偏移，读出错或回调返回负数都会停止迭代。
     int64_t r = librbd::read_iterate(ictx, ofs, len, cb, arg);
     tracepoint(librbd, read_iterate_exit, r);
     return r;
   }
 
+  // 使用只返回状态的迭代接口读取可能跨多个条带周期的范围。
   int Image::read_iterate2(uint64_t ofs, uint64_t len,
 			      int (*cb)(uint64_t, size_t, const char *, void *),
 			      void *arg)
@@ -2675,13 +2799,16 @@ namespace librbd {
     ImageCtx *ictx = (ImageCtx *)ctx;
     tracepoint(librbd, read_iterate2_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only, ofs, len);
 
+    // 每批数据由回调消费，临时缓冲区只在该次回调期间供其使用。
     int64_t r = librbd::read_iterate(ictx, ofs, len, cb, arg);
+    // 将正字节数归一为成功，保留零长度结果和负错误码。
     if (r > 0)
       r = 0;
     tracepoint(librbd, read_iterate2_exit, r);
     return (int)r;
   }
 
+  // 按快照名称枚举变化范围，默认考虑父镜像并按变化区间报告。
   int Image::diff_iterate(const char *fromsnapname,
 			  uint64_t ofs, uint64_t len,
 			  int (*cb)(uint64_t, size_t, int, void *),
@@ -2691,18 +2818,24 @@ namespace librbd {
     tracepoint(librbd, diff_iterate_enter, ictx, ictx->name.c_str(),
                ictx->snap_name.c_str(), ictx->read_only, fromsnapname, ofs, len,
                true, false);
+    // 未给起始快照时以零表示从初始状态比较。
     uint64_t from_snap_id = 0;
+    // 只有传入名称才需要查用户快照表。
     if (fromsnapname != nullptr) {
+      // 共享锁防止查表时刷新路径改写名称映射，取得标识后即释放。
       std::shared_lock image_locker{ictx->image_lock};
+      // 查不到名称会得到无快照哨兵值，交由差异遍历校验。
       from_snap_id = ictx->get_snap_id(cls::rbd::UserSnapshotNamespace(),
                                        fromsnapname);
     }
+    // 在锁外遍历并回调变化区间，最后两个布尔选项分别启用父镜像和关闭整对象报告。
     int r = librbd::api::DiffIterate<>::diff_iterate(ictx, from_snap_id, ofs,
                                                      len, true, false, cb, arg);
     tracepoint(librbd, diff_iterate_exit, r);
     return r;
   }
 
+  // 允许调用方选择是否纳入父镜像数据及是否以整个对象报告变化。
   int Image::diff_iterate2(const char *fromsnapname, uint64_t ofs, uint64_t len,
                            bool include_parent, bool whole_object,
                            int (*cb)(uint64_t, size_t, int, void *), void *arg)
@@ -2711,12 +2844,17 @@ namespace librbd {
     tracepoint(librbd, diff_iterate_enter, ictx, ictx->name.c_str(),
               ictx->snap_name.c_str(), ictx->read_only, fromsnapname, ofs, len,
               include_parent, whole_object);
+    // 零起点允许遍历器在需要时纳入父镜像已有数据。
     uint64_t from_snap_id = 0;
+    // 提供名称时才将起点替换为对应的快照标识。
     if (fromsnapname != nullptr) {
+      // 仅在读取名称映射时持有镜像共享锁，不跨越后续回调。
       std::shared_lock image_locker{ictx->image_lock};
+      // 限定用户快照命名空间，避免取到其他类型的同名快照。
       from_snap_id = ictx->get_snap_id(cls::rbd::UserSnapshotNamespace(),
                                        fromsnapname);
     }
+    // 将来源与粒度选项原样交给差异遍历器。
     int r = librbd::api::DiffIterate<>::diff_iterate(ictx, from_snap_id,
                                                      ofs, len, include_parent,
                                                      whole_object, cb, arg);
@@ -2724,97 +2862,119 @@ namespace librbd {
     return r;
   }
 
+  // 直接用快照标识和位标志选择差异范围，无需按名称查表。
   int Image::diff_iterate3(uint64_t from_snap_id,
                            uint64_t ofs, uint64_t len, uint32_t flags,
                            int (*cb)(uint64_t, size_t, int, void *), void *arg)
   {
+    // 拒绝未知位，避免在调用方要求的遍历语义不受支持时继续。
     if ((flags & ~(RBD_DIFF_ITERATE_FLAG_INCLUDE_PARENT |
                    RBD_DIFF_ITERATE_FLAG_WHOLE_OBJECT)) != 0) {
       return -EINVAL;
     }
 
     ImageCtx *ictx = (ImageCtx *)ctx;
+    // 分别解出父镜像参与条件和整对象报告选项。
     bool include_parent = flags & RBD_DIFF_ITERATE_FLAG_INCLUDE_PARENT;
     bool whole_object = flags & RBD_DIFF_ITERATE_FLAG_WHOLE_OBJECT;
+    // 遍历器负责核对起点与当前版本并调用区间回调。
     return librbd::api::DiffIterate<>::diff_iterate(ictx, from_snap_id,
                                                     ofs, len, include_parent,
                                                     whole_object, cb, arg);
   }
 
+  // 同步写入从镜像字节偏移开始的指定长度。
   ssize_t Image::write(uint64_t ofs, size_t len, bufferlist& bl)
   {
     ImageCtx *ictx = (ImageCtx *)ctx;
     tracepoint(librbd, write_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only, ofs, len, bl.length() < len ? NULL : bl.c_str());
+    // 输入链表必须覆盖请求长度，检查发生在镜像末尾裁剪之前。
     if (bl.length() < len) {
       tracepoint(librbd, write_exit, -EINVAL);
       return -EINVAL;
     }
 
+    // 复制链表供下层移交，底层数据可共享，成功返回按镜像边界裁剪后的长度。
     int r = api::Io<>::write(*ictx, ofs, len, bufferlist{bl}, 0);
     tracepoint(librbd, write_exit, r);
     return r;
   }
 
+   // 带操作标志提交同步写，保留调用方原有的缓冲链表。
    ssize_t Image::write2(uint64_t ofs, size_t len, bufferlist& bl, int op_flags)
   {
     ImageCtx *ictx = (ImageCtx *)ctx;
     tracepoint(librbd, write2_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only,
 		ofs, len, bl.length() < len ? NULL : bl.c_str(), op_flags);
+    // 源数据不足时直接报参数错误，不能用补零代替缺少的字节。
     if (bl.length() < len) {
       tracepoint(librbd, write_exit, -EINVAL);
       return -EINVAL;
     }
 
+    // 下层在镜像共享锁内裁剪范围，释放锁后才提交并等待完成。
     int r = api::Io<>::write(*ictx, ofs, len, bufferlist{bl}, op_flags);
     tracepoint(librbd, write_exit, r);
     return r;
   }
 
+  // 同步丢弃镜像范围，返回长度受接口整数宽度限制。
   int Image::discard(uint64_t ofs, uint64_t len)
   {
     ImageCtx *ictx = (ImageCtx *)ctx;
     tracepoint(librbd, discard_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only, ofs, len);
+    // 在裁剪前拒绝超过有符号 32 位上限的字节数。
     if (len > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
         tracepoint(librbd, discard_exit, -EINVAL);
         return -EINVAL;
     }
+    // 按镜像配置传入丢弃粒度，镜像请求可能跳过不足粒度的片段，返回长度不代表释放空间。
     int r = api::Io<>::discard(
       *ictx, ofs, len, ictx->discard_granularity_bytes);
     tracepoint(librbd, discard_exit, r);
     return r;
   }
 
+  // 用一份模式填满目标范围，全零模式可按配置改走写零路径。
   ssize_t Image::writesame(uint64_t ofs, size_t len, bufferlist& bl, int op_flags)
   {
     ImageCtx *ictx = (ImageCtx *)ctx;
     tracepoint(librbd, writesame_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(),
                ictx->read_only, ofs, len, bl.length() == 0 ? NULL : bl.c_str(), bl.length(),
                op_flags);
+    // 先排除空模式以免取模除零，再检查能否整次重复及同步返回值能否容纳长度。
     if (bl.length() == 0 || len % bl.length() ||
         len > static_cast<size_t>(std::numeric_limits<int>::max())) {
       tracepoint(librbd, writesame_exit, -EINVAL);
       return -EINVAL;
     }
 
+    // 读取该镜像的全零模式转换开关。
     bool discard_zero = ictx->config.get_val<bool>("rbd_discard_on_zeroed_write_same");
+    // 仅在允许转换时扫描模式内容，非零模式继续按原数据写入。
     if (discard_zero && bl.is_zero()) {
+      // 不要求厚置备时写零使用粒度为零的丢弃请求，允许清零对象局部。
       int r = api::Io<>::write_zeroes(*ictx, ofs, len, 0U, op_flags);
       tracepoint(librbd, writesame_exit, r);
       return r;
     }
 
+    // 将模式及目标总长度分别传下去，无需在入口展开全部重复数据。
     int r = api::Io<>::write_same(*ictx, ofs, len, bufferlist{bl}, op_flags);
     tracepoint(librbd, writesame_exit, r);
     return r;
   }
 
+  // 显式写零由置备标志决定是否需要实际写入零数据。
   ssize_t Image::write_zeroes(uint64_t ofs, size_t len, int zero_flags,
                               int op_flags)
   {
     ImageCtx *ictx = (ImageCtx *)ctx;
+    // 厚置备可组合普通写与重复写，其他未识别的置零标志会导致参数错误。
     return api::Io<>::write_zeroes(*ictx, ofs, len, zero_flags, op_flags);
   }
 
+  // 仅在现有内容符合预期时写入新数据，可接收不匹配的镜像偏移。
   ssize_t Image::compare_and_write(uint64_t ofs, size_t len,
                                    ceph::bufferlist &cmp_bl, ceph::bufferlist& bl,
                                    uint64_t *mismatch_off, int op_flags)
@@ -2825,11 +2985,13 @@ namespace librbd {
                ictx->read_only, ofs, len, cmp_bl.length() < len ? NULL : cmp_bl.c_str(),
                bl.length() < len ? NULL : bl.c_str(), op_flags);
 
+    // 比较和替换都覆盖同一范围，任一缓冲不足都不能提交。
     if (bl.length() < len || cmp_bl.length() < len) {
       tracepoint(librbd, compare_and_write_exit, -EINVAL);
       return -EINVAL;
     }
 
+    // 下层还会拒绝跨对象或跨条带单元的比较写，比较不符时返回负的 EILSEQ。
     int r = api::Io<>::compare_and_write(
       *ictx, ofs, len, bufferlist{cmp_bl}, bufferlist{bl}, mismatch_off,
       op_flags);
@@ -2839,32 +3001,39 @@ namespace librbd {
     return r;
   }
 
+  // 异步写把一段镜像范围交给分派器，最终状态由完成对象报告。
   int Image::aio_write(uint64_t off, size_t len, bufferlist& bl,
 		       RBD::AioCompletion *c)
   {
     ImageCtx *ictx = (ImageCtx *)ctx;
     tracepoint(librbd, aio_write_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only, off, len, bl.length() < len ? NULL : bl.c_str(), c->pc);
+    // 长度不足时同步拒绝，调用方不能等待这次提交的回调。
     if (bl.length() < len) {
       tracepoint(librbd, aio_write_exit, -EINVAL);
       return -EINVAL;
     }
+    // 交出链表副本，镜像请求按条带映射切出对象片段并为它们登记完成计数。
     api::Io<>::aio_write(*ictx, get_aio_completion(c), off, len, bufferlist{bl},
                          0, true);
 
     tracepoint(librbd, aio_write_exit, 0);
+    // 零只表示入口接受请求，数据池无效等错误也可能通过完成对象返回。
     return 0;
   }
 
+  // 让本次异步写携带调用方指定的访问标志。
   int Image::aio_write2(uint64_t off, size_t len, bufferlist& bl,
 			  RBD::AioCompletion *c, int op_flags)
   {
     ImageCtx *ictx = (ImageCtx *)ctx;
     tracepoint(librbd, aio_write2_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(),
 		ictx->read_only, off, len, bl.length() < len ? NULL : bl.c_str(), c->pc, op_flags);
+    // 即使标志允许绕过缓存也必须提供足够的源字节。
     if (bl.length() < len) {
       tracepoint(librbd, aio_write_exit, -EINVAL);
       return -EINVAL;
     }
+    // 末参允许在已绑定通知描述符时将完成事件放入镜像队列。
     api::Io<>::aio_write(*ictx, get_aio_completion(c), off, len, bufferlist{bl},
                          op_flags, true);
 
@@ -2872,6 +3041,7 @@ namespace librbd {
     return 0;
   }
 
+  // 异步读取到调用方的链表，该链表须保持有效直到请求完成。
   int Image::aio_read(uint64_t off, size_t len, bufferlist& bl,
 		      RBD::AioCompletion *c)
   {
@@ -2880,12 +3050,15 @@ namespace librbd {
     ldout(ictx->cct, 10) << "Image::aio_read() buf=" << (void *)bl.c_str() << "~"
 			 << (void *)(bl.c_str() + len - 1) << dendl;
 
+    // 镜像读按条带映射记录每个对象片段的目标偏移，对象缓存可在分派时接管读取。
     api::Io<>::aio_read(*ictx, get_aio_completion(c), off, len,
                         io::ReadResult{&bl}, 0, true);
     tracepoint(librbd, aio_read_exit, 0);
+    // 片段可乱序返回，汇总成功才按偏移组装，失败则跳过组装并通知错误。
     return 0;
   }
 
+  // 为异步读同时指定输出链表和访问提示。
   int Image::aio_read2(uint64_t off, size_t len, bufferlist& bl,
 			RBD::AioCompletion *c, int op_flags)
   {
@@ -2895,34 +3068,41 @@ namespace librbd {
     ldout(ictx->cct, 10) << "Image::aio_read() buf=" << (void *)bl.c_str() << "~"
 			 << (void *)(bl.c_str() + len - 1) << dendl;
 
+    // 传递输出地址及操作标志，提交返回值不包含实际读取长度。
     api::Io<>::aio_read(*ictx, get_aio_completion(c), off, len,
                         io::ReadResult{&bl}, op_flags, true);
     tracepoint(librbd, aio_read_exit, 0);
     return 0;
   }
 
+  // 等待用户发起的刷新经过镜像和对象分派层。
   int Image::flush()
   {
     ImageCtx *ictx = (ImageCtx *)ctx;
     tracepoint(librbd, flush_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only);
+    // 镜像刷新请求等待先前在途操作，再下发对象刷新并返回其完成状态。
     int r = api::Io<>::flush(*ictx);
     tracepoint(librbd, flush_exit, r);
     return r;
   }
 
+  // 提交异步刷新，调用方可通过完成对象确认结果。
   int Image::aio_flush(RBD::AioCompletion *c)
   {
     ImageCtx *ictx = (ImageCtx *)ctx;
     tracepoint(librbd, aio_flush_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only, c->pc);
+    // 以用户刷新来源进入分派链，启用日志追加时还会记录刷新事件。
     api::Io<>::aio_flush(*ictx, get_aio_completion(c), true);
     tracepoint(librbd, aio_flush_exit, 0);
     return 0;
   }
 
+  // 异步丢弃以字节表示的范围，入口不需要用返回值承载长度。
   int Image::aio_discard(uint64_t off, uint64_t len, RBD::AioCompletion *c)
   {
     ImageCtx *ictx = (ImageCtx *)ctx;
     tracepoint(librbd, aio_discard_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only, off, len, c->pc);
+    // 将粒度留给对象范围裁剪，裁剪后即使没有对象请求也要完成通知。
     api::Io<>::aio_discard(
       *ictx,  get_aio_completion(c), off, len, ictx->discard_granularity_bytes,
       true);
@@ -2930,6 +3110,7 @@ namespace librbd {
     return 0;
   }
 
+  // 异步重复写按模式长度校验，成功提交后只返回状态。
   int Image::aio_writesame(uint64_t off, size_t len, bufferlist& bl,
                            RBD::AioCompletion *c, int op_flags)
   {
@@ -2937,34 +3118,42 @@ namespace librbd {
     tracepoint(librbd, aio_writesame_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(),
                ictx->read_only, off, len, bl.length() <= len ? NULL : bl.c_str(), bl.length(),
                c->pc, op_flags);
+    // 空模式或末尾不足一次完整重复时直接拒绝，不安排回调。
     if (bl.length() == 0 || len % bl.length()) {
       tracepoint(librbd, aio_writesame_exit, -EINVAL);
       return -EINVAL;
     }
 
+    // 按本镜像配置决定是否检查全零模式。
     bool discard_zero = ictx->config.get_val<bool>("rbd_discard_on_zeroed_write_same");
+    // 开关开启且模式全零时无需继续传递模式缓冲区。
     if (discard_zero && bl.is_zero()) {
+      // 用原完成对象提交覆盖整个目标范围的非厚置备写零。
       api::Io<>::aio_write_zeroes(*ictx, get_aio_completion(c), off, len, 0U,
                                   op_flags, true);
       tracepoint(librbd, aio_writesame_exit, 0);
       return 0;
     }
 
+    // 其余模式交给重复写请求按对象布局处理。
     api::Io<>::aio_write_same(*ictx, get_aio_completion(c), off, len,
                               bufferlist{bl}, op_flags, true);
     tracepoint(librbd, aio_writesame_exit, 0);
     return 0;
   }
 
+  // 异步写零将置备要求和普通操作标志分开传递。
   int Image::aio_write_zeroes(uint64_t off, size_t len, RBD::AioCompletion *c,
                               int zero_flags, int op_flags)
   {
     ImageCtx *ictx = (ImageCtx *)ctx;
+    // 下层若把范围拆成首尾普通写和中间重复写，会由同一个外层完成对象汇总。
     api::Io<>::aio_write_zeroes(*ictx, get_aio_completion(c), off, len,
                                 zero_flags, op_flags, true);
     return 0;
   }
 
+  // 提交异步比较写，调用方提供的失配位置若非空则须在完成前保持可写。
   int Image::aio_compare_and_write(uint64_t off, size_t len,
                                    ceph::bufferlist& cmp_bl, ceph::bufferlist& bl,
                                    RBD::AioCompletion *c, uint64_t *mismatch_off,
@@ -2976,11 +3165,13 @@ namespace librbd {
                ictx->read_only, off, len, cmp_bl.length() < len ? NULL : cmp_bl.c_str(),
                bl.length() < len ? NULL : bl.c_str(), c->pc, op_flags);
 
+    // 替换数据或比较数据不足时在提交前报错。
     if (bl.length() < len || cmp_bl.length() < len) {
       tracepoint(librbd, aio_compare_and_write_exit, -EINVAL);
       return -EINVAL;
     }
 
+    // 末参关闭事件套接字通知，仍可通过回调或等待取得比较结果。
     api::Io<>::aio_compare_and_write(*ictx, get_aio_completion(c), off, len,
                                      bufferlist{cmp_bl}, bufferlist{bl},
                                      mismatch_off, op_flags, false);
@@ -2990,23 +3181,30 @@ namespace librbd {
     return 0;
   }
 
+  // 同步请求镜像分派链使缓存失效。
   int Image::invalidate_cache()
   {
     ImageCtx *ictx = (ImageCtx *)ctx;
     tracepoint(librbd, invalidate_cache_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only);
+    // 刷新镜像状态失败会提前退出，失效成功后还可能需要丢弃未接管的脏缓存。
     int r = librbd::invalidate_cache(ictx);
     tracepoint(librbd, invalidate_cache_exit, r);
     return r;
   }
 
+  // 非阻塞取回已启用事件通知的完成句柄。
   int Image::poll_io_events(RBD::AioCompletion **comps, int numcomp)
   {
+    // 按调用方给出的正容量暂存内部完成指针。
     io::AioCompletion *cs[numcomp];
     ImageCtx *ictx = (ImageCtx *)ctx;
     tracepoint(librbd, poll_io_events_enter, ictx, numcomp);
+    // 从本镜像事件队列最多弹出指定数量，队列为空时返回零。
     int r = librbd::poll_io_events(ictx, cs, numcomp);
     tracepoint(librbd, poll_io_events_exit, r);
+    // 只有取到事件才改写输出数组，保留零结果或错误值。
     if (r > 0) {
+      // 逐个找回创建请求时的公开句柄，数组尾部保持不变。
       for (int i = 0; i < r; ++i)
         comps[i] = (RBD::AioCompletion *)cs[i]->rbd_comp;
     }
@@ -4914,17 +5112,22 @@ extern "C" void rbd_config_pool_list_cleanup(rbd_config_option_t *options,
   }
 }
 
+// 按名称同步打开镜像，成功后用返回的句柄发起 C 接口读写。
 extern "C" int rbd_open(rados_ioctx_t p, const char *name, rbd_image_t *image,
 			const char *snap_name)
 {
   librados::IoCtx io_ctx;
+  // 从存储池句柄取得镜像元数据访问所需的上下文。
   librados::IoCtx::from_rados_ioctx_t(p, io_ctx);
   TracepointProvider::initialize<tracepoint_traits>(get_cct(io_ctx));
+  // 镜像名称和快照名决定读取视图，末参表示没有额外强制只读。
   librbd::ImageCtx *ictx = new librbd::ImageCtx(name, "", snap_name, io_ctx,
 						false);
   tracepoint(librbd, open_image_enter, ictx, ictx->name.c_str(), ictx->id.c_str(), ictx->snap_name.c_str(), ictx->read_only);
 
+  // 打开流程根据数据池有效性、镜像角色和缓存策略决定是否注册对象缓存。
   int r = ictx->state->open(0);
+  // 仅在成功时填写输出槽，失败时调用方不能使用其中的旧值作为新句柄。
   if (r >= 0) {
     *image = (rbd_image_t)ictx;
   }
@@ -4932,10 +5135,12 @@ extern "C" int rbd_open(rados_ioctx_t p, const char *name, rbd_image_t *image,
   return r;
 }
 
+// 不依赖镜像名称，直接按标识同步打开指定版本。
 extern "C" int rbd_open_by_id(rados_ioctx_t p, const char *id,
                               rbd_image_t *image, const char *snap_name)
 {
   librados::IoCtx io_ctx;
+  // 保留传入存储池的访问环境，用于按标识查找镜像。
   librados::IoCtx::from_rados_ioctx_t(p, io_ctx);
   TracepointProvider::initialize<tracepoint_traits>(get_cct(io_ctx));
   librbd::ImageCtx *ictx = new librbd::ImageCtx("", id, snap_name, io_ctx,
@@ -4943,7 +5148,9 @@ extern "C" int rbd_open_by_id(rados_ioctx_t p, const char *id,
   tracepoint(librbd, open_image_enter, ictx, ictx->name.c_str(),
              ictx->id.c_str(), ictx->snap_name.c_str(), ictx->read_only);
 
+  // 等待镜像打开完成后再检查返回码。
   int r = ictx->state->open(0);
+  // 失败不改写输出位置，成功才交出内部上下文地址。
   if (r >= 0) {
     *image = (rbd_image_t)ictx;
   }
@@ -4951,23 +5158,27 @@ extern "C" int rbd_open_by_id(rados_ioctx_t p, const char *id,
   return r;
 }
 
+// 按名称异步打开，输出地址必须保留至完成回调写回结果。
 extern "C" int rbd_aio_open(rados_ioctx_t p, const char *name,
 			    rbd_image_t *image, const char *snap_name,
 			    rbd_completion_t c)
 {
   librados::IoCtx io_ctx;
+  // 将存储池句柄转为新镜像上下文所需的访问对象。
   librados::IoCtx::from_rados_ioctx_t(p, io_ctx);
   TracepointProvider::initialize<tracepoint_traits>(get_cct(io_ctx));
   librbd::ImageCtx *ictx = new librbd::ImageCtx(name, "", snap_name, io_ctx,
 						false);
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
   tracepoint(librbd, aio_open_image_enter, ictx, ictx->name.c_str(), ictx->id.c_str(), ictx->snap_name.c_str(), ictx->read_only, comp->pc);
+  // 回调先写入有效句柄或空指针，再向调用方报告打开状态。
   ictx->state->open(0, new C_OpenComplete(ictx, get_aio_completion(comp),
                                           image));
   tracepoint(librbd, aio_open_image_exit, 0);
   return 0;
 }
 
+// 异步按镜像标识打开，提交返回零时尚不能据此使用输出句柄。
 extern "C" int rbd_aio_open_by_id(rados_ioctx_t p, const char *id,
 			          rbd_image_t *image, const char *snap_name,
 			          rbd_completion_t c)
@@ -4975,29 +5186,35 @@ extern "C" int rbd_aio_open_by_id(rados_ioctx_t p, const char *id,
   librados::IoCtx io_ctx;
   librados::IoCtx::from_rados_ioctx_t(p, io_ctx);
   TracepointProvider::initialize<tracepoint_traits>(get_cct(io_ctx));
+  // 名称置空，由打开流程通过标识定位目标。
   librbd::ImageCtx *ictx = new librbd::ImageCtx("", id, snap_name, io_ctx,
 						false);
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
   tracepoint(librbd, aio_open_image_enter, ictx, ictx->name.c_str(),
              ictx->id.c_str(), ictx->snap_name.c_str(), ictx->read_only,
              comp->pc);
+  // 交给状态机打开，最终错误从传入的完成句柄读取。
   ictx->state->open(0, new C_OpenComplete(ictx, get_aio_completion(comp),
                                           image));
   tracepoint(librbd, aio_open_image_exit, 0);
   return 0;
 }
 
+// 按名称取得只读镜像句柄，限制也适用于未指定快照的情况。
 extern "C" int rbd_open_read_only(rados_ioctx_t p, const char *name,
 				  rbd_image_t *image, const char *snap_name)
 {
   librados::IoCtx io_ctx;
   librados::IoCtx::from_rados_ioctx_t(p, io_ctx);
   TracepointProvider::initialize<tracepoint_traits>(get_cct(io_ctx));
+  // 在创建上下文时设置只读属性，后续写分派据此拒绝修改。
   librbd::ImageCtx *ictx = new librbd::ImageCtx(name, "", snap_name, io_ctx,
 						true);
   tracepoint(librbd, open_image_enter, ictx, ictx->name.c_str(), ictx->id.c_str(), ictx->snap_name.c_str(), ictx->read_only);
 
+  // 同步等待只读视图就绪。
   int r = ictx->state->open(0);
+  // 只有成功路径才把上下文写入调用方的输出位置。
   if (r >= 0) {
     *image = (rbd_image_t)ictx;
   }
@@ -5005,18 +5222,22 @@ extern "C" int rbd_open_read_only(rados_ioctx_t p, const char *name,
   return r;
 }
 
+// 通过镜像标识建立只读视图，避免依赖当前名称。
 extern "C" int rbd_open_by_id_read_only(rados_ioctx_t p, const char *id,
 			                rbd_image_t *image, const char *snap_name)
 {
   librados::IoCtx io_ctx;
   librados::IoCtx::from_rados_ioctx_t(p, io_ctx);
   TracepointProvider::initialize<tracepoint_traits>(get_cct(io_ctx));
+  // 将只读要求与可选快照一起交给打开流程。
   librbd::ImageCtx *ictx = new librbd::ImageCtx("", id, snap_name, io_ctx,
 						true);
   tracepoint(librbd, open_image_enter, ictx, ictx->name.c_str(),
              ictx->id.c_str(), ictx->snap_name.c_str(), ictx->read_only);
 
+  // 等待状态机返回最终结果，失败时输出位置保持原值。
   int r = ictx->state->open(0);
+  // 打开成功才允许调用方持有该只读上下文。
   if (r >= 0) {
     *image = (rbd_image_t)ictx;
   }
@@ -5024,6 +5245,7 @@ extern "C" int rbd_open_by_id_read_only(rados_ioctx_t p, const char *id,
   return r;
 }
 
+// 异步按名称打开只读镜像，完成后才能读取选定版本。
 extern "C" int rbd_aio_open_read_only(rados_ioctx_t p, const char *name,
 				      rbd_image_t *image, const char *snap_name,
 				      rbd_completion_t c)
@@ -5031,16 +5253,19 @@ extern "C" int rbd_aio_open_read_only(rados_ioctx_t p, const char *name,
   librados::IoCtx io_ctx;
   librados::IoCtx::from_rados_ioctx_t(p, io_ctx);
   TracepointProvider::initialize<tracepoint_traits>(get_cct(io_ctx));
+  // 即便快照名为空也显式要求只读访问。
   librbd::ImageCtx *ictx = new librbd::ImageCtx(name, "", snap_name, io_ctx,
 						true);
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
   tracepoint(librbd, aio_open_image_enter, ictx, ictx->name.c_str(), ictx->id.c_str(), ictx->snap_name.c_str(), ictx->read_only, comp->pc);
+  // 回调负责在发出完成通知前更新输出句柄。
   ictx->state->open(0, new C_OpenComplete(ictx, get_aio_completion(comp),
                                           image));
   tracepoint(librbd, aio_open_image_exit, 0);
   return 0;
 }
 
+// 异步按标识选择镜像并强制只读。
 extern "C" int rbd_aio_open_by_id_read_only(rados_ioctx_t p, const char *id,
 				            rbd_image_t *image,
                                             const char *snap_name,
@@ -5049,11 +5274,13 @@ extern "C" int rbd_aio_open_by_id_read_only(rados_ioctx_t p, const char *id,
   librados::IoCtx io_ctx;
   librados::IoCtx::from_rados_ioctx_t(p, io_ctx);
   TracepointProvider::initialize<tracepoint_traits>(get_cct(io_ctx));
+  // 以空名称和给定标识创建待打开的只读上下文。
   librbd::ImageCtx *ictx = new librbd::ImageCtx("", id, snap_name, io_ctx,
 						true);
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
   tracepoint(librbd, aio_open_image_enter, ictx, ictx->name.c_str(),
              ictx->id.c_str(), ictx->snap_name.c_str(), ictx->read_only, comp->pc);
+  // 将输出地址留给打开回调，失败时该回调会清空输出。
   ictx->state->open(0, new C_OpenComplete(ictx, get_aio_completion(comp),
                                           image));
   tracepoint(librbd, aio_open_image_exit, 0);
@@ -5089,22 +5316,26 @@ extern "C" int rbd_features_from_string(const char *str_features, uint64_t *feat
   return 0;
 }
 
+// 同步关闭由 C 接口交出的镜像上下文。
 extern "C" int rbd_close(rbd_image_t image)
 {
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
   tracepoint(librbd, close_image_enter, ictx, ictx->name.c_str(), ictx->id.c_str());
 
+  // 等待关闭收尾，句柄按值传入，调用方需自行停止使用旧地址。
   int r = ictx->state->close();
 
   tracepoint(librbd, close_image_exit, r);
   return r;
 }
 
+// 交给状态机异步关闭，提交后不能再用该句柄发起读写。
 extern "C" int rbd_aio_close(rbd_image_t image, rbd_completion_t c)
 {
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
   tracepoint(librbd, aio_close_image_enter, ictx, ictx->name.c_str(), ictx->id.c_str(), comp->pc);
+  // 关闭完成时上下文可能已销毁，完成对象按关闭类型处理通知。
   ictx->state->close(new C_AioCompletion(ictx, librbd::io::AIO_TYPE_CLOSE,
                                          get_aio_completion(comp)));
   tracepoint(librbd, aio_close_image_exit, 0);
@@ -5512,10 +5743,12 @@ extern "C" int rbd_get_group(rbd_image_t image, rbd_group_info_t *group_info,
   return r;
 }
 
+// 注册镜像完成事件的通知描述符，供事件循环配合轮询使用。
 extern "C" int rbd_set_image_notification(rbd_image_t image, int fd, int type)
 {
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
   tracepoint(librbd, set_image_notification_enter, ictx, fd, type);
+  // 先刷新镜像状态再初始化通知通道，重复绑定会返回参数错误。
   int r = librbd::set_image_notification(ictx, fd, type);
   tracepoint(librbd, set_image_notification_exit, ictx, r);
   return r;
@@ -5817,16 +6050,19 @@ extern "C" int rbd_snap_set_limit(rbd_image_t image, uint64_t limit)
   return r;
 }
 
+// 按用户快照名称切换此句柄后续读取的版本。
 extern "C" int rbd_snap_set(rbd_image_t image, const char *snap_name)
 {
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
   tracepoint(librbd, snap_set_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only, snap_name);
+  // 空名称恢复当前版本，指定的非空名称不存在时返回查找错误。
   int r = librbd::api::Image<>::snap_set(
     ictx, cls::rbd::UserSnapshotNamespace(), snap_name);
   tracepoint(librbd, snap_set_exit, r);
   return r;
 }
 
+// 用快照标识切换读视图，等待状态机完成后返回状态。
 extern "C" int rbd_snap_set_by_id(rbd_image_t image, uint64_t snap_id)
 {
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
@@ -6151,23 +6387,27 @@ extern "C" int rbd_break_lock(rbd_image_t image, const char *client,
 }
 
 /* I/O */
+// 从镜像字节偏移同步读取到连续内存，返回实际字节数或负错误码。
 extern "C" ssize_t rbd_read(rbd_image_t image, uint64_t ofs, size_t len,
 			    char *buf)
 {
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
   tracepoint(librbd, read_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only, ofs, len);
+  // 将地址和容量一起交给读结果对象，由它按逻辑位置组装对象片段。
   int r = librbd::api::Io<>::read(
     *ictx, ofs, len, librbd::io::ReadResult{buf, len}, 0);
   tracepoint(librbd, read_exit, r);
   return r;
 }
 
+// 带访问提示读取到调用方提供的连续缓冲区。
 extern "C" ssize_t rbd_read2(rbd_image_t image, uint64_t ofs, size_t len,
 			      char *buf, int op_flags)
 {
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
   tracepoint(librbd, read2_enter, ictx, ictx->name.c_str(),
 	      ictx->snap_name.c_str(), ictx->read_only, ofs, len, op_flags);
+  // 指定操作标志随读请求下传，等待汇总完成后才能消费结果。
   int r = librbd::api::Io<>::read(
     *ictx, ofs, len, librbd::io::ReadResult{buf, len}, op_flags);
   tracepoint(librbd, read_exit, r);
@@ -6175,30 +6415,36 @@ extern "C" ssize_t rbd_read2(rbd_image_t image, uint64_t ofs, size_t len,
 }
 
 
+// 分批回调镜像数据并返回累计读取量。
 extern "C" int64_t rbd_read_iterate(rbd_image_t image, uint64_t ofs, size_t len,
 				    int (*cb)(uint64_t, size_t, const char *, void *),
 				    void *arg)
 {
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
   tracepoint(librbd, read_iterate_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only, ofs, len);
+  // 内部按条带周期截取每批范围，回调偏移从本次请求起点的零开始。
   int64_t r = librbd::read_iterate(ictx, ofs, len, cb, arg);
   tracepoint(librbd, read_iterate_exit, r);
   return r;
 }
 
+// 使用 64 位长度迭代读取，只向调用方返回最终状态。
 extern "C" int rbd_read_iterate2(rbd_image_t image, uint64_t ofs, uint64_t len,
 				 int (*cb)(uint64_t, size_t, const char *, void *),
 				 void *arg)
 {
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
   tracepoint(librbd, read_iterate2_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only, ofs, len);
+  // 按批等待读取再调用用户函数，任一批出错即结束。
   int64_t r = librbd::read_iterate(ictx, ofs, len, cb, arg);
+  // 丢弃正的累计字节数，保留读错误或回调返回的负值。
   if (r > 0)
     r = 0;
   tracepoint(librbd, read_iterate2_exit, r);
   return (int)r;
 }
 
+// 从指定用户快照开始枚举镜像变化，默认包括父镜像且不强制整对象报告。
 extern "C" int rbd_diff_iterate(rbd_image_t image,
 				const char *fromsnapname,
 				uint64_t ofs, uint64_t len,
@@ -6209,18 +6455,24 @@ extern "C" int rbd_diff_iterate(rbd_image_t image,
   tracepoint(librbd, diff_iterate_enter, ictx, ictx->name.c_str(),
              ictx->snap_name.c_str(), ictx->read_only, fromsnapname, ofs, len,
              true, false);
+  // 未指定起始快照时从初始状态比较。
   uint64_t from_snap_id = 0;
+  // 给出名称才需要查询快照映射。
   if (fromsnapname != nullptr) {
+    // 共享锁覆盖名称查找，防止刷新同时修改映射，离开分支即释放。
     std::shared_lock image_locker{ictx->image_lock};
+    // 按用户命名空间解析标识，未命中时传递无快照哨兵值。
     from_snap_id = ictx->get_snap_id(cls::rbd::UserSnapshotNamespace(),
                                      fromsnapname);
   }
+  // 遍历器先发内部刷新使之前的写入可见，再检查差异并回调。
   int r = librbd::api::DiffIterate<>::diff_iterate(ictx, from_snap_id, ofs,
                                                    len, true, false, cb, arg);
   tracepoint(librbd, diff_iterate_exit, r);
   return r;
 }
 
+// 由调用方决定是否考虑父镜像以及是否报告整个变化对象。
 extern "C" int rbd_diff_iterate2(rbd_image_t image, const char *fromsnapname,
                                 uint64_t ofs, uint64_t len,
                                 uint8_t include_parent, uint8_t whole_object,
@@ -6231,12 +6483,17 @@ extern "C" int rbd_diff_iterate2(rbd_image_t image, const char *fromsnapname,
   tracepoint(librbd, diff_iterate_enter, ictx, ictx->name.c_str(),
             ictx->snap_name.c_str(), ictx->read_only, fromsnapname, ofs, len,
             include_parent != 0, whole_object != 0);
+  // 起始标识为零时不依赖已有的起点快照。
   uint64_t from_snap_id = 0;
+  // 显式给出名称时覆盖默认起点。
   if (fromsnapname != nullptr) {
+    // 只保护快照表读取，避免持锁等待遍历器刷新或执行用户回调。
     std::shared_lock image_locker{ictx->image_lock};
+    // 将名称转换为后续版本比较所用的数值标识。
     from_snap_id = ictx->get_snap_id(cls::rbd::UserSnapshotNamespace(),
                                      fromsnapname);
   }
+  // 两个字节选项按非零为真传给差异遍历器。
   int r = librbd::api::DiffIterate<>::diff_iterate(ictx, from_snap_id,
                                                    ofs, len, include_parent,
                                                    whole_object, cb, arg);
@@ -6244,24 +6501,29 @@ extern "C" int rbd_diff_iterate2(rbd_image_t image, const char *fromsnapname,
   return r;
 }
 
+// 已知起始快照标识时直接按位标志配置差异遍历。
 extern "C" int rbd_diff_iterate3(rbd_image_t image, uint64_t from_snap_id,
                                  uint64_t ofs, uint64_t len, uint32_t flags,
                                  int (*cb)(uint64_t, size_t, int, void *),
                                  void *arg)
 {
+  // 只接受纳入父镜像与整对象报告两位，其余位在遍历前就报错。
   if ((flags & ~(RBD_DIFF_ITERATE_FLAG_INCLUDE_PARENT |
                  RBD_DIFF_ITERATE_FLAG_WHOLE_OBJECT)) != 0) {
     return -EINVAL;
   }
 
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
+  // 分别提取来源范围与报告粒度，两个选项可同时开启。
   bool include_parent = flags & RBD_DIFF_ITERATE_FLAG_INCLUDE_PARENT;
   bool whole_object = flags & RBD_DIFF_ITERATE_FLAG_WHOLE_OBJECT;
+  // 将版本和区间交给遍历器，向上返回刷新、校验或遍历的结果。
   return librbd::api::DiffIterate<>::diff_iterate(ictx, from_snap_id,
                                                   ofs, len, include_parent,
                                                   whole_object, cb, arg);
 }
 
+// 同步写入调用方指定的连续字节范围。
 extern "C" ssize_t rbd_write(rbd_image_t image, uint64_t ofs, size_t len,
 			     const char *buf)
 {
@@ -6269,12 +6531,15 @@ extern "C" ssize_t rbd_write(rbd_image_t image, uint64_t ofs, size_t len,
   tracepoint(librbd, write_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only, ofs, len, buf);
 
   bufferlist bl;
+  // 空完成指针强制复制，用户缓冲区无需为后续缓存持有而延长寿命。
   bl.push_back(create_write_raw(ictx, buf, len, nullptr));
+  // 移交副本并等待，成功返回裁剪后的请求长度，失败保留负错误码。
   int r = librbd::api::Io<>::write(*ictx, ofs, len, std::move(bl), 0);
   tracepoint(librbd, write_exit, r);
   return r;
 }
 
+// 同步写入时将操作提示与原始字节数据分别传递。
 extern "C" ssize_t rbd_write2(rbd_image_t image, uint64_t ofs, size_t len,
 			      const char *buf, int op_flags)
 {
@@ -6283,29 +6548,35 @@ extern "C" ssize_t rbd_write2(rbd_image_t image, uint64_t ofs, size_t len,
 	      ictx->snap_name.c_str(), ictx->read_only, ofs, len, buf, op_flags);
 
   bufferlist bl;
+  // 即使调用方给出缓存提示，同步路径仍复制输入数据。
   bl.push_back(create_write_raw(ictx, buf, len, nullptr));
+  // 内部先按镜像大小裁剪，再以相同操作标志提交异步写并等待。
   int r = librbd::api::Io<>::write(*ictx, ofs, len, std::move(bl), op_flags);
   tracepoint(librbd, write_exit, r);
   return r;
 }
 
 
+// 同步丢弃一段镜像数据，按接口返回类型限制可请求的长度。
 extern "C" int rbd_discard(rbd_image_t image, uint64_t ofs, uint64_t len)
 {
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
   tracepoint(librbd, discard_enter, ictx, ictx->name.c_str(),
              ictx->snap_name.c_str(), ictx->read_only, ofs, len);
+  // 若原始字节数超出整数上限，直接拒绝以免返回长度溢出。
   if (len > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
     tracepoint(librbd, discard_exit, -EINVAL);
     return -EINVAL;
   }
 
+  // 下层按对象内的丢弃粒度调整范围，成功返回值不能用来统计实际回收量。
   int r = librbd::api::Io<>::discard(
     *ictx, ofs, len, ictx->discard_granularity_bytes);
   tracepoint(librbd, discard_exit, r);
   return r;
 }
 
+// 将给定模式重复写满目标范围，模式长度与目标总字节数分别指定。
 extern "C" ssize_t rbd_writesame(rbd_image_t image, uint64_t ofs, size_t len,
                                  const char *buf, size_t data_len, int op_flags)
 {
@@ -6313,34 +6584,43 @@ extern "C" ssize_t rbd_writesame(rbd_image_t image, uint64_t ofs, size_t len,
   tracepoint(librbd, writesame_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(),
              ictx->read_only, ofs, len, data_len == 0 ? NULL : buf, data_len, op_flags);
 
+  // 先排除零除数，再校验整次重复和同步返回值的长度上限。
   if (data_len == 0 || len % data_len ||
       len > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
     tracepoint(librbd, writesame_exit, -EINVAL);
     return -EINVAL;
   }
 
+  // 由镜像配置决定是否允许把全零模式转为写零请求。
   bool discard_zero = ictx->config.get_val<bool>("rbd_discard_on_zeroed_write_same");
+  // 开关打开才检查一个模式的全部字节，无需扫描展开后的范围。
   if (discard_zero && mem_is_zero(buf, data_len)) {
+    // 以零置备标志发起写零，允许通过局部丢弃清零。
     int r = librbd::api::Io<>::write_zeroes(*ictx, ofs, len, 0, op_flags);
     tracepoint(librbd, writesame_exit, r);
     return r;
   }
 
   bufferlist bl;
+  // 普通路径仅复制一份模式，避免分配与目标范围等长的输入。
   bl.push_back(create_write_raw(ictx, buf, data_len, nullptr));
+  // 传入完整目标长度，交由下层按对象范围组织重复数据。
   int r = librbd::api::Io<>::write_same(
     *ictx, ofs, len, std::move(bl), op_flags);
   tracepoint(librbd, writesame_exit, r);
   return r;
 }
 
+// 同步写零允许指定厚置备，成功返回裁剪后的长度。
 extern "C" ssize_t rbd_write_zeroes(rbd_image_t image, uint64_t ofs, size_t len,
                                     int zero_flags, int op_flags)
 {
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
+  // 下层区分置备标志与访问提示，未支持的置备位会产生参数错误。
   return librbd::api::Io<>::write_zeroes(*ictx, ofs, len, zero_flags, op_flags);
 }
 
+// 同步比较并写入，比较失败时可通过输出指针取得镜像内的失配字节位置。
 extern "C" ssize_t rbd_compare_and_write(rbd_image_t image,
                                          uint64_t ofs, size_t len,
                                          const char *cmp_buf,
@@ -6354,26 +6634,33 @@ extern "C" ssize_t rbd_compare_and_write(rbd_image_t image,
              len, cmp_buf, buf, op_flags);
 
   bufferlist cmp_bl;
+  // 保存期望的旧内容，比较范围与写入范围等长。
   cmp_bl.push_back(create_write_raw(ictx, cmp_buf, len, nullptr));
   bufferlist bl;
+  // 独立复制替换内容，只有比较通过才能写入。
   bl.push_back(create_write_raw(ictx, buf, len, nullptr));
 
+  // 将两份数据作为同一笔条件写提交，对象比较失配时返回负的 EILSEQ。
   int r = librbd::api::Io<>::compare_and_write(
     *ictx, ofs, len, std::move(cmp_bl), std::move(bl), mismatch_off, op_flags);
   tracepoint(librbd, compare_and_write_exit, r);
   return r;
 }
 
+// 创建用于一次异步请求的公开完成句柄。
 extern "C" int rbd_aio_create_completion(void *cb_arg,
 					 rbd_callback_t complete_cb,
 					 rbd_completion_t *c)
 {
+  // 绑定调用方参数和可选回调，内部另有对象保存计数与结果。
   librbd::RBD::AioCompletion *rbd_comp =
     new librbd::RBD::AioCompletion(cb_arg, complete_cb);
+  // C 句柄指向公开包装对象，后续由调用方释放。
   *c = (rbd_completion_t) rbd_comp;
   return 0;
 }
 
+// 提交一段连续内存的异步写，用户应在完成后再复用源内存。
 extern "C" int rbd_aio_write(rbd_image_t image, uint64_t off, size_t len,
 			     const char *buf, rbd_completion_t c)
 {
@@ -6381,15 +6668,20 @@ extern "C" int rbd_aio_write(rbd_image_t image, uint64_t off, size_t len,
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
   tracepoint(librbd, aio_write_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only, off, len, buf, comp->pc);
 
+  // 取出内部完成对象，使借用的缓冲区和对象写入共用待完成计数。
   auto aio_completion = get_aio_completion(comp);
   bufferlist bl;
+  // 镜像禁用零拷贝时先复制，否则用释放回调跟踪用户内存。
   bl.push_back(create_write_raw(ictx, buf, len, aio_completion));
+  // 数据池有效时从镜像分派入口提交，快照或只读视图的写入会经完成对象报错。
   librbd::api::Io<>::aio_write(
     *ictx, aio_completion, off, len, std::move(bl), 0, true);
   tracepoint(librbd, aio_write_exit, 0);
+  // 返回零仅表示已接收，不能据此认定写入已落盘。
   return 0;
 }
 
+// 为异步连续写附加操作标志，完成结果仍通过原句柄传回。
 extern "C" int rbd_aio_write2(rbd_image_t image, uint64_t off, size_t len,
 			      const char *buf, rbd_completion_t c, int op_flags)
 {
@@ -6400,13 +6692,17 @@ extern "C" int rbd_aio_write2(rbd_image_t image, uint64_t off, size_t len,
 
   auto aio_completion = get_aio_completion(comp);
   bufferlist bl;
+  // 将用户内存是否可借用交给镜像策略决定。
   bl.push_back(create_write_raw(ictx, buf, len, aio_completion));
+  // 常规写分片后可由对象缓存接管，允许积压脏数据时写完成与后台回写可分开。
   librbd::api::Io<>::aio_write(
     *ictx, aio_completion, off, len, std::move(bl), op_flags, true);
   tracepoint(librbd, aio_write_exit, 0);
+  // 此处只报告提交状态，已注册通知的镜像可在完成后轮询结果。
   return 0;
 }
 
+// 把调用方预先计算的校验值与异步写入的数据一同传下去。
 extern "C" int rbd_aio_write_with_crc32c(rbd_image_t image, uint64_t off,
                                          size_t len, const char *buf,
                                          uint32_t precomputed_crc32c,
@@ -6416,17 +6712,22 @@ extern "C" int rbd_aio_write_with_crc32c(rbd_image_t image, uint64_t off,
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
 
   auto aio_completion = get_aio_completion(comp);
+  // 先取得实际要交给请求的底层存储，以便在其上记录校验值。
   auto raw = create_write_raw(ictx, buf, len, aio_completion);
   // store with initial value -1
+  // 缓存键覆盖缓冲区内从零开始的整段字节，此处不重新计算或核验校验值。
   raw->set_crc(std::make_pair(0, len),
                std::make_pair(-1, precomputed_crc32c));
   bufferlist bl;
+  // 移动同一份底层存储，保留其关联的校验信息。
   bl.push_back(std::move(raw));
+  // 后续仍按普通异步写进行镜像范围检查和对象分派。
   librbd::api::Io<>::aio_write(
     *ictx, aio_completion, off, len, std::move(bl), op_flags, true);
   return 0;
 }
 
+// 将多个内存段顺序写入从指定偏移开始的一段连续镜像空间。
 extern "C" int rbd_aio_writev(rbd_image_t image, const struct iovec *iov,
                               int iovcnt, uint64_t off, rbd_completion_t c)
 {
@@ -6434,28 +6735,35 @@ extern "C" int rbd_aio_writev(rbd_image_t image, const struct iovec *iov,
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
 
   size_t len;
+  // 先核对段数和累计长度，失败时尚未借用用户内存。
   int r = get_iovec_length(iov, iovcnt, len);
 
   tracepoint(librbd, aio_write_enter, ictx, ictx->name.c_str(),
              ictx->snap_name.c_str(), ictx->read_only, off, len, NULL,
              comp->pc);
 
+  // 只有校验通过才提交，失败由本函数直接返回且不会安排完成回调。
   if (r == 0) {
     auto aio_completion = get_aio_completion(comp);
+    // 所有借用段共用同一完成对象，释放一个段只撤销它自己的占用。
     auto bl = iovec_to_bufferlist(ictx, iov, iovcnt, aio_completion);
+    // 提交一段连续镜像范围，镜像请求按条带映射后的对象片段数追加完成计数。
     librbd::api::Io<>::aio_write(
       *ictx, aio_completion, off, len, std::move(bl), 0, true);
   }
   tracepoint(librbd, aio_write_exit, r);
+  // 返回向量校验状态，实际写入结果需从完成句柄获取。
   return r;
 }
 
+// 异步读取到连续内存，完成前调用方须保持目标缓冲区有效。
 extern "C" int rbd_aio_read(rbd_image_t image, uint64_t off, size_t len,
 			    char *buf, rbd_completion_t c)
 {
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
   tracepoint(librbd, aio_read_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only, off, len, buf, comp->pc);
+  // 读结果对象保存地址和容量，成功汇总后才把按偏移组装的数据交给用户。
   librbd::api::Io<>::aio_read(
     *ictx, get_aio_completion(comp), off, len, librbd::io::ReadResult{buf, len},
     0, true);
@@ -6463,6 +6771,7 @@ extern "C" int rbd_aio_read(rbd_image_t image, uint64_t off, size_t len,
   return 0;
 }
 
+// 以调用方提供的访问提示发起异步读。
 extern "C" int rbd_aio_read2(rbd_image_t image, uint64_t off, size_t len,
 			      char *buf, rbd_completion_t c, int op_flags)
 {
@@ -6470,6 +6779,7 @@ extern "C" int rbd_aio_read2(rbd_image_t image, uint64_t off, size_t len,
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
   tracepoint(librbd, aio_read2_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(),
 	      ictx->read_only, off, len, buf, comp->pc, op_flags);
+  // 传递目标地址和操作标志，实际读取长度由完成对象报告。
   librbd::api::Io<>::aio_read(
     *ictx, get_aio_completion(comp), off, len, librbd::io::ReadResult{buf, len},
     op_flags, true);
@@ -6477,6 +6787,7 @@ extern "C" int rbd_aio_read2(rbd_image_t image, uint64_t off, size_t len,
   return 0;
 }
 
+// 将一段连续镜像数据依次填入调用方提供的多个内存段。
 extern "C" int rbd_aio_readv(rbd_image_t image, const struct iovec *iov,
                              int iovcnt, uint64_t off, rbd_completion_t c)
 {
@@ -6484,52 +6795,64 @@ extern "C" int rbd_aio_readv(rbd_image_t image, const struct iovec *iov,
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
 
   size_t len;
+  // 以容量总和作为镜像读取长度，拒绝空向量或长度回绕。
   int r = get_iovec_length(iov, iovcnt, len);
 
   tracepoint(librbd, aio_read_enter, ictx, ictx->name.c_str(),
              ictx->snap_name.c_str(), ictx->read_only, off, len, NULL,
              comp->pc);
+  // 校验失败时跳过读请求构造，调用方直接取得错误。
   if (r == 0) {
     librbd::io::ReadResult read_result;
+    // 只有一段时可直接保存目标地址和长度，无需保留描述符数组。
     if (iovcnt == 1) {
       read_result = librbd::io::ReadResult(
         static_cast<char *>(iov[0].iov_base), iov[0].iov_len);
     } else {
+      // 多段路径保存数组指针，描述符及其指向的内存都须保留到完成。
       read_result = librbd::io::ReadResult(iov, iovcnt);
     }
+    // 只提交一次镜像读，汇总成功后按数组顺序分配实际读出的字节。
     librbd::api::Io<>::aio_read(
       *ictx, get_aio_completion(comp), off, len, std::move(read_result), 0,
       true);
   }
   tracepoint(librbd, aio_read_exit, r);
+  // 此处返回的是向量检查结果，读错误另由完成对象传回。
   return r;
 }
 
+// 同步等待用户刷新完成，成功返回零。
 extern "C" int rbd_flush(rbd_image_t image)
 {
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
   tracepoint(librbd, flush_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only);
+  // 内部用独立完成对象等待刷新，向调用方传回分派链的错误。
   int r = librbd::api::Io<>::flush(*ictx);
   tracepoint(librbd, flush_exit, r);
   return r;
 }
 
+// 异步提交用户刷新，完成状态需从传入的句柄取得。
 extern "C" int rbd_aio_flush(rbd_image_t image, rbd_completion_t c)
 {
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
   tracepoint(librbd, aio_flush_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only, comp->pc);
+  // 若启用了镜像事件通知，刷新结束后也能轮询到该句柄。
   librbd::api::Io<>::aio_flush(*ictx, get_aio_completion(comp), true);
   tracepoint(librbd, aio_flush_exit, 0);
   return 0;
 }
 
+// 异步丢弃指定范围，长度无需塞进本函数的整数返回值。
 extern "C" int rbd_aio_discard(rbd_image_t image, uint64_t off, uint64_t len,
 			       rbd_completion_t c)
 {
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
   tracepoint(librbd, aio_discard_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only, off, len, comp->pc);
+  // 传递镜像配置的字节粒度，实际对象范围可以因对齐而缩小。
   librbd::api::Io<>::aio_discard(
     *ictx,  get_aio_completion(comp), off, len,
     ictx->discard_granularity_bytes, true);
@@ -6537,6 +6860,7 @@ extern "C" int rbd_aio_discard(rbd_image_t image, uint64_t off, uint64_t len,
   return 0;
 }
 
+// 异步重复写只需提供一份模式及要覆盖的总字节数。
 extern "C" int rbd_aio_writesame(rbd_image_t image, uint64_t off, size_t len,
                                  const char *buf, size_t data_len, rbd_completion_t c,
                                  int op_flags)
@@ -6547,28 +6871,36 @@ extern "C" int rbd_aio_writesame(rbd_image_t image, uint64_t off, size_t len,
              ictx->read_only, off, len, data_len == 0 ? NULL : buf, data_len, comp->pc,
              op_flags);
 
+  // 拒绝空模式或不能完整重复的范围，失败时没有异步请求需要等待。
   if (data_len == 0 || len % data_len) {
     tracepoint(librbd, aio_writesame_exit, -EINVAL);
     return -EINVAL;
   }
 
+  // 先读取全零模式转换设置，关闭时免去内容扫描。
   bool discard_zero = ictx->config.get_val<bool>("rbd_discard_on_zeroed_write_same");
+  // 模式全零且允许转换时，后续不再需要保留用户模式指针。
   if (discard_zero && mem_is_zero(buf, data_len)) {
+    // 通过同一完成句柄提交非厚置备写零，允许清零不足普通丢弃粒度的片段。
     librbd::api::Io<>::aio_write_zeroes(
       *ictx, get_aio_completion(comp), off, len, 0, op_flags, true);
     tracepoint(librbd, aio_writesame_exit, 0);
+    // 写零已接管完成通知，提前返回以免重复提交。
     return 0;
   }
 
   auto aio_completion = get_aio_completion(comp);
   bufferlist bl;
+  // 只包装模式本身，借用时其生命周期受这笔异步请求约束。
   bl.push_back(create_write_raw(ictx, buf, data_len, aio_completion));
+  // 将模式和目标总长度分开交给重复写分派。
   librbd::api::Io<>::aio_write_same(
     *ictx, aio_completion, off, len, std::move(bl), op_flags, true);
   tracepoint(librbd, aio_writesame_exit, 0);
   return 0;
 }
 
+// 异步写零允许调用方选择是否要求厚置备。
 extern "C" int rbd_aio_write_zeroes(rbd_image_t image, uint64_t off, size_t len,
                                     rbd_completion_t c, int zero_flags,
                                     int op_flags)
@@ -6576,11 +6908,13 @@ extern "C" int rbd_aio_write_zeroes(rbd_image_t image, uint64_t off, size_t len,
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
 
+  // 置零标志由下层校验，未知标志经完成对象报告参数错误。
   librbd::api::Io<>::aio_write_zeroes(*ictx, get_aio_completion(comp), off, len,
                                       zero_flags, op_flags, true);
   return 0;
 }
 
+// 将等长的期望内容和替换内容作为一次异步条件写提交。
 extern "C" ssize_t rbd_aio_compare_and_write(rbd_image_t image, uint64_t off,
                                              size_t len, const char *cmp_buf,
                                              const char *buf, rbd_completion_t c,
@@ -6592,11 +6926,15 @@ extern "C" ssize_t rbd_aio_compare_and_write(rbd_image_t image, uint64_t off,
   tracepoint(librbd, aio_compare_and_write_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(),
 	      ictx->read_only, off, len, cmp_buf, buf, comp->pc, op_flags);
 
+  // 两份输入共用一个完成对象，以便同时跟踪各自的内存占用。
   auto aio_completion = get_aio_completion(comp);
   bufferlist cmp_bl;
+  // 先包装比较数据，借用时直到下层不再引用它才能解除占用。
   cmp_bl.push_back(create_write_raw(ictx, cmp_buf, len, aio_completion));
   bufferlist bl;
+  // 替换数据另占一段，即使比较失败也要等借用引用释放。
   bl.push_back(create_write_raw(ictx, buf, len, aio_completion));
+  // 保留可选的失配位置指针，末参关闭事件通知，调用方仍可等待或使用回调。
   librbd::api::Io<>::aio_compare_and_write(
     *ictx, aio_completion, off, len, std::move(cmp_bl), std::move(bl),
     mismatch_off, op_flags, false);
@@ -6605,6 +6943,7 @@ extern "C" ssize_t rbd_aio_compare_and_write(rbd_image_t image, uint64_t off,
   return 0;
 }
 
+// 比较向量与写向量可以有不同的分段方式，但必须覆盖相同的总字节数。
 extern "C" ssize_t rbd_aio_compare_and_writev(rbd_image_t image,
                                               uint64_t off,
                                               const struct iovec *cmp_iov,
@@ -6619,55 +6958,72 @@ extern "C" ssize_t rbd_aio_compare_and_writev(rbd_image_t image,
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
 
   size_t cmp_len;
+  // 先核对比较向量，尚未构造任何可能借用用户内存的缓冲区。
   int r = get_iovec_length(cmp_iov, cmp_iovcnt, cmp_len);
 
   tracepoint(librbd, aio_compare_and_write_enter, ictx, ictx->name.c_str(),
              ictx->snap_name.c_str(), ictx->read_only, off, cmp_len, NULL, NULL,
              comp->pc, op_flags);
+  // 比较向量非法时立即返回，避免继续访问写向量。
   if (r != 0) {
     tracepoint(librbd, aio_compare_and_write_exit, r);
     return r;
   }
 
   size_t write_len;
+  // 对替换数据单独累计长度，防止第二组向量发生整数回绕。
   r = get_iovec_length(iov, iovcnt, write_len);
+  // 写向量校验失败也在提交前返回，无需等待完成通知。
   if (r != 0) {
     tracepoint(librbd, aio_compare_and_write_exit, r);
     return r;
   }
+  // 只比较总字节数，无需逐项匹配两组描述符的边界。
   if (cmp_len != write_len) {
     tracepoint(librbd, aio_compare_and_write_exit, -EINVAL);
     return -EINVAL;
   }
 
+  // 通过全部入口检查后才开始登记两组缓冲区的占用。
   auto aio_completion = get_aio_completion(comp);
+  // 按比较向量的顺序串接期望内容。
   auto cmp_bl = iovec_to_bufferlist(ictx, cmp_iov, cmp_iovcnt, aio_completion);
+  // 按写向量自身的顺序串接替换内容，共用同一完成计数。
   auto bl = iovec_to_bufferlist(ictx, iov, iovcnt, aio_completion);
+  // 总长相等仍可能跨条带单元，下层会通过完成对象返回参数错误。
   librbd::api::Io<>::aio_compare_and_write(*ictx, aio_completion, off, cmp_len,
                                            std::move(cmp_bl), std::move(bl),
                                            mismatch_off, op_flags, false);
 
   tracepoint(librbd, aio_compare_and_write_exit, 0);
+  // 此处的零只说明两组输入已被接受，比较是否通过要看最终结果。
   return 0;
 }
 
+// 同步使此镜像的缓存失效，调用方可据返回码判断是否完成。
 extern "C" int rbd_invalidate_cache(rbd_image_t image)
 {
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
   tracepoint(librbd, invalidate_cache_enter, ictx, ictx->name.c_str(), ictx->snap_name.c_str(), ictx->read_only);
+  // 内部先刷新镜像状态再等待各层失效，必要时还要等待缓存插件丢弃数据。
   int r = librbd::invalidate_cache(ictx);
   tracepoint(librbd, invalidate_cache_exit, r);
   return r;
 }
 
+// 从镜像的事件队列批量取回公开完成句柄。
 extern "C" int rbd_poll_io_events(rbd_image_t image, rbd_completion_t *comps, int numcomp)
 {
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
+  // 临时数组按调用方给出的正容量保存内部指针。
   librbd::io::AioCompletion *cs[numcomp];
   tracepoint(librbd, poll_io_events_enter, ictx, numcomp);
+  // 非阻塞弹出至多指定数量的事件，返回值是事件数或参数错误。
   int r = librbd::poll_io_events(ictx, cs, numcomp);
   tracepoint(librbd, poll_io_events_exit, r);
+  // 没有取到事件时保持调用方的输出数组不变。
   if (r > 0) {
+    // 仅转换实际弹出的条目，每项结果仍需通过对应完成句柄查询。
     for (int i = 0; i < r; ++i)
       comps[i] = cs[i]->rbd_comp;
   }
@@ -7034,30 +7390,35 @@ extern "C" int rbd_update_unwatch(rbd_image_t image, uint64_t handle)
   return r;
 }
 
+// 查询请求完成标志，返回真并不表示操作成功。
 extern "C" int rbd_aio_is_complete(rbd_completion_t c)
 {
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
   return comp->is_complete();
 }
 
+// 阻塞等待完成通知，等待返回零后仍要单独读取操作结果。
 extern "C" int rbd_aio_wait_for_complete(rbd_completion_t c)
 {
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
   return comp->wait_for_complete();
 }
 
+// 读取完成对象保存的结果，异步读成功时可取得实际读取字节数。
 extern "C" ssize_t rbd_aio_get_return_value(rbd_completion_t c)
 {
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
   return comp->get_return_value();
 }
 
+// 取回创建句柄时绑定的用户参数，便于轮询方定位原始请求。
 extern "C" void *rbd_aio_get_arg(rbd_completion_t c)
 {
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
   return comp->get_arg();
 }
 
+// 归还内部引用并销毁公开包装对象，调用方此后不得再使用该句柄。
 extern "C" void rbd_aio_release(rbd_completion_t c)
 {
   librbd::RBD::AioCompletion *comp = (librbd::RBD::AioCompletion *)c;
