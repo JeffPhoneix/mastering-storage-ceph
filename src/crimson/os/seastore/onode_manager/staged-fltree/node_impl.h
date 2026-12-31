@@ -115,7 +115,7 @@ class NodeImpl {
   virtual eagain_ifuture<NodeExtentMutable> rebuild_extent(context_t) = 0;
   // 将区间交给当前事务移除，调用者负责维护树上的引用。
   virtual eagain_ifuture<> retire_extent(context_t) = 0;
-  // 转为最右节点时返回被移到尾槽的原位置。
+  // 转为层尾时，内部节点返回被提升子地址的原位置，叶节点返回末尾哨兵。
   virtual search_position_t make_tail() = 0;
 
   virtual node_stats_t get_stats() const = 0;

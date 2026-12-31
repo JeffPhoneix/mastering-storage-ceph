@@ -17,7 +17,7 @@ NodeExtentManagerURef NodeExtentManager::create_dummy(bool is_sync)
   }
 }
 
-// 集合树在创建时绑定本分片的事务管理器，后续操作再传入各自的事务。
+// tree_for 首次访问集合时创建后端，创建后端本身不会分配树根。
 NodeExtentManagerURef NodeExtentManager::create_seastore(
     TransactionManager &tm,
     coll_t cid,

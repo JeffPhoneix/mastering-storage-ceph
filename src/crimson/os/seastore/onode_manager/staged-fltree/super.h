@@ -88,7 +88,7 @@ class Super {
   }
 
  protected:
-  // 保存借用关系并在加载或新建根之前登记入口。
+  // 加载时先登记入口，Node::load_root 的回调暂持它，读根成功后再交给根节点。
   Super(Transaction& t, RootNodeTracker& tracker)
       : t{t}, tracker{tracker} {
     tracker.do_track_super(t, *this);
@@ -166,6 +166,7 @@ inline RootNodeTrackerURef RootNodeTracker::create(bool read_isolated) {
   if (read_isolated) {
     return RootNodeTrackerURef(new RootNodeTrackerIsolated());
   } else {
+    // Dummy 后端只有一个共享入口，查根时忽略事务身份。
     return RootNodeTrackerURef(new RootNodeTrackerShared());
   }
 }

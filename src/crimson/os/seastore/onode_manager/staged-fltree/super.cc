@@ -14,7 +14,7 @@ Ref<Node> RootNodeTrackerIsolated::get_root(Transaction& t) const
   if (iter == tracked_supers.end()) {
     return nullptr;
   } else {
-    // 将入口借出的根指针转成引用，供调用方跨异步操作持有。
+    // 入口必须已绑定根才能取得强引用，这里不会等待同一事务中尚未完成的加载。
     return iter->second->get_p_root();
   }
 }

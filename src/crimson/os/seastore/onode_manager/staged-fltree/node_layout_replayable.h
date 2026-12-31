@@ -16,7 +16,7 @@ namespace crimson::os::seastore::onode {
  * also replayable. Used by NodeExtentAccessorT at runtime and by
  * DeltaRecorderT during replay.
  */
-// 把单块内可重复执行的修改集中在这里，在线路径和恢复路径共享实现。
+// 在线修改和重放共用单块操作，重放每一步都依赖此前操作留下的布局。
 template <typename FieldType, node_type_t NODE_TYPE>
 struct NodeLayoutReplayableT {
   // 节点首段视图确定头部和槽的实际解释方式。

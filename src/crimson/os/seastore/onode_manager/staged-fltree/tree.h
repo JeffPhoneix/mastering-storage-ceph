@@ -138,7 +138,7 @@ class Btree {
     template <bool FORCE_MERGE = false>
     eagain_ifuture<Cursor> erase(Transaction& t) {
       assert(!is_end());
-      // 让原跟踪对象跨越异步删除，完成时可核对其失效状态。
+      // 副本保活底层游标，回调还通过 this 访问原句柄，调用方须保留它直到完成。
       auto this_obj = *this;
       // 传入真值要求底层在删除后定位下一条记录。
       return p_cursor->erase<FORCE_MERGE>(p_tree->get_context(t), true
@@ -329,7 +329,7 @@ class Btree {
     }
     // 由值构造器提供类型魔数，与请求的载荷长度一起传入叶层。
     value_config_t vconf{value_builder.get_header_magic(), _vconf.payload_size};
-    // 保持键对象存活，直到异步查找和可能发生的分裂都结束。
+    // do_with 保活键直到查找和分裂结束，树和事务仍由调用方保活。
     return seastar::do_with(
       key_hobj_t{obj},
       [this, &t, vconf](auto& key) -> eagain_ifuture<std::pair<Cursor, bool>> {
@@ -340,7 +340,7 @@ class Btree {
           // 把根引用交给节点路径，查找定位后由游标维持节点关系。
           return root->insert(get_context(t), key, vconf, std::move(root));
         }).si_then([this](auto ret) {
-          // 重复键返回原游标和假值，调用者据此跳过新值初始化。
+          // 重复键返回原游标和假值，只有新增槽才需要调用方初始化 onode。
           auto& [cursor, success] = ret;
           return std::make_pair(Cursor(this, cursor), success);
         });
@@ -451,7 +451,7 @@ class Btree {
       // 命中后直接交付引用，保留已发生的事务内修改。
       return seastar::make_ready_future<Ref<Node>>(root);
     } else {
-      // 后端查不到集合时允许将空根传回查询接口。
+      // 加载续体先检查事务中断，只有正常返回的空根才表示集合未登记。
       return Node::load_root(get_context(t), *root_tracker);
     }
   }

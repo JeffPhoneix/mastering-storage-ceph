@@ -44,7 +44,7 @@ class NodeExtent : public LogicalChildNode {
     return do_get_mutable();
   }
 
-  // 记录器由区间持有，新分配的整块写入无需记录器。
+  // 返回区间持有的记录器，新块为空，稳定块可能保留重放用的空记录器。
   virtual DeltaRecorder* get_recorder() const = 0;
   // 后端接管记录器并返回本事务应继续访问的节点版本。
   virtual NodeExtentRef mutate(context_t, DeltaRecorderURef&&) = 0;
@@ -86,7 +86,7 @@ class NodeExtentManager {
     crimson::ct_error::invarg,
     crimson::ct_error::enoent,
     crimson::ct_error::erange>;
-  // 按逻辑地址取得事务可见的节点，调用方再按节点头解释内容。
+  // SeaStore 要求节点直接映射且未克隆，返回区间的逻辑地址须与请求一致。
   virtual read_iertr::future<NodeExtentRef> read_extent(
       Transaction&, laddr_t) = 0;
 
@@ -99,11 +99,11 @@ class NodeExtentManager {
   // 退役时可能找不到原映射，树层会把这种情况视为异常。
   using retire_iertr = base_iertr::extend<
     crimson::ct_error::enoent>;
-  // 将删除旧映射纳入事务，完成时仍需等待外层提交才能结算空间。
+  // SeaStore 要求映射引用计数减至零，提交回调才对退役集调用 mark_space_free。
   virtual retire_iertr::future<> retire_extent(
       Transaction&, NodeExtentRef) = 0;
 
-  // 集合不存在由空指针表达，不作为额外的读取错误。
+  // 普通集合未登记时返回空入口，读取失败仍走错误通道。
   using getsuper_iertr = base_iertr;
   // Returns null if the tree does not exist: its collection is not
   // registered (removed, or not created yet).

@@ -22,7 +22,7 @@ namespace crimson::os::seastore::onode {
  * Responsible to encode and decode delta, and apply delta for a specific node
  * layout.
  */
-// 按字段布局和节点角色固定增量格式，恢复时由原节点头选择相同实例。
+// 字段布局和节点角色决定增量格式，恢复时按节点头选择相同的模板特化。
 template <typename FieldType, node_type_t NODE_TYPE>
 class DeltaRecorderT final: public DeltaRecorder {
  public:
@@ -258,7 +258,7 @@ class DeltaRecorderT final: public DeltaRecorder {
         SUBDEBUG(seastore_onode, "update {} at {:#x} ...", *p_header_, value_header_offset);
         // 只把载荷子视图交给值重放器。
         auto payload_mut = p_header_->get_payload_mutable(mut);
-        // 用节点逻辑地址加载荷在整块内的偏移得到值地址。
+        // 将载荷在整块内的字节偏移加到节点逻辑地址上，得到值地址。
         auto value_addr = node.get_laddr() + payload_mut.get_node_offset();
         // 值类型负责消费自己的增量，返回后继续解码节点操作。
         get_value_replayer(p_header_->magic)->apply_value_delta(
@@ -466,7 +466,7 @@ class NodeExtentAccessorT {
       // 创建与当前值类型配套的记录器，并暂存其非拥有指针。
       auto ref_recorder = recorder_t::create_for_encode(c.vb);
       recorder = static_cast<recorder_t*>(ref_recorder.get());
-      // 后端取得本事务的可写版本并接管记录器所有权。
+      // SeaStore 将记录器移入可写副本，替换重放可能留下的空记录器。
       extent = extent->mutate(c, std::move(ref_recorder));
       // 后续修改都要追加到该副本的增量。
       state = nextent_state_t::MUTATION_PENDING;
@@ -658,10 +658,10 @@ class NodeExtentAccessorT {
     assert(!extent->is_initial_pending());
     // 保持原字节长度，使已有槽和相对偏移可以直接复制。
     auto alloc_size = get_length();
-    // 在同一事务按提示申请替代区间，成功前保留原引用。
+    // 分配期间仍持有原区间，外层合并回调持有左节点以保证 this 有效。
     return c.nm.alloc_extent(c.t, hint, alloc_size
     ).handle_error_interruptible(
-      // 分配异常沿可中断错误链处理，此处为输入输出错误指定断言处理器。
+      // 首个处理器已匹配并转发 I/O 错误，分配失败时不会进入换块回调。
       eagain_iertr::pass_further{},
       crimson::ct_error::input_output_error::assert_failure(
         "{} during allocate -- node_size={}, to_discard={}",
@@ -693,7 +693,7 @@ class NodeExtentAccessorT {
       // 等待旧映射的退役操作，外层仍需更新父节点并提交事务。
       return c.nm.retire_extent(c.t, to_discard
       ).handle_error_interruptible(
-        // 此时访问器已经换址，向上传递允许的错误，其余错误触发断言。
+        // 此时已换址，I/O 错误向上传递，映射缺失触发断言，这里不回切旧块。
         eagain_iertr::pass_further{},
         crimson::ct_error::assert_all(
           "{} during retire -- to_disgard={}, fresh={}",
@@ -711,10 +711,10 @@ class NodeExtentAccessorT {
     assert(!is_retired());
     // 移交之前保留地址，供异步失败时定位原区间。
     auto addr = extent->get_laddr();
-    // 移出引用即令访问器失效，物理空间结算还在提交路径上。
+    // 移出引用即令访问器失效，Node::retire 的回调仍持有节点直到退役结束。
     return c.nm.retire_extent(c.t, std::move(extent)
     ).handle_error_interruptible(
-      // 允许的错误继续上传，缺失映射等意外错误触发断言。
+      // I/O 错误交给调用方，缺失映射触发断言，均不在此重试。
       eagain_iertr::pass_further{},
       crimson::ct_error::assert_all("{} addr={}", FNAME, addr)
     );

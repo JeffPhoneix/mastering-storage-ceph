@@ -105,7 +105,7 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
     // 向本事务申请区间，地址提示仅用于引导分配。
     return c.nm.alloc_extent(c.t, hint, extent_size
     ).handle_error_interruptible(
-      // 沿用可中断的分配错误链，为输入输出错误提供带节点参数的断言处理器。
+      // 首个处理器已转发基础错误集中的 I/O 错误，失败时跳过节点头初始化。
       eagain_iertr::pass_further{},
       crimson::ct_error::input_output_error::assert_failure(
         "{} extent_size={}, is_level_tail={}, level={}",
@@ -942,7 +942,7 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
       SUBDEBUG(seastore_onode,
           "-- left trim/insert at insert_pos({}), insert_stage={} ...",
           insert_pos, insert_stage);
-      // 新键归左，记录并执行先截断再插入的组合操作。
+      // 新键归左，先截断再插入，只有修改副本才把两步编码为一条增量。
       p_value = extent.template split_insert_replayable<KEY_TYPE>(
           split_at, key, value, insert_pos, insert_stage, insert_size);
 #ifndef NDEBUG
@@ -1042,7 +1042,7 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
       }
       // 先核对预期旧地址，防止把其他子树的路由改掉。
       assert(p_value->value == src);
-      // 经访问器记录新地址与槽偏移并修改当前父块。
+      // 修改副本先记新地址和槽偏移，新分配的父块直接改槽。
       extent.update_child_addr_replayable(dst, const_cast<laddr_packed_t*>(p_value));
     } else {
       // 叶值不能作为子地址覆盖。

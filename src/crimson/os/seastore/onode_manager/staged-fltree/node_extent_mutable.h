@@ -63,7 +63,7 @@ class NodeExtentMutable {
     shift_absolute(get_write() + src_offset, len, offset);
   }
 
-  // 用同一字节填充目标范围，不能越过值载荷的末尾。
+  // 填充范围受当前视图限制，切到载荷子视图后不能覆盖值头。
   void set_absolute(void* dst, int value, extent_len_t len) {
     assert(is_safe(dst, len));
     std::memset(dst, value, len);
