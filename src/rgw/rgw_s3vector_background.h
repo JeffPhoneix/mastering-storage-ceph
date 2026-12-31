@@ -16,23 +16,34 @@ class DoutPrefixProvider;
 struct LanceDBSession;
 
 namespace rgw::s3vector {
+  // 桶命名空间同时提供缓存键和访问后端所需的租户信息。
   struct bucket_namespace_t;
 
+  // 用当前驱动启动进程内管理器，已有实例时返回假。
   bool init(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver);
+  // 等待后台线程退出后销毁管理器，尚未初始化时可直接调用。
   void shutdown();
+  // 重载时销毁旧实例，待扫描集合与会话缓存随之丢弃。
   void pause();
+  // 用传入的驱动重新启动后台处理，旧实例的内存状态不会恢复。
   void resume(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver);
   // update whenever vectors are added to an index (row_count = number of rows mutated)
+  // 写入后只登记待检查的表，返回真不代表已建好索引。
   bool notify_index_update(const DoutPrefixProvider* dpp, const bucket_namespace_t& ns, const std::string& bucket_name, const std::string& index_name, uint64_t row_count);
   // update whenever vectors are deleted from an index (row_count = number of keys deleted)
+  // 删除键与写入共用待检查集合，比例取自后端统计，未累计传入的键数。
   bool notify_index_delete(const DoutPrefixProvider* dpp, const bucket_namespace_t& ns, const std::string& bucket_name, const std::string& index_name, uint64_t row_count);
   // update whenever a index is removed
+  // 返回真只表示清理消息入队，已经派发的任务仍可继续。
   bool notify_index_remove(const DoutPrefixProvider* dpp, const bucket_namespace_t& ns, const std::string& bucket_name, const std::string& index_name);
   // get LanceDB session for a bucket, returns nullptr if session doesn't exist or manager is not initialized
+  // 命中时返回共享引用，调用方可在缓存移除后继续持有会话。
   std::shared_ptr<const LanceDBSession> get_session(const DoutPrefixProvider* dpp, const bucket_namespace_t& ns, const std::string& bucket_name);
   // notify manager for session creation
+  // 异步请求创建桶级会话，当前连接无需等待缓存填充。
   bool notify_session_create(const DoutPrefixProvider* dpp, const bucket_namespace_t& ns, const std::string& bucket_name);
   // notify manager for session deletion
+  // 请求移除缓存中的引用，队列已满或管理器不可用时返回假。
   bool notify_session_delete(const DoutPrefixProvider* dpp, const bucket_namespace_t& ns, const std::string& bucket_name);
 
   // ==========================================================================
