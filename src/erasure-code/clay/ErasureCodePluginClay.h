@@ -20,8 +20,10 @@
 
 #include "erasure-code/ErasureCodePlugin.h"
 
+// 注册表按插件名查到这个工厂，再为具体配置创建 Clay 实例。
 class ErasureCodePluginClay : public ceph::ErasureCodePlugin {
 public:
+  // 初始化失败时保留调用方原有引用，错误信息经输出流返回。
   int factory(const std::string& directory,
 	      ceph::ErasureCodeProfile &profile,
 	      ceph::ErasureCodeInterfaceRef *erasure_code,
