@@ -177,7 +177,7 @@ inline int get_storage_mode(const std::string& str, StorageMode& mode) {
   return -EINVAL;
 }
 
-// 该判断也决定是否需要额外检查普通桶的 S3 权限。
+// 仅 RGW 后端用此判断区分原生存储和需要另查普通桶权限的路径。
 inline bool uses_vector_bucket_storage(StorageMode mode) {
   return mode == StorageMode::VECTOR_BUCKET;
 }
@@ -454,7 +454,7 @@ struct put_vectors_t {
 // the parsing stops at the first invalid vector, with -EINVAL and a validation error.
 // in this case, fields of the request that follow the vectors are not read.
 // the number of vectors, and their dimension, are verified by put_vectors()
-// 解析失败时后续名称可能尚未读取，调用方应先检查返回值。
+// REST 在资源授权前解析载荷，遇到非法向量时可按错误列表回包，此时可能尚未读到桶名。
 int parse_put_vectors(const DoutPrefixProvider* dpp, std::string_view payload, put_vectors_t& request,
     std::vector<validation_error_t>& errors);
 
@@ -1033,15 +1033,15 @@ inline key_name_validation validate_declared_metadata_key_name(const std::string
 
 // 创建表、键索引和属性，字段问题经错误列表返回。
 int create_index(const VectorBucketConfig<create_index_t>& operation, rgw::sal::Driver* driver, const bucket_namespace_t& ns, DoutPrefixProvider* dpp, optional_yield y, std::vector<validation_error_t>& errors);
-// 验证数据后端可连接并可列举表，桶实体由调用方创建。
+// 只验证连接和列举能力，调用方在 RGW 原生模式下先建桶，其他模式下验证成功后才建桶。
 int create_vector_bucket(const VectorBucketConfig<create_vector_bucket_t>& operation, rgw::sal::Driver* driver, const bucket_namespace_t& ns, DoutPrefixProvider* dpp, optional_yield y);
 // 删除指定索引表，明确缺失时返回资源不存在。
 int delete_index(const VectorBucketConfig<delete_index_t>& operation, rgw::sal::Driver* driver, const bucket_namespace_t& ns, DoutPrefixProvider* dpp, optional_yield y);
-// 删除开关关闭时仅检查空桶，开启时可逐表清空。
+// 禁止清空时有表即返回 -ENOTEMPTY，允许清空时逐表删除，中途失败不恢复已删表。
 int remove_indexes(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver, const bucket_namespace_t& ns, const std::string& vector_bucket_name, bool delete_indexes, optional_yield y);
 // 此入口仅记录请求，实际策略移除由 REST 操作完成。
 int delete_vector_bucket_policy(const delete_vector_bucket_policy_t& configuration, DoutPrefixProvider* dpp, optional_yield y);
-// 按键合并整批向量，写入前按目标模式校验并回填字段错误。
+// 开表后按实际维度校验整批向量，合并成功无需等待后台索引重建。
 int put_vectors(const VectorBucketConfig<put_vectors_t>& operation, rgw::sal::Driver* driver, const bucket_namespace_t& ns, DoutPrefixProvider* dpp, optional_yield y, std::vector<validation_error_t>& errors);
 // 仅返回匹配给定键集合的行和请求的列。
 int get_vectors(const VectorBucketConfig<get_vectors_t>& operation, rgw::sal::Driver* driver, const bucket_namespace_t& ns, DoutPrefixProvider* dpp, optional_yield y, get_vectors_reply_t& reply);

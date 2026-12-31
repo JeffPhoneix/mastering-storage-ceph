@@ -179,7 +179,7 @@ namespace rgw::s3vector {
     return fmt::format("{}://{}/{}/", RGW_PROVIDER_SCHEME, bucket, ns.account);
   }
 
-  // 从已加载的向量桶读取数据位置，空指针表示调用方要求采用创建默认值。
+  // REST 层仅在 RGW 后端加载到向量桶时传入桶对象，本地后端即使查到桶也传空指针。
   int get_bucket_storage_mode(const DoutPrefixProvider* dpp,
       rgw::sal::Bucket* bucket, StorageMode& mode) {
     // 只有未提供桶对象时才读取当前配置，开启选项会选用同名普通桶。
@@ -351,11 +351,11 @@ namespace rgw::s3vector {
     const auto& conf = cct->_conf;
     const auto backend_type = backend_config.backend_type;
 
-    // 按所有者命名空间和桶名取得共享引用。
+    // 管理器在读锁内复制会话引用，解锁后即使缓存项被移除，本次建连仍可用它。
     auto session_sp = rgw::s3vector::get_session(dpp, ns, vector_bucket_name);
     if (!session_sp) {
       // No cached session — create a short-lived connection using caller's driver/dpp
-      // 缓存未命中时通知后台创建会话，当前请求不等待通知完成。
+      // 尝试将桶标识交给后台创建会话，管理器未启动或队列满也不影响本次短连接。
       rgw::s3vector::notify_session_create(dpp, ns, vector_bucket_name);
       // 本次直接建短连接，结果由独立建连路径填写。
       return LanceDBSessionConnHandle{
@@ -384,7 +384,7 @@ namespace rgw::s3vector {
     }
 
     // Cached session exists — attach it to the builder
-    // 传入共享引用所指的会话，调用期间保留本地引用。
+    // 此处直接使用绑定会话后的构造器，未像短会话路径那样单独检查返回指针。
     builder = lancedb_connect_builder_session(builder, session_sp.get());
     LanceDBConnection* conn = nullptr;
     char* error_message = nullptr;
@@ -657,7 +657,7 @@ namespace rgw::s3vector {
         // ARN 路径会覆盖传入的桶名和索引名。
         split_index_arn(*arn, vector_bucket_name, index_name);
       }
-      // 无 ARN 时检查解析器先前读出的两个名称。
+      // 无论名称来自载荷还是 ARN，拆分后都要分别检查长度。
       verify_name(index_name);
       verify_name(vector_bucket_name);
     } catch (const JSONDecoder::err& e) {
@@ -1851,7 +1851,7 @@ namespace rgw::s3vector {
     // 完整遍历或空桶检查通过后释放表名数组。
     lancedb_free_table_names(table_names, name_count);
     ldpp_dout(dpp, 20) << "INFO: deleting in-memory session (if it exists) for bucket: " << bucket_name << dendl;
-    // 请求后台移除桶会话，不等待其完成再返回。
+    // 只通知后台移除缓存项，已取得共享引用的请求仍可保留会话。
     rgw::s3vector::notify_session_delete(dpp, *ctx->ns, bucket_name);
     lancedb_connection_free(conn);
     ctx->result = 0;
@@ -1869,7 +1869,7 @@ namespace rgw::s3vector {
       return -EIO;
     }
     StorageMode storage_mode = StorageMode::VECTOR_BUCKET;
-    // 只有 RGW 后端需要加载向量桶属性，加载失败不进入清空流程。
+    // 仅 RGW 后端查桶，查无此桶时仍按默认位置清理，其他加载错误才中止。
     if (is_rgw_backend(backend_type)) {
       if (int ret = get_bucket_storage_mode(dpp, driver, ns,
           vector_bucket_name, storage_mode, y); ret < 0) {
@@ -1953,7 +1953,7 @@ namespace rgw::s3vector {
 
     // The metadata may not exist yet. Do not cache a session based on a
     // creation default that could change before the bucket is created.
-    // 创建默认值尚未成为持久属性，用短连接避免缓存临时选择。
+    // 本地或同名普通桶路径此时尚未创建向量桶，短连接不会把临时选择写入会话缓存。
     LanceDBConnection* conn = connect(dpp, driver, ns, bucket_name, ctx->configuration->backend_config, ctx->result);
     if (!conn) {
       return;
@@ -1984,7 +1984,7 @@ namespace rgw::s3vector {
     }
     const auto& configuration = operation.rest_config;
     log_configuration(dpp, "CreateVectorBucket", configuration);
-    // 借用创建参数执行备用栈调用，返回后立即读取检查结果。
+    // 原生向量桶已由 REST 层预先创建，切栈检查失败时由它尝试回滚该桶。
     CreateVectorBucketCtx ctx{&operation, driver, &ns, dpp, 0};
     lancedb_run_on_stack(create_vector_bucket_impl, &ctx, 256*1024, 1024*1024);
     return ctx.result;
@@ -2517,7 +2517,7 @@ namespace rgw::s3vector {
           &merge_config,
           &error_message);
 
-    // 合并失败清理错误串及句柄，跳过后台更新通知。
+    // 合并失败时清理句柄并跳过通知，即使返回 LANCEDB_RETRY 也只上报 -EAGAIN。
     if (result != LANCEDB_SUCCESS) {
       ldpp_dout(dpp, 1) << "ERROR: s3vector failed to upsert record batch to index. error: " << error_message << dendl;
       lancedb_free_string(error_message);
@@ -2527,9 +2527,9 @@ namespace rgw::s3vector {
       return;
     }
     // we are not failing the operation if we cannot notify the background process on index update
-    // 向后台报告输入行数，管理器按表名合并待维护项，通知失败也不改变合并结果。
+    // 管理器按命名空间、桶和索引登记待维护项，不接管请求的 Arrow 数组。
     notify_index_update(dpp, ns, configuration.vector_bucket_name, configuration.index_name, num_rows);
-    // 释放表和连接后报告前台成功，无需等待后台重建索引。
+    // 合并成功后即使通知失败也返回成功，无需等待后台重建索引。
     lancedb_table_free(table);
     lancedb_connection_free(conn);
     ctx->result = 0;
@@ -2553,7 +2553,7 @@ namespace rgw::s3vector {
         fmt::format("must contain 1-{} items, got {}", max_vectors, num_vectors)});
       return -EINVAL;
     }
-    // 用调用方持有的数组和错误列表切栈执行，返回后取得写入结果。
+    // 切栈调用借用请求数组和错误列表，返回时直接读取栈上结果，后台维护另行通知。
     PutVectorsCtx ctx{&operation, driver, &ns, dpp, &errors, 0};
     lancedb_run_on_stack(put_vectors_impl, &ctx, 256*1024, 1024*1024);
     return ctx.result;
@@ -3444,7 +3444,7 @@ namespace rgw::s3vector {
       ret = populate_vectors_from_query(dpp, query_result, reply.vectors, configuration.index_name, false, configuration.return_distance, true, configuration.return_metadata);
     }
 
-    // 最后读取表中记录的距离名称，释放表和连接并返回转换状态。
+    // 此时查询已经执行，读取的距离属性只用于响应，读取失败也不覆盖转换结果。
     reply.distance_metric = get_distance_metric(table, dpp);
     lancedb_table_free(table);
     lancedb_connection_free(conn);
