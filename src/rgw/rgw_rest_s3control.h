@@ -18,8 +18,11 @@
 #include "rgw_rest.h"
 
 // Serves the s3control api under the path /v20180820
+// 主路由启用控制接口且账号头与版本路径匹配时才交出剩余路径。
 class RGWRESTMgr_S3Control : public RGWRESTMgr {
+  // 允许主路由从版本前缀之后继续查找资源。
   friend class RGWRESTMgr_S3; // for protected get_resource_mgr()
  public:
+  // 构造时挂接账号级公共访问阻止配置的两层路径。
   RGWRESTMgr_S3Control();
 };
