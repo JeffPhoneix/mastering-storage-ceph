@@ -22,10 +22,13 @@
 #include "ErasureCodeShecTableCache.h"
 #include "erasure-code/ErasureCodePlugin.h"
 
+// 注册表按插件名找到此工厂，同一插件可为不同池配置创建独立编解码器。
 class ErasureCodePluginShec : public ceph::ErasureCodePlugin {
 public:
+  // 插件持有共享矩阵缓存，实例只借用它，销毁实例时仍可保留计算结果。
   ErasureCodeShecTableCache tcache;
 
+  // 按配置选择校验分组方式，初始化成功才向调用者交付接口引用。
   int factory(const std::string &directory,
 	      ceph::ErasureCodeProfile &profile,
 	      ceph::ErasureCodeInterfaceRef *erasure_code,
