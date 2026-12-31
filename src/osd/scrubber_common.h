@@ -28,23 +28,35 @@ class Formatter;
 }
 
 struct PGPool;
+// 巡检用粗粒度实时时钟记录会话与副本预留的起止时刻。
 using ScrubClock = ceph::coarse_real_clock;
+// 保存该时钟上的时间点，两个时刻之差才是耗时。
 using ScrubTimePoint = ScrubClock::time_point;
 
 namespace Scrub {
+  // 主分片的会话持有预留对象，按顺序向其他分片申请资源。
   class ReplicaReservations;
+  // 副本状态负责跟踪尚在排队的申请与已取得的资源。
   struct ReplicaActive;
+  // 每个主 PG 的巡检任务分别维护浅巡检和深巡检目标。
   class ScrubJob;
+  // 调度队列按目标保存条目，出队后仍需在 PG 锁内复核状态。
   struct SchedEntry;
 }
 
+// 副本异步等待本地名额时复制请求信息，排入预留器尚未向主分片授权。
 /// reservation-related data sent by the primary to the replicas,
 /// and used to match the responses to the requests
 struct AsyncScrubResData {
+  // 标识申请资源的本地 PG 分片，预留和取消均以它为键。
   spg_t pgid;
+  // 记录发起申请的主分片，实际回包发往通过区间检查后的当前主分片。
   pg_shard_t from;
+  // 保存原请求的发送纪元，回调先检查区间是否仍有效，回包也沿用此值。
   epoch_t request_epoch;
+  // 副本用此序号排除已取消请求的迟到回调，主分片兼容序号为零的旧回包。
   MOSDScrubReserve::reservation_nonce_t nonce;
+  // 按值保存请求上下文，回调另持 PG 引用并在取得 PG 锁后向状态机交付。
   AsyncScrubResData(
       spg_t pgid,
       pg_shard_t from,
@@ -63,6 +75,7 @@ struct AsyncScrubResData {
   }
 };
 
+// 经典 OSD 的巡检友元才能构造访问凭证，凭证限制接口调用方，不负责加锁。
 #ifndef WITH_CRIMSON
 /// Facilitating scrub-related object access to private PG data
 class ScrubberPasskey {
@@ -77,57 +90,79 @@ private:
   ScrubberPasskey& operator=(const ScrubberPasskey&) = delete;
 };
 #endif
+// 调度器用一次随机抽样决定本轮是否让遵守退避策略的目标暂缓。
 /// randomly returns true with probability equal to the passed parameter
 static inline bool random_bool_with_probability(double probability) {
+  // 严格小于才触发，概率为零时不会随机退避。
   return (ceph::util::generate_random_number<double>(0.0, 1.0) < probability);
 }
 namespace Scrub {
+// 高优先级事件重新排队时至少采用客户端操作的优先级，低档沿用原值。
 /// high/low OP priority
 enum class scrub_prio_t : bool { low_priority = false, high_priority = true };
 
+// 同一映射区间内也可能多次启动副本扫描，排队事件须同时核对区间与激活令牌。
 /// Identifies a specific scrub activation within an interval,
 /// see ScrubPGgIF::m_current_token
 using act_token_t = uint32_t;
 
+// 每轮调度采集一次本地限制，各目标按紧急程度选择需要遵守的条件。
 /// "environment" preconditions affecting which PGs are eligible for scrubbing
 /// (note: struct size should be kept small, as it is copied around)
 struct OSDRestrictions {
   /// high local OSD concurrency. Thus - only high priority scrubs are allowed
+  // 本地巡检名额已满，受并发上限约束的目标暂不出队。
   bool max_concurrency_reached{false};
 
   /// rolled a dice, and decided not to scrub in this tick
+  // 仅在本地并发未满时抽取，本轮跳过遵守随机退避的目标。
   bool random_backoff_active{false};
 
   /// the CPU load is high. No regular scrubs are allowed.
+  // 当前负载未通过检查，限制需要考虑负载的巡检。
   bool cpu_overloaded:1{false};
 
   /// long snap-trimming queues.
+  // 全 OSD 的快照清理队列总量严格超过正阈值时置位，阈值为零则关闭此限制。
   bool overload_of_snap_trimming:1{false};
 
   /// outside of allowed scrubbing hours/days
+  // 当前日期或时段不允许常规巡检，紧急目标可按策略豁免。
   bool restricted_time:1{false};
 
   /// the OSD is performing a recovery & osd_scrub_during_recovery is 'false'
+  // 恢复正在进行且配置不允许同时巡检时，过滤受此限制的目标。
   bool recovery_in_progress:1{false};
 };
+// 限制按值传递的环境快照大小，新增条件也须满足此约束。
 static_assert(sizeof(Scrub::OSDRestrictions) <= sizeof(uint32_t));
 
+// PG 在锁内合并集群标志、池标志和后端能力，供本次会话选择参数。
 /// concise passing of PG state affecting scrub to the
 /// scrubber at the initiation of a scrub
 struct ScrubPGPreconds {
+  // 集群或池设置禁止浅巡检标志时为假，仅约束遵守该标志的目标。
   bool allow_shallow{true};
+  // 深巡检单独检查禁止深巡检标志，不从浅巡检许可推导。
   bool allow_deep{true};
+  // 自动修复配置和后端支持必须同时成立，具体是否修复还取决于巡检结果。
   bool can_autorepair{false};
 };
+// PG 的启动条件也须能放入四字节以内。
 static_assert(sizeof(Scrub::ScrubPGPreconds) <= sizeof(uint32_t));
 
+// 调度器每轮只尝试一个出队目标，失败时由相应路径决定如何重新入队。
 /// possible outcome when trying to select a PG and scrub it
 enum class schedule_result_t {
+  // 已把启动事件交给 OSD 队列，尚不能推断副本已授权或扫描已完成。
   scrub_initiated,	    // successfully started a scrub
+  // 失败限于当前目标，例如 PG 未清洁或正在等待快照清理名额。
   target_specific_failure,  // failed to scrub this specific target
+  // 本地名额预留失败会推迟该 PG 的巡检，其他目标也可能受同一资源限制。
   osd_wide_failure	    // failed to scrub any target
 };
 
+// 分别记录最早允许启动的时刻和排队比较所用的原定时刻。
 /// a collection of the basic scheduling information of a scrub target:
 /// target time to scrub, and the 'not before'.
 struct scrub_schedule_t {
@@ -135,6 +170,7 @@ struct scrub_schedule_t {
    * the time at which we are allowed to start the scrub. Never
    * decreasing after 'scheduled_at' is set.
    */
+  // 初值让目标暂不可选，失败重试从当前时间和已有门槛的较晚者再加延时。
   utime_t not_before{utime_t::max()};
 
   /**
@@ -148,15 +184,19 @@ struct scrub_schedule_t {
    * - when requesting a scrub after a repair (the highest priority scrub):
    *   the target is set to '0' (beginning of time);
    */
+  // 保存原定巡检时间，失败推迟准入时仍可按原计划比较先后。
   utime_t scheduled_at{utime_t::max()};
 
+  // 调度器先筛掉尚未到期的目标，再比较同等准入状态的计划。
   std::partial_ordering operator<=>(const scrub_schedule_t& rhs) const
   {
     // when compared - the 'not_before' is ignored, assuming
     // we never compare jobs with different eligibility status.
+    // 两项计划即使重试门槛不同，原定时间相同也会在排序中等价。
     return scheduled_at <=> rhs.scheduled_at;
   };
 
+  // 默认相等比较同时检查两个时间字段，比上面的排序等价条件更严格。
   bool operator==(const scrub_schedule_t& rhs) const = default;
 };
 
@@ -206,21 +246,33 @@ struct formatter<Scrub::scrub_schedule_t> {
 }  // namespace fmt
 namespace Scrub {
 
+// 记录最近一次调度受阻的原因，重新排队时据此选择以秒计的延迟配置。
 /**
  * the result of the last attempt to schedule a scrub for a specific PG.
  * The enum value itself is mostly used for logging purposes.
  */
 enum class delay_cause_t {
+  // 本次尝试没有需要记录的阻碍。
   none,		    ///< scrub attempt was successful
+  // 副本拒绝预留后退出本次会话，按默认延迟重试。
   replicas,	    ///< failed to reserve replicas
+  // 当前级别受禁止巡检标志限制，仅推迟受影响的目标。
   flags,	    ///< noscrub or nodeep-scrub
+  // PG 尚未清洁时按状态重试间隔推迟巡检。
   pg_state,	    ///< not active+clean
+  // 本 PG 已在清理快照或等待清理名额，与全 OSD 队列超限分开判断。
   snap_trimming,    ///< snap-trimming is in progress
+  // 表示时间窗口或负载限制，调度初筛也可直接跳过目标。
   restricted_time,  ///< time restrictions or busy CPU
+  // 出队后本地预留仍可能失败，重试使用默认间隔。
   local_resources,  ///< too many scrubbing PGs
+  // 未细分原因的中止沿用通用重试间隔。
   aborted,	    ///< scrub was aborted w/ unspecified reason
+  // 映射区间切换使本轮失效，按新区间重试配置安排后续尝试。
   interval,	    ///< the interval had ended mid-scrub
+  // 记录所选巡检模式与当前许可不符的情况。
   scrub_params,     ///< the specific scrub type is not allowed
+  // 区分管理员主动终止和运行中自行中止。
   operator_abort    ///< operator-requested abort
 };
 }  // namespace Scrub
@@ -257,6 +309,9 @@ struct formatter<Scrub::delay_cause_t> : ::fmt::formatter<std::string_view> {
 
 namespace Scrub {
 
+// 经典 OSD 的巡检后端通过下列接口读取池配置、主分片和 PG 信息，修复时把坏分片及对象版本交给恢复状态机。
+// 比对大小时按分片和旧版纠删码布局折算落盘字节数，不能成为主分片的旧副本不作为权威来源。
+// 纠删码校验需先确认元数据要求、可解码分片及插件校验和能力，再按条带布局选择编码或重建路径。
 #ifndef WITH_CRIMSON
 /// PG services used by the scrubber backend
 struct PgScrubBeListener {
@@ -343,6 +398,14 @@ struct ScrubCounterSet {
 
 }  // namespace Scrub
 
+// 经典 OSD 的 PG 通过下列接口驱动巡检，启动入队、资源授权、分块扫描和会话清理各有独立的完成条件。
+// 主分片等本地已应用版本追上当前块要求后才推进扫描，发出副本请求时先登记待收分片。
+// 本地扫描图就绪且待收集合清空后才可比较，被写入抢占的块会重新调度。
+// 摘要更新全部返回后才转到下一块，末块则排入结束事件，清理期间仍须阻止重复启动。
+// 会话退出时在 PG 锁内释放本地名额、唤醒等待者并重置扫描状态，清除排队标志时通知快照清理器。
+// 区间内的写入若能抢占就放开当前块，已被抢占时也可继续，只有无法抢占且仍在扫描时才阻塞。
+// 主分片只为扫描起点之前的对象补记统计变化，后面的对象在扫描到时再计入。
+// 清除错误记录时由事务完成回调持有存储对象，修复后的深巡检则等恢复完成通知再按需入队。
 #ifndef WITH_CRIMSON
 /**
  *  The interface used by the PG when requesting scrub-related info or services
