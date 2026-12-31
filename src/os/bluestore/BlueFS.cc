@@ -74,7 +74,7 @@ static void db_discard_cb(void *priv, void* priv2) {
   bluefs->handle_discard(BlueFS::BDEV_DB, *tmp);
 }
 
-// 慢盘回调必须带回慢盘编号，才能正确冲减共享盘用量。
+// 慢盘回调带回原槽位，只有该槽位使用共享分配器时才冲减共享用量。
 static void slow_discard_cb(void *priv, void* priv2) {
   BlueFS *bluefs = static_cast<BlueFS*>(priv);
   interval_set<uint64_t> *tmp = static_cast<interval_set<uint64_t>*>(priv2);
@@ -900,7 +900,7 @@ void BlueFS::_init_alloc()
       shared_alloc_size);
     ceph_assert(0 == p2phase(shared_alloc_size, unit));
   }
-  // 存在慢盘时由它承担共享角色，否则数据库盘使用共享粒度。
+  // 有慢盘时把共享粒度用于慢盘，否则用于数据库盘，分配器归属由接入时登记的槽位决定。
   if (bdev[BDEV_SLOW]) {
     alloc_size[BDEV_DB] = cct->_conf->bluefs_alloc_size;
     alloc_size[BDEV_SLOW] = shared_alloc_size;
@@ -1019,7 +1019,7 @@ void BlueFS::expand_device(unsigned devid, uint64_t new_size, uint64_t old_size)
   alloc[devid]->expand(new_size);
   auto aligned_size = p2align(new_size, alloc_size[devid]);
   auto aligned_old_size = p2roundup(old_size, alloc_size[devid]);
-  // 新区间从旧容量向上取整处开始，到新容量向下取整处结束。
+  // 长度按无符号数相减，要求新容量向下对齐后不小于旧容量向上对齐的结果。
   alloc[devid]->init_add_free(aligned_old_size, aligned_size - aligned_old_size);
 
   // 同步更新选盘容量和配置派生的限制。
@@ -1379,7 +1379,7 @@ void BlueFS::umount(bool avoid_compact)
   log.t.reset(super.uuid);
   // if we umount with pending release, we can possibly mount again
   // with pending release, and will release something that is not allocated
-  // 清除各盘延迟释放记录，随后停用分配器并撤销命名空间。
+  // 丢掉本次挂载遗留的待释放记录，避免重挂后误归还已重新分配的区间。
   for (auto& d: dirty.pending_release) {
     d.clear();
   }
@@ -1653,7 +1653,7 @@ int BlueFS::_replay(bool noop, bool to_stdout)
       if (r != (int)super.block_size && cct->_conf->bluefs_replay_recovery) {
 	r += _do_replay_recovery_read(log_reader, pos, read_pos + r, super.block_size - r, &bl);
       }
-      // 首块必须补齐才能解析记录头。
+      // 首块补读后仍不足会触发断言，只有后续块恢复不足时才允许按残尾退出。
       ceph_assert(r == (int)super.block_size);
       read_pos += r;
     }
@@ -2302,7 +2302,7 @@ int BlueFS::migrate_file(
     // 禁止回退到其他盘，否则迁移后仍可能有数据留在原盘。
     auto r = _allocate(to_bdev, bl.length(), 0,
       &chunk_fnode, nullptr, 0, false);
-    // 目标空间不足时返回空间错误，尚未替换原文件映射。
+    // _allocate 已退回本批的短分配，原映射仍有效，但此前成功的批次未回滚。
     if (r < 0) {
       dout(10) << __func__ << " unable to allocate len 0x" << std::hex
           << bl.length() << std::dec << " from " << (int)to_bdev
@@ -3003,12 +3003,12 @@ void BlueFS::_envmode_index_file(
       // 内容游标只累加负载，文件游标还需跨过头和尾。
       env_ofs += flush.content_length;
       scan_ofs += flush.content_length + flush.head_len + flush.tail_len;
-      // 已正常结束的文件达到记录长度后停止，避免采纳后方旧数据。
+      // 只有已封口的文件按记录长度停扫，未封口的文件继续寻找可恢复的完整记录。
       if (file->fnode.encoding == ENVELOPE_FIN) {
         if (scan_ofs > file_size) {
           dout(5) << "valid envelope but exceeds file size." << dendl;
         }
-        // 到达结束位置就停止扫描，不能把预分配余量算作新记录。
+        // 当前记录已加入索引，即使越过原文件末端也保留整条，只停止读取下一条。
         if (scan_ofs >= file_size) {
           // that's it, done
           break;
@@ -3767,7 +3767,7 @@ void BlueFS::_rewrite_log_and_layout_sync_LNF_LD(bool permit_dev_fallback,
   log.writer->append(compacted_meta_bl);
 
   // 2.3 Do flush and wait for completion through flush_bdev()
-  // 提交新日志数据，异步写入路径还要等待在途请求完成。
+  // 无参刷新不检查句柄，启用 HAVE_LIBAIO 且使用异步写时须在此先等新日志写完。
   _flush_special(log.writer);
 #ifdef HAVE_LIBAIO
   if (!cct->_conf->bluefs_sync_write) {
@@ -4385,10 +4385,10 @@ void BlueFS::_release_pending_allocations(vector<interval_set<uint64_t>>& to_rel
     }
     /* OK, now we have the guarantee alloc[i] won't be null. */
 
-    // 返回真表示设备接管本批区间，后续由丢弃回调归还。
+    // 返回真才把归还责任交给设备，内核后端可合并区间后分批回调 handle_discard。
     bool discard_queued = bdev[i]->try_discard(to_release[i]);
     if (!discard_queued) {
-      // 未排队时由当前线程立即归还，不能再等待回调。
+      // 禁用丢弃、同步丢弃或队列已满都可能返回假，当前线程直接归还，不重试排队。
       alloc[i]->release(to_release[i]);
       if (is_shared_alloc(i)) {
         // 共享盘按区间总字节数冲销，而非按区间个数。
@@ -4449,7 +4449,7 @@ int BlueFS::_flush_and_sync_log_LD(uint64_t want_seq)
   // while dirty.lock is still held; otherwise a concurrent
   // _signal_dirty_to_log_D() could register a file under a seq that no
   // _consume_dirty() will ever visit (https://tracker.ceph.com/issues/79068).
-  // 需要扩展时多留一个序号，先写映射更新再写本批事务。
+  // 持有脏集合锁一次预留扩展和正常事务的序号，避免新登记的文件落入已收集完的批次。
   if (extend_amount) {
     _log_advance_seq_live();
   }
@@ -4468,13 +4468,13 @@ int BlueFS::_flush_and_sync_log_LD(uint64_t want_seq)
     _extend_log(seq, extend_amount);
     seq++;
   }
-  // 把本批事务交给日志写句柄，随后等待写入并刷新涉及的设备。
+  // 扩展记录与本批事务共用日志写句柄，一并提交。
   _flush_and_sync_log_core(seq);
-  // 先等该句柄的异步请求，再对写过的日志设备执行刷新。
+  // 按句柄的脏设备位图刷新，日志跨盘时也覆盖本批写过的每台设备。
   _flush_bdev(log.writer);
   logger->set(l_bluefs_log_bytes, log.writer->file->fnode.size);
   //now log.lock is no longer needed
-  // 设备刷新完成才释放日志锁，后续清理可与下一批组装交错。
+  // 刷新调用返回后先释放日志锁，下一批可能抢先更新稳定序号。
   ll.unlock();
 
   // 先公布稳定序号，再把本批可回收区间交给设备或分配器。
@@ -4806,14 +4806,14 @@ uint64_t BlueFS::_flush_data(FileWriter *h, uint64_t end, bool buffered)
     bufferlist t;
     // 从对齐缓冲中截取本段数据，保持文件内的字节顺序。
     t.substr_of(bl, bloff, x_len);
-    // 同步模式直接调用设备写接口，异步模式按设备上下文准备请求。
+    // 配置决定调用哪个写接口，两条路径都没有把设备返回码传给上层。
     if (cct->_conf->bluefs_sync_write) {
       bdev[p->bdev]->write(p->offset + x_off, t, buffered, h->write_hint);
     } else {
-      // 请求归到该写句柄在目标设备上的上下文，后面再按盘检查待提交队列。
+      // KernelDevice 仅在启用 AIO、直接 I/O 且不走缓冲时才排队，排队的请求持有数据片段。
       bdev[p->bdev]->aio_write(p->offset + x_off, t, h->iocv[p->bdev], buffered, h->write_hint);
     }
-    // 记下本轮涉及的设备，文件同步时只刷新这些盘。
+    // 在提交队列前就标记设备，走同步写的段也需要后续刷新。
     h->dirty_devs[p->bdev] = true;
     if (p->bdev == BDEV_SLOW) {
       bytes_written_slow += x_len;
@@ -4832,7 +4832,7 @@ uint64_t BlueFS::_flush_data(FileWriter *h, uint64_t end, bool buffered)
   for (unsigned i = 0; i < MAX_BDEV; ++i) {
     if (bdev[i]) {
       if (h->iocv[i] && h->iocv[i]->has_pending_aios()) {
-        // 提交仅移交请求，等待完成由重写尾块或同步等路径承担。
+        // KernelDevice 提交后仍可有在途请求，SPDK 的 NVMEDevice 则在提交函数内轮询至完成。
         bdev[i]->aio_submit(h->iocv[i]);
       }
     }
@@ -4911,7 +4911,7 @@ void BlueFS::append_try_flush(FileWriter *h, const char* buf, size_t len)/*_WF_L
       }
       if (need_flush) {
 	bool flushed = false;
-	// 强制执行本轮写回，记录是否有任一批次实际走到提交路径。
+	// 强制尝试写回，flushed 只用于决定稍后是否检查日志压缩。
 	int r = _flush_F(h, true, &flushed);
 	ceph_assert(r == 0);
 	// 多轮追加只要有一次写回，退出循环后就要检查日志压缩条件。
@@ -4982,7 +4982,7 @@ int BlueFS::_flush_F(FileWriter *h, bool force, bool *flushed)
     // 普通写回按本次计算出的逻辑末端申请所需空间。
     r = _flush_range_F(h, end);
   }
-  // 标志表示走过写回路径，设备持久化仍需后续同步。
+  // 已删除文件可在范围写回中直接返回，因此置位也不能证明提交过设备请求。
   if (flushed) {
     *flushed = true;
   }
@@ -5177,17 +5177,17 @@ int BlueFS::_fsync(FileWriter *h, bool force_dirty)/*_F_D_LD_LNF_NF*/
     int r = _flush_F(h, true);
     if (r < 0)
       return r;
-    // 等待在途数据写并刷新实际写过的设备。
+    // 按写句柄刷新涉及的设备，是否在这里显式等待在途请求取决于编译选项和写入模式。
     _flush_bdev(h);
     // 封装文件关闭时即使没有新分配，也要强制记录结束状态。
     if (h->file->is_dirty || force_dirty) {
-      // 文件数据已完成刷新，此时才允许日志同步者收集该节点。
+      // 数据刷新调用返回后再登记元数据，已解除最后链接的节点会跳过登记。
       _signal_dirty_to_log_D(h);
-      // 变更已移交脏批次，清除本地标志不代表日志已稳定。
+      // 清除本地标志只结束本次登记，日志是否稳定仍看文件序号。
       h->file->is_dirty = false;
     }
     {
-      // 在脏集合锁下比较文件序号和稳定进度，避免遗漏并发完成。
+      // 即使本次没有登记新变更，也要在脏集合锁下核对以前的同步目标。
       std::lock_guard dl(dirty.lock);
       if (dirty.seq_stable < h->file->dirty_seq) {
 	// 记住本次必须等到的序号，释放脏集合锁后再走日志锁路径。
@@ -5209,7 +5209,7 @@ int BlueFS::_fsync(FileWriter *h, bool force_dirty)/*_F_D_LD_LNF_NF*/
 }
 
 // be careful - either h->file->lock or log.lock must be taken
-// 取出句柄涉及的设备集合，等异步写结束后再下发设备刷新。
+// 按写句柄收集刷新范围，区分请求对象的生存期和设备缓存的刷新。
 void BlueFS::_flush_bdev(FileWriter *h, bool check_mutext_locked)
 {
   // 普通句柄靠自身锁保护，活动日志靠日志锁保护，临时独占句柄可跳过检查。
@@ -5220,10 +5220,11 @@ void BlueFS::_flush_bdev(FileWriter *h, bool check_mutext_locked)
       ceph_assert(ceph_mutex_is_locked(log.lock));
     }
   }
-  // 快照并清空脏设备标记，把本轮刷新范围与后续写入分开。
+  // 保存自上次刷新以来写过的设备，后续清空句柄标记不影响本轮范围。
   std::array<bool, MAX_BDEV> flush_devs = h->dirty_devs;
-  // 启用 libaio 且采用异步写时，先接管请求链表，等各上下文完成后再释放请求对象。
   h->dirty_devs.fill(false);
+  // 仅编入 HAVE_LIBAIO 且关闭同步写时，才把 running_aios 移到局部链表。
+  // 移走链表不表示请求完成，等各上下文的 num_running 归零后才能释放请求及其缓冲。
 #ifdef HAVE_LIBAIO
   if (!cct->_conf->bluefs_sync_write) {
     list<aio_t> completed_ios;
@@ -5232,7 +5233,7 @@ void BlueFS::_flush_bdev(FileWriter *h, bool check_mutext_locked)
     completed_ios.clear();
   }
 #endif
-  // 设备缓存刷新在请求等待之后执行，只覆盖本次快照中的盘。
+  // 不论是否进入等待分支，都按保存的设备位图调用刷新接口。
   _flush_bdev(flush_devs);
 }
 
@@ -5242,7 +5243,7 @@ void BlueFS::_flush_bdev(std::array<bool, MAX_BDEV>& dirty_bdevs)
   // NOTE: this is safe to call without a lock.
   dout(20) << __func__ << dendl;
   for (unsigned i = 0; i < MAX_BDEV; i++) {
-    // 只有快照中标记为已写入的设备才需要刷新缓存。
+    // 此处不检查返回码，KernelDevice 按需执行 fdatasync，SPDK 的 NVMEDevice 直接返回零。
     if (dirty_bdevs[i])
       bdev[i]->flush();
   }
