@@ -3,6 +3,10 @@
  *   All rights reserved.
  */
 
+// 此处禁用了 SPDK 配置头，RGW 在 CEPH_HAVE_ISAL 成立时通过编译选项定义 SPDK_CONFIG_ISAL。
+// 下方互斥分支优先选择 ISA-L，否则依次检查编译目标是否支持 AArch64 CRC32 或 x86_64 SSE4.2。
+// 各分支只声明对应的编译期能力并引入配套头文件，运行时不会在这里探测处理器。
+// crc64.c 只检查 SPDK_CONFIG_ISAL，单独具备 ARM CRC32 或 SSE4.2 时仍走软件查表路径。
 #ifndef SPDK_CRC_INTERNAL_H
 #define SPDK_CRC_INTERNAL_H
 

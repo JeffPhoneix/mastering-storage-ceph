@@ -6,6 +6,14 @@
 #include "crc_internal.h"
 #include "crc64.h"
 
+// RGW 编译时若定义了 SPDK_CONFIG_ISAL，spdk_crc64_nvme 就把上一段的结果作为首参传给 ISA-L。
+// crc64_rocksoft_refl 按字节读取 buf，返回值可直接交给下一次更新，调用方无需取反。
+// 未定义该宏时，同一入口把缓冲区视为字节序列，交给 crc64_rocksoft_refl_base 逐字节续算。
+// 只读表为 256 种低字节值预存逐位计算八轮的余数，各次调用用局部变量 crc 保存累积值。
+// 进入循环前用 ~seed 还原上一段结束时的内部余数，首段传零时从全一开始。
+// 循环按地址递增的顺序读取 buf 中的 len 个字节，逐字节读取不受主机整数端序影响。
+// 当前余数的低八位与输入字节异或后选出表项，再与右移八位保留的高 56 位异或。
+// 返回时将内部余数取反供调用方保存，若 len 为零则跳过循环，两次取反后原样返回 seed。
 #ifdef SPDK_CONFIG_ISAL
 #include "isa-l/include/crc64.h"
 
