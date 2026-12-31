@@ -19,7 +19,9 @@
 #include "auth/AuthAuthorizeHandler.h"
 #include "include/common_fwd.h"
 
+// 注册表按对端类型检查允许的认证方法后，可复用此对象解析不同连接的 none 授权数据。
 struct AuthNoneAuthorizeHandler : public AuthAuthorizeHandler {
+  // 成功时交回对端声明的名称、全局编号和全部权限，失败时调用方不能采用已写入的部分身份。
   bool verify_authorizer(
     CephContext *cct,
     const KeyStore& keys,
@@ -32,6 +34,7 @@ struct AuthNoneAuthorizeHandler : public AuthAuthorizeHandler {
     CryptoKey *session_key,
     std::string *connection_secret,
     std::unique_ptr<AuthAuthorizerChallenge> *challenge) override;
+  // 返回会话加密类型，区别于握手使用的认证方法编号。
   int authorizer_session_crypto() override;
 };
 

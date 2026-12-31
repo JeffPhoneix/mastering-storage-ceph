@@ -15,6 +15,7 @@
 
 #include "auth/AuthSessionHandler.h"
 
+// ProtocolV1 为 none 会话选用此实现，继承的签名和验签操作均直接返回零，不改写或核验消息签名。
 struct AuthNoneSessionHandler : DummyAuthSessionHandler {
 };
 
