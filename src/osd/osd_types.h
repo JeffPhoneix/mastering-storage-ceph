@@ -177,7 +177,7 @@ enum class OmapUpdateType : uint8_t {Remove, Insert, RemoveRange};
  */
 // 主 PG 用这个三元组查找写入或缓存请求的历史结果，重发应沿用原请求身份。
 struct osd_reqid_t {
-  // 标识原始发起实体，转发消息的直接发送者可能与它不同。
+  // MOSDOp 未显式给出实体和事务号时，用原始来源、实例号和消息头事务号还原请求身份。
   entity_name_t name; // who
   // 发起方分配的事务号只在相应实体及其实例范围内区分请求。
   ceph_tid_t    tid;
@@ -213,7 +213,7 @@ WRITE_CLASS_DENC(osd_reqid_t)
 struct pg_shard_t {
   // 映射中的空槽使用这个正值，与尚未指定目标的负值分开。
   static const int32_t NO_OSD = 0x7fffffff;
-  // 记录承载分片的 OSD 编号。
+  // 记录承载分片的 OSD 编号，复制后端按完整成员身份逐个核销提交确认。
   int32_t osd;
   // 纠删码池还需指出条带中的分片位置，副本池使用 NO_SHARD。
   shard_id_t shard;
@@ -255,7 +255,7 @@ public:
   /**
    * have encodes the shards available
    */
-  // 调用方传入实际可用的成员集合，缺失成员不能计入。
+  // 副本池有一份可用副本即可恢复，纠删码池要由编码插件判断现有片能否解码。
   virtual bool operator()(const std::set<pg_shard_t> &have) const = 0;
   virtual ~IsPGRecoverablePredicate() {}
 };
@@ -266,7 +266,7 @@ public:
   /**
    * have encodes the shards available
    */
-  // 针对给定可用集合判断可读性，不会发起恢复操作。
+  // 副本池要求本地成员在集合中，纠删码池还要求现有片足以恢复数据。
   virtual bool operator()(const std::set<pg_shard_t> &have) const = 0;
   virtual ~IsPGReadablePredicate() {}
 };
@@ -327,7 +327,7 @@ struct object_locator_t {
   // 只给池时使用默认命名空间并由对象名决定放置。
   explicit object_locator_t(int64_t po)
     : pool(po), hash(-1)  {}
-  // 已知种子时可以直接指定位置，映射时仍会校验池是否存在。
+  // 非负种子可跳过散列计算，但 OSDMap 找不到目标池时仍返回 -ENOENT。
   explicit object_locator_t(int64_t po, int64_t ps)
     : pool(po), hash(ps)  {}
   // 指定命名空间后仍由常规路径计算散列。
@@ -399,7 +399,7 @@ public:
   // 跨池重定向保留原有定位条件，仅替换池号。
   explicit request_redirect_t(const object_locator_t& orig, int64_t rpool) :
       redirect_locator(orig) { redirect_locator.pool = rpool; }
-  // 迁移回复在改池的同时传递此次观察到的水位。
+  // 主 PG 只传已提交的迁移水位，避免客户端把尚未迁完的对象直接发往目标池。
   explicit request_redirect_t(const object_locator_t& orig, int64_t rpool, hobject_t migration_watermark) :
       redirect_locator(orig) {
     // 先确定目标池，再保存与本次迁移对应的对象边界。
@@ -418,7 +418,7 @@ public:
   bool empty() const { return redirect_locator.empty() &&
 			      redirect_object.empty(); }
 
-  // 将回复应用到调用方持有的目标，两个引用都可能被改写。
+  // Objecter 处理普通重定向时改写目标后重新提交，池迁移另按水位决定重发范围。
   void combine_with_locator(object_locator_t& orig, std::string& obj) const {
     // 即使新定位器某些字段为空，也不能从原定位器逐项补回。
     orig = redirect_locator;
@@ -426,7 +426,7 @@ public:
     if (!redirect_object.empty())
       obj = redirect_object;
   }
-  // 通过可选值是否存在区分迁移与普通跨池重定向。
+  // 水位存在即表示池迁移，指定 OSD 的直读按 -EAGAIN 处理，允许重试时才重新选路。
   bool is_pool_migration() const {
     return redirect_migration_watermark.has_value();
   }
@@ -520,11 +520,11 @@ enum {
   CEPH_OSD_RMW_FLAG_RETURNVEC = (1 << 11),
   // 有写入排序要求且要读取对象内容时，主端需用排他锁阻止读写越序。
   CEPH_OSD_RMW_FLAG_READ_DATA  = (1 << 12),
-  // 标识可走纠删码直接读取路径的请求。
+  // 纠删码直读优先读取本地片，遇到 -EIO 时转入修复判断。
   CEPH_OSD_RMW_FLAG_EC_DIRECT_READ  = (1 << 13),
-  // 标识需要同步读取语义的纠删码操作。
+  // 非直读的纠删码请求置此位时同步读取，否则由读完成回调继续执行。
   CEPH_OSD_RMW_FLAG_EC_SYNC_READ    = (1 << 14),
-  // 类方法读取对象内容时另行标记数据访问需求。
+  // 纠删码池声明类方法读权限时就置位，按写排序的读请求因此要取排他锁。
   CEPH_OSD_RMW_FLAG_CLASS_READ_DATA = (1 << 15),
   // 限制请求只能由主分片处理。
   CEPH_OSD_RMW_FLAG_PRIMARY_ONLY    = (1 << 16),
@@ -5211,7 +5211,8 @@ struct OSDOp {
   // 协议头按操作码解释联合字段，载荷长度用于切分消息数据。
   ceph_osd_op op;
 
-  // 输入和输出分开持有，允许写操作也返回结果数据。
+  // 输入和输出分别保存，写操作也可以返回数据。
+  // 纠删码异步读借用 outdata 的地址，主 PG 保留操作上下文，等整批读完再继续执行。
   ceph::buffer::list indata, outdata;
   // 读请求收尾时，未设置允许失败标志的负返回值会成为整体错误。
   errorcode32_t rval;
@@ -5391,7 +5392,7 @@ struct pg_log_entry_t {
     LOST_MARK = 7,   // lost new version, now EIO
     PROMOTE = 8,     // promoted object from another tier
     CLEAN = 9,       // mark an object clean
-    // 主端可将写失败单独记入日志，待日志更新完成回调再回复，避免重试重新修改对象。
+    // 主 PG 用 ERROR 记录只需查重的结果，写失败和未改动对象的成功写都可能走这条路径。
     ERROR = 10,      // write that returned an error
     REPLACE = 11,    // replace (delete + recreate) operation
   };
@@ -5432,22 +5433,23 @@ struct pg_log_entry_t {
   ceph::buffer::list snaps;   // only for clone entries
   // 对象索引按包含快照和放置位置的完整身份查找。
   hobject_t  soid;
-  // 按原请求号先查预计日志再查恢复状态的日志，命中未提交版本时排入该版本的等待队列。
+  // 主 PG 在取对象锁前先查 projected_log，再查恢复状态中的 PG 日志，命中即退出新写路径。
   osd_reqid_t reqid;  // caller+tid to uniquely identify request
-  // 额外请求与各自的用户版本配对，查询时共用外层日志版本。
+  // 额外请求各有用户版本，命中完整日志时共用外层的内部版本和逐项结果。
   mempool::osd_pglog::vector<std::pair<osd_reqid_t, version_t> > extra_reqids;
 
   /// map extra_reqids by index to error return code (if any)
   // 键是额外请求在向量中的下标，外层未失败时可用对应错误码覆盖结果。
   mempool::osd_pglog::map<uint32_t, int> extra_reqid_return_codes;
 
-  // 三个版本分别表示本次更新、对象原状态和丢失回退目标，本次版本在子操作可能让出执行权后分配。
+  // 依次为本次更新、原对象和丢失回退目标的版本。
+  // 纠删码类调用可能让出执行权，主 PG 在执行完子操作后才取本次写入的版本。
   eversion_t version, prior_version, reverting_to;
   // 客户端重试应得到原用户版本，不能拿当前日志头代替。
   version_t user_version; // the user version for this entry
   // 保存用户对象的修改时间，不能据此推断副本提交顺序。
   utime_t     mtime;  // this is the _user_ mtime, mind you
-  // 整体返回码用于重建应答，等待提交的重复请求优先采用复制操作自身的负错误码。
+  // 格式 14 起非 ERROR 项也编码整体返回码，普通写允许返回向量时会保留执行结果。
   int32_t return_code; // only stored for ERRORs for dup detection
 
   // 保存逐项返回值和数据，供允许返回向量的写入及错误回复使用。
@@ -5499,7 +5501,7 @@ struct pg_log_entry_t {
   bool is_lost_delete() const { return op == LOST_DELETE; }
   // 标记丢失仍需传播对象状态。
   bool is_lost_mark() const { return op == LOST_MARK; }
-  // 错误记录只影响请求结果，不覆盖对象最新状态索引。
+  // 仅凭 ERROR 类型无法断定请求失败，实际结果要看 return_code。
   bool is_error() const { return op == ERROR; }
   // 替换操作既更新对象又可按请求查重。
   bool is_replace() const { return op == REPLACE; }
@@ -5543,7 +5545,7 @@ struct pg_log_entry_t {
   bool reqid_is_indexed() const {
     // 空请求号不会让无关的内部操作互相命中。
     return reqid != osd_reqid_t() &&
-      // 错误可以重放，克隆和提升即使有请求号也不走这个主索引。
+      // ERROR 可复用已记录的结果，克隆和提升即使有请求号也不走这个主索引。
       (op == MODIFY || op == DELETE || op == ERROR || op == REPLACE);
   }
 
@@ -5589,11 +5591,12 @@ std::ostream& operator<<(std::ostream& out, const pg_log_entry_t& e);
 struct pg_log_dup_t {
   // 去重索引仍按原始请求三元组查询。
   osd_reqid_t reqid;  // caller+tid to uniquely identify request
-  // 同版本的重复请求等全部提交后再应答，若取消复制并要求重排，则与原请求一起重新入队。
+  // 主 PG 检查复制队列中不晚于此版本的非零版本，任一未提交就把重试挂到此版本下。
+  // 区间切换取消复制时，仍任主端才将等待者和原请求一起重新入队。
   eversion_t version;
   // 回复沿用对应请求当时的用户版本。
   version_t user_version; // the user version for this entry
-  // 重放原始结果，失败重试也无需重做对象修改。
+  // 等待期间若复制操作返回负值则优先报该错误，否则沿用查重时保存的返回码。
   int32_t return_code; // only stored for ERRORs for dup detection
 
   // 新格式还可携带逐操作返回向量。
@@ -5610,14 +5613,14 @@ struct pg_log_dup_t {
       return_code(entry.return_code),
       op_returns(entry.op_returns)
   {}
-  // 额外请求用独立参数构造，此重载没有填入逐项返回向量。
+  // 裁剪额外请求时只保留两个版本、请求号和整体返回码，之后命中此项拿不到逐项结果。
   pg_log_dup_t(const eversion_t& v, version_t uv,
 	       const osd_reqid_t& rid, int return_code)
     : reqid(rid), version(v), user_version(uv),
       return_code(return_code)
   {}
 
-  // 在定宽版本键前加去重前缀，与完整日志键分开。
+  // 存储键只拼接 dup_ 和定宽版本串，同版本的不同请求会生成相同的键。
   std::string get_key_name() const;
   // 版本 2 在请求、两个版本和返回码之后写出结果向量。
   void encode(ceph::buffer::list &bl) const;
@@ -7459,11 +7462,11 @@ std::ostream& operator<<(std::ostream& out, const object_manifest_t& oi);
 struct object_info_t {
   // 对象完整身份包含放置位置和快照，省略身份的编码需由外部键补回。
   hobject_t soid;
-  // 对象仍存在时保存本次 PG 版本与原对象版本，正常写入由复制请求接管对象锁，移出队列时释放。
+  // 写后对象仍存在才保存新旧版本，普通写的对象锁由 RepGather 接管，移出复制队列时释放。
   eversion_t version, prior_version;
   // 用户修改取 PG 和对象已有用户版本的较大值加一，再以内部序号为下限，成功读取返回用户版本。
   version_t user_version;
-  // 这里只保留最近请求，主端识别更早的重试还要查预计日志、正常日志和去重记录。
+  // 这里只记最后写入对象元数据的请求，主 PG 查重依赖日志索引，删除对象后仍可能命中。
   osd_reqid_t last_reqid;
 
   // 对象的逻辑字节长度，不能从本次写入的载荷长度直接推算。
@@ -7539,7 +7542,7 @@ struct object_info_t {
     return get_flag_string(flags);
   }
 
-  // 截断序号区分操作先后，截断大小以对象内字节数计。
+  // 截断大小以字节计，只有请求序号较新且读区间末端和对象大小都超过请求截断点，才按该点限制读取。
   uint64_t truncate_seq, truncate_size;
 
   // 观察标记与客户端实体构成联合键，避免不同客户端的同号订阅冲突。
