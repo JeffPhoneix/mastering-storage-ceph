@@ -12,14 +12,18 @@ struct ImageCtx;
 
 namespace journal {
 
+// 供无需打开日志的镜像操作使用，例如移入回收站。
 class DisabledPolicy : public Policy {
 public:
+  // 阻止普通写路径向日志追加事件。
   bool append_disabled() const override {
     return true;
   }
+  // 让取得独占锁的流程跳过日志初始化。
   bool journal_disabled() const override {
     return true;
   }
+  // 禁用时不应进入分配阶段，误入会直接终止进程。
   void allocate_tag_on_lock(Context *on_finish) override {
     ceph_abort();
   }
