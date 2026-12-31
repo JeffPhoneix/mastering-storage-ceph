@@ -28,7 +28,7 @@ private:
     HELLO_CONNECTING,
     // 等待认证结果或下一轮挑战。
     AUTH_CONNECTING,
-    // 等待对端证明收到的握手字节与本地发送记录一致。
+    // 等待对端签名，有会话密钥时才用本地发送记录验签。
     AUTH_CONNECTING_SIGN,
     // 等待服务端选择压缩算法。
     COMPRESSION_CONNECTING,
@@ -62,7 +62,7 @@ private:
     THROTTLE_DISPATCH_QUEUE,
     // 可以读正文，出错仍由协议退还额度。
     THROTTLE_DONE,
-    // 解码已完成，额度转由消息路径处理。
+    // 解码成功后退出协议的额度回退区间，由 handle_message 退还或移交额度。
     READ_MESSAGE_COMPLETE,
     // 保留会话，等待新工作或对端接入。
     STANDBY,
@@ -103,7 +103,7 @@ private:
   }
 
   // TODO: move into auth_meta?
-  // 两个方向分别维护流状态，认证完成后才安装。
+  // 安全模式下认证完成后分别维护收发流状态，其他模式两端处理器均为空。
   ceph::crypto::onwire::rxtx_t session_stream_handlers;
   // 收发组帧器共用这对按方向区分的压缩处理器。
   ceph::compression::onwire::rxtx_t session_compression_handlers;
@@ -138,7 +138,7 @@ private:
   struct out_queue_entry_t {
     // 为真时写线程可直接使用已准备好的载荷。
     bool is_prepared {false};
-    // 队列持有消息引用，出队后可靠连接还会保留一份。
+    // 出队时写线程取得消息引用，可靠连接还在 sent 中保留一份。
     MessageRef m;
   };
 
@@ -157,7 +157,7 @@ private:
   std::atomic<uint64_t> out_seq{0};
   // 最近接受的对端消息序号，用于去重、捎带确认和恢复。
   std::atomic<uint64_t> in_seq{0};
-  // 尚待发送确认的消息数，确认帧中实际携带的是接收序号。
+  // 待确认消息数，捎带时取接收序号就清零，独立确认则在追加帧成功后扣减。
   std::atomic<uint64_t> ack_left{0};
 
   // 表示无参数且无返回值的协议成员函数指针。
@@ -210,7 +210,7 @@ private:
   // 连续执行立即可运行的步骤，直到暂停或结束。
   void run_continuation(Ct<ProtocolV2> &continuation);
 
-  // 将读缓冲交给续体，读满或失败时交付结果。
+  // 续体持有缓冲节点，连接只保存续读所需的地址、长度和回调。
   Ct<ProtocolV2> *read(CONTINUATION_RXBPTR_TYPE<ProtocolV2> &next,
                        rx_buffer_t&& buffer);
   // 先按协商的帧格式编码，再沿用字节写入路径。
@@ -218,7 +218,7 @@ private:
   Ct<ProtocolV2> *write(std::string_view desc,
                         CONTINUATION_TYPE<ProtocolV2> &next,
 			F &frame);
-  // 写完后接续指定步骤，部分写入由连接保存回调。
+  // 本地缓冲排空后接续指定步骤，部分写入由连接保存回调，重置可取消它。
   Ct<ProtocolV2> *write(std::string_view desc,
                         CONTINUATION_TYPE<ProtocolV2> &next,
                         ceph::bufferlist &buffer);
@@ -339,7 +339,7 @@ private:
   Ct<ProtocolV2> *handle_message_ack(ceph::bufferlist &payload);
 
 public:
-  // 接入侧先暂存双方消息特性的交集，注册通过后发布到连接。
+  // 接入侧暂存双方消息特性的交集，复用旧对象交换新身份时会在注册前写入旧连接。
   uint64_t connection_features;
 
   // 绑定所属连接，等待其指定主动或被动角色。
@@ -353,13 +353,13 @@ public:
   virtual void accept() override;
   // 返回协议是否已经开放普通消息写入。
   virtual bool is_connected() override;
-  // 请求排空发送队列，最终关闭由连接检查。
+  // 请求排空待发字节、消息及待确认队列，超时由连接触发故障收尾。
   virtual void shutdown() override;
   // 放弃队列并终止底层连接，重复调用可直接返回。
   virtual void stop() override;
   // 将连接层错误交给协议恢复策略。
   virtual void fault() override;
-  // 接管待发消息，调用返回不代表对端已接收。
+  // 入队时接管消息引用，已关闭时跳过入队，返回时无法据此判断对端是否收到。
   virtual void send_message(MessageRef&& m) override;
   // 登记保活请求并唤醒写事件。
   virtual void send_keepalive() override;

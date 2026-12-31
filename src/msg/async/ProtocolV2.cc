@@ -53,7 +53,7 @@ void ProtocolV2::run_continuation(CtPtr pcontinuation) {
   }
 }
 
-// 在同一调用栈循环执行续体，统一接住从各步骤冒出的异常。
+// 在当前线程循环调用续体，集中处理解码、认证和解密异常。
 void ProtocolV2::run_continuation(CtRef continuation) {
   try {
     // 每轮用上一步返回的续体继续，直到返回空指针。
@@ -150,12 +150,12 @@ void ProtocolV2::shutdown() {
   // 已终止的连接无需再调度写事件。
   if (state == CLOSED) return;
 
-  // 与发送入队和确认回收串行，确保它们看到关闭请求。
+  // 连接层已开始拒绝新提交，这里持写锁标记关闭，让最后一次确认能唤醒写事件。
   std::lock_guard<std::mutex> l(connection->write_lock);
   shutting_down = true;
 
   // Always defer to the write handler to teardown to avoid deadlocks!
-  // 即使没有新消息，也要让 handle_write 检查待写和待确认队列。
+  // 让 handle_write 检查待发消息、残留字节和待确认引用，三者皆空才正常关闭连接。
   connection->center->dispatch_event_external(connection->write_handler);
 }
 
@@ -330,7 +330,7 @@ void ProtocolV2::reset_recv_state() {
     // to do the warp because holding `write_lock` is not enough as
     // `write_event()` unlocks it just before calling `write_message()`.
     // `submit_to()` here is NOT blocking.
-    // 强制异步提交，使调用方能先退出当前临界区。
+    // 任务只捕获 this，提交方不等待清理完成，也没有在此增加连接引用。
     connection->center->submit_to(connection->center->get_id(), [this] {
       // Possibly unnecessary. See the comment in `deactivate_existing`.
       // 回到所属线程后按连接锁、写锁的顺序保护状态和收发资源。
@@ -349,7 +349,7 @@ void ProtocolV2::reset_recv_state() {
   }
 
   // clean read and write callbacks
-  // 取消未读满的长度和待执行的写回调，避免续接旧握手。
+  // 清掉续读标记使 process 不再调用旧读回调，并撤销待执行的写回调。
   connection->pendingReadLen.reset();
   connection->writeCallback = {};
 
@@ -450,7 +450,7 @@ CtPtr ProtocolV2::_fault() {
     return nullptr;
   }
 
-  // 本次替换失败，先清理底层连接和未完成帧。
+  // 撤销可能在途的替换标记，再清理故障套接字和未完成帧。
   replacing = false;
   connection->fault();
   reset_recv_state();
@@ -480,7 +480,7 @@ CtPtr ProtocolV2::_fault() {
   // 退出队列临界区，再安排下一次连接事件。
   connection->write_lock.unlock();
 
-  // 正常收发中断可立即重连，握手失败和连接竞争需要退避。
+  // 主动握手、收到 WAIT 或接入侧会话协商失败时退避，其余走立即重连分支。
   if (!(state >= START_CONNECT && state <= SESSION_RECONNECTING) &&
       state != WAIT &&
       state != SESSION_ACCEPTING /* due to connection race */) {
@@ -579,7 +579,7 @@ void ProtocolV2::send_message(MessageRef&& m) {
     ldout(cct, 10) << __func__ << " clear encoded buffer previous " << f
                    << " != " << connection->get_features() << dendl;
   }
-  // 已关闭的连接直接丢弃本次提交。
+  // 已关闭时不移走调用方的引用，外层 send_msg 仍会返回零。
   if (state == CLOSED) {
     ldout(cct, 10) << __func__ << " connection closed."
                    << " Drop message " << *m << dendl;
@@ -698,7 +698,7 @@ ssize_t ProtocolV2::write_message(const MessageRef& m, bool more) {
 			     m->get_payload(),
 			     m->get_middle(),
 			     m->get_data());
-  // 组帧失败时走引用释放和错误返回路径，不能继续写套接字。
+  // 组帧失败时显式减一次引用计数并返回错误，调用方的 MessageRef 仍在作用域内。
   if (!append_frame(message)) {
     m->put();
     return -EILSEQ;
@@ -785,12 +785,12 @@ void ProtocolV2::handle_message_ack(uint64_t seq) {
                    << " >= " << m->get_seq() << " on " << m << " " << *m
                    << dendl;
   }
-  // 只有真正移除消息才算确认有进展，重复确认不刷新时间。
+  // 只要移除了队首就刷新时间，同一确认序号也可能继续清理上批剩下的消息。
   if (i > 0) {
     last_ack_progress = ceph::coarse_mono_clock::now();
   }
 
-  // 优雅关闭期间清空最后一批引用后唤醒写事件复查关闭条件。
+  // 关闭期间只要 sent 已空就唤醒写事件，哪怕本次没有移除消息。
   if (unlikely(shutting_down) && sent_queue_empty()) {
     connection->center->dispatch_event_external(connection->write_handler);
   }
@@ -853,7 +853,7 @@ void ProtocolV2::write_event() {
         break;
       }
 
-      // 可靠策略在解锁前就保留引用，写失败仍能回队。
+      // 可靠连接在解锁前就保留引用，进入 sent 时消息可能尚未编号或写出。
       if (!connection->policy.lossy) {
         // put on sent list
         // 从第一条未确认消息出现时开始计停滞时长。
@@ -947,7 +947,7 @@ void ProtocolV2::write_event() {
     connection->write_lock.unlock();
     connection->lock.lock();
     connection->write_lock.lock();
-    // 重新确认仍处于待命且有积压，只有能主动连接的一方发起连接。
+    // 只有非服务端才从待命主动重连，单独的保活标志不计入 is_queued()。
     if (state == STANDBY && !connection->policy.server && is_queued()) {
       ldout(cct, 10) << __func__ << " policy.server is false" << dendl;
       // 仅恢复已有会话时增加轮次。
@@ -1095,14 +1095,14 @@ CtPtr ProtocolV2::write(std::string_view desc,
   // 连接会先尝试发送，只有仍有字节待写才保存回调。
   ssize_t r =
       connection->write(buffer, [&next, desc, this](int r) {
-        // 回调收到负值时先报告故障，该分支没有提前返回。
+        // 当前 handle_write_callback 只传零，若传负值则报故障后仍会执行下方续体。
         if (r < 0) {
           ldout(cct, 1) << __func__ << " " << desc << " write failed r=" << r
                         << " (" << cpp_strerror(r) << ")" << dendl;
           connection->inject_delay();
           _fault();
         }
-        // 异步写回调负责重新启动续体循环。
+        // 连接层持连接锁取走回调，释放写锁后才恢复握手。
         run_continuation(next);
       });
 
@@ -1831,7 +1831,7 @@ CtPtr ProtocolV2::handle_message() {
 
   // store reservation size in message, so we don't get confused
   // by messages entering the dispatch queue through other paths.
-  // 分发字节额度单独记账，交由分发队列在处理后释放。
+  // 分发额度单独记账，正常分发后由 DispatchQueue 归还，消息析构不退这笔额度。
   message->set_dispatch_throttle_size(cur_msg_size);
 
   // 分别记录前导抵达、限流通过与解码完成的时间。
@@ -1856,7 +1856,7 @@ CtPtr ProtocolV2::handle_message() {
         cct->_conf->ms_die_on_old_message) {
       ceph_assert(0 == "old msgs despite reconnect_seq feature");
     }
-    // 此处直接结束续体链，没有执行后面的就绪切换和捎带确认处理。
+    // 直接结束续体链，未恢复 READY、处理捎带确认或退还分发额度。
     return nullptr;
   }
   // 发现跳号时按配置决定是否断言，通常仍接受较新的消息。
@@ -1935,7 +1935,7 @@ CtPtr ProtocolV2::handle_message() {
   } else if (messenger->ms_can_fast_dispatch(*message)) {
     // 快速分发直接调用上层，须释放连接锁以允许回调操作连接。
     connection->lock.unlock();
-    // 在当前线程交付，分发队列负责前后记账。
+    // fast_dispatch 按常量引用同步接收，std::move 在这里不会移走本地消息引用。
     connection->dispatch_queue->fast_dispatch(std::move(message));
     connection->recv_start_time = ceph::mono_clock::now();
     connection->logger->tinc(l_msgr_running_fast_dispatch_time,
@@ -1952,7 +1952,7 @@ CtPtr ProtocolV2::handle_message() {
   } else {
     // 移交引用之前保存优先级，排队时用连接编号区分来源。
     auto p = message->get_priority();
-    // 普通路径只入队，后续由分发线程调用上层。
+    // 分发队列若已停止会直接返回，否则接管引用并唤醒分发线程。
     connection->dispatch_queue->enqueue(std::move(message), p, connection->conn_id);
   }
 
@@ -1965,7 +1965,7 @@ CtPtr ProtocolV2::handle_message() {
     connection->center->dispatch_event_external(connection->write_handler);
   }
 
-  // 本轮交付完成后继续读下一帧，不等待业务回复。
+  // 继续读下一帧，无需等分发线程取走消息或上层返回业务结果。
   return CONTINUE(read_frame);
 }
 
@@ -2352,7 +2352,7 @@ CtPtr ProtocolV2::handle_auth_done(ceph::bufferlist &payload)
   // 仅在本地验证通过后采用服务端返回的连接模式。
   auth_meta->con_mode = auth_done.con_mode();
   bool is_rev1 = HAVE_MSGR2_FEATURE(peer_supported_features, REVISION_1);
-  // 按帧修订版选择随机数格式，主动侧使用默认收发方向。
+  // 安全模式按帧修订版选择 nonce 格式并使用默认收发方向，其他模式返回空处理器。
   session_stream_handlers = ceph::crypto::onwire::rxtx_t::create_handler_pair(
       cct, *auth_meta, /*new_nonce_format=*/is_rev1, /*crossed=*/false);
 
@@ -2603,7 +2603,7 @@ CtPtr ProtocolV2::handle_wait(ceph::bufferlist &payload) {
     return _fault();
   }
 
-  // 先标记等待，使故障路径能识别竞争并选择最大退避。
+  // WAIT 在主动握手区间之外，有损连接会停止，走到重试分支时才用最大退避。
   state = WAIT;
   WaitFrame::Decode(payload);
   return _fault();
@@ -2752,7 +2752,7 @@ CtPtr ProtocolV2::handle_compression_done(ceph::bufferlist &payload) {
   if (comp_meta.is_compress() != response.is_compress()) {
     comp_meta.con_mode = Compressor::COMP_NONE;
   }
-  // 用最终模式、算法和该对端类型的最小压缩字节数创建收发处理器。
+  // 未启用压缩或压缩器创建失败时返回空处理器，发送端还会按最小字节数筛选帧。
   session_compression_handlers = ceph::compression::onwire::rxtx_t::create_handler_pair(
     cct, comp_meta, messenger->comp_registry.get_min_compression_size(connection->get_peer_type()));
 
@@ -2904,7 +2904,7 @@ CtPtr ProtocolV2::finish_auth()
   // allow reusing finish_auth().
   // 两端根据相同的帧修订版选择随机数格式。
   bool is_rev1 = HAVE_MSGR2_FEATURE(peer_supported_features, REVISION_1);
-  // 服务端交换收发方向，使其与主动侧的处理器对应。
+  // 安全模式下服务端交换收发方向，使本端发送使用对端接收的 nonce。
   session_stream_handlers = ceph::crypto::onwire::rxtx_t::create_handler_pair(
       cct, *auth_meta, /*new_nonce_format=*/is_rev1, /*crossed=*/true);
 
@@ -2956,7 +2956,7 @@ CtPtr ProtocolV2::handle_auth_signature(ceph::bufferlist &payload)
   // 本地按相同规则计算发送记录的摘要。
   const auto actual_tx_sig = auth_meta->session_key.empty() ?
     sha256_digest_t() : auth_meta->session_key.hmac_sha256(cct, pre_auth.txbuf);
-  // 两份记录不一致时不能继续进入会话协商。
+  // 签名不符即中止，无会话密钥时双方只比较默认摘要。
   if (sig_frame.signature() != actual_tx_sig) {
     ldout(cct, 2) << __func__ << " pre-auth signature mismatch"
                   << " actual_tx_sig=" << actual_tx_sig
@@ -3536,7 +3536,7 @@ CtPtr ProtocolV2::reuse_connection(const AsyncConnectionRef& existing,
   // there shouldn't exist any buffer
   ceph_assert(connection->recv_start == connection->recv_end);
 
-  // 第一阶段任务持有旧连接引用、新套接字及协商结果。
+  // 两阶段任务都持有 existing，保证其拥有的协议对象可通过裸指针 exproto 访问。
   auto deactivate_existing = std::bind(
       [ existing,
         new_worker,
@@ -3554,7 +3554,7 @@ CtPtr ProtocolV2::reuse_connection(const AsyncConnectionRef& existing,
           // 在旧事件线程依次锁住连接和发送队列，重新检查迁移现场。
           std::lock_guard<std::mutex> l(existing->lock);
           existing->write_lock.lock();
-          // 将尚未确认的消息放回队首，稍后根据对端接收进度裁剪。
+          // 先把未确认消息放回队首，只有恢复旧会话才按对端接收进度裁剪。
           exproto->requeue_sent();
           // XXX: do we really need the locking for `outgoing_bl`? There is
           // a comment just above its definition saying "lockfree, only used
@@ -3861,7 +3861,7 @@ CtPtr ProtocolV2::finish_compression() {
   // TODO: having a possibility to check whether we're server or client could
   // allow reusing finish_compression().
   
-  // 按协商元数据及该对端类型的最小压缩字节数创建处理器。
+  // 压缩未启用或压缩器创建失败时收发处理器均为空，仍继续会话协商。
   session_compression_handlers = ceph::compression::onwire::rxtx_t::create_handler_pair(
     cct, comp_meta, messenger->comp_registry.get_min_compression_size(connection->get_peer_type()));
 
