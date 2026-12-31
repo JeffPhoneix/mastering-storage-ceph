@@ -30,19 +30,24 @@ static void dump_usage_categories_info(Formatter *formatter, const rgw_usage_log
   formatter->close_section(); // categories
 }
 
+// 按最具体的范围读取用量日志，跨页按用户累计请求数据。
 int RGWUsage::show(const DoutPrefixProvider *dpp, rgw::sal::Driver* driver,
 		  rgw::sal::User* user , rgw::sal::Bucket* bucket,
 		   uint64_t start_epoch, uint64_t end_epoch, bool show_log_entries,
 		   bool show_log_sum,
 		   map<string, bool> *categories, RGWFormatterFlusher& flusher)
 {
+  // 每次向驱动请求至多一千条记录。
   uint32_t max_entries = 1000;
 
+  // 首次主动进入循环，后续是否继续由驱动回填。
   bool is_truncated = true;
 
+  // 同一游标贯穿各页，保留后端分片和片内读取位置。
   RGWUsageIter usage_iter;
   Formatter *formatter = flusher.get_formatter();
 
+  // 当前批次按用户与桶的组合键组织。
   map<rgw_user_bucket, rgw_usage_log_entry> usage;
 
   flusher.start(0);
@@ -53,31 +58,39 @@ int RGWUsage::show(const DoutPrefixProvider *dpp, rgw::sal::Driver* driver,
   }
   string last_owner;
   bool user_section_open = false;
+  // 汇总表在翻页时保留，同一用户在不同桶的用量会合并。
   map<string, rgw_usage_log_entry> summary_map;
   int ret;
 
+  // 只要后端报告还有记录，就带上原游标继续取数。
   while (is_truncated) {
+    // 桶优先于显式用户，RADOS 从桶信息取得所有者，账户桶会返回不支持。
     if (bucket) {
       ret = bucket->read_usage(dpp, start_epoch, end_epoch, max_entries, &is_truncated,
 			       usage_iter, usage);
     } else if (user) {
+      // 只给用户时读取该用户名下各桶的用量。
       ret = user->read_usage(dpp, start_epoch, end_epoch, max_entries, &is_truncated,
 			     usage_iter, usage);
     } else {
+      // 两个范围都未指定才跨用户读取。
       ret = driver->read_all_usage(dpp, start_epoch, end_epoch, max_entries, &is_truncated,
 				  usage_iter, usage);
     }
 
+    // 将记录不存在视为到达末尾，仍让已有数据进入汇总。
     if (ret == -ENOENT) {
       ret = 0;
       is_truncated = false;
     }
 
+    // 其他错误立即上交调用方，已刷出的明细不会撤回。
     if (ret < 0) {
       return ret;
     }
 
     map<rgw_user_bucket, rgw_usage_log_entry>::iterator iter;
+    // 遍历本页的用户与桶组合，将每条统计归入对应用户。
     for (iter = usage.begin(); iter != usage.end(); ++iter) {
       const rgw_user_bucket& ub = iter->first;
       const rgw_usage_log_entry& entry = iter->second;
@@ -119,6 +132,7 @@ int RGWUsage::show(const DoutPrefixProvider *dpp, rgw::sal::Driver* driver,
         flusher.flush();
       }
 
+      // 即使关闭明细输出也会按类别筛选并累计本条用量。
       summary_map[ub.user].aggregate(entry, categories);
     }
   }
@@ -163,20 +177,26 @@ int RGWUsage::show(const DoutPrefixProvider *dpp, rgw::sal::Driver* driver,
   return 0;
 }
 
+// 按范围转交起止时间戳和协程上下文，直接返回裁剪结果。
 int RGWUsage::trim(const DoutPrefixProvider *dpp, rgw::sal::Driver* driver,
 		   rgw::sal::User* user , rgw::sal::Bucket* bucket,
 		   uint64_t start_epoch, uint64_t end_epoch, optional_yield y)
 {
+  // 指定桶后只走桶接口，即使后端不支持账户桶也不会扩大删除范围。
   if (bucket) {
     return bucket->trim_usage(dpp, start_epoch, end_epoch, y);
   } else if (user) {
+    // 未指定桶时按用户裁剪该时段的记录。
     return user->trim_usage(dpp, start_epoch, end_epoch, y);
   } else {
+    // 没有桶或用户过滤条件时，时间范围仍然生效。
     return driver->trim_all_usage(dpp, start_epoch, end_epoch, y);
   }
 }
 
+// 整体清理不传时间窗口，具体删除过程由驱动负责。
 int RGWUsage::clear(const DoutPrefixProvider *dpp, rgw::sal::Driver* driver, optional_yield y)
 {
+  // 将清理错误原样交回调用方。
   return driver->clear_usage(dpp, y);
 }
