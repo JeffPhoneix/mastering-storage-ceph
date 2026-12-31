@@ -64,6 +64,7 @@
 
 namespace zpp::bits
 {
+// 动态容器默认用四字节无符号数记录元素个数，桶缓存中字符串的长度按 char 计。
 using default_size_type = std::uint32_t;
 
 #ifndef __cpp_lib_bit_cast
@@ -82,47 +83,58 @@ constexpr ToType bit_cast(FromType const & from) noexcept
 } // namespace std
 #endif
 
+// 自定义编解码器用归档方向区分读取字段和写出字段。
 enum class kind
 {
     in,
     out
 };
 
+// 显式指定结构化绑定的成员数，最大值表示仍需推断。
 template <std::size_t Count = std::numeric_limits<std::size_t>::max()>
 struct members
 {
     constexpr static std::size_t value = Count;
 };
 
+// 把协议处理函数和可选的成员数放在同一个类型中，供编译期分派。
 template <auto Protocol, std::size_t Members = std::numeric_limits<std::size_t>::max()>
 struct protocol
 {
+    // 归档按读写方向调用这个协议对象。
     constexpr static auto value = Protocol;
+    // 只有显式给出的成员数才覆盖自动探测。
     constexpr static auto members = Members;
 };
 
+// 为变体的候选类型指定编码标识，避免依赖候选项的排列位置。
 template <auto Id>
 struct serialization_id
 {
     constexpr static auto value = Id;
 };
 
+// 标准错误码的零值表示本次编解码成功。
 constexpr auto success(std::errc code)
 {
     return std::errc{} == code;
 }
 
+// 非零错误会让调用方停止处理后续字段。
 constexpr auto failure(std::errc code)
 {
     return std::errc{} != code;
 }
 
+// 桶缓存检查这个返回值后才把编码结果交给事务，成功只表示内存中的字段已处理。
 struct [[nodiscard]] errc
 {
+    // 默认构造表示成功，也允许直接返回底层的标准错误码。
     constexpr errc(std::errc code = {}) : code(code)
     {
     }
 
+// 可选的协程适配只转交已有结果，成功时没有附带值。
 #if __has_include("zpp_throwing.h")
     constexpr zpp::throwing<void> operator co_await() const
     {
@@ -133,13 +145,16 @@ struct [[nodiscard]] errc
     }
 #endif
 
+    // 允许调用方按标准错误码比较或传递结果。
     constexpr operator std::errc() const
     {
         return code;
     }
 
+    // 仅显式调用此接口才把错误转为异常，桶缓存直接检查 code。
     constexpr void or_throw() const
     {
+        // 失败时有异常支持就抛出 system_error，否则终止进程。
         if (failure(code)) [[unlikely]] {
 #ifdef __cpp_exceptions
             throw std::system_error(std::make_error_code(code));
@@ -149,33 +164,41 @@ struct [[nodiscard]] errc
         }
     }
 
+    // 保存本次操作的错误原因，不记录失败字段或已处理的字节数。
     std::errc code;
 };
 
+// 包装后的结果沿用标准错误码的零值约定。
 constexpr auto success(errc code)
 {
     return std::errc{} == code;
 }
 
+// 递归处理字段时据此保留最先返回的错误。
 constexpr auto failure(errc code)
 {
     return std::errc{} != code;
 }
 
+// 把构造、析构和成员探测集中在可被目标类型声明为友元的入口。
 struct access
 {
+    // 以可转换成任意成员类型的占位符探测聚合初始化是否成立。
     struct any
     {
+        // 只需在编译期参与重载决议，无需生成实际成员值。
         template <typename Type>
         operator Type();
     };
 
+    // 保留参数的值类别，用列表初始化构造目标对象。
     template <typename Item>
     constexpr static auto make(auto &&... arguments)
     {
         return Item{std::forward<decltype(arguments)>(arguments)...};
     }
 
+    // 在调用者提供的对齐存储中构造临时解码目标，存储仍由调用者管理。
     template <typename Item>
     constexpr static auto placement_new(void * address,
                                         auto &&... arguments)
@@ -184,6 +207,7 @@ struct access
             Item(std::forward<decltype(arguments)>(arguments)...);
     }
 
+    // 先让独占指针接管新对象，解码失败时可随局部变量释放。
     template <typename Item>
     constexpr static auto make_unique(auto &&... arguments)
     {
@@ -191,23 +215,28 @@ struct access
             new Item(std::forward<decltype(arguments)>(arguments)...));
     }
 
+    // 只结束原地构造对象的生命周期，避免释放它借用的存储。
     template <typename Item>
     constexpr static void destruct(Item & item)
     {
         item.~Item();
     }
 
+    // 在选择结构化绑定前确定成员数，负值表示无法推断。
     template <typename Type>
     constexpr static auto number_of_members();
 
+    // 下方展开只覆盖零至五十个成员，超界类型不能匹配访问接口。
     constexpr static auto max_visit_members = 50;
 
+    // 按声明顺序把成员引用一次性交给访问器，读入时可直接改写原对象。
     ZPP_BITS_INLINE constexpr static decltype(auto) visit_members(
         auto && object,
         auto && visitor) requires(0 <=
                                   number_of_members<decltype(object)>()) &&
         (number_of_members<decltype(object)>() <= max_visit_members)
     {
+        // 编译期只选对应数量的绑定，零成员时以空参数表调用访问器。
         constexpr auto count = number_of_members<decltype(object)>();
 
         // clang-format off
@@ -217,6 +246,7 @@ struct access
         // clang-format on
     }
 
+    // 只把成员类型传给访问器，用于判断布局和递归关系，无需读取对象内容。
     template <typename Type>
         constexpr static decltype(auto)
         visit_members_types(auto && visitor) requires(0 <= number_of_members<Type>()) &&
@@ -233,6 +263,7 @@ struct access
         // clang-format on
     }
 
+    // 尝试通过实参关联查找取得单参数的序列化描述。
     constexpr static auto try_serialize(auto && item)
     {
         if constexpr (requires { serialize(item); }) {
@@ -240,6 +271,7 @@ struct access
         }
     }
 
+    // 同时识别成员数声明、协议声明和可调用的双参数编解码函数。
     template <typename Type, typename Archive>
     constexpr static auto has_serialize()
     {
@@ -249,6 +281,7 @@ struct access
                        members<
                            std::remove_cvref_t<Type>::serialize::value>>;
                } ||
+               // 类型外部也可以用返回 members 的自由函数声明成员数。
                requires(Type && item) {
                    requires std::same_as<
                        std::remove_cvref_t<decltype(try_serialize(
@@ -256,6 +289,7 @@ struct access
                        members<std::remove_cvref_t<
                            decltype(try_serialize(item))>::value>>;
                } ||
+               // 协议描述可以嵌入类型，也可以由自由函数提供。
                requires {
                    requires std::same_as<
                        typename std::remove_cvref_t<Type>::serialize,
@@ -273,6 +307,7 @@ struct access
                            std::remove_cvref_t<decltype(try_serialize(
                                item))>::members>>;
                } ||
+               // 双参数形式直接接收归档和对象，调用时由它决定字段次序。
                requires(Type && item, Archive && archive) {
                    std::remove_cvref_t<Type>::serialize(archive, item);
                } || requires(Type && item, Archive && archive) {
@@ -280,6 +315,7 @@ struct access
                     };
     }
 
+    // 单独识别实际编解码函数，防止整块复制绕开自定义逻辑。
     template <typename Type, typename Archive>
     constexpr static auto has_explicit_serialize()
     {
@@ -293,24 +329,31 @@ struct access
         };
     }
 
+    // 逐个核对成员类型和总大小是否允许按原生布局复制。
     template <typename Type>
     struct byte_serializable_visitor;
 
+    // 判断当前类型在本机字节序下能否整体搬运。
     template <typename Type>
     constexpr static auto byte_serializable();
 
+    // 换序时还要核对每个成员能否原样复制。
     template <typename Type>
     struct endian_independent_byte_serializable_visitor;
 
+    // 检查传输字节序变化时是否仍可走整块复制路径。
     template <typename Type>
     constexpr static auto endian_independent_byte_serializable();
 
+    // 沿成员类型追踪对根类型的引用，保留已经检查过的路径。
     template <typename Type, typename Self, typename... Visited>
     struct self_referencing_visitor;
 
+    // 编译期识别递归结构，供读写双方选择访问器的内联方式。
     template <typename Type, typename Self = Type, typename... Visited>
     constexpr static auto self_referencing();
 
+    // 只有类型内外的描述与 protocol 模板匹配才启用协议分派。
     template <typename Type>
     constexpr static auto has_protocol()
     {
@@ -332,6 +375,7 @@ struct access
         };
     }
 
+    // 优先取类型内部的协议对象，缺省时再查自由函数的返回类型。
     template <typename Type>
     constexpr static auto get_protocol()
     {
@@ -356,19 +400,23 @@ struct access
             return std::remove_cvref_t<decltype(try_serialize(
                 std::declval<Type>()))>::value;
         } else {
+            // 两处都没有协议声明时阻止实例化。
             static_assert(!sizeof(Type));
         }
     }
 };
 
+// 为原地构造的临时值安排作用域清理，提前返回错误也会析构。
 template <typename Type>
 struct destructor_guard
 {
+    // 通过友元入口调用析构，成功移出值后也要清理原对象。
     ZPP_BITS_INLINE constexpr ~destructor_guard()
     {
         access::destruct(object);
     }
 
+    // 只借用已经构造的对象，底层字节数组必须活到守卫退出。
     Type & object;
 };
 
@@ -377,11 +425,13 @@ destructor_guard(Type) -> destructor_guard<Type>;
 
 namespace traits
 {
+// 指针分类默认关闭，仅匹配下方支持的独占或共享所有权形式。
 template <typename Type>
 struct is_unique_ptr : std::false_type
 {
 };
 
+// 独占指针只识别默认删除器，读端会用新对象替换原对象。
 template <typename Type>
 struct is_unique_ptr<std::unique_ptr<Type, std::default_delete<Type>>>
     : std::true_type
@@ -393,6 +443,7 @@ struct is_shared_ptr : std::false_type
 {
 };
 
+// 共享指针按所指值处理，编码中没有共享引用计数。
 template <typename Type>
 struct is_shared_ptr<std::shared_ptr<Type>> : std::true_type
 {
@@ -401,11 +452,13 @@ struct is_shared_ptr<std::shared_ptr<Type>> : std::true_type
 template <typename Variant>
 struct variant_impl;
 
+// 把变体下标和传输标识互相映射，使读端能据标识选择候选类型。
 template <typename... Types, template <typename...> typename Variant>
 struct variant_impl<Variant<Types...>>
 {
     using variant_type = Variant<Types...>;
 
+    // 从首个候选类型起递归定位目标下标。
     template <std::size_t Index,
               std::size_t CurrentIndex,
               typename FirstType,
@@ -413,6 +466,7 @@ struct variant_impl<Variant<Types...>>
     constexpr static auto get_id()
     {
         if constexpr (Index == CurrentIndex) {
+            // 优先使用候选类型内部声明的标识。
             if constexpr (requires {
                               requires std::same_as<
                                   serialization_id<
@@ -420,6 +474,7 @@ struct variant_impl<Variant<Types...>>
                               typename FirstType::serialize_id>;
                           }) {
                 return FirstType::serialize_id::value;
+            // 外部声明通过 serialize_id 的返回类型提供标识。
             } else if constexpr (
                 requires {
                     requires std::same_as<
@@ -430,6 +485,7 @@ struct variant_impl<Variant<Types...>>
                 return decltype(serialize_id(
                     std::declval<FirstType>()))::value;
             } else {
+                // 无声明时用单字节下标，候选项顺序因而影响编码。
                 return std::byte{Index};
             }
         } else {
@@ -437,12 +493,14 @@ struct variant_impl<Variant<Types...>>
         }
     }
 
+    // 已知下标时直接在编译期确定标识。
     template <std::size_t Index>
     constexpr static auto id()
     {
         return get_id<Index, 0, Types...>();
     }
 
+    // 运行时按活动下标逐项匹配，最后一个分支以输入下标有效为前提。
     template <std::size_t CurrentIndex = 0>
     ZPP_BITS_INLINE constexpr static auto id(auto index)
     {
@@ -457,6 +515,7 @@ struct variant_impl<Variant<Types...>>
         }
     }
 
+    // 常量标识必须在候选项中找到，越过末尾将触发静态断言。
     template <auto Id, std::size_t CurrentIndex = 0>
     constexpr static std::size_t index()
     {
@@ -469,6 +528,7 @@ struct variant_impl<Variant<Types...>>
         }
     }
 
+    // 运行时找不到标识就返回最大值，供输入归档报告 bad_message。
     template <std::size_t CurrentIndex = 0>
     ZPP_BITS_INLINE constexpr static std::size_t index(auto && id)
     {
@@ -484,6 +544,7 @@ struct variant_impl<Variant<Types...>>
         return std::numeric_limits<std::size_t>::max();
     }
 
+    // 逐对检查不同下标不能共用标识，以免解码时产生歧义。
     template <std::size_t... LeftIndices, std::size_t... RightIndices>
     constexpr static auto unique_ids(std::index_sequence<LeftIndices...>,
                                      std::index_sequence<RightIndices...>)
@@ -497,6 +558,7 @@ struct variant_impl<Variant<Types...>>
                        operator()<LeftIndices, id<LeftIndices>()>());
     }
 
+    // 所有候选项的标识类型须相同，读端才能在选择分支前读出标识。
     template <std::size_t... LeftIndices, std::size_t... RightIndices>
     constexpr static auto
     same_id_types(std::index_sequence<LeftIndices...>,
@@ -513,6 +575,7 @@ struct variant_impl<Variant<Types...>>
                        operator()<LeftIndices, id<LeftIndices>()>());
     }
 
+    // 按类型匹配并汇总下标，依赖该类型只出现一次。
     template <typename Type, std::size_t... Indices>
     constexpr static std::size_t index_by_type(std::index_sequence<Indices...>)
     {
@@ -523,6 +586,7 @@ struct variant_impl<Variant<Types...>>
                 ...);
     }
 
+    // 为每个候选项生成下标，供就地解码前判断是否需要切换类型。
     template <typename Type>
     constexpr static std::size_t index_by_type()
     {
@@ -530,12 +594,14 @@ struct variant_impl<Variant<Types...>>
             std::make_index_sequence<std::variant_size_v<variant_type>>{});
     }
 
+    // 以首个候选项确定公共标识类型。
     using id_type = decltype(id<0>());
 };
 
 template <typename Variant>
 struct variant_checker;
 
+// 实例化变体归档时同时检查标识唯一性和类型一致性。
 template <typename... Types, template <typename...> typename Variant>
 struct variant_checker<Variant<Types...>>
 {
@@ -554,12 +620,14 @@ using variant = typename variant_checker<Variant>::type;
 template <typename Tuple>
 struct tuple;
 
+// 用运行时下标访问异构元组，调用者须事先验证范围。
 template <typename... Types, template <typename...> typename Tuple>
 struct tuple<Tuple<Types...>>
 {
     template <std::size_t Index = 0>
     ZPP_BITS_INLINE constexpr static auto visit(auto && tuple, auto && index, auto && visitor)
     {
+        // 最后一项直接交给访问器，不再向后实例化。
         if constexpr (Index + 1 == sizeof...(Types)) {
             return visitor(std::get<Index>(tuple));
         } else {
@@ -571,6 +639,7 @@ struct tuple<Tuple<Types...>>
     }
 };
 
+// 用轻量归档探测自定义序列化接口，避免为类型检查分配真实缓冲区。
 template <typename Type, typename Visitor = std::monostate>
 struct visitor
 {
@@ -579,6 +648,7 @@ struct visitor
 
     static constexpr bool resizable = false;
 
+    // 有适配的访问器就转发参数，否则只返回实参数量。
     constexpr auto operator()(auto && ... arguments) const
     {
         if constexpr (requires {
@@ -592,23 +662,27 @@ struct visitor
         }
     }
 
+    // 让只处理单项的自定义函数也能参与探测。
     template <typename...>
     constexpr auto serialize_one(auto && ... arguments) const
     {
         return (*this)(std::forward<decltype(arguments)>(arguments)...);
     }
 
+    // 保留多字段调用的参数次序和引用属性。
     template <typename...>
     constexpr auto serialize_many(auto && ... arguments) const
     {
         return (*this)(std::forward<decltype(arguments)>(arguments)...);
     }
 
+    // 探测接口以输出归档的身份参与重载选择。
     constexpr static auto kind()
     {
         return kind::out;
     }
 
+    // 提供缓冲区和游标声明，供依赖这些接口的表达式做类型检查。
     std::span<std::byte> data();
     std::span<std::byte> remaining_data();
     std::span<std::byte> processed_data();
@@ -617,29 +691,35 @@ struct visitor
     errc enlarge_for(std::size_t);
     void reset(std::size_t = 0);
 
+    // 无状态访问器可以与其他成员共用地址。
     [[no_unique_address]] Visitor visitor;
 };
 
+// 没有长度选项时回退到默认的 uint32_t。
 constexpr auto get_default_size_type()
 {
     return default_size_type{};
 }
 
+// 按选项顺序选取第一个声明长度类型的配置。
 constexpr auto get_default_size_type(auto option, auto... options)
 {
     if constexpr (requires {
                       typename decltype(option)::default_size_type;
                   }) {
+        // 用占位类型表示省略长度，便于同一套返回值推导处理 void。
         if constexpr (std::is_void_v<typename decltype(option)::default_size_type>) {
             return std::monostate{};
         } else {
             return typename decltype(option)::default_size_type{};
         }
     } else {
+        // 当前选项与长度无关，继续检查余下选项。
         return get_default_size_type(options...);
     }
 }
 
+// 将占位类型还原为 void，读写模板据此省略长度字段。
 template <typename... Options>
 using default_size_type_t =
     std::conditional_t<std::same_as<std::monostate,
@@ -649,6 +729,7 @@ using default_size_type_t =
                        decltype(get_default_size_type(
                            std::declval<Options>()...))>;
 
+// 查找第一个分配上限，单位为字节。
 template <typename Option, typename... Options>
 constexpr auto get_alloc_limit()
 {
@@ -660,10 +741,12 @@ constexpr auto get_alloc_limit()
     } else if constexpr (sizeof...(Options) != 0) {
         return get_alloc_limit<Options...>();
     } else {
+        // 未指定上限时以 size_t 最大值标记，后续跳过限额检查。
         return std::numeric_limits<std::size_t>::max();
     }
 }
 
+// 空选项列表直接采用无限额标记，桶缓存默认使用此路径。
 template <typename... Options>
 constexpr auto alloc_limit()
 {
@@ -674,6 +757,7 @@ constexpr auto alloc_limit()
     }
 }
 
+// 取第一组扩容比例，分子和分母由输出缓冲区使用。
 template <typename Option, typename... Options>
 constexpr auto get_enlarger()
 {
@@ -685,10 +769,12 @@ constexpr auto get_enlarger()
     } else if constexpr (sizeof...(Options) != 0) {
         return get_enlarger<Options...>();
     } else {
+        // 其他选项不改变默认的三比二扩容比例。
         return std::tuple{3, 2};
     }
 }
 
+// 无选项时也返回三比二，写完一组字段后可再缩到实际长度。
 template <typename... Options>
 constexpr auto enlarger()
 {
@@ -699,6 +785,7 @@ constexpr auto enlarger()
     }
 }
 
+// 枚举参与变长编码前先取其底层整数类型。
 template <typename Type>
 constexpr auto underlying_type_generic()
 {
@@ -731,11 +818,13 @@ constexpr auto unique(auto && ... values)
 
 namespace concepts
 {
+// 限定缓冲区的单字节元素类型，允许以字符串保存二进制数据。
 template <typename Type>
 concept byte_type = std::same_as<std::remove_cv_t<Type>, char> ||
                     std::same_as<std::remove_cv_t<Type>, unsigned char> ||
                     std::same_as<std::remove_cv_t<Type>, std::byte>;
 
+// 归档依赖 data 和 size 定位连续字节区，桶缓存传入的 std::string 满足此约束。
 template <typename Type>
 concept byte_view = byte_type<typename std::remove_cvref_t<Type>::value_type> &&
     requires(Type value)
@@ -744,16 +833,19 @@ concept byte_view = byte_type<typename std::remove_cvref_t<Type>::value_type> &&
     value.size();
 };
 
+// 用探测归档排除已有序列化描述的类型，避免误选通用容器路径。
 template <typename Type>
 concept has_serialize =
     access::has_serialize<Type,
                           traits::visitor<std::remove_cvref_t<Type>>>();
 
+// 只有实际可调用的编解码函数才优先于协议。
 template <typename Type>
 concept has_explicit_serialize = access::has_explicit_serialize<
     Type,
     traits::visitor<std::remove_cvref_t<Type>>>();
 
+// 变体必须能报告当前分支，并允许按下标取得指向分支值的指针。
 template <typename Type>
 concept variant = !has_serialize<Type> && requires (Type variant) {
     variant.index();
@@ -761,6 +853,7 @@ concept variant = !has_serialize<Type> && requires (Type variant) {
     std::variant_size_v<std::remove_cvref_t<Type>>;
 };
 
+// 可选值要能区分缺失和有值，并支持解引用已有内容。
 template <typename Type>
 concept optional = !has_serialize<Type> && requires (Type optional) {
     optional.value();
@@ -769,6 +862,7 @@ concept optional = !has_serialize<Type> && requires (Type optional) {
     optional.operator*();
 };
 
+// 桶条目中的名字和 ETag 按容器处理，字符串对象内部的指针不会写入缓存。
 template <typename Type>
 concept container =
     !has_serialize<Type> && !optional<Type> && requires(Type container)
@@ -779,12 +873,14 @@ concept container =
     container.end();
 };
 
+// 关联容器读入时要逐项插入，不能用连续内存覆盖键。
 template <typename Type>
 concept associative_container = container<Type> && requires(Type container)
 {
     typename std::remove_cvref_t<Type>::key_type;
 };
 
+// 排除容器和带分支下标的类型后，按元组位置访问字段。
 template <typename Type>
 concept tuple = !has_serialize<Type> && !container<Type> && requires(Type tuple)
 {
@@ -795,11 +891,13 @@ concept tuple = !has_serialize<Type> && !container<Type> && requires(Type tuple)
     tuple.index();
 };
 
+// 只为识别出的所有权指针重建所指对象，可选值另有存在标志。
 template <typename Type>
 concept owning_pointer = !optional<Type> &&
     (traits::is_unique_ptr<std::remove_cvref_t<Type>>::value ||
     traits::is_shared_ptr<std::remove_cvref_t<Type>>::value);
 
+// 用按位访问接口识别位集，避免按实现私有的存储布局复制。
 template <typename Type>
 concept bitset =
     !has_serialize<Type> && requires(std::remove_cvref_t<Type> bitset)
@@ -810,21 +908,26 @@ concept bitset =
     bitset.to_ullong();
 };
 
+// 检测类型内部或外部提供的协议描述。
 template <typename Type>
 concept has_protocol = access::has_protocol<Type>();
 
+// 显式编解码函数优先，只有缺少它时才按协议处理。
 template <typename Type>
 concept by_protocol = has_protocol<Type> && !has_explicit_serialize<Type>;
 
+// 对原生数组先移除引用，以便识别按引用传入的数组字段。
 template <typename Type>
 concept basic_array = std::is_array_v<std::remove_cvref_t<Type>>;
 
+// 剩余类型交给通用重载，包括目录条目的整数、布尔值和枚举。
 template <typename Type>
 concept unspecialized =
     !container<Type> && !owning_pointer<Type> && !tuple<Type> &&
     !variant<Type> && !optional<Type> && !bitset<Type> &&
     !std::is_array_v<std::remove_cvref_t<Type>> && !by_protocol<Type>;
 
+// 空类在普通成员编解码路径上不消耗字节。
 template <typename Type>
 concept empty = requires
 {
@@ -832,23 +935,28 @@ concept empty = requires
     requires std::is_empty_v<std::remove_cvref_t<Type>>;
 };
 
+// 本机布局可复制性决定是否能省去逐项访问。
 template <typename Type>
 concept byte_serializable = access::byte_serializable<Type>();
 
+// 换序归档只能直接搬运无需交换字节的类型。
 template <typename Type>
 concept endian_independent_byte_serializable =
     access::endian_independent_byte_serializable<Type>();
 
+// 仅当归档明确要求交换字节时此约束才成立。
 template <typename Archive>
 concept endian_aware_archive = requires
 {
     requires std::remove_cvref_t<Archive>::endian_aware;
 };
 
+// 字节类型可直接复制，多字节类型还要确认归档无需换序且布局合适。
 template <typename Archive, typename Type>
 concept serialize_as_bytes = endian_independent_byte_serializable<Type> ||
     (!endian_aware_archive<Archive> && byte_serializable<Type>);
 
+// 检查容器元素、键值及指针或可选值是否直接引用给定类型。
 template <typename Type, typename Reference>
 concept type_references = requires
 {
@@ -881,9 +989,11 @@ concept type_references = requires
                           std::remove_cvref_t<Reference>>;
 };
 
+// 对递归类型避免强制内联整条成员访问链。
 template <typename Type>
 concept self_referencing = access::self_referencing<Type>();
 
+// 只有默认构造时就能得到非零常量长度，才可据此推断固定元素数。
 template <typename Type>
 concept has_fixed_nonzero_size = requires
 {
@@ -891,6 +1001,7 @@ concept has_fixed_nonzero_size = requires
         std::remove_cvref_t<Type>{}.size()>::value != 0;
 };
 
+// 原生数组或大小恰好覆盖所有元素的定长容器可以省略长度前缀。
 template <typename Type>
 concept array =
     basic_array<Type> ||
@@ -961,44 +1072,55 @@ template <typename CharType, std::size_t Size>
 string_literal(const CharType (&value)[Size])
     -> string_literal<CharType, Size - 1>;
 
+// 用非拥有视图把连续元素交给归档，长度字段由外层容器单独处理。
 template <typename Item>
 class bytes
 {
 public:
+    // 保留元素类型，便于从元素数换算复制字节数。
     using value_type = Item;
 
+    // 未指定计数时覆盖整段输入。
     constexpr explicit bytes(std::span<Item> items) :
         m_items(items.data()), m_size(items.size())
     {
     }
 
+    // 显式计数由调用者保证不超过原视图范围，此处不裁剪。
     constexpr explicit bytes(std::span<Item> items, auto size) :
         m_items(items.data()), m_size(std::size_t(size))
     {
     }
 
+    // 暴露首元素地址，读写方向决定它是复制目标还是来源。
     constexpr auto data() const
     {
         return m_items;
     }
 
+    // 游标以字节计，复制前要乘上单个元素的宽度。
     constexpr std::size_t size_in_bytes() const
     {
         return m_size * sizeof(Item);
     }
 
+    // 常量求值时按元素遍历，不能把字节数直接当作循环次数。
     constexpr std::size_t count() const
     {
         return m_size;
     }
 
 private:
+    // 只有可平凡复制的元素才允许通过此视图传输。
     static_assert(std::is_trivially_copyable_v<Item>);
 
+    // 地址指向调用者的连续存储，容器扩容后需重新取得。
     Item * m_items;
+    // 记录元素个数，空串对应零个元素。
     std::size_t m_size;
 };
 
+// 从跨度、数组或容器下标推导元素类型，保留源元素的只读限定。
 template <typename Item>
 bytes(std::span<Item>) -> bytes<Item>;
 
@@ -1016,15 +1138,18 @@ template <concepts::container Container>
 bytes(Container && container, std::size_t)
     -> bytes<std::remove_reference_t<decltype(container[0])>>;
 
+// 把单个对象视作一个元素，复制范围为整个对象表示。
 constexpr auto as_bytes(auto && object)
 {
     return bytes(std::span{&object, 1});
 }
 
+// 归档构造时按顺序应用选项，纯编译期选项无需运行时动作。
 template <typename Option>
 struct option
 {
     using zpp_bits_option = void;
+    // 只有归档提供对应重载时才调用它配置缓冲区。
     constexpr auto operator()(auto && archive)
     {
         if constexpr (requires {
@@ -1037,32 +1162,39 @@ struct option
 
 inline namespace options
 {
+// 从已有数据末尾追加，默认输出从偏移零开始。
 struct append : option<append>
 {
 };
 
+// 只预留容量，已有数据长度和写入位置保持不变。
 struct reserve : option<reserve>
 {
     constexpr explicit reserve(std::size_t size) : size(size)
     {
     }
+    // 请求预留的字节数。
     std::size_t size{};
 };
 
+// 在处理字段前设置缓冲区长度，缩短时还要限制游标。
 struct resize : option<resize>
 {
     constexpr explicit resize(std::size_t size) : size(size)
     {
     }
+    // 调整后的可用字节数。
     std::size_t size{};
 };
 
+// 限制输出扩容或单次容器解码申请的字节数。
 template <std::size_t Size>
 struct alloc_limit : option<alloc_limit<Size>>
 {
     constexpr static auto alloc_limit_value = Size;
 };
 
+// 用整数分子和分母指定增长倍率，避免浮点换算。
 template <std::size_t Multiplier, std::size_t Divisor = 1>
 struct enlarger : option<enlarger<Multiplier, Divisor>>
 {
@@ -1070,33 +1202,41 @@ struct enlarger : option<enlarger<Multiplier, Divisor>>
         std::tuple{Multiplier, Divisor};
 };
 
+// 一比一扩容时跳过输出末尾的自动收缩。
 using exact_enlarger = enlarger<1, 1>;
 
 namespace endian
 {
+// 选择大端表示时，只有小端主机需要反转标量。
 struct big : option<big>
 {
     constexpr static auto value = std::endian::big;
 };
 
+// 选择小端表示时，大端主机走反向复制。
 struct little : option<little>
 {
     constexpr static auto value = std::endian::little;
 };
 
+// 网络序沿用大端的编码约定。
 using network = big;
 
+// 按本机字节序确定无需反转的选项。
 using native = std::
     conditional_t<std::endian::native == std::endian::little, little, big>;
 
+// 归档通过匹配相反字节序的类型决定是否反转标量。
 using swapped = std::
     conditional_t<std::endian::native == std::endian::little, big, little>;
 } // namespace endian
 
+// 允许保留扩容留下的尾部空间，此时有效数据应按游标截取。
 struct no_fit_size : option<no_fit_size>
 {
 };
 
+// 明确关闭扩容加法和乘法的溢出检查。
 struct no_enlarge_overflow : option<no_enlarge_overflow>
 {
 };
@@ -1105,11 +1245,13 @@ struct enlarge_overflow : option<enlarge_overflow>
 {
 };
 
+// 省略动态长度前缀时，接收方必须能从其他信息确定范围。
 struct no_size : option<no_size>
 {
     using default_size_type = void;
 };
 
+// 下列定宽选项决定容器元素个数占用的字节数，双方须选用相同宽度。
 struct size1b : option<size1b>
 {
     using default_size_type = unsigned char;
@@ -1130,25 +1272,30 @@ struct size8b : option<size8b>
     using default_size_type = std::uint64_t;
 };
 
+// 采用本机 size_t 时，长度字段宽度依赖平台。
 struct size_native : option<size_native>
 {
     using default_size_type = std::size_t;
 };
 } // namespace options
 
+// 先按类型结构和显式声明计数，未指定成员数时才尝试自动探测。
 template <typename Type>
 constexpr auto access::number_of_members()
 {
     using type = std::remove_cvref_t<Type>;
+    // 原生数组按第一维计数，标量没有可展开的成员。
     if constexpr (std::is_array_v<type>) {
         return std::extent_v<type>;
     } else if constexpr (!std::is_class_v<type>) {
         return 0;
+    // 定长容器按元素数展开，元组按编译期槽位数展开。
     } else if constexpr (concepts::container<type> &&
                          concepts::has_fixed_nonzero_size<type>) {
         return type{}.size();
     } else if constexpr (concepts::tuple<type>) {
         return std::tuple_size_v<type>;
+    // 类型内的 members 声明只有在数值不是默认哨兵时才生效。
     } else if constexpr (requires {
                              requires std::same_as<
                                  typename type::serialize,
@@ -1158,6 +1305,7 @@ constexpr auto access::number_of_members()
                                      std::size_t>::max();
                          }) {
         return type::serialize::value;
+    // 再检查自由函数是否提供确定的成员数。
     } else if constexpr (requires(Type && item) {
                              requires std::same_as<
                                  decltype(try_serialize(item)),
@@ -1169,6 +1317,7 @@ constexpr auto access::number_of_members()
                                      std::size_t>::max();
                          }) {
         return decltype(serialize(std::declval<type>()))::value;
+    // 协议也可显式携带成员数，查找顺序同样是先类型内再类型外。
     } else if constexpr (requires {
                              requires std::same_as<
                                  typename type::serialize,
@@ -1179,6 +1328,7 @@ constexpr auto access::number_of_members()
                                      std::size_t>::max();
                          }) {
         return type::serialize::members;
+    // 外部协议若也没有指定成员数，则继续按配置探测，无法展开时返回负值。
     } else if constexpr (requires(Type && item) {
                              requires std::same_as<
                                  decltype(try_serialize(item)),
@@ -1219,6 +1369,7 @@ constexpr auto access::number_of_members()
     }
 }
 
+// 对照每个成员的编码方式和对象总宽度，筛掉不适合直接复制的布局。
 template <typename Type>
 struct access::byte_serializable_visitor
 {
@@ -1226,16 +1377,21 @@ struct access::byte_serializable_visitor
     constexpr auto operator()() {
         using type = std::remove_cvref_t<Type>;
 
+        // 空类的对象大小不能代表实际编码长度。
         if constexpr (concepts::empty<type>) {
             return std::false_type{};
+        // 任一成员自定义了编码就必须经过它自己的函数。
         } else if constexpr ((... || has_explicit_serialize<
                                          Types,
                                          traits::visitor<Types>>())) {
             return std::false_type{};
+        // 嵌套成员也必须能整体复制。
         } else if constexpr ((... || !byte_serializable<Types>())) {
             return std::false_type{};
+        // 总宽度不等说明不能用对象布局替代逐字段编码。
         } else if constexpr ((0 + ... + sizeof(Types)) != sizeof(type)) {
             return std::false_type{};
+        // 空成员不输出数据，直接复制可能多带字节。
         } else if constexpr ((... || concepts::empty<Types>)) {
             return std::false_type{};
         } else {
@@ -1244,12 +1400,14 @@ struct access::byte_serializable_visitor
     }
 };
 
+// 对原生字节序的整块复制先做类型检查，再递归检查布局。
 template <typename Type>
 constexpr auto access::byte_serializable()
 {
     constexpr auto members_count = number_of_members<Type>();
     using type = std::remove_cvref_t<Type>;
 
+    // 未知成员数、非平凡复制或自定义编码都要求放弃这条路径。
     if constexpr (members_count < 0) {
         return false;
     } else if constexpr (!std::is_trivially_copyable_v<type>) {
@@ -1257,6 +1415,7 @@ constexpr auto access::byte_serializable()
     } else if constexpr (has_explicit_serialize<type,
                                                 traits::visitor<type>>()) {
         return false;
+    // 用常量表达式探测能否从同宽字节数组构造元素表示。
     } else if constexpr (
         !requires {
             requires std::integral_constant<
@@ -1268,6 +1427,7 @@ constexpr auto access::byte_serializable()
                  0)>::value == 0;
         }) {
         return false;
+    // 数组只需验证元素类型，结构体则要逐个检查成员类型。
     } else if constexpr (concepts::array<type>) {
         return byte_serializable<
             std::remove_cvref_t<decltype(std::declval<type>()[0])>>();
@@ -1279,6 +1439,7 @@ constexpr auto access::byte_serializable()
     }
 }
 
+// 字节序可能变化时，除布局外还要检查成员与外层类型的字节属性。
 template <typename Type>
 struct access::endian_independent_byte_serializable_visitor
 {
@@ -1292,12 +1453,15 @@ struct access::endian_independent_byte_serializable_visitor
                                          Types,
                                          traits::visitor<Types>>())) {
             return std::false_type{};
+        // 只要有成员需要换序就不能按原布局搬运。
         } else if constexpr ((... || !endian_independent_byte_serializable<Types>())) {
             return std::false_type{};
+        // 排除成员宽度之和不匹配或包含空成员的情况。
         } else if constexpr ((0 + ... + sizeof(Types)) != sizeof(type)) {
             return std::false_type{};
         } else if constexpr ((... || concepts::empty<Types>)) {
             return std::false_type{};
+        // 外层类型自身也要满足单字节类型约束。
         } else if constexpr (!concepts::byte_type<type>) {
             return std::false_type{};
         } else {
@@ -1306,12 +1470,14 @@ struct access::endian_independent_byte_serializable_visitor
     }
 };
 
+// 判断无需换序即可直接传输的类型，字符串元素 char 会通过末尾检查。
 template <typename Type>
 constexpr auto access::endian_independent_byte_serializable()
 {
     constexpr auto members_count = number_of_members<Type>();
     using type = std::remove_cvref_t<Type>;
 
+    // 不能展开、不能平凡复制或自定义了编码时均不走此捷径。
     if constexpr (members_count < 0) {
         return false;
     } else if constexpr (!std::is_trivially_copyable_v<type>) {
@@ -1319,6 +1485,7 @@ constexpr auto access::endian_independent_byte_serializable()
     } else if constexpr (has_explicit_serialize<type,
                                                 traits::visitor<type>>()) {
         return false;
+    // 和本机布局检查一样，先验证元素表示可以在常量求值中转换。
     } else if constexpr (
         !requires {
             requires std::integral_constant<
@@ -1330,6 +1497,7 @@ constexpr auto access::endian_independent_byte_serializable()
                  0)>::value == 0;
         }) {
         return false;
+    // 数组递归到元素，其他非空结构交给成员类型访问器。
     } else if constexpr (concepts::array<type>) {
         return endian_independent_byte_serializable<
             std::remove_cvref_t<decltype(std::declval<type>()[0])>>();
@@ -1337,10 +1505,12 @@ constexpr auto access::endian_independent_byte_serializable()
         return visit_members_types<type>(
             endian_independent_byte_serializable_visitor<type>{})();
     } else {
+        // 多字节标量需要留给归档决定是否反转。
         return concepts::byte_type<type>;
     }
 }
 
+// 在编译期沿成员类型查找返回根类型的路径。
 template <typename Type, typename Self, typename... Visited>
 struct access::self_referencing_visitor
 {
@@ -1351,13 +1521,16 @@ struct access::self_referencing_visitor
 
         if constexpr (concepts::empty<type>) {
             return std::false_type{};
+        // 容器或指针直接指向根类型时已经可以判定递归。
         } else if constexpr ((... || concepts::type_references<
                                          std::remove_cvref_t<Types>,
                                          self>)) {
             return std::true_type{};
+        // 当前类型已在路径上就停止下探，避免重复实例化。
         } else if constexpr ((sizeof...(Visited) != 0) &&
                              (... || std::same_as<type, Visited>)) {
             return std::false_type{};
+        // 将当前类型加入已访问列表，再检查更深一层的成员。
         } else if constexpr ((... ||
                               self_referencing<std::remove_cvref_t<Types>,
                                                self,
@@ -1370,6 +1543,7 @@ struct access::self_referencing_visitor
     }
 };
 
+// 未知布局、自定义编码和零成员类型不再按结构展开。
 template <typename Type, typename Self/* = Type*/, typename... Visited>
 constexpr auto access::self_referencing()
 {
@@ -1384,6 +1558,7 @@ constexpr auto access::self_referencing()
         return false;
     } else if constexpr (members_count == 0) {
         return false;
+    // 数组沿元素类型继续，其他结构按成员类型逐项检查。
     } else if constexpr (concepts::array<type>) {
         return self_referencing<
             std::remove_cvref_t<decltype(std::declval<type>()[0])>,
@@ -1395,24 +1570,28 @@ constexpr auto access::self_referencing()
     }
 }
 
+// 对外提供与结构化绑定相同的计数规则。
 template <typename Type>
 constexpr auto number_of_members()
 {
     return access::number_of_members<Type>();
 }
 
+// 转发对象引用，使输入访问器可以就地填写成员。
 ZPP_BITS_INLINE constexpr decltype(auto) visit_members(auto && object,
                                                        auto && visitor)
 {
     return access::visit_members(object, visitor);
 }
 
+// 仅检查类型时无需提供目标对象。
 template <typename Type>
 constexpr decltype(auto) visit_members_types(auto && visitor)
 {
     return access::visit_members_types<Type>(visitor);
 }
 
+// 为允许缺失的独占对象单独编码存在标志。
 template <typename Type>
 struct optional_ptr : std::unique_ptr<Type>
 {
@@ -1420,6 +1599,7 @@ struct optional_ptr : std::unique_ptr<Type>
     using base::base;
     using base::operator=;
 
+    // 从普通独占指针接管对象，不复制所指内容。
     constexpr optional_ptr(base && other) noexcept :
         base(std::move(other))
     {
@@ -1429,6 +1609,7 @@ struct optional_ptr : std::unique_ptr<Type>
 template <typename Type, typename...>
 optional_ptr(Type *) -> optional_ptr<Type>;
 
+// 空指针只写零标志，非空时在标志后写入对象。
 template <typename Archive, typename Type>
 ZPP_BITS_INLINE constexpr static auto serialize(
     Archive & archive,
@@ -1441,22 +1622,26 @@ ZPP_BITS_INLINE constexpr static auto serialize(
     }
 }
 
+// 先恢复存在标志，再决定清空指针还是重建对象。
 template <typename Archive, typename Type>
 ZPP_BITS_INLINE constexpr static auto
 serialize(Archive & archive,
           optional_ptr<Type> & self) requires(Archive::kind() == kind::in)
 {
     std::byte has_value{};
+    // 标志读取失败时保留原指针，立即返回该错误。
     if (auto result = archive(has_value); failure(result))
         [[unlikely]] {
         return result;
     }
 
+    // 明确读到空值才释放原先持有的对象。
     if (!bool(has_value)) [[unlikely]] {
         self = {};
         return errc{};
     }
 
+    // 转回普通独占指针，复用成功后才接管新值的读取逻辑。
     if (auto result =
             archive(static_cast<std::unique_ptr<Type> &>(self));
         failure(result)) [[unlikely]] {
@@ -1466,26 +1651,31 @@ serialize(Archive & archive,
     return errc{};
 }
 
+// 让单个字段指定长度类型，不改变同一归档内其他字段的前缀。
 template <typename Type, typename SizeType>
 struct sized_item : public Type
 {
     using Type::Type;
     using Type::operator=;
 
+    // 右值移入基类，异常约定跟随底层类型的移动构造函数。
     constexpr sized_item(Type && other) noexcept(
         std::is_nothrow_move_constructible_v<Type>) :
         Type(std::move(other))
     {
     }
 
+    // 从左值构造时保存独立副本。
     constexpr sized_item(const Type & other) :
         Type(other)
     {
     }
 
+    // 去掉包装后显式指定长度类型，避免再次选中包装自身。
     ZPP_BITS_INLINE constexpr static auto serialize(auto & archive,
                                                     auto & self)
     {
+        // 写出只需只读基类引用，读入需要可修改的基类引用。
         if constexpr (std::remove_cvref_t<decltype(archive)>::kind() == kind::out) {
             return archive.template serialize_one<SizeType>(
                 static_cast<const Type &>(self));
@@ -1496,6 +1686,7 @@ struct sized_item : public Type
     }
 };
 
+// 成员探测沿用底层类型的计数，长度选项不增加成员。
 template <typename Type, typename SizeType>
 auto serialize(const sized_item<Type, SizeType> &)
     -> members<number_of_members<Type>()>;
@@ -1503,9 +1694,11 @@ auto serialize(const sized_item<Type, SizeType> &)
 template <typename Type, typename SizeType>
 using sized_t = sized_item<Type, SizeType>;
 
+// 以 void 表示这一项在编码中不携带长度。
 template <typename Type>
 using unsized_t = sized_t<Type, void>;
 
+// 仅借用现有字段，在一次读写中覆盖它的长度类型。
 template <typename Type, typename SizeType>
 struct sized_item_ref
 {
@@ -1514,71 +1707,84 @@ struct sized_item_ref
     {
     }
 
+    // 通过指定模板实参覆盖归档的默认长度策略。
     ZPP_BITS_INLINE constexpr static auto serialize(auto & serializer,
                                                     auto & self)
     {
         return serializer.template serialize_one<SizeType>(self.value);
     }
 
+    // 引用不延长原对象的生命周期，使用期间原对象必须有效。
     Type && value;
 };
 
+// 为当前值选择前缀宽度，避免复制整个容器。
 template <typename SizeType, typename Type>
 constexpr auto sized(Type && value)
 {
     return sized_item_ref<Type &, SizeType>(value);
 }
 
+// 让当前值省略长度前缀，其他字段继续使用归档默认值。
 template <typename Type>
 constexpr auto unsized(Type && value)
 {
     return sized_item_ref<Type &, void>(value);
 }
 
+// 普通变长编码保留位模式，折叠编码把接近零的负数也映射为小整数。
 enum class varint_encoding
 {
     normal,
     zig_zag,
 };
 
+// 用包装类型显式选择变长编码，桶缓存默认的四字节长度不经过这里。
 template <typename Type, varint_encoding Encoding = varint_encoding::normal>
 struct varint
 {
     varint() = default;
 
     using value_type = Type;
+    // 在编译期决定是否先折叠符号位。
     static constexpr auto encoding = Encoding;
 
     constexpr varint(Type value) : value(value)
     {
     }
 
+    // 左值可暴露内部引用，允许调用方就地更新数值。
     constexpr operator Type &() &
     {
         return value;
     }
 
+    // 只读转换按值返回，避免借出可修改的引用。
     constexpr operator Type() const
     {
         return value;
     }
 
+    // 对可写左值解引用时保留原数值的引用属性。
     constexpr decltype(auto) operator*() &
     {
         return (value);
     }
 
+    // 只读解引用返回副本。
     constexpr auto operator*() const &
     {
         return value;
     }
 
+    // 保存原始数值，续位标志仅存在于编码结果中。
     Type value{};
 };
 
 namespace concepts
 {
 
+// 识别变长长度类型，便于消息写完后按实际前缀宽度挪动载荷。
 template <typename Type>
 concept varint = requires
 {
@@ -1589,17 +1795,21 @@ concept varint = requires
 
 } // namespace concepts
 
+// 每字节留一位作续位标志，据整数位宽预估所需空间上界。
 template <typename Type>
 constexpr auto varint_max_size = sizeof(Type) * CHAR_BIT / (CHAR_BIT - 1) +
                                  1;
 
+// 计算实际编码字节数，零也必须占用一个字节。
 template <varint_encoding Encoding = varint_encoding::normal>
 ZPP_BITS_INLINE constexpr auto varint_size(auto value)
 {
+    // 折叠编码先把符号映射到最低位，再按无符号数计算长度。
     if constexpr (Encoding == varint_encoding::zig_zag) {
         return varint_size(std::make_unsigned_t<decltype(value)>((value << 1) ^
                            (value >> (sizeof(value) * CHAR_BIT - 1))));
     } else {
+        // 去除前导零后按有效位分组，最低位置一保证零值也有一组。
         return ((sizeof(value) * CHAR_BIT) -
                 std::countl_zero(
                     std::make_unsigned_t<decltype(value)>(value | 0x1)) +
@@ -1608,21 +1818,25 @@ ZPP_BITS_INLINE constexpr auto varint_size(auto value)
     }
 }
 
+// 从低位开始写出整数，每组用最高位表明后面是否还有数据。
 template <typename Archive, typename Type, varint_encoding Encoding>
 ZPP_BITS_INLINE constexpr auto serialize(
     Archive & archive,
     varint<Type, Encoding> self) requires(Archive::kind() == kind::out)
 {
+    // 枚举先转成底层值，随后用无符号右移逐步取出数据位。
     auto orig_value = std::conditional_t<std::is_enum_v<Type>,
                                          traits::underlying_type_t<Type>,
                                          Type>(self.value);
     auto value = std::make_unsigned_t<Type>(orig_value);
+    // 折叠符号使绝对值较小的负数也能用短编码表示。
     if constexpr (varint_encoding::zig_zag == Encoding) {
         value =
             (value << 1) ^ (orig_value >> (sizeof(Type) * CHAR_BIT - 1));
     }
 
     constexpr auto max_size = varint_max_size<Type>;
+    // 可扩容时一次预留最坏情况所需空间，避免循环中改变地址。
     if constexpr (Archive::resizable) {
         if (auto result = archive.enlarge_for(max_size); failure(result))
             [[unlikely]] {
@@ -1633,6 +1847,7 @@ ZPP_BITS_INLINE constexpr auto serialize(
     auto data = archive.remaining_data();
     if constexpr (!Archive::resizable) {
         auto data_size = data.size();
+        // 固定区不足以容纳最长表示时，再比较当前值的实际长度。
         if (data_size < max_size) [[unlikely]] {
             if (data_size < varint_size(value)) [[unlikely]] {
                 return errc{std::errc::result_out_of_range};
@@ -1642,33 +1857,42 @@ ZPP_BITS_INLINE constexpr auto serialize(
 
     using byte_type = std::remove_cvref_t<decltype(data[0])>;
     std::size_t position = {};
+    // 每轮输出低七位并置续位标志，然后移除已编码的位。
     while (value >= 0x80) {
         data[position++] = byte_type((value & 0x7f) | 0x80);
         value >>= (CHAR_BIT - 1);
     }
+    // 最后一组不置续位标志，零值也会执行这次写入。
     data[position++] = byte_type(value);
 
+    // 游标只计入实际输出的字节，不计预留上界。
     archive.position() += position;
     return errc{};
 }
 
+// 从零初值逐组累积有效位，找到终止字节后才提交消费量。
 constexpr auto decode_varint(auto data, auto & value, auto & position)
 {
     using value_type = std::remove_cvref_t<decltype(value)>;
+    // 剩余空间小于最大编码长度时必须逐字节检查边界。
     if (data.size() < varint_max_size<value_type>) [[unlikely]] {
         std::size_t shift = 0;
         for (auto & byte_value : data) {
             auto next_byte = value_type(byte_value);
             value |= (next_byte & 0x7f) << shift;
+            // 续位标志为一时再读一组，下一组从更高七位开始合并。
             if (next_byte >= 0x80) [[unlikely]] {
                 shift += CHAR_BIT - 1;
                 continue;
             }
+            // 终止字节本身也属于本次消费的输入。
             position += 1 + std::distance(data.data(), &byte_value);
             return errc{};
         }
+        // 到末尾仍未看到结束标志，报告截断且不推进归档游标。
         return errc{std::errc::result_out_of_range};
     } else {
+        // 输入足以覆盖展开读取的上界，若所有组都要求继续则报告数值过大。
         auto p = data.data();
         do {
             // clang-format off
@@ -1689,11 +1913,13 @@ constexpr auto decode_varint(auto data, auto & value, auto & position)
             return errc{std::errc::value_too_large};
             // clang-format on
         } while (false);
+        // 用局部指针的实际位移更新归档位置。
         position += std::distance(data.data(), p);
         return errc{};
     }
 }
 
+// 把变长字节序列还原为目标整数或枚举，成功后才写入目标值。
 template <typename Archive, typename Type, varint_encoding Encoding>
 ZPP_BITS_INLINE constexpr auto serialize(
     Archive & archive,
@@ -1706,12 +1932,15 @@ ZPP_BITS_INLINE constexpr auto serialize(
     value_type value{};
     auto data = archive.remaining_data();
 
+    // 默认共用解码函数，单字节值直接在入口取出。
     if constexpr (!ZPP_BITS_INLINE_DECODE_VARINT) {
         auto & position = archive.position();
+        // 非空且首字节没有续位标志时，整个值只占一个字节。
         if (!data.empty() && !(value_type(data[0]) & 0x80)) [[likely]] {
             value = value_type(data[0]);
             position += 1;
         } else if (auto result =
+                       // 常量求值保留原视图，运行时统一转换为只读字节跨度。
                        std::is_constant_evaluated()
                            ? decode_varint(data, value, position)
                            : decode_varint(
@@ -1725,6 +1954,7 @@ ZPP_BITS_INLINE constexpr auto serialize(
             return result;
         }
 
+        // 从最低位恢复符号，其余位还原数值。
         if constexpr (varint_encoding::zig_zag == Encoding) {
             self.value =
                 decltype(self.value)((value >> 1) ^ -(value & 0x1));
@@ -1732,11 +1962,13 @@ ZPP_BITS_INLINE constexpr auto serialize(
             self.value = decltype(self.value)(value);
         }
         return errc{};
+    // 内联模式下剩余输入较短，逐字节查找终止标志。
     } else if (data.size() < varint_max_size<value_type>) [[unlikely]] {
         std::size_t shift = 0;
         for (auto & byte_value : data) {
             auto next_byte = decltype(value)(byte_value);
             value |= (next_byte & 0x7f) << shift;
+            // 还有后续组时只更新位移，不提交游标。
             if (next_byte >= 0x80) [[unlikely]] {
                 shift += CHAR_BIT - 1;
                 continue;
@@ -1751,8 +1983,10 @@ ZPP_BITS_INLINE constexpr auto serialize(
                 1 + std::distance(data.data(), &byte_value);
             return errc{};
         }
+        // 所有可用字节都要求续读，当前值被截断。
         return errc{std::errc::result_out_of_range};
     } else {
+        // 输入足够长时按类型宽度展开，超过展开上界仍未终止就报错。
         auto p = data.data();
         do {
             // clang-format off
@@ -1779,11 +2013,13 @@ ZPP_BITS_INLINE constexpr auto serialize(
         } else {
             self.value = decltype(self.value)(value);
         }
+        // 仅在成功还原数值后提交已消费的字节数。
         archive.position() += std::distance(data.data(), p);
         return errc{};
     }
 }
 
+// 禁止把解码结果写入临时包装对象，避免读完立即丢失。
 template <typename Archive, typename Type, varint_encoding Encoding>
 constexpr auto
 serialize(Archive & archive,
@@ -1803,12 +2039,14 @@ using vsize_t = varint<std::size_t>;
 
 inline namespace options
 {
+// 只有选择此选项，容器长度才使用变长整数。
 struct size_varint : option<size_varint>
 {
     using default_size_type = vsize_t;
 };
 } // namespace options
 
+// 输出归档把调用者给出的字段依次写入同一缓冲区，桶缓存另外生成 LMDB 键。
 template <concepts::byte_view ByteView, typename... Options>
 class basic_out
 {
@@ -1836,186 +2074,232 @@ public:
     template <typename, concepts::variant>
     friend struct known_dynamic_id_variant;
 
+    // 后续所有位置和容量都按这种单字节元素计算。
     using byte_type = typename ByteView::value_type;
 
+    // 只在指定相反字节序时反转标量，桶缓存未传选项，采用本机表示。
     static constexpr auto endian_aware =
         (... ||
          std::same_as<std::remove_cvref_t<Options>, endian::swapped>);
 
+    // 动态字段共享默认长度类型，单项包装可以覆盖它。
     using default_size_type = traits::default_size_type_t<Options...>;
 
+    // 扩容按调整后的总字节数检查上限。
     constexpr static auto allocation_limit = traits::alloc_limit<Options...>();
 
+    // 仅在剩余空间不足时才使用这组增长比例。
     constexpr static auto enlarger = traits::enlarger<Options...>();
 
+    // 缺省保留溢出检查，只有明确选择跳过时才移除检查。
     constexpr static auto no_enlarge_overflow =
         (... ||
          std::same_as<std::remove_cvref_t<Options>, options::no_enlarge_overflow>);
 
+    // 能调用 resize 的缓冲区才可以在写入期间增长。
     constexpr static bool resizable = requires(ByteView view)
     {
         view.resize(1);
     };
 
+    // 可变长容器按引用保存，定长区只保存跨度，二者都借用外部存储。
     using view_type =
         std::conditional_t<resizable,
                            ByteView &,
                            std::remove_cvref_t<decltype(
                                std::span{std::declval<ByteView &>()})>>;
 
+    // 右值只接受不可调整长度的视图，底层字节仍需在写入期间有效。
     constexpr explicit basic_out(ByteView && view, Options && ... options) : m_data(view)
     {
         static_assert(!resizable);
         (options(*this), ...);
     }
 
+    // 桶缓存传入局部字符串的左值，扩容和复制直接修改 ser_data。
     constexpr explicit basic_out(ByteView & view, Options && ... options) : m_data(view)
     {
+        // 依参数次序应用选项，预设长度和追加位置的先后会影响起点。
         (options(*this), ...);
     }
 
+    // 基础入口只写字段，外层 out 再决定是否收缩缓冲区。
     ZPP_BITS_INLINE constexpr auto operator()(auto &&... items)
     {
         return serialize_many(items...);
     }
 
+    // 返回底层缓冲区，它的长度可能包含尚未使用的空间。
     constexpr decltype(auto) data()
     {
         return m_data;
     }
 
+    // 当前位置是下一个待写字节的偏移。
     constexpr std::size_t position() const
     {
         return m_position;
     }
 
+    // 允许自定义编码器在直接填充数据后同步游标。
     constexpr std::size_t & position()
     {
         return m_position;
     }
 
+    // 返回从游标到缓冲区末尾的可写区，扩容可能使旧视图失效。
     constexpr auto remaining_data()
     {
         return std::span<byte_type>{m_data.data() + m_position,
                                     m_data.size() - m_position};
     }
 
+    // 截出游标之前的前缀，排除为后续写入预留的尾部。
     constexpr auto processed_data()
     {
         return std::span<byte_type>{m_data.data(), m_position};
     }
 
+    // 仅重设字节位置，不清空数据，调用方须保证位置在范围内。
     constexpr void reset(std::size_t position = 0)
     {
         m_position = position;
     }
 
+    // 自定义序列化函数据此选择写出分支。
     constexpr static auto kind()
     {
         return kind::out;
     }
 
+    // 为当前字段预留连续空间，扩容本身不推进写游标。
     ZPP_BITS_INLINE constexpr errc enlarge_for(auto additional_size)
     {
         auto size = m_data.size();
+        // 比较剩余长度，恰好容得下时沿用原缓冲区。
         if (additional_size > size - m_position) [[unlikely]] {
             constexpr auto multiplier = std::get<0>(enlarger);
             constexpr auto divisor = std::get<1>(enlarger);
+            // 增长比例的两个分量都必须非零。
             static_assert(multiplier != 0 && divisor != 0);
 
+            // 增长基数取原长度加本次请求量，即使原尾部还有少量余量也计入基数。
             auto required_size = size + additional_size;
             if constexpr (!no_enlarge_overflow) {
+                // 无符号加法回绕会使结果小于原长度，拒绝用它调整容器。
                 if (required_size < size) [[unlikely]] {
                     return std::errc::no_buffer_space;
                 }
             }
 
             auto new_size = required_size;
+            // 先乘分子再除分母，一倍时省掉乘法。
             if constexpr (multiplier != 1) {
                 new_size *= multiplier;
                 if constexpr (!no_enlarge_overflow) {
+                    // 反除不能还原基数说明乘法已溢出，返回空间不足。
                     if (new_size / multiplier != required_size) [[unlikely]] {
                         return std::errc::no_buffer_space;
                     }
                 }
             }
+            // 整数除法舍去不足一个字节的余数。
             if constexpr (divisor != 1) {
                 new_size /= divisor;
             }
             if constexpr (allocation_limit !=
                           std::numeric_limits<std::size_t>::max()) {
+                // 连增长预留量也计入限额，超限时不执行 resize。
                 if (new_size > allocation_limit) [[unlikely]] {
                     return std::errc::no_buffer_space;
                 }
             }
+            // 改变实际可写长度，后续复制必须重新取得数据地址。
             m_data.resize(new_size);
         }
         return {};
     }
 
 protected:
+    // 按实参顺序逐项编码，不在字段之间附加名字或类型标签。
     ZPP_BITS_INLINE constexpr errc serialize_many(auto && first_item,
                                                   auto &&... items)
     {
+        // 首个错误立即返回，已经写入的前缀和游标不会回滚。
         if (auto result = serialize_one(first_item); failure(result))
             [[unlikely]] {
+            // 桶缓存收到非零错误码会调用 abort，不会把此前写好的字段作为完整记录提交。
             return result;
         }
 
+        // 当前字段完整写入后，下一字段从新的字节偏移开始。
         return serialize_many(items...);
     }
 
+    // 参数耗尽才表示这一组字段全部完成。
     ZPP_BITS_INLINE constexpr errc serialize_many()
     {
         return {};
     }
 
+    // 追加模式保留已有内容，把写游标移到原末尾。
     constexpr auto option(append)
     {
         static_assert(resizable);
         m_position = m_data.size();
     }
 
+    // 只预留容量，仍须通过扩容取得实际可写的字节范围。
     constexpr auto option(reserve size)
     {
         static_assert(resizable);
         m_data.reserve(size.size);
     }
 
+    // 显式设置缓冲区长度，允许提前分配或截短。
     constexpr auto option(resize size)
     {
         static_assert(resizable);
         m_data.resize(size.size);
+        // 截短后把越界游标退到末尾，保证剩余长度可以相减。
         if (m_position > size.size) {
             m_position = size.size;
         }
     }
 
+    // 对未被容器等专用重载接管的字段，先查自定义编码，再按类型布局写出。
     ZPP_BITS_INLINE constexpr errc serialize_one(concepts::unspecialized auto && item)
     {
         using type = std::remove_cvref_t<decltype(item)>;
+        // 禁止把裸指针地址作为普通字段保存。
         static_assert(!std::is_pointer_v<type>);
 
+        // 优先调用类型自己的双参数函数，其次查找外部函数。
         if constexpr (requires { type::serialize(*this, item); }) {
             return type::serialize(*this, item);
         } else if constexpr (requires { serialize(*this, item); }) {
             return serialize(*this, item);
+        // 大小、时间分量和类别等标量按各自类型宽度写入。
         } else if constexpr (std::is_fundamental_v<type> || std::is_enum_v<type>) {
             if constexpr (resizable) {
+                // 可增长缓冲区先为整个标量腾出位置，失败时不写此字段。
                 if (auto result = enlarge_for(sizeof(item));
                     failure(result)) [[unlikely]] {
                     return result;
                 }
+            // 固定视图容不下完整标量时返回范围错误，避免只写一部分。
             } else if (sizeof(item) > m_data.size() - m_position)
                 [[unlikely]] {
                 return std::errc::result_out_of_range;
             }
 
+            // 常量求值时先取得对象的字节数组，再逐字节写出。
             if (std::is_constant_evaluated()) {
                 auto value = std::bit_cast<
                     std::array<std::remove_const_t<byte_type>,
                                sizeof(item)>>(item);
                 for (std::size_t i = 0; i < sizeof(value); ++i) {
+                    // 目标字节序与本机相反时从最后一个字节开始取。
                     if constexpr (endian_aware) {
                         m_data[m_position + i] = value[sizeof(value) - 1 - i];
                     } else {
@@ -2023,6 +2307,7 @@ protected:
                     }
                 }
             } else {
+                // 运行时换序只反转当前标量，不改变字段之间的顺序。
                 if constexpr (endian_aware) {
                     std::reverse_copy(
                         reinterpret_cast<const byte_type *>(&item),
@@ -2030,37 +2315,46 @@ protected:
                             sizeof(item),
                         m_data.data() + m_position);
                 } else {
+                    // 默认路径原样复制对象表示，读端须使用相同宽度和字节序。
                     std::memcpy(
                         m_data.data() + m_position, &item, sizeof(item));
                 }
             }
+            // 整个标量复制完才推进游标。
             m_position += sizeof(item);
             return {};
+        // bytes 已由外层确定范围，这里只传输有效载荷。
         } else if constexpr (requires {
                                  requires std::same_as<
                                      bytes<typename type::value_type>,
                                      type>;
                              }) {
+            // 需要换序时限制为单字节元素，避免整块复制绕过多字节反转。
             static_assert(
                 !endian_aware ||
                 concepts::byte_type<
                     std::remove_cvref_t<decltype(*item.data())>>);
 
+            // 把元素个数换算为实际要写入的字节数。
             auto item_size_in_bytes = item.size_in_bytes();
+            // 空字符串的长度前缀已由容器写出，此处不访问字符地址。
             if (!item_size_in_bytes) [[unlikely]] {
                 return {};
             }
 
+            // 动态区按完整字节数扩容，失败时可能已留下长度前缀。
             if constexpr (resizable) {
                 if (auto result = enlarge_for(item_size_in_bytes);
                     failure(result)) [[unlikely]] {
                     return result;
                 }
+            // 固定区放不下整段内容时拒绝复制。
             } else if (item_size_in_bytes > m_data.size() - m_position)
                 [[unlikely]] {
                 return std::errc::result_out_of_range;
             }
 
+            // 常量求值逐个拆出元素表示，按元素起点和字节下标定位。
             if (std::is_constant_evaluated()) {
                 auto count = item.count();
                 for (std::size_t index = 0; index < count; ++index) {
@@ -2076,6 +2370,7 @@ protected:
                                i] = value[i];
                     }
                 }
+            // 运行时一次复制连续字符，长度由显式计数决定，内嵌零字节也保留。
             } else {
                 // Ignore GCC Issue.
 #if !defined __clang__ && defined __GNUC__
@@ -2089,13 +2384,17 @@ protected:
 #pragma GCC diagnostic pop
 #endif
             }
+            // 游标只跨过载荷，长度前缀已在前一次标量写入中计入。
             m_position += item_size_in_bytes;
             return {};
+        // 空类不占编码空间。
         } else if constexpr (concepts::empty<type>) {
             return {};
+        // 布局和字节序检查通过后，将单个对象转成连续字节视图。
         } else if constexpr (concepts::serialize_as_bytes<decltype(*this),
                                                           type>) {
             return serialize_one(as_bytes(item));
+        // 递归结构采用普通访问器，避免要求编译器强制内联递归调用。
         } else if constexpr (concepts::self_referencing<type>) {
             return visit_members(
                 item,
@@ -2103,6 +2402,7 @@ protected:
                     return serialize_many(items...);
                 });
         } else {
+            // 其他结构按绑定顺序展开成员，复用逐项失败即停的规则。
             return visit_members(
                 item,
                 [&](auto &&... items) ZPP_BITS_CONSTEXPR_INLINE_LAMBDA {
@@ -2111,16 +2411,19 @@ protected:
         }
     }
 
+    // 数组长度由类型确定，编码中不再附加元素数。
     template <typename SizeType = default_size_type>
     ZPP_BITS_INLINE constexpr errc serialize_one(concepts::array auto && array)
     {
         using value_type = std::remove_cvref_t<decltype(array[0])>;
 
+        // 元素可直接搬运时整段复制，否则逐项调用各自的编码器。
         if constexpr (concepts::serialize_as_bytes<decltype(*this),
                                                    value_type>) {
             return serialize_one(bytes(array));
         } else {
             for (auto & item : array) {
+                // 任一元素失败就停止，后续元素不会写入。
                 if (auto result = serialize_one(item); failure(result))
                     [[unlikely]] {
                     return result;
@@ -2130,6 +2433,7 @@ protected:
         }
     }
 
+    // 动态容器先确定是否需要元素个数，再选择整块传输或逐项编码。
     template <typename SizeType = default_size_type>
     ZPP_BITS_INLINE constexpr errc
     serialize_one(concepts::container auto && container)
@@ -2137,6 +2441,7 @@ protected:
         using type = std::remove_cvref_t<decltype(container)>;
         using value_type = typename type::value_type;
 
+        // 字符串满足字节复制、随机访问和数据地址三个条件。
         if constexpr (concepts::serialize_as_bytes<decltype(*this),
                                                    value_type> &&
                       std::is_base_of_v<std::random_access_iterator_tag,
@@ -2144,7 +2449,9 @@ protected:
                                             typename type::iterator>::
                                             iterator_category> &&
                       requires { container.data(); }) {
+            // 取实际元素数，字符串不计末尾额外的终止符。
             auto size = container.size();
+            // 允许长度字段且接收方需要动态确定范围时才写前缀。
             if constexpr (!std::is_void_v<SizeType> &&
                           (concepts::associative_container<
                                decltype(container)> ||
@@ -2161,14 +2468,18 @@ protected:
                                    requires concepts::
                                        has_fixed_nonzero_size<type>;
                                }))) {
+                // 桶缓存默认把字符数转成 uint32_t，转换前没有单独检查能否表示。
                 if (auto result =
                         serialize_one(static_cast<SizeType>(size));
                     failure(result)) [[unlikely]] {
+                    // 长度写入失败就停止，不能让接收方把字符误读为长度。
                     return result;
                 }
             }
+            // 按原元素数写入连续内容，空串也已留下零长度前缀。
             return serialize_one(bytes(container, size));
         } else {
+            // 非连续或需要逐元素换序的容器沿用同样的长度约定。
             if constexpr (!std::is_void_v<SizeType> &&
                           (concepts::associative_container<
                                decltype(container)> ||
@@ -2185,12 +2496,14 @@ protected:
                                    requires concepts::
                                        has_fixed_nonzero_size<type>;
                                }))) {
+                // 先写元素数，接收方才能确定要解码多少项。
                 if (auto result = serialize_one(
                         static_cast<SizeType>(container.size()));
                     failure(result)) [[unlikely]] {
                     return result;
                 }
             }
+            // 按迭代顺序写入每一项，出错就保留已完成的前缀并返回。
             for (auto & item : container) {
                 if (auto result = serialize_one(item); failure(result))
                     [[unlikely]] {
@@ -2201,6 +2514,7 @@ protected:
         }
     }
 
+    // 元组的字段数由类型确定，生成从零开始的位置序列。
     ZPP_BITS_INLINE constexpr errc
     serialize_one(concepts::tuple auto && tuple)
     {
@@ -2209,6 +2523,7 @@ protected:
                                  std::remove_cvref_t<decltype(tuple)>>>());
     }
 
+    // 按下标展开为一组字段，沿用顺序编码。
     template <std::size_t... Indices>
     ZPP_BITS_INLINE constexpr errc serialize_one(
         concepts::tuple auto && tuple, std::index_sequence<Indices...>)
@@ -2216,6 +2531,7 @@ protected:
         return serialize_many(std::get<Indices>(tuple)...);
     }
 
+    // 可选值先写一个存在标志，只有非空时才紧跟实际内容。
     ZPP_BITS_INLINE constexpr errc
     serialize_one(concepts::optional auto && optional)
     {
@@ -2226,12 +2542,14 @@ protected:
         }
     }
 
+    // 变体可由外层指定标识，否则将当前分支标识和内容一起编码。
     template <typename KnownId = void>
     ZPP_BITS_INLINE constexpr errc
     serialize_one(concepts::variant auto && variant)
     {
         using type = std::remove_cvref_t<decltype(variant)>;
 
+        // 已知标识必须与活动分支匹配，这里直接解引用对应指针。
         if constexpr (!std::is_void_v<KnownId>) {
             return serialize_one(
                 *std::get_if<
@@ -2239,6 +2557,7 @@ protected:
                     std::addressof(variant)));
         } else {
             auto variant_index = variant.index();
+            // 无活动分支时无法产生有效编码，返回参数错误。
             if (std::variant_npos == variant_index) [[unlikely]] {
                 return std::errc::invalid_argument;
             }
@@ -2246,6 +2565,7 @@ protected:
             return std::visit(
                 [index = variant_index,
                  this](auto & object) ZPP_BITS_CONSTEXPR_INLINE_LAMBDA {
+                    // 写入映射后的标识，读端据此选择对应类型。
                     return this->serialize_many(
                         traits::variant<type>::id(index), object);
                 },
@@ -2253,6 +2573,7 @@ protected:
         }
     }
 
+    // 所有权指针只传输所指对象，空指针没有可用的编码。
     ZPP_BITS_INLINE constexpr errc
     serialize_one(concepts::owning_pointer auto && pointer)
     {
@@ -2263,12 +2584,14 @@ protected:
         return serialize_one(*pointer);
     }
 
+    // 位集按整字节向上取整，最后一个字节可以只使用部分位。
     ZPP_BITS_INLINE constexpr errc
     serialize_one(concepts::bitset auto && bitset)
     {
         constexpr auto size = std::remove_cvref_t<decltype(bitset)>{}.size();
         constexpr auto size_in_bytes = (size + (CHAR_BIT - 1)) / CHAR_BIT;
 
+        // 写入前检查整个位集所需空间。
         if constexpr (resizable) {
             if (auto result = enlarge_for(size_in_bytes);
                 failure(result)) [[unlikely]] {
@@ -2280,6 +2603,7 @@ protected:
         }
 
         auto data = m_data.data() + m_position;
+        // 每一位按低位在前并入目标字节，按位或不会清除缓冲区原有的置位。
         for (std::size_t i = 0; i < size; ++i) {
             auto & value = data[i / CHAR_BIT];
             value = byte_type(static_cast<unsigned char>(value) |
@@ -2290,17 +2614,20 @@ protected:
         return {};
     }
 
+    // 带长度的协议消息先留前缀，等协议写完再回填字节数。
     template <typename SizeType = default_size_type>
     ZPP_BITS_INLINE constexpr errc serialize_one(concepts::by_protocol auto && item)
     {
         using type = std::remove_cvref_t<decltype(item)>;
         if constexpr (!std::is_void_v<SizeType>) {
+            // 保存前缀起点，写入零值为实际长度占位。
             auto size_position = m_position;
             if (auto result = serialize_one(SizeType{});
                 failure(result)) [[unlikely]] {
                 return result;
             }
 
+            // 根据类型内部或外部声明选择协议，失败时不再回填。
             if constexpr (requires { typename type::serialize; }) {
                 constexpr auto protocol = type::serialize::value;
                 if (auto result = protocol(*this, item); failure(result))
@@ -2315,15 +2642,18 @@ protected:
                 }
             }
 
+            // 载荷长度排除前缀自身，主游标保留在消息末尾。
             auto current_position = m_position;
             std::size_t message_size =
                     current_position - size_position - sizeof(SizeType);
             if constexpr (concepts::varint<SizeType>) {
+                // 变长整数零值只占一个字节，实际前缀可能需要更多空间。
                 constexpr auto preserialized_varint_size = 1;
                 message_size = current_position - size_position -
                                preserialized_varint_size;
                 auto move_ahead_count =
                     varint_size(message_size) - preserialized_varint_size;
+                // 只有前缀变宽才需要移动已写出的载荷。
                 if (move_ahead_count) {
                     if constexpr (resizable) {
                         if (auto result = enlarge_for(move_ahead_count);
@@ -2335,28 +2665,34 @@ protected:
                         [[unlikely]] {
                         return std::errc::result_out_of_range;
                     }
+                    // 扩容可能更换底层存储，移动前重新取得地址。
                     auto data = m_data.data();
                     auto message_start =
                         data + size_position + preserialized_varint_size;
                     auto message_end = data + current_position;
+                    // 常量求值从尾向前复制，避免覆盖尚未移动的数据。
                     if (std::is_constant_evaluated()) {
                         for (auto p = message_end - 1; p >= message_start;
                              --p) {
                             *(p + move_ahead_count) = *p;
                         }
                     } else {
+                        // 运行时用允许源和目标重叠的移动操作。
                         std::memmove(message_start + move_ahead_count,
                                      message_start,
                                      message_size);
                     }
+                    // 在主游标中补计前缀增加的字节。
                     m_position += move_ahead_count;
                 }
             }
+            // 用独立的局部归档覆盖占位符，不倒退主游标。
             return basic_out<std::span<byte_type, sizeof(SizeType)>>{
                 std::span<byte_type, sizeof(SizeType)>{
                     m_data.data() + size_position, sizeof(SizeType)}}(
                 SizeType(message_size));
         } else {
+            // 省略长度时协议直接写入当前缓冲区。
             if constexpr (requires {typename type::serialize;}) {
                 constexpr auto protocol = type::serialize::value;
                 return protocol(*this, item);
@@ -2369,10 +2705,13 @@ protected:
 
     constexpr ~basic_out() = default;
 
+    // 借用调用方的容器或字节区，不拥有桶缓存事务。
     view_type m_data{};
+    // 从零开始累计已写字节，除非选项或调用者另行定位。
     std::size_t m_position{};
 };
 
+// 桶缓存使用这个外层入口，将一条目录记录编码到独立字符串。
 template <concepts::byte_view ByteView = std::vector<std::byte>, typename... Options>
 class out : public basic_out<ByteView, Options...>
 {
@@ -2381,6 +2720,7 @@ public:
     using template_type = out<Types...>;
 
     using base = basic_out<ByteView, Options...>;
+    // 沿用基类构造过程，直接绑定调用方的输出区。
     using base::basic_out;
 
     friend access;
@@ -2388,21 +2728,29 @@ public:
     using base::resizable;
     using base::enlarger;
 
+    // 显式保留预留空间时，缓冲区大小不能当作已写长度。
     constexpr static auto no_fit_size =
         (... ||
          std::same_as<std::remove_cvref_t<Options>, options::no_fit_size>);
 
+    // 一次调用覆盖整组实参，字段之间不反复收缩缓冲区。
     ZPP_BITS_INLINE constexpr auto operator()(auto &&... items)
     {
+        // 仅对允许收缩且增长倍率非一比一的动态区做末尾调整。
         if constexpr (resizable && !no_fit_size &&
                       enlarger != std::tuple{1, 1}) {
+            // 记住写入前的长度，避免只覆盖前部时截掉原有尾部。
             auto end = m_data.size();
+            // 桶缓存按约定从名字、实例写到 flags，正文数据不在这组实参里。
             auto result = serialize_many(items...);
+            // 即使中途失败也按游标判断是否收缩，不能用字符串长度代替错误码。
             if (m_position >= end) {
                 m_data.resize(m_position);
             }
+            // 返回值只反映编码结果，缓存调用者随后才执行 put 和 commit。
             return result;
         } else {
+            // 固定视图或关闭收缩时直接返回各字段的处理结果。
             return serialize_many(items...);
         }
     }
@@ -2413,16 +2761,19 @@ private:
     using base::m_position;
 };
 
+// 传入左值字符串时推导出字符串归档，写入结果留在原容器中。
 template <typename Type, typename... Options>
 out(Type &, Options &&...) -> out<Type, Options...>;
 
 template <typename Type, typename... Options>
 out(Type &&, Options &&...) -> out<Type, Options...>;
 
+// 原生数组推导为带固定长度的跨度，写入不能扩容。
 template <typename Type, std::size_t Size, typename... Options>
 out(Type (&)[Size], Options &&...)
     -> out<std::span<Type, Size>, Options...>;
 
+// 带长度包装的缓冲区按其底层容器类型构造输出归档。
 template <typename Type, typename SizeType, typename... Options>
 out(sized_item<Type, SizeType> &, Options &&...)
     -> out<Type, Options...>;
@@ -2434,6 +2785,7 @@ out(const sized_item<Type, SizeType> &, Options &&...)
 template <typename Type, typename SizeType, typename... Options>
 out(sized_item<Type, SizeType> &&, Options &&...) -> out<Type, Options...>;
 
+// 输入归档从调用者提供的字节区恢复字段，桶列表传入的是从 LMDB 值复制出的 ser_v。
 template <concepts::byte_view ByteView = std::vector<std::byte>,
           typename... Options>
 class in
@@ -2459,74 +2811,91 @@ public:
     template <typename, concepts::variant>
     friend struct known_dynamic_id_variant;
 
+    // 读取视图以只读字节暴露输入，解码结果写到另行传入的字段。
     using byte_type = std::add_const_t<typename ByteView::value_type>;
 
+    // 只有指定相反字节序时才反转，必须和写端约定一致。
     constexpr static auto endian_aware =
         (... ||
          std::same_as<std::remove_cvref_t<Options>, endian::swapped>);
 
+    // 容器长度前缀的宽度由读端选项决定，数据中没有额外类型说明。
     using default_size_type = traits::default_size_type_t<Options...>;
 
+    // 该上限约束单个可调整容器的分配，默认不额外限制。
     constexpr static auto allocation_limit =
         traits::alloc_limit<Options...>();
 
+    // 不接受临时的可变长容器，避免保存随构造表达式结束而失效的引用。
     constexpr explicit in(ByteView && view, Options && ... options) : m_data(view)
     {
         static_assert(!resizable);
         (options(*this), ...);
     }
 
+    // 读取期间借用原容器，调用方需保持其存储有效。
     constexpr explicit in(ByteView & view, Options && ... options) : m_data(view)
     {
         (options(*this), ...);
     }
 
+    // 从当前偏移依次填充目标字段，不按字段名查找，也不自动跳过未知字段。
     ZPP_BITS_INLINE constexpr auto operator()(auto &&... items)
     {
+        // 列举方在成功后还要恢复修改时间，再由列表回调按版本、命名空间等条件筛选。
         return serialize_many(items...);
     }
 
+    // 返回输入缓冲区本身，包含已经读过的前缀。
     constexpr decltype(auto) data()
     {
         return m_data;
     }
 
+    // 返回下一字段相对输入起点的字节偏移。
     constexpr std::size_t position() const
     {
         return m_position;
     }
 
+    // 直接操作字节的解码器可通过引用更新已消费长度。
     constexpr std::size_t & position()
     {
         return m_position;
     }
 
+    // 取得尚未消费的尾部，调用者可据此检查是否有额外数据。
     constexpr auto remaining_data()
     {
         return std::span<byte_type>{m_data.data() + m_position,
                                     m_data.size() - m_position};
     }
 
+    // 返回已经越过的字节范围，失败时也可能包含部分记录。
     constexpr auto processed_data()
     {
         return std::span<byte_type>{m_data.data(), m_position};
     }
 
+    // 重设游标不会还原已写入的目标字段，指定位置须在输入范围内。
     constexpr void reset(std::size_t position = 0)
     {
         m_position = position;
     }
 
+    // 让同一个自定义函数能区分读入和写出。
     constexpr static auto kind()
     {
         return kind::in;
     }
 
+    // 这里探测 resize 是为选择保存方式，读取不会扩充输入缓冲区。
     constexpr static bool resizable = requires(ByteView view)
     {
         view.resize(1);
     };
 
+    // 动态容器按引用持有，其他输入只借用其连续字节区。
     using view_type =
         std::conditional_t<resizable,
                            ByteView &,
@@ -2534,40 +2903,52 @@ public:
                                std::span{std::declval<ByteView &>()})>>;
 
 private:
+    // 桶缓存须以写入时的次序传入名字、实例、版本和后续元数据。
     ZPP_BITS_INLINE constexpr errc serialize_many(auto && first_item,
                                                   auto &&... items)
     {
+        // 字段失败就停止，先前赋值仍然有效，调用方不能把半条记录交给列表回调。
         if (auto result = serialize_one(first_item); failure(result))
             [[unlikely]] {
+            // 桶列表在此错误传回后终止进程，没有跳过当前条目继续读的分支。
             return result;
         }
 
+        // 下一个字段紧跟当前字段，时间的秒和纳秒也分别占用各自的宽度。
         return serialize_many(items...);
     }
 
+    // 实参耗尽即返回成功，这里没有要求游标正好到达输入末尾。
     ZPP_BITS_INLINE constexpr errc serialize_many()
     {
         return {};
     }
 
+    // 按目标类型恢复标量或结构，不能从字节流自行推断类型。
     ZPP_BITS_INLINE constexpr errc serialize_one(concepts::unspecialized auto && item)
     {
         using type = std::remove_cvref_t<decltype(item)>;
+        // 裸地址无法在读取端重建，禁止按普通值读入。
         static_assert(!std::is_pointer_v<type>);
 
+        // 类型内的编解码函数优先，其次尝试关联查找的自由函数。
         if constexpr (requires { type::serialize(*this, item); }) {
             return type::serialize(*this, item);
         } else if constexpr (requires { serialize(*this, item); }) {
             return serialize(*this, item);
+        // 数值和枚举按目标对象的完整宽度消费输入。
         } else if constexpr (std::is_fundamental_v<type> || std::is_enum_v<type>) {
             auto size = m_data.size();
+            // 剩余字节不足时直接报错，当前标量及游标都保持原状。
             if (sizeof(item) > size - m_position) [[unlikely]] {
                 return std::errc::result_out_of_range;
             }
+            // 常量求值先拼出本机顺序的字节数组，再恢复目标值。
             if (std::is_constant_evaluated()) {
                 std::array<std::remove_const_t<byte_type>, sizeof(item)>
                     value;
                 for (std::size_t i = 0; i < sizeof(value); ++i) {
+                    // 需要换序时把输入的首字节放在数组末端。
                     if constexpr (endian_aware) {
                         value[sizeof(value) - 1 - i] =
                             byte_type(m_data[m_position + i]);
@@ -2577,6 +2958,7 @@ private:
                 }
                 item = std::bit_cast<type>(value);
             } else {
+                // 运行时仅反转本字段覆盖的范围。
                 if constexpr (endian_aware) {
                     auto begin = m_data.data() + m_position;
                     std::reverse_copy(
@@ -2585,31 +2967,39 @@ private:
                         reinterpret_cast<std::remove_const_t<byte_type> *>(
                             &item));
                 } else {
+                    // 桶缓存默认按本机表示复制，不能由此验证枚举取值或字段含义。
                     std::memcpy(
                         &item, m_data.data() + m_position, sizeof(item));
                 }
             }
+            // 读完标量才越过它，长度前缀同样在这里推进游标。
             m_position += sizeof(item);
             return {};
+        // 进入连续字节路径时，目标地址和元素数已经由外层确定。
         } else if constexpr (requires {
                                  requires std::same_as<
                                      bytes<typename type::value_type>,
                                      type>;
                              }) {
+            // 需要交换字节序的多字节元素不能绕过逐项解码。
             static_assert(
                 !endian_aware ||
                 concepts::byte_type<
                     std::remove_cvref_t<decltype(*item.data())>>);
 
             auto size = m_data.size();
+            // 先把目标元素数换算为待消费的总字节数。
             auto item_size_in_bytes = item.size_in_bytes();
+            // 零长度载荷无需解引用目标，下一字段紧跟长度前缀。
             if (!item_size_in_bytes) [[unlikely]] {
                 return {};
             }
 
+            // 截断的字符串在复制前报范围错误，此时前缀已消费，目标可能已调整长度。
             if (item_size_in_bytes > size - m_position) [[unlikely]] {
                 return std::errc::result_out_of_range;
             }
+            // 常量求值按元素宽度分组读取，逐个还原目标对象。
             if (std::is_constant_evaluated()) {
                 std::size_t count = item.count();
                 for (std::size_t index = 0; index < count; ++index) {
@@ -2629,17 +3019,22 @@ private:
                         std::bit_cast<typename type::value_type>(value);
                 }
             } else {
+                // 运行时把整段载荷复制到目标存储，桶条目字符串随后独立于 ser_v。
                 std::memcpy(item.data(),
                             m_data.data() + m_position,
                             item_size_in_bytes);
             }
+            // 只有复制成功才将整段载荷计入已读字节。
             m_position += item_size_in_bytes;
             return {};
+        // 空类没有对应的输入字节。
         } else if constexpr (concepts::empty<type>) {
             return {};
+        // 原生布局可以直接使用时，复用带完整范围检查的字节读取。
         } else if constexpr (concepts::serialize_as_bytes<decltype(*this),
                                                           type>) {
             return serialize_one(as_bytes(item));
+        // 自引用结构允许递归调用普通访问器，避免强制内联。
         } else if constexpr (concepts::self_referencing<type>) {
             return visit_members(
                 item,
@@ -2647,6 +3042,7 @@ private:
                     return serialize_many(items...);
                 });
         } else {
+            // 通过结构化绑定取得成员引用，按展开次序逐个赋值。
             return visit_members(
                 item,
                 [&](auto &&... items) ZPP_BITS_CONSTEXPR_INLINE_LAMBDA {
@@ -2655,16 +3051,19 @@ private:
         }
     }
 
+    // 固定数组由目标类型决定长度，不从输入再取元素数。
     template <typename SizeType = default_size_type>
     ZPP_BITS_INLINE constexpr errc serialize_one(concepts::array auto && array)
     {
         using value_type = std::remove_cvref_t<decltype(array[0])>;
 
+        // 能直接复制时只检查一次总范围，否则按元素解码。
         if constexpr (concepts::serialize_as_bytes<decltype(*this),
                                                    value_type>) {
             return serialize_one(bytes(array));
         } else {
             for (auto & item : array) {
+                // 单项失败会保留之前已经填好的数组元素。
                 if (auto result = serialize_one(item); failure(result))
                     [[unlikely]] {
                     return result;
@@ -2674,12 +3073,14 @@ private:
         }
     }
 
+    // 动态容器先恢复元素个数，再决定调整目标、借用输入或逐项解码。
     template <typename SizeType = default_size_type>
     ZPP_BITS_INLINE constexpr errc
     serialize_one(concepts::container auto && container)
     {
         using type = std::remove_cvref_t<decltype(container)>;
         using value_type = typename type::value_type;
+        // 同时检查元素声明和下标结果，识别只允许读取的视图。
         constexpr auto is_const =
             std::is_const_v<std::remove_reference_t<value_type>> ||
             requires {
@@ -2687,6 +3088,7 @@ private:
                     std::remove_reference_t<decltype(container[0])>>;
             };
 
+        // 有长度类型且目标可调整大小或重新绑定动态范围时，读取长度前缀。
         if constexpr (!std::is_void_v<SizeType> &&
                       (requires(type container) { container.resize(1); } ||
                        (
@@ -2700,40 +3102,51 @@ private:
                                    type>;
                            }))) {
             SizeType size{};
+            // 前缀本身也可能被截断，读不完整时不调整目标。
             if (auto result = serialize_one(size); failure(result))
                 [[unlikely]] {
                 return result;
             }
 
+            // std::string 自有存储，必须先准备可写的字符范围。
             if constexpr (requires(type container) {
                               container.resize(size);
                           }) {
                 if constexpr (allocation_limit !=
                               std::numeric_limits<std::size_t>::max()) {
+                    // 把字节限额除以单个元素大小，得到可申请的最大元素数。
                     constexpr auto limit =
                         allocation_limit / sizeof(value_type);
+                    // 声明长度超过限额时返回 message_size，区别于输入被截断。
                     if (size > limit) [[unlikely]] {
                         return std::errc::message_size;
                     }
                 }
+                // 先按声明长度调整目标，再由字节读取检查载荷是否齐全，失败不会撤销调整。
                 container.resize(size);
+            // 只读字节视图可以直接指向输入，无需为内容另行分配。
             } else if constexpr (is_const &&
                                  (std::same_as<std::byte, value_type> ||
                                   std::same_as<char, value_type> ||
                                   std::same_as<unsigned char,
                                                value_type>)) {
+                // 先确认范围完整，避免构造跨过输入末尾的视图。
                 if (size > m_data.size() - m_position) [[unlikely]] {
                     return std::errc::result_out_of_range;
                 }
+                // 返回的视图借用输入，底层缓冲区失效后不能再访问。
                 container = {m_data.data() + m_position, size};
+                // 已经绑定了整个区间，后面不能再为这段内容推进一次游标。
                 m_position += size;
             } else {
+                // 不能扩容的可写视图只能在已有范围内缩短。
                 if (size > container.size()) [[unlikely]] {
                     return std::errc::result_out_of_range;
                 }
                 container = {container.data(), size};
             }
 
+            // 连续且可按字节复制的目标走整块读取，排除刚才已绑定的只读视图。
             if constexpr (
                 concepts::serialize_as_bytes<decltype(*this),
                                              value_type> &&
@@ -2749,10 +3162,12 @@ private:
                                 value_type>)&&requires(type container) {
                       container = {m_data.data(), 1};
                   })) {
+                // 按前缀给出的元素数填充字符串，下一字段从最后一个字符之后开始。
                 return serialize_one(bytes(container, size));
             }
         }
 
+        // 对未提前返回的连续容器，按已有大小或视图约束决定读取范围。
         if constexpr (concepts::serialize_as_bytes<decltype(*this),
                                                    value_type> &&
                       std::is_base_of_v<std::random_access_iterator_tag,
@@ -2760,6 +3175,7 @@ private:
                                             typename type::iterator>::
                                             iterator_category> &&
                       requires { container.data(); }) {
+            // 只读字节视图可重新绑定到输入上，不向其原地址写数据。
             if constexpr (is_const &&
                           (std::same_as<std::byte, value_type> ||
                            std::same_as<char, value_type> ||
@@ -2773,12 +3189,15 @@ private:
                                            std::dynamic_extent);
                                   requires concepts::has_fixed_nonzero_size<type>;
                               }) {
+                    // 固定跨度必须能完整容纳在剩余输入中。
                     if (type::extent > m_data.size() - m_position)
                         [[unlikely]] {
                         return std::errc::result_out_of_range;
                     }
+                    // 固定视图只消费声明的字节数，后续字段仍可继续读取。
                     container = {m_data.data() + m_position, type::extent};
                     m_position += type::extent;
+                // 没有长度前缀的动态只读视图取走全部余下字节。
                 } else if constexpr (std::is_void_v<SizeType>) {
                     auto size = m_data.size();
                     container = {m_data.data() + m_position,
@@ -2787,9 +3206,11 @@ private:
                 }
                 return {};
             } else {
+                // 普通连续目标使用自身的元素数确定复制范围。
                 return serialize_one(bytes(container));
             }
         } else {
+            // 不能整体复制时按迭代顺序逐项填充，首个错误终止循环。
             for (auto & item : container) {
                 if (auto result = serialize_one(item); failure(result))
                     [[unlikely]] {
@@ -2800,6 +3221,7 @@ private:
         }
     }
 
+    // 关联容器通过临时元素重建，避免直接改写容器中已有的键。
     template <typename SizeType = default_size_type>
     ZPP_BITS_INLINE constexpr errc
     serialize_one(concepts::associative_container auto && container)
@@ -2809,6 +3231,7 @@ private:
         SizeType size{};
 
         if constexpr (!std::is_void_v<SizeType>) {
+            // 先读元素数，长度损坏时保留原容器。
             if (auto result = serialize_one(size); failure(result))
                 [[unlikely]] {
                 return result;
@@ -2817,13 +3240,17 @@ private:
             size = container.size();
         }
 
+        // 从这里起原内容已清除，后续失败可能只留下部分新元素。
         container.clear();
 
+        // 每轮构造并解码一个元素，成功后才插入目标。
         for (std::size_t index{}; index < size; ++index)
         {
+            // 映射使用键可写的临时键值对，插入后再受容器的键约束。
             if constexpr (requires { typename type::mapped_type; }) {
                 using value_type = std::pair<typename type::key_type,
                                              typename type::mapped_type>;
+                // 在局部对齐存储中原地构造，作用域守卫负责所有退出路径的析构。
                 alignas(value_type) std::byte storage[sizeof(value_type)];
 
                 auto object = access::placement_new<value_type>(
@@ -2834,8 +3261,10 @@ private:
                     return result;
                 }
 
+                // 只移交已完整读入的键值对。
                 container.insert(std::move(*object));
             } else {
+                // 集合只需构造键本身，失败也由守卫清理临时对象。
                 using value_type = typename type::value_type;
 
                 alignas(value_type) std::byte storage[sizeof(value_type)];
@@ -2855,6 +3284,7 @@ private:
         return {};
     }
 
+    // 由元组类型生成下标序列，输入无需携带字段数。
     ZPP_BITS_INLINE constexpr errc
     serialize_one(concepts::tuple auto && tuple)
     {
@@ -2863,6 +3293,7 @@ private:
                                  std::remove_cvref_t<decltype(tuple)>>>());
     }
 
+    // 将各位置的引用按序交给多字段读取入口。
     template <std::size_t... Indices>
     ZPP_BITS_INLINE constexpr errc serialize_one(
         concepts::tuple auto && tuple, std::index_sequence<Indices...>)
@@ -2870,22 +3301,26 @@ private:
         return serialize_many(std::get<Indices>(tuple)...);
     }
 
+    // 可选值先消费一个存在标志，缺失时清除原值。
     ZPP_BITS_INLINE constexpr errc
     serialize_one(concepts::optional auto && optional)
     {
         using value_type = std::remove_reference_t<decltype(*optional)>;
 
         std::byte has_value{};
+        // 标志不完整就返回，不能把截断解释为空值。
         if (auto result = serialize_one(has_value); failure(result))
             [[unlikely]] {
             return result;
         }
 
+        // 零标志后没有载荷，下一字节属于后续字段。
         if (!bool(has_value)) [[unlikely]] {
             optional = std::nullopt;
             return {};
         }
 
+        // 可默认构造时复用已有值，仅在原来为空时创建。
         if constexpr (std::is_default_constructible_v<value_type>) {
             if (!optional) {
                 optional = value_type{};
@@ -2896,6 +3331,7 @@ private:
                 return result;
             }
         } else {
+            // 需要经友元构造时先读入临时对象，成功才替换目标。
             alignas(value_type) std::byte storage[sizeof(value_type)];
 
             auto object =
@@ -2913,6 +3349,7 @@ private:
         return {};
     }
 
+    // 变体有外部标识时直接选定目标类型，否则先从输入取标识。
     template <typename KnownId = void,
               typename... Types,
               template <typename...>
@@ -2924,6 +3361,7 @@ private:
         using type = std::remove_cvref_t<decltype(variant)>;
 
         if constexpr (!std::is_void_v<KnownId>) {
+            // 将编译期标识映射到候选项的下标。
             constexpr auto index =
                 traits::variant<type>::template index<KnownId::value>();
 
@@ -2932,6 +3370,7 @@ private:
                     variant))>;
 
             if constexpr (std::is_default_constructible_v<element_type>) {
+                // 已有相同分支时就地恢复，切换分支才需重新构造。
                 if (variant.index() !=
                     traits::variant<type>::template index_by_type<
                         element_type>()) {
@@ -2939,6 +3378,7 @@ private:
                 }
                 return serialize_one(*std::get_if<element_type>(&variant));
             } else {
+                // 通过临时存储解码，避免失败时提前替换活动分支。
                 alignas(element_type) std::byte storage[sizeof(element_type)];
 
                 auto object = access::placement_new<element_type>(
@@ -2952,6 +3392,7 @@ private:
                 variant = std::move(*object);
             }
         } else {
+            // 未指定标识时按各分支约定的公共类型读取。
             typename traits::variant<type>::id_type id;
             if (auto result = serialize_one(id); failure(result))
                 [[unlikely]] {
@@ -2962,6 +3403,7 @@ private:
         }
     }
 
+    // 运行时标识需要先映射到下标，再调用相应的解码函数。
     template <typename... Types, template <typename...> typename Variant>
     ZPP_BITS_INLINE constexpr errc
     serialize_one(Variant<Types...> & variant,
@@ -2970,10 +3412,12 @@ private:
         using type = std::remove_cvref_t<decltype(variant)>;
 
         auto index = traits::variant<type>::index(id);
+        // 查找失败返回最大下标，在访问解码函数表之前报告坏消息。
         if (index > sizeof...(Types)) [[unlikely]] {
             return std::errc::bad_message;
         }
 
+        // 为每个候选类型生成一个读取函数，仅执行选中的那一个。
         constexpr std::tuple loaders{
             [](auto & self,
                auto & variant) ZPP_BITS_CONSTEXPR_INLINE_LAMBDA {
@@ -2990,6 +3434,7 @@ private:
 
                     auto object = access::placement_new<Types>(
                         std::addressof(storage));
+                    // 原地构造的临时值在失败和成功移出后都必须析构。
                     destructor_guard guard{*object};
 
                     if (auto result = self.serialize_one(*object);
@@ -3001,12 +3446,14 @@ private:
                 }
             }...};
 
+        // 按已校验的下标选择读取函数，把它的错误原样传回。
         return traits::tuple<std::remove_cvref_t<decltype(loaders)>>::
             visit(loaders, index, [&](auto && loader) ZPP_BITS_CONSTEXPR_INLINE_LAMBDA {
                 return loader(*this, variant);
             });
     }
 
+    // 先用局部独占指针接收新值，解码失败时原指针仍持有旧对象。
     ZPP_BITS_INLINE constexpr errc
     serialize_one(concepts::owning_pointer auto && pointer)
     {
@@ -3018,22 +3465,26 @@ private:
             return result;
         }
 
+        // 读入完成才转交所有权并替换旧指针。
         pointer.reset(loaded.release());
         return {};
     }
 
+    // 按位数向上取整得到输入字节数，最后一个字节可含未使用位。
     ZPP_BITS_INLINE constexpr errc
     serialize_one(concepts::bitset auto && bitset)
     {
         constexpr auto size = std::remove_cvref_t<decltype(bitset)>{}.size();
         constexpr auto size_in_bytes = (size + (CHAR_BIT - 1)) / CHAR_BIT;
 
+        // 位集的完整输入不足时不改动任何一位。
         if (size_in_bytes > m_data.size() - m_position)
             [[unlikely]] {
             return std::errc::result_out_of_range;
         }
 
         auto data = m_data.data() + m_position;
+        // 逐字节从低位到高位提取，与写端打包顺序对应。
         for (std::size_t i = 0; i < size; ++i) {
             bitset[i] = (static_cast<unsigned char>(data[i / CHAR_BIT]) >>
                          (i & 0x7)) &
@@ -3044,17 +3495,20 @@ private:
         return {};
     }
 
+    // 协议消息按长度选项决定是否把载荷字节数交给协议函数。
     template <typename SizeType = default_size_type>
     ZPP_BITS_INLINE constexpr errc serialize_one(concepts::by_protocol auto && item)
     {
         using type = std::remove_cvref_t<decltype(item)>;
         if constexpr (!std::is_void_v<SizeType>) {
             SizeType size{};
+            // 长度前缀失败时不能继续调用协议读取载荷。
             if (auto result = serialize_one(size); failure(result))
                 [[unlikely]] {
                 return result;
             }
 
+            // 优先调用类型内声明的协议，实际消费范围由协议实现控制。
             if constexpr (requires {typename type::serialize;}) {
                 constexpr auto protocol = type::serialize::value;
                 return protocol(*this, item, size);
@@ -3063,6 +3517,7 @@ private:
                 return protocol(*this, item, size);
             }
         } else {
+            // 无前缀时由协议自行确定终点。
             if constexpr (requires {typename type::serialize;}) {
                 constexpr auto protocol = type::serialize::value;
                 return protocol(*this, item);
@@ -3073,13 +3528,17 @@ private:
         }
     }
 
+    // 借用输入存储，归档析构不会释放调用方的字符串。
     view_type m_data{};
+    // 已消费的字节数从零开始，失败不会自动回到记录起点。
     std::size_t m_position{};
 };
 
+// 原生数组推导出固定跨度，保留可读字节总数。
 template <typename Type, std::size_t Size, typename... Options>
 in(Type (&)[Size], Options && ...) -> in<std::span<Type, Size>, Options...>;
 
+// 输入缓冲区的长度包装在推导时剥离，字段长度仍按归档选项解释。
 template <typename Type, typename SizeType, typename... Options>
 in(sized_item<Type, SizeType> &, Options && ...)
     -> in<Type, Options...>;
@@ -3092,18 +3551,21 @@ template <typename Type, typename SizeType, typename... Options>
 in(sized_item<Type, SizeType> &&, Options && ...)
     -> in<Type, Options...>;
 
+// 根据输入对象和选项推导归档类型，保留借用关系。
 constexpr auto input(auto && view, auto &&... option)
 {
     return in(std::forward<decltype(view)>(view),
               std::forward<decltype(option)>(option)...);
 }
 
+// 转交输出区和选项，返回的归档直接操作该输出区。
 constexpr auto output(auto && view, auto &&... option)
 {
     return out(std::forward<decltype(view)>(view),
                std::forward<decltype(option)>(option)...);
 }
 
+// 为同一缓冲区建立读写归档，各自维护独立的字节游标。
 constexpr auto in_out(auto && view, auto &&... option)
 {
     return std::tuple{
@@ -3113,6 +3575,7 @@ constexpr auto in_out(auto && view, auto &&... option)
             std::forward<decltype(option)>(option)...)};
 }
 
+// 将自有字节容器和引用它的两个归档一起返回。
 template <typename ByteType = std::byte>
 constexpr auto data_in_out(auto &&... option)
 {
@@ -3124,6 +3587,7 @@ constexpr auto data_in_out(auto &&... option)
         {
         }
 
+        // 存储先于归档构造，两个方向共享同一份数据。
         std::vector<ByteType> data;
         in<decltype(data), decltype(option) &...> input;
         out<decltype(data), decltype(option)...> output;
@@ -3131,6 +3595,7 @@ constexpr auto data_in_out(auto &&... option)
     return data_in_out{std::forward<decltype(option)>(option)...};
 }
 
+// 把自有字节容器与读取它的归档放在同一对象中。
 template <typename ByteType = std::byte>
 constexpr auto data_in(auto &&... option)
 {
@@ -3147,6 +3612,7 @@ constexpr auto data_in(auto &&... option)
     return data_in{std::forward<decltype(option)>(option)...};
 }
 
+// 把输出归档和它写入的字节容器一起交给调用者。
 template <typename ByteType = std::byte>
 constexpr auto data_out(auto &&... option)
 {
@@ -3163,16 +3629,19 @@ constexpr auto data_out(auto &&... option)
     return data_out{std::forward<decltype(option)>(option)...};
 }
 
+// 编译期先用固定上限试写，取得实际长度后再创建等长结果。
 template <auto Object, std::size_t MaxSize = 0x1000>
 constexpr auto to_bytes_one()
 {
     constexpr auto size = [] {
         std::array<std::byte, MaxSize> data;
         out out{data};
+        // 试写超出上限时通过 or_throw 中止转换，不能把部分长度当成结果。
         out(Object).or_throw();
         return out.position();
     }();
 
+    // 空编码单独返回零长字面量，非空时重新写入精确大小的数组。
     if constexpr (!size) {
         return string_literal<std::byte, 0>{};
     } else {
@@ -3182,6 +3651,7 @@ constexpr auto to_bytes_one()
     }
 }
 
+// 按参数顺序拼接已编码的字节段，不为段间再加长度。
 template <auto... Data>
 constexpr auto join()
 {
@@ -3195,6 +3665,7 @@ constexpr auto join()
     }
 }
 
+// 复制左闭右开的字节范围，右端缺省时取到数组末尾。
 template <auto Left, auto Right = -1>
 constexpr auto slice(auto array)
 {
@@ -3210,12 +3681,14 @@ constexpr auto slice(auto array)
     return sliced;
 }
 
+// 每个编译期对象先独立编码，再依次拼接结果。
 template <auto... Object>
 constexpr auto to_bytes()
 {
     return join<to_bytes_one<Object>()...>();
 }
 
+// 用指定的目标类型解读常量字节，出错时不返回半成品。
 template <auto Data, typename Type>
 constexpr auto from_bytes()
 {
@@ -3224,6 +3697,7 @@ constexpr auto from_bytes()
     return object;
 }
 
+// 多个目标类型按元组顺序读取，任一字段出错都会中止转换。
 template <auto Data, typename... Types>
 constexpr auto from_bytes() requires (sizeof...(Types) > 1)
 {
