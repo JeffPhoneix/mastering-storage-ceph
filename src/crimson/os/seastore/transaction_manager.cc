@@ -72,7 +72,7 @@ TransactionManager::mkfs_ertr::future<> TransactionManager::mkfs()
     // 新建日志并取得首个可写序号。
     return journal->open_for_mkfs();
   }).safe_then([this](auto start_seq) {
-    // 空日志没有待回放的脏数据或分配记录，两条尾线均从起点开始。
+    // 空日志从起点初始化脏尾，仅在维护反向引用时同时初始化分配尾。
     journal->get_trimmer().update_journal_tails(start_seq, start_seq);
     // 将写头放在同一位置，初始待清理跨度为零。
     journal->get_trimmer().set_journal_head(start_seq);
@@ -191,7 +191,7 @@ TransactionManager::mount()
       }).si_then([this, &t] {
         // 先切换到空间扫描阶段，再逐条恢复分配状态。
         epm->start_scan_space();
-        // 可以省略反向索引时，直接从逻辑地址树枚举已映射空间。
+        // 纯随机块布局且未强制维护反向索引时，直接扫描逻辑地址树恢复占用。
         if (can_drop_backref()) {
           return lba_manager->scan_mapped_space(
             t,
@@ -704,7 +704,7 @@ TransactionManager::relocate_logical_extent(
     } else {
       // A stable-dirty extent may hold un-flushed deltas -- callers must
       // relocate it via move_region()'s alloc-and-copy path instead.
-      // 有未刷新增量时不能只移动物理地址。
+      // 稳定脏块的最新内容还依赖增量，调用者须复制数据，不能只换逻辑键。
       assert(!extent->is_stable_dirty());
       //TODO: relocating logical extents doesn't support
       //      mutation pending extents yet.
@@ -870,7 +870,7 @@ TransactionManager::submit_transaction(
         SUBWARNT(seastore_t, "overcommit {}: projected {} exceeds reserved {}",
                  t, extra, projected_usage, *reserved);
       }
-      // 补差失败没有取得额外额度，退出时不能归还这部分。
+      // 放置层已回滚本次补差中获批的各项，退出时不能再归还差额。
       has_extra = false;
     }
     t.get_phase_durations().reserve +=
@@ -1042,7 +1042,7 @@ TransactionManager::do_submit_transaction(
     }
   }
   SUBDEBUGT(seastore_t, "start, entering ool_writes", tref);
-  // 按提交顺序进入日志外写入和逻辑树更新阶段。
+  // 日志外写入和映射更新阶段本身无序，分片写事务的互斥由外层写权限保证。
   co_await trans_intr::make_interruptible(
     tref.get_handle().enter(write_pipeline.ool_writes_and_lba_updates)
   );
@@ -1106,12 +1106,12 @@ TransactionManager::do_submit_transaction(
 
   SUBTRACET(seastore_t, "submitting record", tref);
   auto journal_start = std::chrono::steady_clock::now();
-  // 将记录和排序句柄交给日志，等待后端写入并进入完成阶段。
+  // 记录移交日志，句柄仍归事务所有，外层须保持事务存活直到提交返回。
   co_await journal->submit_record(
     std::move(record),
     tref.get_handle(),
     tref.get_src(),
-    // 日志回调带回实际记录位置，以下提交记账依赖这个位置。
+    // 两种日志都在写入成功并进入完成阶段后回调，此时才能用实际记录位置记账。
     [this, FNAME, &tref](record_locator_t submit_result) {
     SUBDEBUGT(seastore_t, "committed with {}", tref, submit_result);
     auto start_seq = submit_result.write_result.start_seq;
@@ -1122,7 +1122,8 @@ TransactionManager::do_submit_transaction(
       tref,
       submit_result.record_block_base,
       start_seq);
-    // 提交后分别取最老脏块和反向引用的序号，空集合回退到本次起点。
+    // 空集合回退到本次起点，最老脏块仍待提交时传空序号，裁剪器保留原脏尾。
+    // 启用分配尾时取两尾中较早者作为回收边界，否则只看脏尾。
     journal->get_trimmer().update_journal_tails(
       cache->get_oldest_dirty_from().value_or(start_seq),
       cache->get_oldest_backref_dirty_from().value_or(start_seq));
@@ -1133,20 +1134,20 @@ TransactionManager::do_submit_transaction(
       }
     }
     }).handle_error(
-      // 已声明的提交错误继续上传，其他日志错误按异常条件终止。
+      // 设备读写错误向上传递，日志返回的范围错误触发断言，此处不重提记录。
       submit_transaction_iertr::pass_further{},
       crimson::ct_error::assert_all("Hit error submitting to journal")
     );
   tref.get_phase_durations().journal +=
     std::chrono::steady_clock::now() - journal_start;
 
-  // 日志提交成功后才等待排序句柄结束本次流水线。
+  // 环形日志的裁剪事务还要在回调后更新日志尾，整个提交成功才能完成句柄。
   co_await trans_intr::make_interruptible(
     tref.get_handle().complete()
   );
 }
 
-// 让刷新请求经过与普通写相同的排序阶段，等先行写到达日志侧。
+// 分片先提交空事务，再用独立句柄走到准备阶段，后续等待取决于日志后端。
 seastar::future<> TransactionManager::flush(OrderingHandle &handle)
 {
   LOG_PREFIX(TransactionManager::flush);
@@ -1154,13 +1155,13 @@ seastar::future<> TransactionManager::flush(OrderingHandle &handle)
   // 从预留阶段开始排队，避免越过尚在申请空间的写。
   return handle.enter(write_pipeline.reserve_projected_usage
   ).then([this, &handle] {
-    // 经过日志外写入阶段，保持与映射更新的先后关系。
+    // 经过无序的日志外写入阶段，这一步本身不等待其他写入完成。
     return handle.enter(write_pipeline.ool_writes_and_lba_updates);
   }).then([this, &handle] {
     // 在日志刷新前排到记录准备阶段。
     return handle.enter(write_pipeline.prepare);
   }).then([this, &handle] {
-    // 由具体日志实现完成后续屏障，调用者需保持句柄存活。
+    // 分段日志继续进入设备提交和完成阶段，环形日志的刷新接口直接返回。
     return journal->flush(handle);
   }).then([FNAME, &handle] {
     SUBDEBUG(seastore_t, "H{} completed", (void*)&handle);
@@ -1418,7 +1419,7 @@ TransactionManager::rewrite_extent_ret TransactionManager::rewrite_extent(
       // extent->get_version() > 1 or DIRTY
       t.get_rewrite_stats().account_dirty(extent->get_version());
     }
-    // 仅已稳定的脏块且放置层允许时才可保留物理地址。
+    // 分段写入器拒绝原地覆盖，随机块写入器还要检查稳定脏块的类型。
     if (extent->is_stable_dirty()
         && epm->can_inplace_rewrite(t, extent)) {
       // 登记到原地重写集合，实际写入留给提交流程。
@@ -1983,7 +1984,7 @@ TransactionManager::rewrite_extents_ret TransactionManager::rewrite_extents(
         -> rewrite_extent_iertr::future<> {
       // 恢复执行时要求节点有效且并非尚待首次提交的新块。
       assert(extent->is_valid() && !extent->is_initial_pending());
-      // 稳定脏块优先检查是否允许原地覆盖。
+      // 只有稳定脏块才询问写入器能否原地覆盖，分段写入器始终拒绝。
       if (extent->is_stable_dirty()) {
         if (epm->can_inplace_rewrite(t, extent)) {
           DEBUGT("delta overwriting extent -- {}", t, *extent);
@@ -2205,7 +2206,7 @@ TransactionManager::get_extents_if_live(
       //        recognize committed segments: https://tracker.ceph.com/issues/66941
       // ceph_assert(pin_seg_paddr >= paddr &&
       //             pin_seg_paddr.add_offset(pin_len) <= paddr.add_offset(len));
-      // 同段候选按当前游标读取，不强求仍落在旧物理子范围内。
+      // 段关闭可能早于末笔提交记账，故同段候选按当前游标读取，不限定旧物理子范围。
       auto ret = co_await read_cursor_by_type(t, std::move(pin), type);
       res.emplace_back(std::move(ret));
     }
@@ -2404,7 +2405,7 @@ TransactionManagerRef make_transaction_manager(
     (cache_backend_type == backend_type_t::RANDOM_BLOCK ||
      cache_backend_type == backend_type_t::NONE) &&
     (data_backend_type == backend_type_t::RANDOM_BLOCK);
-  // 以实际日志布局创建裁剪器，混合后端仍需处理反向引用。
+  // 混合布局仍需分配尾，只有未强制维护反向引用的纯随机块布局才只看脏尾。
   auto journal_trimmer = JournalTrimmerImpl::create(
       store_index,
       *backref_manager, trimmer_config,

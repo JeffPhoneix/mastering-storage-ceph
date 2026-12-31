@@ -42,7 +42,7 @@ namespace crimson::os::seastore {
 // 日志后端负责记录提交与恢复，具体类型由分片工厂选择。
 class Journal;
 
-// 为允许重试的操作保存可调用对象，仅遇到临时冲突时重跑。
+// 仅遇到 EAGAIN 才再次调用同一回调，每轮所需的新事务由回调创建。
 template <typename F>
 auto repeat_eagain(F &&f) {
   // 把回调生命周期延长到整个异步重复过程结束。
@@ -404,7 +404,7 @@ public:
     // 优先走逻辑地址索引，未命中时仍可使用同一初始化回调。
     auto indexed = co_await read_indexed_extent<T>(
       t, offset, maybe_init);
-    // 索引命中直接返回节点，此分支不再用传入长度核对映射。
+    // 索引命中直接返回节点，不核对传入长度，也不查树推算共享标记。
     if (indexed) {
       co_return maybe_indirect_extent_t<T>{
         std::move(indexed), std::nullopt, false};
@@ -446,7 +446,7 @@ public:
     // 先尝试无需遍历逻辑树的缓存索引。
     auto indexed = co_await read_indexed_extent<T>(
       t, offset, maybe_init);
-    // 索引结果按直接节点返回，不附加间接窗口。
+    // 索引命中不附加间接窗口，共享标记固定为假，不能据此推断引用数。
     if (indexed) {
       co_return maybe_indirect_extent_t<T>{
         std::move(indexed), std::nullopt, false};
@@ -594,7 +594,7 @@ public:
 	    pin.mapping.get_intermediate_length(),
 	    pin.maybe_get_direct_partial_off(),
 	    pin.partial_len,
-	    // 按值保存直接基址，并把叶槽和回调所有权移入初始化函数。
+	    // 闭包接管叶槽并保存直接基址，准备节点时就会调用它，无须等待整批读完。
 	    [laddr=pin.mapping.get_intermediate_base(),
 	     maybe_init=std::move(maybe_init),
 	     child_pos=std::move(ret.get_child_pos())]
@@ -818,7 +818,7 @@ public:
     SUBDEBUGT(seastore_tm, "{} hint {}~0x{:x} phint={} ...",
               t, T::TYPE, laddr_hint, len, placement_hint);
     TCachedExtentRef<T> ext;
-    // 在获得节点前循环，仅临时分配失败会进入等待分支。
+    // 只捕获暂时分配失败的 EAGAIN，缓存判定空间已满时 ENOSPC 直接向上传递。
     while (!ext) {
       try {
         // 使用指定冷热提示和初始代次为元数据分配空间。
@@ -870,7 +870,7 @@ public:
     SUBDEBUGT(seastore_tm, "{} hint {}~0x{:x} phint={} ...",
               t, T::TYPE, laddr_hint, len, placement_hint);
     std::vector<TCachedExtentRef<T>> exts;
-    // 尚无分片时请求分配，临时失败才允许尝试等待。
+    // 分配返回 EAGAIN 才检查能否等待，ENOSPC 不在此循环重试。
     while (exts.empty()) {
       try {
         // 按总字节数和放置提示分配，初始不指定相邻物理地址。
@@ -956,7 +956,7 @@ public:
    * non-shadowed data mapping in place in its LBA leaf node, avoiding
    * separate LBA remove + insert operations and leaf memmoves.
    */
-  // 对完整命中一个独占数据块的写请求复用原叶槽，另行分配新数据。
+  // 对象覆盖路径仅在对齐写恰好覆盖一个设备块且映射独占、无影子时复用叶槽。
   template <typename T>
   replace_data_extent_ret<T> replace_data_extent(
     Transaction &t,
@@ -1368,7 +1368,7 @@ public:
    */
   // 提交错误随可中断事务链向调用方返回。
   using submit_transaction_iertr = base_iertr;
-  // 已预留时传入调用方持有的额度，提交只负责自行补到的差额。
+  // 提交期间借用事务和可选的预留量，调用方保留原额度并负责最终归还。
   submit_transaction_iertr::future<> submit_transaction(
     Transaction &,
     const io_usage_t *reserved = nullptr);
@@ -1384,7 +1384,7 @@ public:
   seastar::future<> reserve_writer_usage(io_usage_t usage) {
     // 单个信号量单位保护预留申请过程，协程退出或异常展开即归还。
     auto units = co_await seastar::get_units(reserve_lock, 1);
-    // 持有预留锁等待放置层放行，结束后额度仍归调用方持有。
+    // 放置层被唤醒后会重试整笔预留，等待期间仍持有预留锁，返回后额度归调用方。
     co_await epm->reserve_projected_usage(usage);
   }
 
@@ -1400,7 +1400,7 @@ public:
    * Note, flush() machinery must go through the same pipeline
    * stages and locks as submit_transaction.
    */
-  // 刷新复用写流水线排序，调用者保持句柄存活直至完成。
+  // 刷新借用调用方的句柄，准备阶段之后是否继续排队由具体日志决定。
   seastar::future<> flush(OrderingHandle &handle);
 
   /*
@@ -1454,7 +1454,7 @@ public:
 
   // 批量重写沿用后台回调的事务完成类型。
   using ExtentCallbackInterface::rewrite_extents_ret;
-  // 顺序处理候选并允许用当前事务中的新版本替换列表元素。
+  // 异步遍历会用事务内的新版本替换候选，调用方须保留数组直到返回。
   rewrite_extents_ret rewrite_extents(
     Transaction &t,
     std::vector<CachedExtentRef> &extents,
@@ -1498,7 +1498,7 @@ public:
       crimson::ct_error::input_output_error::pass_further{},
       crimson::ct_error::enoent::assert_failure("unexpected enoent")
     );
-    // 磁盘映射中的影子地址决定是否有副本需要退役。
+    // 以当前事务可见的直接条目为准，即使影子尚未加载也要检查其地址。
     if (cursor->has_shadow_paddr()) {
       // 已关联影子对象时直接加入本事务的退役集合。
       if (auto shadow = extent.get_shadow(); shadow) {
@@ -2000,7 +2000,7 @@ private:
   // 借用所属分片的统计对象，生命周期由分片维护。
   shard_stats_t& shard_stats;
 
-  // 每个分片只允许一个写事务持有权限，普通读和弱事务不占用。
+  // 分片内写事务互斥，读和弱事务不排队，写许可析构时先清除持有者再释放信号量。
   writer_gate_t writer_gate;
   // 单位数为一的信号量只串行化写前预留，不能代替写权限。
   seastar::semaphore reserve_lock{1};

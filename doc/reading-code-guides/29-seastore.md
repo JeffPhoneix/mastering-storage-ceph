@@ -119,7 +119,7 @@ if (has_extra && !epm->try_reserve_projected_usage(extra)) {
     SUBWARNT(seastore_t, "overcommit {}: projected {} exceeds reserved {}",
              t, extra, projected_usage, *reserved);
   }
-  // 补差失败没有取得额外额度，退出时不能归还这部分。
+  // 放置层已回滚本次补差中获批的各项，退出时不能再归还差额。
   has_extra = false;
 ```
 
@@ -160,7 +160,7 @@ co_await journal->submit_record(
   std::move(record),
   tref.get_handle(),
   tref.get_src(),
-  // 日志回调带回实际记录位置，以下提交记账依赖这个位置。
+  // 两种日志都在写入成功并进入完成阶段后回调，此时才能用实际记录位置记账。
   [this, FNAME, &tref](record_locator_t submit_result) {
   SUBDEBUGT(seastore_t, "committed with {}", tref, submit_result);
   auto start_seq = submit_result.write_result.start_seq;
@@ -175,7 +175,7 @@ co_await journal->submit_record(
 
 </a>
 
-回调用 start_seq 推进日志头，并把记录基址和序号交给缓存。紧跟着[更新日志尾部](../../src/crimson/os/seastore/transaction_manager.cc#L1126)时，普通脏数据和反向引用各有自己的最早位置。两条记录的保留需求可能不同。
+回调用 start_seq 推进日志头，并把记录基址和序号交给缓存。紧跟着[更新日志尾部](../../src/crimson/os/seastore/transaction_manager.cc#L1127)时，普通脏数据和反向引用各有自己的最早位置。两条记录的保留需求可能不同。
 
 **[两种尾部位置何时共同约束回收 · async_cleaner.h L696–703](../../src/crimson/os/seastore/async_cleaner.h#L696)**
 
@@ -194,12 +194,12 @@ journal_seq_t get_journal_tail() const {
 
 </a>
 
-假设分配尾为 80，脏数据尾为 100。只有开启 tail_include_alloc 才取较早的 80，关闭时使用 100。[构造日志回收器](../../src/crimson/os/seastore/transaction_manager.cc#L2403)会看缓存与数据后端是不是纯随机块布局，还会检查是否强制启用相应行为。看到两个位置都被更新，不代表两者都在限制回收。
+假设分配尾为 80，脏数据尾为 100。只有开启 tail_include_alloc 才取较早的 80，关闭时使用 100。[构造日志回收器](../../src/crimson/os/seastore/transaction_manager.cc#L2404)会看缓存与数据后端是不是纯随机块布局，还会检查是否强制启用相应行为。看到两个位置都被更新，不代表两者都在限制回收。
 
 ## 顺着源码复盘
 
 [新建 OSD 的后端配置与候选值](../../src/common/options/global.yaml.in#L4227) → [将有效配置和数据目录交给工厂](../../src/crimson/osd/main.cc#L251) → [按名称直接构造原生后端](../../src/crimson/os/futurized_store.cc#L20) → [进入预留阶段后重新估算用量](../../src/crimson/os/seastore/transaction_manager.cc#L833) → [分别计算三个维度的正差](../../src/crimson/os/seastore/transaction_manager.cc#L848) → [尝试补足失败时记录超量](../../src/crimson/os/seastore/transaction_manager.cc#L866) → [等外置写结束再更新逻辑映射](../../src/crimson/os/seastore/transaction_manager.cc#L1053) → [从提交结果提取日志序号和记录基址](../../src/crimson/os/seastore/transaction_manager.cc#L1110) → [两种尾部位置何时共同约束回收](../../src/crimson/os/seastore/async_cleaner.h#L696)
 
-能否在外置写结束时直接完成流水线句柄？回查[句柄完成的位置](../../src/crimson/os/seastore/transaction_manager.cc#L1144)，它位于等待日志提交和处理返回结果之后。
+能否在外置写结束时直接完成流水线句柄？回查[句柄完成的位置](../../src/crimson/os/seastore/transaction_manager.cc#L1145)，它位于等待日志提交和处理返回结果之后。
 
 上一篇 [28 Crimson 的分片执行](28-crimson.md)　·　[目录](README.md)　·　下一篇 [30 公共缓冲、编码与并发](30-buffers.md)
