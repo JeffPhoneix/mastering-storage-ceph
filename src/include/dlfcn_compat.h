@@ -18,8 +18,12 @@
 
 #include "acconfig.h"
 
+// 插件注册表拼接库名时使用目标平台的动态库后缀。
 #define SHARED_LIB_SUFFIX CMAKE_SHARED_LIBRARY_SUFFIX
 
+// Windows 打开库时忽略加载模式，查找符号只借用地址，使用期间须保留库句柄。
+// 关闭接口将系统返回值转换为零表示成功，插件初始化失败时由注册表负责关闭已打开的库。
+// Windows 返回自有错误字符串，其他平台沿用系统指针，重试加载前应先保存错误文本。
 #ifdef _WIN32
   #include <string>
 

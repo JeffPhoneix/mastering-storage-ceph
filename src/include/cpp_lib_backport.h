@@ -5,6 +5,8 @@
 
 namespace std {
 
+// 标准库缺少 bit_cast 时补齐等宽、可平凡复制类型之间的位模式转换。
+// 浮点编码先保留原始位模式再处理字节序，内建转换不可用时用内存复制并要求目标可平凡构造。
 #ifndef __cpp_lib_bit_cast
 #define __cpp_lib_bit_cast 201806L
 
