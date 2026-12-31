@@ -264,7 +264,7 @@ class MDSRank {
     bool is_any_replay() const { return (is_replay() || is_standby_replay()); }
     // 直接查询映射的已停止集合，区别于本地关闭标志。
     bool is_stopped() const { return mdsmap->is_stopped(whoami); }
-    // 返回最近处理的映射是否标记集群降级。
+    // 映射中有失败、损坏的秩，或有秩处于 REPLAY 至 CLIENTREPLAY 时，禁止新导出。
     bool is_cluster_degraded() const { return cluster_degraded; }
     // 以映射已公布的开关为准，不能用命令发出与否代替。
     bool allows_multimds_snaps() const { return mdsmap->allows_multimds_snaps(); }
@@ -463,7 +463,7 @@ class MDSRank {
 
     // 增加本地迁移目标热度，负值表示采用默认增量。
     void hit_export_target(mds_rank_t rank, double amount=-1.0);
-    // 迁移器在加锁阶段检查已公布的目标，缺失时释放锁和本地权威固定再等新映射。
+    // 加锁阶段只认映射公布的目标，缺失时释放锁和本地权威固定再等新图，重试计数超过三则取消。
     bool is_export_target(mds_rank_t rank) {
       const std::set<mds_rank_t>& map_targets = mdsmap->get_mds_info(get_nodeid()).export_targets;
       return map_targets.count(rank);
@@ -521,12 +521,13 @@ class MDSRank {
     Server *server = nullptr;
     // 管理元数据缓存、子树权威及目录迁移器。
     MDCache *mdcache = nullptr;
-    // 保存本秩日志的提交、安全位置和分段恢复状态。
+    // 协调元数据锁和客户端能力，迁移器也通过它获取和释放目录锁。
     Locker *locker = nullptr;
-    // 周期评估负载并驱动子树均衡。
+    // 保存本秩日志的提交、安全位置和分段恢复状态。
     MDLog *mdlog = nullptr;
-    // 维护缓存巡检任务及跨秩协作状态。
+    // 周期评估负载并驱动子树均衡。
     MDBalancer *balancer = nullptr;
+    // 维护缓存巡检任务及跨秩协作状态。
     ScrubStack *scrubstack = nullptr;
     // 记录本秩发现的局部元数据损坏。
     DamageTable damage_table;
@@ -693,7 +694,7 @@ class MDSRank {
     void command_cache_drop(uint64_t timeout, Formatter *f, Context *on_finish);
     // 将集群级静默请求交给数据库路径异步应答。
     void command_quiesce_db(const cmdmap_t& cmdmap, asok_finisher on_finish);
-    // 发起子卷根隔离或解除，跟踪器汇合撤权工作后才回复命令。
+    // 隔离或解除操作由跟踪器汇合副本回复，内部请求提前失败也通过跟踪器应答。
     void command_quarantine_dir(const cmdmap_t& cmdmap, asok_finisher on_finish, const unsigned op);
 
     // FIXME the state machine logic should be separable from the dispatch
@@ -764,7 +765,7 @@ class MDSRank {
     void quiesce_cluster_update();
     // 将本地静默代理接入缓存的路径请求和取消操作。
     void quiesce_agent_setup();
-    // 识别并接收静默数据库清单与确认，其他类型返回未处理。
+    // 静默清单或确认解码成功即视为已消费，即便数据库拒绝接收也不再分派。
     bool quiesce_dispatch(const cref_t<Message> &m);
 
     /* Update MDSMap export_targets for this rank. Called on ::tick(). */

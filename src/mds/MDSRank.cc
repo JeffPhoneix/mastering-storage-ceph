@@ -125,10 +125,10 @@ private:
     // previous segments for expiry
     // 从当前缓存生成重放时可用的子树映射事件。
     auto* sle = mdcache->create_subtree_map();
-    // 保存子树映射事件的序号供裁剪使用，此时事件仍可能在提交队列中。
+    // 事件交给提交线程编码并释放，返回的序号标识新段，不能据此判断写入完成。
     seq = mdlog->submit_entry(sle);
 
-    // 安全等待回调到达后再进入清理流程。
+    // 回调只捕获裸指针，刷新请求一直保留到某条收尾路径调用 complete。
     Context *ctx = new LambdaContext([this](int r) {
         handle_clear_mdlog(r);
       });
@@ -137,7 +137,7 @@ private:
     // will be elegible for expiry
     // 主动催写积压事件，避免只挂等待者却没有触发刷新。
     mdlog->flush();
-    // 还有待提交事件时把等待者排在其后，否则直接等待日志刷新。
+    // 有待提交事件时把回调排在队尾，否则直接等 Journaler 刷新，两条路径都在主锁内回调。
     mdlog->wait_for_safe(new MDSInternalContextWrapper(mds, ctx));
   }
 
@@ -162,9 +162,9 @@ private:
     // Put all the old log segments into expiring or expired state
     dout(5) << __func__ << ": beginning segment expiry" << dendl;
 
-    // 传入分段序号，实际可处理范围由日志当前末段和安全位置决定。
+    // 段表非空时 trim_to 以当前末段为界，只处理末段之前且结束偏移严格小于安全位置的段。
     int ret = mdlog->trim_to(seq);
-    // 仍有待提交事件时可能返回临时错误，本次请求不自行重试。
+    // 遇到仍有待提交事件的段就向外返回 -EAGAIN，不重试也不回滚此前发起的过期工作。
     if (ret != 0) {
       *ss << "Error " << ret << " (" << cpp_strerror(ret) << ") while trimming log";
       complete(ret);
@@ -221,15 +221,15 @@ private:
             << mdlog->get_journaler()->get_trimmed_pos() << dendl;
 
     // Now everyone I'm interested in is expired
-    // 保留本次请求直到日志层返回结果。
+    // 先接好收尾回调，日志层可能在本次调用内就完成并释放刷新请求。
     auto* ctx = new MDSInternalContextWrapper(mds, new LambdaContext([this](int r) {
       handle_write_head(r);
     }));
-    // 日志层按主段边界回收连续过期段，过期位置未推进时可直接完成回调。
+    // 按主段边界回收连续过期段，只有过期位置超过上次发起写入的值才另挂日志头提交等待者。
     mdlog->trim_expired_segments(ctx);
   }
 
-  // 将日志头更新错误附到调用方的输出流。
+  // 只转述传到此处的结果，底层写头失败由 Journaler 走写错误路径。
   void handle_write_head(int r) {
     if (r != 0) {
       *ss << "Error " << r << " (" << cpp_strerror(r) << ") while writing header";
@@ -380,7 +380,7 @@ private:
     MDSGatherBuilder gather(g_ceph_context);
     // 以稳定召回和裁剪标志请求客户端释放能力。
     auto flags = Server::RecallFlags::STEADY|Server::RecallFlags::TRIM;
-    // 同时收集本轮需要等待的客户端操作。
+    // 汇合的是会话刷新通知，客户端可能仍持有本轮要求归还的能力。
     auto [throttled, count] = server->recall_client_state(&gather, flags);
     dout(10) << __func__
              << (throttled ? " (throttled)" : "")
@@ -396,7 +396,7 @@ private:
           recall_client_state();
       }));
       ctx->start_timer();
-      // 把同一超时上下文也挂到本轮汇合点。
+      // 未登记会话刷新时激活空汇合点不会触发回调，只能等一秒定时器重试。
       gather.set_finisher(new MDSInternalContextWrapper(mds, ctx));
       gather.activate();
       mdlog->flush(); /* use down-time to incrementally flush log */
@@ -924,7 +924,7 @@ void MDSRankDispatcher::tick()
     }
     // 目录分片与子树导出各自跟踪冻结，分别检查停滞。
     mdcache->find_stale_fragment_freeze();
-    // 导出冻结长期无进展且存在远端等待或父目录冻结时，迁移器会尝试取消。
+    // 发现或冻结阶段的权威固定数停滞超时后，还须有远端等待者或父目录正在冻结才尝试取消。
     mdcache->migrator->find_stale_export_freeze();
 
     // 只有映射指定的表服务秩能推进快照清理和兼容性升级。
@@ -1500,7 +1500,7 @@ void MDSRank::handle_message(const cref_t<Message> &m)
   case MDS_PORT_MIGRATOR:
     // 先检查对端类型，避免客户端连接直接驱动迁移状态机。
     ALLOW_MESSAGES_FROM(CEPH_ENTITY_TYPE_MDS);
-    // 迁移器按消息类型推进导入导出，收到导入确认后还须记录导出日志并通知其他副本。
+    // 导出方收到 ExportAck 后先记录 EExport，日志回调再按旁观秩确认集合决定能否收尾。
     mdcache->migrator->dispatch(m);
     break;
 
@@ -3040,12 +3040,12 @@ void MDSRankDispatcher::handle_mds_map(
     // recover snaptable
     // 只有表服务秩负责恢复快照表服务端的对端状态。
     if (mdsmap->get_tableserver() == whoami) {
-      // 本秩首次跨过决议门槛时用完整参与集合结束表端恢复。
+      // 本秩首次跨过决议门槛时用完整参与集合启动表端恢复收尾。
       if (oldstate < MDSMap::STATE_RESOLVE) {
 	set<mds_rank_t> s;
 	// 收集已达到决议及后续阶段的秩。
 	mdsmap->get_mds_set_lower_bound(s, MDSMap::STATE_RESOLVE);
-	// 若存在未决准备通知，快照表服务端会重新通知并等待确认。
+	// 有未决事务且重新发出准备通知时须等参与秩确认，否则直接推进表端恢复。
 	snapserver->finish_recovery(s);
       } else {
 	set<mds_rank_t> old_set, new_set;
@@ -3056,7 +3056,7 @@ void MDSRankDispatcher::handle_mds_map(
 	  // 排除本秩，避免给自己重复发送对端恢复通知。
 	  if (r == whoami)
 	    continue; // not me
-	  // 新增或换代的对端需要重新接收未决同意回复及表就绪通知。
+	  // 新增或换代的对端先加入参与集合，表端已恢复时才立即补发同意回复和就绪通知。
 	  if (!old_set.count(r) || restart.count(r)) {  // newly so?
 	    snapserver->handle_mds_recovery(r);
 	  }
@@ -3069,8 +3069,9 @@ void MDSRankDispatcher::handle_mds_map(
       set<mds_rank_t> resolve;
       mdsmap->get_mds_set(resolve, MDSMap::STATE_RESOLVE);
       dout(10) << " resolve set is " << resolve << dendl;
-      // 按新参与者交换子树声明，存活的导入方据此决定完成还是撤销未决导入。
+      // 按新映射重算参与者，排除本秩。
       calc_recovery_set();
+      // 存活的导入方核对源端声明及其边界，源端仍认领该子树就撤销未决导入，否则完成导入。
       mdcache->send_resolves();
     }
   }
@@ -3206,9 +3207,10 @@ void MDSRankDispatcher::handle_mds_map(
     // 包含等于当前版本的桶，因此一次跨版本更新可唤醒多批重试。
     while (p != waiting_for_mdsmap.end() && p->first <= mdsmap->get_epoch()) {
       MDSContext::vec ls;
-      // 先取走回调并删除原桶，再移入就绪队列。
+      // 先取走回调并删除原桶，避免同一批等待者重复入队。
       ls.swap(p->second);
       waiting_for_mdsmap.erase(p++);
+      // 唤醒只表示版本条件满足，导出重试仍要核对事务号和映射中的目标集合。
       queue_waiters(ls);
     }
   }
@@ -3247,7 +3249,7 @@ void MDSRankDispatcher::handle_mds_map(
   }
   metrics_handler.notify_mdsmap(*mdsmap);
 
-  // 按新图刷新静默成员和回调，降级时由静默主节点注入全部取消请求。
+  // 降级时静默主节点注入全部取消请求，非活动秩则换用应答回调并异步重置已有代理。
   quiesce_cluster_update();
 }
 
@@ -3274,12 +3276,12 @@ void MDSRank::handle_mds_failure(mds_rank_t who)
   }
   dout(5) << "handle_mds_failure mds." << who << dendl;
 
-  // 缓存会通知迁移器，导入方处于确认阶段时先保存边界，等待导出方恢复后核对归属。
+  // 源端失效时，迁移器对 IMPORT_ACKING 保存边界待决议，对 IMPORT_FINISHING 直接完成导入。
   mdcache->handle_mds_failure(who);
   // 清除仍指向失效对端的孤儿目录请求。
   mdcache->drop_stray_requests_to(who);
 
-  // 表服务秩撤下失效对端的确认等待，并处理尚未回复的准备操作。
+  // 表服务秩回滚尚未回复该对端的准备操作，并从其他通知的确认集合中移除它。
   if (mdsmap->get_tableserver() == whoami)
     snapserver->handle_mds_failure_or_stop(who);
 
@@ -4620,7 +4622,7 @@ void MDSRankDispatcher::handle_osd_map()
   // 只有活动表服务秩才强制重新检查待清除快照。
   if (is_active() &&
       mdsmap->get_tableserver() == whoami) {
-    // 即使快照表版本不变，新存储映射也可能已标记快照删除。
+    // 即使表版本未变也要核对各池，池已消失或快照已标记移除时更新表，其余再向监视器请求删除。
     snapserver->check_osd_map(true);
   }
 
@@ -4752,7 +4754,7 @@ bool MDSRank::evict_client(int64_t session_id,
         // 服务端按会话状态决定记录关闭日志、等待已有关闭或立即完成。
         server->kill_session(session, on_killed);
       } else {
-        // 同步模式用栈上条件对象接收服务端通知。
+        // 同步模式等待服务端通知，正在导入的会话可立即收到成功通知而不写关闭日志。
         C_SaferCond on_safe;
         server->kill_session(session, &on_safe);
 
