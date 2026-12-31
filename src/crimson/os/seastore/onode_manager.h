@@ -34,10 +34,10 @@ public:
   // 普通集合的建树操作沿用事务错误通道。
   using create_tree_iertr = base_iertr;
   using create_tree_ret = create_tree_iertr::future<>;
-  // 目录项已存在后初始化该集合的对象树根。
+  // 普通集合先建目录项再初始化树根，元数据集合在格式化时已建树，创建目录项后跳过此步。
   virtual create_tree_ret create_tree(Transaction &t, coll_t cid) = 0;
 
-  // FLTree 实现从内存表摘掉树实例，目录项删除由集合管理器负责。
+  // FLTree 只从内存表摘掉树实例，既不删除目录项，也不回收持久化根区间。
   virtual void remove_tree(coll_t cid) = 0;
 
   // 存在性查询把未找到作为正常布尔结果。
@@ -65,7 +65,7 @@ public:
     crimson::ct_error::value_too_large>;
   using get_or_create_onode_ret = get_or_create_onode_iertr::future<
     OnodeRef>;
-  // 命中则复用，缺失则在本事务中新建并查找同一对象的其他版本。
+  // 命中时用已有记录构造节点引用，新建时再查找同一对象的其他版本以复用本地对象标识。
   virtual get_or_create_onode_ret get_or_create_onode(
     Transaction &trans,
     const coll_t &cid,

@@ -69,7 +69,7 @@ struct CollectionNode : LogicalChildNode {
   explicit CollectionNode(extent_len_t length)
     : LogicalChildNode(length) {}
 
-  // 查询已存在的集合，返回值引用依附于节点中的记录。
+  // 平铺节点对缺失的集合触发断言，返回的引用仅在该目录记录有效时可用。
   virtual const collection_manager::coll_value_t &get_value(coll_t cid) const = 0;
   // 允许调用方先检查成员关系再取值。
   virtual bool contains(coll_t cid) const = 0;
@@ -109,7 +109,8 @@ public:
   // 创建成功只表示目录项已写入事务，根变化通过引用传回。
   using create_iertr = base_iertr;
   using create_ret = create_iertr::future<>;
-  // 平铺节点装不下时扩容迁移，调用者须检查根是否需要写回。
+  // 平铺节点溢出时按两倍大小迁移，调用者须保留根到异步完成，再按 must_update() 写回。
+  // 扩容到 4 MiB 或更大时断言失败，分配返回 ENOSPC 也不会在这里重试。
   virtual create_ret create(
     coll_root_t &root,
     Transaction &t,
@@ -131,7 +132,7 @@ public:
   // 删除目录项只返回完成状态，树缓存由上层另行清理。
   using remove_iertr = base_iertr;
   using remove_ret = remove_iertr::future<>;
-  // 从指定目录去掉一个集合，调用方仍需处理对象树的生命周期。
+  // 删除目录项后，分片只从内存摘掉对象树，当前实现会遗留该树的根区间。
   virtual remove_ret remove(
     const coll_root_t &coll_root,
     Transaction &t,

@@ -92,7 +92,7 @@ auto with_object_data(
   ObjectDataHandler::context_t ctx,
   F &&f)
 {
-  // 让解码值和可调用对象都存活到返回的异步链结束。
+  // do_with 持有解码值和回调直到续接结束，回调捕获的外部引用仍由调用方保活。
   return seastar::do_with(
     ctx.onode.get_layout().object_data.get(),
     std::forward<F>(f),
@@ -162,7 +162,7 @@ ObjectDataHandler::prepare_data_reservation(
     // 返回空可选值，提醒调用者从现有映射中定位本次起点。
     return write_iertr::make_ready_future<std::optional<LBAMapping>>();
   } else {
-    // 首次分配沿用节点已有的版本前缀或同胞提示。
+    // 首次预留优先沿用已有根的版本前缀，再查同胞标识，两者都没有才生成初始提示。
     auto hint = onode.get_data_hint();
     DEBUGT("reserving: {}~0x{:x}",
            ctx.t, hint, max_object_size);
@@ -318,7 +318,7 @@ ObjectDataHandler::delta_based_overwrite(
   }
   // 恢复具体块类型后才能同时登记本地覆盖与日志增量。
   auto odblock = extent->template cast<ObjectDataBlock>();
-  // 只记录实际交叠字节，不将对齐扩展量写进增量。
+  // 这里只登记精确字节，缓存准备日志记录时才通过 get_delta() 取走编码结果。
   odblock->overwrite(unaligned_offset, std::move(bl));
 }
 
@@ -985,7 +985,7 @@ ObjectDataHandler::merge_into_pending_edge(
   });
 }
 
-// 这条辅助路径通过扩大重建范围来替换整条待提交边缘映射。
+// 该辅助函数会扩大范围并替换整条映射，当前 MERGE_INPLACE 分支走 merge_into_pending_edge。
 base_iertr::future<LBAMapping>
 ObjectDataHandler::do_merge_based_edge_punch(
   context_t ctx,
@@ -1221,7 +1221,7 @@ ObjectDataHandler::punch_right_mapping(
 }
 
 // punch the hole whose range is within a single pending mapping
-// 整个洞落在一条待提交映射内时，可保留两端后整体移除。
+// 该辅助函数保留两端后移除整条映射，当前单映射覆盖对新块直接调用 merge_into_mapping。
 base_iertr::future<LBAMapping>
 ObjectDataHandler::punch_hole_in_pending_mapping(
   context_t ctx,
@@ -1702,7 +1702,7 @@ ObjectDataHandler::clone_ret ObjectDataHandler::clone_range(
       clone_range_t{std::move(src_mapping), base, d_base, srcoff, len}};
     // 按目标映射是否完整容纳请求选择打洞方式。
     if (overwrite_range.is_range_in_mapping(*dest_mapping)) {
-      // 单映射路径保留克隆操作类型，以便无载荷时识别源。
+      // 仅打洞后仍无普通载荷时才按克隆类型调用 do_clonerange，增量分支只消费 data.bl。
       co_await handle_single_mapping_overwrite(
 	ctx, overwrite_range, data, std::move(*dest_mapping),
 	op_type_t::OP_CLONERANGE);
@@ -1787,7 +1787,7 @@ ObjectDataHandler::write_ret ObjectDataHandler::write(
   objaddr_t offset,
   const bufferlist &bl)
 {
-  // 回调按引用借用输入，调用者需等待整条异步链完成。
+  // 分片的 _write 用 do_with 持有输入和处理器，下面的续接可跨越预留与查找借用两者。
   return with_object_data(
     ctx,
     [this, ctx, offset, &bl](auto &object_data) {
@@ -2050,6 +2050,7 @@ ObjectDataHandler::read_ret ObjectDataHandler::read(
     // 任一真实块来自非冷设备都会清除此标志。
     all_cold &= ctx.tm.is_cold_device(paddr.get_device_id());
 
+    // 只有绝对物理地址才按设备计入本事务的冷热命中次数。
     if (paddr.is_absolute()) {
       ctx.tm.update_read_ratio(ctx.t, paddr.get_device_id());
     }
@@ -2061,6 +2062,7 @@ ObjectDataHandler::read_ret ObjectDataHandler::read(
     // 通知逻辑桶本次读取命中了该对象。
     ctx.tm.update_logical_bucket_for_read(prefix);
   }
+  // 全部命中冷层时也汇总计数，零预留没有贡献设备命中。
   ctx.tm.submit_read_ratio(ctx.t);
   // 前面的切片已按逻辑地址拼好，返回值不包含对齐扩读的字节。
   co_return std::move(ret);
@@ -2236,9 +2238,9 @@ ObjectDataHandler::copy_on_write(
     auto old_len = object_data.get_reserved_data_len();
     // 真实节点仍应带有触发本次分离的标志。
     assert(ctx.d_onode->need_cow());
-    // 在本事务的目标版本上解除标志，后续改写使用新地址。
+    // 此时只清除事务内标志，旧映射清理和元数据迁移成功后分片才继续写入。
     ctx.d_onode->unset_need_cow(ctx.t);
-    // 不级联递减间接引用并跳过共享直接映射，旧零预留仍会移除。
+    // 跳过所有真实直接映射，只删间接记录而不递减其目标引用，零预留仍按普通路径移除。
     co_await ctx.tm.remove_mappings_in_range(
       ctx.t, old_base, old_len, std::move(mapping), {false, true}
     ).handle_error_interruptible(

@@ -193,11 +193,11 @@ public:
   virtual void clear_snapset(Transaction&) = 0;
   // 克隆产生共享直接映射时标记其持有者。
   virtual void set_need_cow(Transaction&) = 0;
-  // 完成映射分离后取消下次改写的复制要求。
+  // 新数据映射建好后即可在事务内清除标志，此时旧地址清理和元数据迁移仍未完成。
   virtual void unset_need_cow(Transaction&) = 0;
   // 在同一事务中交换两份布局，两个对象键仍留在各自节点。
   virtual void swap_layout(Transaction&, Onode&) = 0;
-  // FLTree 实现用临时节点保存旧布局，并清空原节点的数据描述和两个根。
+  // FLTree 把旧布局复制到临时节点，清空原节点的数据描述和两个根，保留大小和写时复制标志。
   virtual boost::intrusive_ptr<Onode> offload_data_and_md(Transaction&) = 0;
 
   // 为对象树外的元数据申请按指定字节粒度对齐的位置。

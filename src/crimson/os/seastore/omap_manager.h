@@ -153,12 +153,13 @@ public:
    * @param f: function is called for each seeked key/value pair
    *
    */
-   // 回调借用键值视图并同步决定是否继续遍历。
+   // 键值视图只在本次回调内有效，需要留到异步操作中使用时须复制内容。
    using omap_iterate_cb_t = std::function<ObjectStore::omap_iter_ret_t(std::string_view, std::string_view)>;
    using omap_iterate_iertr = base_iertr;
    // 异步结果把遍历控制值交还给上层。
    using omap_iterate_ret = omap_iterate_iertr::future<ObjectStore::omap_iter_ret_t>;
-   // 起点按引用传递，冲突重试可从已访问叶节点的末键之后继续。
+   // 普通树遍历完一叶后将起点改为该叶的排他上界，重试时从此键起查，日志实现不改起点。
+   // 分片重试前可调用冲突回调，若返回 STOP 就不再进入遍历。
    virtual omap_iterate_ret omap_iterate(
      const omap_root_t &omap_root,
      Transaction &t,
@@ -184,7 +185,7 @@ public:
    * @param config: see below for params
    * @retval listed key->value and bool indicating complete
    */
-  // 分页同时限制返回条数和两个边界是否包含等值键。
+  // 普通树按配置限制条数和两端是否包含等值键，日志实现查询两条链时不使用此配置。
   struct omap_list_config_t {
     /// max results to return
     // 默认一批最多返回 128 个键，额度按条数计算。
@@ -246,7 +247,7 @@ public:
     }
   };
   using omap_list_iertr = base_iertr;
-  // 完成标志与按键排序的结果一起返回。
+  // 普通树凑满额度时沿用当前子树的完成标志，日志实现合并两条链后固定返回假。
   using omap_list_bare_ret = std::tuple<
     bool,
     std::map<std::string, bufferlist, std::less<>>>;
@@ -284,7 +285,7 @@ public:
   // 范围删除通过事务错误通道报告失败。
   using omap_rm_key_range_iertr = base_iertr;
   using omap_rm_key_range_ret = omap_rm_key_range_iertr::future<>;
-  // 普通树按左闭右开范围删除，跨叶时可能多次从根定位。
+  // 普通树按左闭右开范围跨叶删除，日志实现依次清理主链和重复记录链。
   virtual omap_rm_key_range_ret omap_rm_key_range(
     omap_root_t &omap_root,
     Transaction &t,

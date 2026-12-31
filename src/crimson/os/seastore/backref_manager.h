@@ -29,10 +29,11 @@ public:
    *
    * Future will not resolve until all pins have resolved
    */
-  // 区间无交集时可成功返回空列表。
+  // 段清理器在读事务中查树，冲突时重试，随后在写事务中刷新游标并叠加缓存增删。
   using get_mappings_iertr = base_iertr;
   using get_mappings_ret = get_mappings_iertr::future<backref_mapping_list_t>;
   // 查找与左闭右开物理区间相交的记录，末参是终点地址，首条可能跨过左界。
+  // 段清理器只负责起点在本轮范围内的记录，会剔除跨左界的首条。
   virtual get_mappings_ret get_mappings(
     Transaction &t,
     paddr_t offset,
@@ -122,10 +123,10 @@ public:
   // 合并结果是本次纳入事务的最后一个日志序号，无进展时返回空序号。
   using merge_cached_backrefs_iertr = base_iertr;
   using merge_cached_backrefs_ret = merge_cached_backrefs_iertr::future<journal_seq_t>;
-  // 按序号整组应用增删，调用者拿到非空进度后仍须提交事务。
+  // 按序号整组应用增删，裁剪器仅在进度非空时提交，写事务遇到 EAGAIN 会触发断言。
   virtual merge_cached_backrefs_ret merge_cached_backrefs(
     Transaction &t,
-    // 包含上限本身，每组开始前用新增节点的总字节数检查预算。
+    // 序号可等于上限，新增节点字节数只在组前检查，最后一组可能突破预算。
     const journal_seq_t &limit,
     const uint64_t max) = 0;
 
@@ -157,24 +158,24 @@ public:
    * including backref extents, logical extents and lba extents,
    * visit them with scan_mapped_space_func_t
    */
-  // 挂载时若可省略反向索引则改扫正向映射，否则由这里汇总树与缓存的空间占用。
+  // 纯随机块后端且未强制保留反向索引时，挂载改扫正向映射，跳过此接口。
   using scan_mapped_space_iertr = base_iertr;
   using scan_mapped_space_ret = scan_mapped_space_iertr::future<>;
   // 前两项为物理地址和反向树节点键，普通映射的第二项为空。
   using scan_mapped_space_func_t = std::function<
     void(paddr_t, paddr_t, extent_len_t, extent_types_t, laddr_t)>;
-  // 依次报告树中记录、缓存增删和反向树节点，消费者须区分删除与节点占用。
+  // 扫描接管回调，依次报告树记录、缓存增删和树节点，节点的空逻辑地址仍表示占用。
   virtual scan_mapped_space_ret scan_mapped_space(
     Transaction &t,
     scan_mapped_space_func_t &&f) = 0;
 
-  // 设备扫描异步等待每条记录的消费者。
+  // 设备扫描借用回调并逐条等待其结果，调用方须保持回调存活到扫描结束。
   using scan_device_ret = base_iertr::future<>;
   // 回调收到物理起点、字节长度、类型和逻辑归属，可请求提前结束。
   using scan_device_func_t = std::function<
     base_iertr::future<seastar::stop_iteration>(
       paddr_t, extent_len_t, extent_types_t, laddr_t)>;
-  // 从给定键向后扫描同一设备，跳过缓存已删除或改指其他逻辑地址的树记录。
+  // 从给定键向后扫描同一设备的树记录，缓存只用于排除已删除或改指的项，不补入新键。
   virtual scan_device_ret scan_device(
     Transaction &t,
     paddr_t start,

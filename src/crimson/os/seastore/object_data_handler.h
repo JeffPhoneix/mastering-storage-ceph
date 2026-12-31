@@ -79,7 +79,7 @@ public:
   // 提交准备阶段接管副本，先把剩余覆盖合入其中。
   bufferptr &&move_cached_bptr() {
     assert(has_cached_bptr());
-    // 这里无条件调用，仍受待应用队列非空断言约束。
+    // 读取副本会清空队列，若此后未追加覆盖，下面的调用会触及非空断言。
     apply_changes_to(*ptr);
     return std::move(*ptr);
   }
@@ -451,7 +451,8 @@ public:
     delta_based_overwrite_max_extent_size(
       crimson::common::get_conf<Option::size_t>("seastore_data_delta_based_overwrite"_ckey)) {}
 
-  // 上下文借用分片和事务资源，写入批次由外层持有分片写入门闩直至提交。
+  // 复制上下文不会延长事务或节点的寿命，调用方须持有它们直到异步操作结束。
+  // 分片写批次先预留空间再取得写入门闩，提交期间后台写事务也要等它释放，读事务无需取闩。
   struct context_t {
     // 映射查询、区间分配和移除都经同一管理器。
     TransactionManager &tm;
@@ -524,13 +525,13 @@ public:
   /// and the dest_onode first.
   using clone_iertr = base_iertr;
   using clone_ret = clone_iertr::future<>;
-  // 为无预留区的目标克隆源映射，需要时标记源的写时复制状态。
+  // 分片处理 OP_CLONE 时先交换布局，快照持有原映射，HEAD 作为这里的目标接收新映射。
   clone_ret clone(context_t ctx);
 
   /// Clone the object so that the later modification
   /// won't be seen by other objects sharing the same
   /// direct lba mappings.
-  // 临时节点持有旧布局，真实节点接收分离后的数据和元数据位置。
+  // 临时节点持有旧布局，映射迁移成功后分片还要用旧布局重定位真实节点的元数据根。
   clone_ret copy_on_write(context_t ctx);
 
   /// Clone the specified range from the src object
@@ -631,7 +632,7 @@ private:
 #endif
 
     //XXX: may need to adjust once object data partial write is available.
-    // 先判断事务内状态，这条分支优先于下方操作类型与大小限制。
+    // 待提交的直接映射先按块状态分流，即使阈值为零也可能继续追加增量。
     if (edge_mapping.is_pending()) {
       // TODO: all LBAMapping::is_XXX_pending() methods search the parent
       //       lba nodes, which consumes cpu. Fortunately, this branch happens
@@ -657,7 +658,7 @@ private:
       return edge_handle_policy_t::REMAP;
     }
 
-    // 剩余情况允许增量覆盖，长度等于阈值仍在范围内。
+    // 对齐后的交叠长度等于阈值仍可写增量，上面的操作类型检查也未排除范围克隆。
     return edge_handle_policy_t::DELTA_BASED_PUNCH;
   }
 
@@ -840,7 +841,7 @@ private:
    */
   // 每个对象一次预留的逻辑字节数，独立于实际物理占用。
   const uint32_t max_object_size = 0;
-  // 按对齐后的交叠字节数比较，零阈值会排除稳定映射的正长度增量覆盖。
+  // 默认阈值为零，稳定映射的正长度覆盖走重映射，策略函数本身不检查设备类型。
   extent_len_t delta_based_overwrite_max_extent_size = 0; // enable only if rbm is used
 };
 
