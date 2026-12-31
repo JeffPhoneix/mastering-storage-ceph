@@ -197,6 +197,7 @@ string ceph_osd_alloc_hint_flag_string(unsigned flags)
   return string("-");
 }
 
+// 用 OSD 编号和分片号共同标识参与 PG 的副本。
 void pg_shard_t::encode(ceph::buffer::list &bl) const
 {
   ENCODE_START(1, 1, bl);
@@ -204,6 +205,7 @@ void pg_shard_t::encode(ceph::buffer::list &bl) const
   encode(shard, bl);
   ENCODE_FINISH(bl);
 }
+// 先恢复宿主 OSD，再恢复该位置对应的分片号。
 void pg_shard_t::decode(ceph::buffer::list::const_iterator &bl)
 {
   DECODE_START(1, bl);
@@ -267,9 +269,11 @@ std::ostream& operator<<(std::ostream& out, const osd_reqid_t& r) {
 
 // -- object_locator_t --
 
+// 把对象的路由依据写入定位器，接收端据此重建原始 PG。
 void object_locator_t::encode(ceph::buffer::list& bl) const
 {
   // verify that nobody's corrupted the locator
+  // 显式哈希和非空定位键只能选一个，否则无法确定采用哪条路由。
   ceph_assert(hash == -1 || key.empty());
   __u8 encode_compat = 3;
   ENCODE_START(6, encode_compat, bl);
@@ -279,14 +283,17 @@ void object_locator_t::encode(ceph::buffer::list& bl) const
   encode(key, bl);
   encode(nspace, bl);
   encode(hash, bl);
+  // 使用显式哈希时要求读端至少理解第六版，避免忽略哈希后改投别的 PG。
   if (hash != -1)
     encode_compat = std::max<std::uint8_t>(encode_compat, 6); // need to interpret the hash
   ENCODE_FINISH_NEW_COMPAT(bl, encode_compat);
 }
 
+// 根据定位器版本恢复池、定位键、命名空间及可选哈希。
 void object_locator_t::decode(ceph::buffer::list::const_iterator& p)
 {
   DECODE_START_LEGACY_COMPAT_LEN(6, 3, 3, p);
+  // 第一版使用较窄的池号和首选 OSD 字段，两者都要按旧宽度消费。
   if (struct_v < 2) {
     int32_t op;
     decode(op, p);
@@ -299,14 +306,17 @@ void object_locator_t::decode(ceph::buffer::list::const_iterator& p)
     decode(preferred, p);
   }
   decode(key, p);
+  // 第五版起命名空间参与区分同名对象。
   if (struct_v >= 5)
     decode(nspace, p);
+  // 旧记录缺少显式哈希，用负一让路由端重新计算。
   if (struct_v >= 6)
     decode(hash, p);
   else
     hash = -1;
   DECODE_FINISH(p);
   // verify that nobody's corrupted the locator
+  // 解码结束时再次检查两种定位依据互斥。
   ceph_assert(hash == -1 || key.empty());
 }
 
@@ -341,17 +351,20 @@ std::ostream& operator<<(std::ostream& out, const object_locator_t& loc)
 }
 
 // -- request_redirect_t --
+// 重定向同时携带目标位置和对象名，允许重试时改变路由。
 void request_redirect_t::encode(ceph::buffer::list& bl) const
 {
   ENCODE_START(2, 1, bl);
   encode(redirect_locator, bl);
   encode(redirect_object, bl);
   // legacy of the removed osd_instructions member
+  // 保留旧指令的空长度，让新加的迁移水位紧随其后。
   encode((uint32_t)0, bl);
   encode(redirect_migration_watermark, bl);
   ENCODE_FINISH(bl);
 }
 
+// 按旧指令的实际字节数找到重定向记录的扩展部分。
 void request_redirect_t::decode(ceph::buffer::list::const_iterator& bl)
 {
   DECODE_START(2, bl);
@@ -359,9 +372,11 @@ void request_redirect_t::decode(ceph::buffer::list::const_iterator& bl)
   decode(redirect_locator, bl);
   decode(redirect_object, bl);
   decode(legacy_osd_instructions_len, bl);
+  // 有旧指令时只移动游标，不解释其内容。
   if (legacy_osd_instructions_len) {
     bl += legacy_osd_instructions_len;
   }
+  // 第二版才携带迁移水位。
   if (struct_v >= 2) {
     decode(redirect_migration_watermark, bl);
   }
@@ -398,6 +413,7 @@ std::ostream& operator<<(std::ostream& out, const request_redirect_t& redir) {
 }
 
 // -- osd_core_hint_t --
+// 将核编号与对应端口成对发送。
 void osd_core_hint_t::encode(ceph::buffer::list& bl) const
 {
   ENCODE_START(1, 1, bl);
@@ -406,6 +422,7 @@ void osd_core_hint_t::encode(ceph::buffer::list& bl) const
   ENCODE_FINISH(bl);
 }
 
+// 从同一个提示记录还原核与端口的对应关系。
 void osd_core_hint_t::decode(ceph::buffer::list::const_iterator& bl)
 {
   DECODE_START(1, bl);
@@ -437,9 +454,11 @@ void objectstore_perf_stat_t::dump(Formatter *f) const
   f->dump_unsigned("apply_latency_ns", os_apply_latency_ns);
 }
 
+// 按对端能力选择提交和应用延迟的时间单位。
 void objectstore_perf_stat_t::encode(ceph::buffer::list &bl, uint64_t features) const
 {
   uint8_t target_v = 2;
+  // 缺少纳秒特性时回退到旧的毫秒格式。
   if (!HAVE_FEATURE(features, OS_PERF_STAT_NS)) {
     target_v = 1;
   }
@@ -448,6 +467,7 @@ void objectstore_perf_stat_t::encode(ceph::buffer::list &bl, uint64_t features) 
     encode(os_commit_latency_ns, bl);
     encode(os_apply_latency_ns, bl);
   } else {
+    // 整除会舍去不足一毫秒的部分。
     constexpr auto NS_PER_MS = std::chrono::nanoseconds(1ms).count();
     uint32_t commit_latency_ms = os_commit_latency_ns / NS_PER_MS;
     uint32_t apply_latency_ms = os_apply_latency_ns / NS_PER_MS;
@@ -457,6 +477,7 @@ void objectstore_perf_stat_t::encode(ceph::buffer::list &bl, uint64_t features) 
   ENCODE_FINISH(bl);
 }
 
+// 将两代延迟记录统一换算成内存使用的纳秒值。
 void objectstore_perf_stat_t::decode(ceph::buffer::list::const_iterator &bl)
 {
   DECODE_START(2, bl);
@@ -468,6 +489,7 @@ void objectstore_perf_stat_t::decode(ceph::buffer::list::const_iterator &bl)
     uint32_t apply_latency_ms;
     decode(commit_latency_ms, bl);
     decode(apply_latency_ms, bl);
+    // 旧值乘回单位倍率也无法恢复先前舍去的精度。
     constexpr auto NS_PER_MS = std::chrono::nanoseconds(1ms).count();
     os_commit_latency_ns = commit_latency_ms * NS_PER_MS;
     os_apply_latency_ns = apply_latency_ms * NS_PER_MS;
@@ -587,11 +609,13 @@ void osd_stat_t::dump_ping_time(Formatter *f) const
   f->close_section(); // network_ping_time
 }
 
+// 在完整容量结构之前保留旧读端需要的容量摘要。
 void osd_stat_t::encode(ceph::buffer::list &bl, uint64_t features) const
 {
   ENCODE_START(14, 2, bl);
 
   //////// for compatibility ////////
+  // 旧字段以 KiB 表示，已用量取原始占用。
   int64_t kb = statfs.kb();
   int64_t kb_used = statfs.kb_used_raw();
   int64_t kb_avail = statfs.kb_avail();
@@ -605,6 +629,7 @@ void osd_stat_t::encode(ceph::buffer::list &bl, uint64_t features) const
   encode(hb_peers, bl);
   encode((uint32_t)0, bl);
   encode(op_queue_age_hist, bl);
+  // 存储延迟的编码精度由本次协商的特性决定。
   encode(os_perf_stat, bl, features);
   encode(up_from, bl);
   encode(seq, bl);
@@ -617,6 +642,7 @@ void osd_stat_t::encode(ceph::buffer::list &bl, uint64_t features) const
   encode(kb_used_data, bl);
   encode(kb_used_omap, bl);
   encode(kb_used_meta, bl);
+  // 新读端以完整统计为准，无需从截断的摘要反推字节数。
   encode(statfs, bl);
   ///////////////////////////////////
   encode(os_alerts, bl);
@@ -626,6 +652,7 @@ void osd_stat_t::encode(ceph::buffer::list &bl, uint64_t features) const
   encode(num_per_pool_omap_osds, bl);
 
   // hb_pingtime map
+  // 先写对端数量，每个 OSD 按后端、前端顺序保存三个窗口的心跳统计。
   encode((int)hb_pingtime.size(), bl);
   for (auto i : hb_pingtime) {
     encode(i.first, bl); // osd
@@ -654,6 +681,7 @@ void osd_stat_t::encode(ceph::buffer::list &bl, uint64_t features) const
   ENCODE_FINISH(bl);
 }
 
+// 从不同年代的 OSD 上报恢复统一的容量与运行统计。
 void osd_stat_t::decode(ceph::buffer::list::const_iterator &bl)
 {
   int64_t kb, kb_used,kb_avail;
@@ -665,12 +693,14 @@ void osd_stat_t::decode(ceph::buffer::list::const_iterator &bl)
   decode(snap_trim_queue_len, bl);
   decode(num_snap_trimming, bl);
   decode(hb_peers, bl);
+  // 消费已废弃的出向心跳列表以对齐后续字段。
   vector<int> num_hb_out;
   decode(num_hb_out, bl);
   if (struct_v >= 3)
     decode(op_queue_age_hist, bl);
   if (struct_v >= 4)
     decode(os_perf_stat, bl);
+  // 第六版起可用启动时期和序号区分上报批次。
   if (struct_v >= 6) {
     decode(up_from, bl);
     decode(seq, bl);
@@ -678,6 +708,7 @@ void osd_stat_t::decode(ceph::buffer::list::const_iterator &bl)
   if (struct_v >= 7) {
     decode(num_pgs, bl);
   }
+  // 旧版没有分项时把全部已用空间归到数据项。
   if (struct_v >= 8) {
     decode(kb_used_data, bl);
     decode(kb_used_omap, bl);
@@ -687,6 +718,7 @@ void osd_stat_t::decode(ceph::buffer::list::const_iterator &bl)
     kb_used_omap = 0;
     kb_used_meta = 0;
   }
+  // 第九版之前只能从 KiB 摘要重建字节计数。
   if (struct_v >= 9) {
     decode(statfs, bl);
   } else {
@@ -696,9 +728,11 @@ void osd_stat_t::decode(ceph::buffer::list::const_iterator &bl)
     // actually it's totally unexpected to have ststfs.total < statfs.available
     // here but unfortunately legacy generate_test_instances produced such a
     // case hence inserting some handling rather than assert
+    // 先求不可用空间并防止可用量大于总量时下溢。
     statfs.internally_reserved =
       statfs.total > statfs.available ? statfs.total - statfs.available : 0;
     kb_used <<= 10;
+    // 扣除已用空间，负的预留估计按零计。
     if ((int64_t)statfs.internally_reserved > kb_used) {
       statfs.internally_reserved -= kb_used;
     } else {
@@ -708,6 +742,7 @@ void osd_stat_t::decode(ceph::buffer::list::const_iterator &bl)
     statfs.omap_allocated = kb_used_omap << 10;
     statfs.internal_metadata = kb_used_meta << 10;
   }
+  // 旧上报缺少告警和修复计数时清除先前样本。
   if (struct_v >= 10) {
     decode(os_alerts, bl);
   } else {
@@ -718,6 +753,7 @@ void osd_stat_t::decode(ceph::buffer::list::const_iterator &bl)
   } else {
     num_shards_repaired = 0;
   }
+  // 后续版本分别记录参与总量、分池和分池映射统计的 OSD 数。
   if (struct_v >= 12) {
     decode(num_osds, bl);
     decode(num_per_pool_osds, bl);
@@ -730,10 +766,12 @@ void osd_stat_t::decode(ceph::buffer::list::const_iterator &bl)
   } else {
     num_per_pool_omap_osds = 0;
   }
+  // 心跳表按整份样本替换，旧版本不能沿用先前对端。
   hb_pingtime.clear();
   if (struct_v >= 14) {
     int count;
     decode(count, bl);
+    // 每轮读完两张网络的统计后再按对端编号入表。
     for (int i = 0 ; i < count ; i++) {
       int osd;
       decode(osd, bl);
@@ -802,16 +840,19 @@ std::ostream& operator<<(std::ostream& out, const osd_stat_t& s) {
 
 // -- pg_t --
 
+// 用十进制池号和十六进制种子构造 PG 名称。
 int pg_t::print(char *o, int maxlen) const
 {
   return snprintf(o, maxlen, "%llu.%x", (unsigned long long)pool(), ps());
 }
 
+// 只要求读到池号和种子，尾部字符由外层名称解析器判定。
 bool pg_t::parse(const char *s)
 {
   uint64_t ppool;
   uint32_t pseed;
   int r = sscanf(s, "%llu.%x", (long long unsigned *)&ppool, &pseed);
+  // 两个分量都读到后才覆盖原 PG。
   if (r < 2)
     return false;
   m_pool = ppool;
@@ -819,8 +860,10 @@ bool pg_t::parse(const char *s)
   return true;
 }
 
+// 先识别 PG 前缀，再尝试解析可选的分片标记。
 bool spg_t::parse(const char *s)
 {
+  // 无分片后缀时沿用复制池的哨兵值。
   shard = shard_id_t::NO_SHARD;
   uint64_t ppool;
   uint32_t pseed;
@@ -832,6 +875,7 @@ bool spg_t::parse(const char *s)
   pgid.set_ps(pseed);
 
   const char *p = strchr(s, 's');
+  // 出现标记却读不到十进制编号时解析失败，此时 PG 前缀已经写入。
   if (p) {
     r = sscanf(p, "s%u", &pshard);
     if (r == 1) {
@@ -843,11 +887,14 @@ bool spg_t::parse(const char *s)
   return true;
 }
 
+// 从缓冲区尾部回填名称，返回第一个有效字符的位置。
 char *spg_t::calc_name(char *buf, const char *suffix_backwords) const
 {
+  // 后缀倒序传入，向低地址写回后恢复原顺序。
   while (*suffix_backwords)
     *--buf = *suffix_backwords++;
 
+  // 只有具体分片才在 PG 名后加分片编号。
   if (!is_no_shard()) {
     buf = ritoa<uint8_t, 10>((uint8_t)shard.id, buf);
     *--buf = 's';
@@ -856,6 +903,7 @@ char *spg_t::calc_name(char *buf, const char *suffix_backwords) const
   return pgid.calc_name(buf, "");
 }
 
+// 在栈上预留终止符，再从回填起点复制完整名称。
 std::string spg_t::calc_name_sring() const
 {
   char buf[spg_t::calc_name_buf_size];
@@ -863,6 +911,7 @@ std::string spg_t::calc_name_sring() const
   return string{calc_name(buf + spg_t::calc_name_buf_size - 1, "")};
 }
 
+// 将逻辑 PG 和分片位置一起编码以区分同一 PG 的不同分片。
 void spg_t::encode(ceph::buffer::list &bl) const {
   ENCODE_START(1, 1, bl);
   encode(pgid, bl);
@@ -870,6 +919,7 @@ void spg_t::encode(ceph::buffer::list &bl) const {
   ENCODE_FINISH(bl);
 }
 
+// 从同一记录还原逻辑 PG 及其分片位置。
 void spg_t::decode(ceph::buffer::list::const_iterator& bl) {
   DECODE_START(1, bl);
   decode(pgid, bl);
@@ -890,6 +940,7 @@ ostream& operator<<(ostream& out, const spg_t &pg)
   return out;
 }
 
+// 用扩容前的稳定取模规则找出当前种子原来所属的 PG。
 pg_t pg_t::get_ancestor(unsigned old_pg_num) const
 {
   int old_bits = cbits(old_pg_num);
@@ -899,13 +950,16 @@ pg_t pg_t::get_ancestor(unsigned old_pg_num) const
   return ret;
 }
 
+// 判断当前 PG 会分出哪些新种子，可省略子集输出。
 bool pg_t::is_split(unsigned old_pg_num, unsigned new_pg_num, set<pg_t> *children) const
 {
   //ceph_assert(m_seed < old_pg_num);
+  // 旧范围之外的种子不能充当本轮分裂的父 PG。
   if (m_seed >= old_pg_num) {
     // degenerate case
     return false;
   }
+  // 数量未增加时没有新子 PG。
   if (new_pg_num <= old_pg_num)
     return false;
 
@@ -913,16 +967,21 @@ bool pg_t::is_split(unsigned old_pg_num, unsigned new_pg_num, set<pg_t> *childre
   if (true) {
     unsigned old_bits = cbits(old_pg_num);
     unsigned old_mask = (1 << old_bits) - 1;
+    // 枚举保留原种子低位、向高位扩展的候选编号。
     for (unsigned n = 1; ; n++) {
       unsigned next_bit = (n << (old_bits-1));
       unsigned s = next_bit | m_seed;
 
+      // 排除已有 PG 和按位合并后仍指向自身的候选。
       if (s < old_pg_num || s == m_seed)
 	continue;
+      // 达到新数量上界后结束枚举。
       if (s >= new_pg_num)
 	break;
+      // 只有按旧规则映回本 PG 的新编号才属于它。
       if ((unsigned)ceph_stable_mod(s, old_pg_num, old_mask) == m_seed) {
 	split = true;
+	// 仅查询是否分裂时无需构建子 PG 集合。
 	if (children)
 	  children->insert(pg_t(s, m_pool));
       }
@@ -943,7 +1002,9 @@ bool pg_t::is_split(unsigned old_pg_num, unsigned new_pg_num, set<pg_t> *childre
   return split;
 }
 
+// 计算该 PG 在对象哈希低位实际占用的位数。
 unsigned pg_t::get_split_bits(unsigned pg_num) const {
+  // 单个 PG 覆盖全空间，无需固定位。
   if (pg_num == 1)
     return 0;
   ceph_assert(pg_num > 1);
@@ -952,21 +1013,25 @@ unsigned pg_t::get_split_bits(unsigned pg_num) const {
   unsigned p = cbits(pg_num);
   ceph_assert(p); // silence coverity #751330 
 
+  // 尚未均分时，已经分裂的低位前缀要多比较一位。
   if ((m_seed % (1<<(p-1))) < (pg_num % (1<<(p-1))))
     return p;
   else
     return p - 1;
 }
 
+// 判断缩容是否移除本 PG，并可返回最终承接对象的祖先。
 bool pg_t::is_merge_source(
   unsigned old_pg_num,
   unsigned new_pg_num,
   pg_t *parent) const
 {
+  // 只有原来存在且落在新范围之外的种子需要迁出。
   if (m_seed < old_pg_num &&
       m_seed >= new_pg_num) {
     if (parent) {
       pg_t t = *this;
+      // 一次跨越多级时持续清除最高有效位，直到祖先仍在新范围内。
       while (t.m_seed >= new_pg_num) {
 	t = t.get_parent();
       }
@@ -977,6 +1042,7 @@ bool pg_t::is_merge_source(
   return false;
 }
 
+// 从非零种子去掉最高有效位得到直接父 PG。
 pg_t pg_t::get_parent() const
 {
   unsigned bits = cbits(m_seed);
@@ -986,12 +1052,14 @@ pg_t pg_t::get_parent() const
   return retval;
 }
 
+// 以空名称和当前种子构造 PG 对象范围的起点。
 hobject_t pg_t::get_hobj_start() const
 {
   return hobject_t(object_t(), string(), 0, m_seed, m_pool,
 		   string());
 }
 
+// 在位反转后的对象排序空间中计算 PG 的上界。
 hobject_t pg_t::get_hobj_end(unsigned pg_num) const
 {
   // note: this assumes a bitwise sort; with the legacy nibblewise
@@ -999,17 +1067,21 @@ hobject_t pg_t::get_hobj_end(unsigned pg_num) const
   // (bit-reversed) hash range.
   unsigned bits = get_split_bits(pg_num);
   uint64_t rev_start = hobject_t::_reverse_bits(m_seed);
+  // 将可变位全置一后加一，用宽整数保留越界进位。
   uint64_t rev_end = (rev_start | (0xffffffff >> bits)) + 1;
+  // 最后一个区间用全局最大对象收尾，避免截断后绕回零。
   if (rev_end >= 0x100000000) {
     ceph_assert(rev_end == 0x100000000);
     return hobject_t::get_max();
   } else {
+    // 普通边界需反转回对象保存的哈希位序。
     return hobject_t(object_t(), string(), CEPH_NOSNAP,
 		   hobject_t::_reverse_bits(rev_end), m_pool,
 		   string());
   }
 }
 
+// 按固定布局写入池号与种子，旧首选位置留作占位。
 void pg_t::encode(ceph::buffer::list& bl) const {
   using ceph::encode;
   __u8 v = 1;
@@ -1019,6 +1091,7 @@ void pg_t::encode(ceph::buffer::list& bl) const {
   encode((int32_t)-1, bl); // was preferred
 }
 
+// 消费完整的固定布局，跳过已废弃的首选位置。
 void pg_t::decode(ceph::buffer::list::const_iterator& bl) {
   using ceph::decode;
   __u8 v;
@@ -1028,6 +1101,7 @@ void pg_t::decode(ceph::buffer::list::const_iterator& bl) {
   bl += sizeof(int32_t); // was preferred
 }
 
+// 由外层识别旧格式后先读旧结构再转换为当前 PG。
 void pg_t::decode_old(ceph::buffer::list::const_iterator& bl) {
   using ceph::decode;
   old_pg_t opg;
@@ -1051,6 +1125,7 @@ list<pg_t> pg_t::generate_test_instances()
   return o;
 }
 
+// 从后向前拼接后缀、十六进制种子和十进制池号。
 char *pg_t::calc_name(char *buf, const char *suffix_backwords) const
 {
   while (*suffix_backwords)
@@ -1074,6 +1149,7 @@ ostream& operator<<(ostream& out, const pg_t &pg)
 
 // -- coll_t --
 
+// 按集合类型重建内部名称指针及其依赖的字符缓冲区。
 void coll_t::calc_str()
 {
   switch (type) {
@@ -1083,10 +1159,12 @@ void coll_t::calc_str()
     break;
   case TYPE_PG:
     _str_buff[spg_t::calc_name_buf_size - 1] = '\0';
+    // 反向回填后得到以 _head 结尾的常规 PG 集合名。
     _str = pgid.calc_name(_str_buff + spg_t::calc_name_buf_size - 1, "daeh_");
     break;
   case TYPE_PG_TEMP:
     _str_buff[spg_t::calc_name_buf_size - 1] = '\0';
+    // 临时集合使用独立的 _TEMP 后缀。
     _str = pgid.calc_name(_str_buff + spg_t::calc_name_buf_size - 1, "PMET_");
     break;
   default:
@@ -1094,8 +1172,10 @@ void coll_t::calc_str()
   }
 }
 
+// 按规范名称识别元数据集合、常规集合和临时集合。
 bool coll_t::parse(const std::string& s)
 {
+  // 全局元数据集合不绑定具体 PG。
   if (s == "meta") {
     type = TYPE_META;
     pgid = spg_t();
@@ -1104,14 +1184,17 @@ bool coll_t::parse(const std::string& s)
     ceph_assert(s == _str);
     return true;
   }
+  // 常规集合既要匹配后缀，也要能解析前面的分片标识。
   if (s.find("_head") == s.length() - 5 &&
       pgid.parse(s.substr(0, s.length() - 5))) {
     type = TYPE_PG;
     removal_seq = 0;
+    // 重建后校验全名，防止只解析出合法前缀。
     calc_str();
     ceph_assert(s == _str);
     return true;
   }
+  // 临时集合保留相同的 PG 前缀但使用另一种类型。
   if (s.find("_TEMP") == s.length() - 5 &&
       pgid.parse(s.substr(0, s.length() - 5))) {
     type = TYPE_PG_TEMP;
@@ -1123,6 +1206,7 @@ bool coll_t::parse(const std::string& s)
   return false;
 }
 
+// 临时集合按字符串保存，其他集合沿用带类型的二进制布局。
 void coll_t::encode(ceph::buffer::list& bl) const
 {
   using ceph::encode;
@@ -1137,14 +1221,17 @@ void coll_t::encode(ceph::buffer::list& bl) const
     encode(struct_v, bl);
     encode((__u8)type, bl);
     encode(pgid, bl);
+    // 旧快照槽位固定写入头对象标记。
     snapid_t snap = CEPH_NOSNAP;
     encode(snap, bl);
   }
 }
 
+// 根据实际选择的编码布局计算集合标识占用的字节数。
 size_t coll_t::encoded_size() const
 {
   size_t r = sizeof(__u8);
+  // 字符串布局只计长度前缀和内容，不计结尾空字符。
   if (is_temp()) {
     // v3
     r += sizeof(__u32);
@@ -1169,6 +1256,7 @@ size_t coll_t::encoded_size() const
   return r;
 }
 
+// 依据版本选择推断类型、读取显式类型或解析集合名。
 void coll_t::decode(ceph::buffer::list::const_iterator& bl)
 {
   using ceph::decode;
@@ -1182,6 +1270,7 @@ void coll_t::decode(ceph::buffer::list::const_iterator& bl)
       decode(snap, bl);
 
       // infer the type
+      // 第一版用默认分片标识和零快照的组合表示元数据集合。
       if (pgid == spg_t() && snap == 0) {
 	type = TYPE_META;
       } else {
@@ -1200,6 +1289,7 @@ void coll_t::decode(ceph::buffer::list::const_iterator& bl)
       decode(_type, bl);
       decode(pgid, bl);
       decode(snap, bl);
+      // 第二版直接采用类型字段，消费快照值后重建名称。
       type = (type_t)_type;
       removal_seq = 0;
       // recalculate _str, which is not encoded by v2
@@ -1211,12 +1301,14 @@ void coll_t::decode(ceph::buffer::list::const_iterator& bl)
     {
       string str;
       decode(str, bl);
+      // 第三版必须能解析成支持的集合，否则抛出域错误。
       bool ok = parse(str);
       if (!ok)
 	throw std::domain_error(std::string("unable to parse pg ") + str);
     }
     break;
 
+  // 未知布局无法确定字段边界，拒绝猜测版本。
   default:
     {
       CachedStackStringStream css;
@@ -1453,6 +1545,7 @@ std::optional<uint64_t> pg_string_state(const std::string& state)
 }
 
 // -- eversion_t --
+// 为 PG 日志生成按时期和版本可排序的定长键。
 string eversion_t::get_key_name() const
 {
   std::string key(32, ' ');
@@ -1462,6 +1555,7 @@ string eversion_t::get_key_name() const
 }
 
 // key must point to the beginning of a block of 32 chars
+// 调用方提供至少三十二字节，前十位存时期，点后二十位存版本。
 void eversion_t::get_key_name(char* key) const {
   // Below is equivalent of sprintf("%010u.%020llu");
   key[31] = 0;
@@ -1470,6 +1564,7 @@ void eversion_t::get_key_name(char* key) const {
   ritoa<uint32_t, 10, 10>(epoch, key + 10);
 }
 
+// 二进制布局先放版本再放时期，小端机器只追加这两个字段的总长度。
 void eversion_t::encode(ceph::buffer::list &bl) const {
 #if defined(CEPH_LITTLE_ENDIAN)
   bl.append((char *)this, sizeof(version_t) + sizeof(epoch_t));
@@ -1480,6 +1575,7 @@ void eversion_t::encode(ceph::buffer::list &bl) const {
 #endif
 }
 
+// 按写入顺序恢复版本和时期，避开结构体尾部可能的填充。
 void eversion_t::decode(ceph::buffer::list::const_iterator &bl) {
 #if defined(CEPH_LITTLE_ENDIAN)
   bl.copy(sizeof(version_t) + sizeof(epoch_t), (char *)this);
@@ -1490,6 +1586,7 @@ void eversion_t::decode(ceph::buffer::list::const_iterator &bl) {
 #endif
 }
 
+// 从缓冲区开头读取一个版本，外部无需维护游标。
 void eversion_t::decode(ceph::buffer::list& bl) {
   auto p = std::cbegin(bl);
   decode(p);
@@ -1512,9 +1609,11 @@ void pool_snap_info_t::dump(Formatter *f) const
   f->dump_string("name", name);
 }
 
+// 按对端能否读取新池格式选择快照记录头。
 void pool_snap_info_t::encode(ceph::buffer::list& bl, uint64_t features) const
 {
   using ceph::encode;
+  // 旧端只读单字节版本和快照三元组，写完即返回。
   if ((features & CEPH_FEATURE_PGPOOL3) == 0) {
     __u8 struct_v = 1;
     encode(struct_v, bl);
@@ -1530,6 +1629,7 @@ void pool_snap_info_t::encode(ceph::buffer::list& bl, uint64_t features) const
   ENCODE_FINISH(bl);
 }
 
+// 兼容两种记录头，按相同顺序读取编号、创建时间和名称。
 void pool_snap_info_t::decode(ceph::buffer::list::const_iterator& bl)
 {
   DECODE_START_LEGACY_COMPAT_LEN(2, 2, 2, bl);
@@ -1559,6 +1659,7 @@ std::ostream& operator<<(std::ostream& out, const pool_snap_info_t& si) {
 // The order of items in the list is important, therefore,
 // you should always add to the end of the list when adding new options.
 
+// 选项名映射到协议键和取值类型，编码时使用数字键。
 typedef std::map<std::string, pool_opts_t::opt_desc_t> opt_mapping_t;
 static opt_mapping_t opt_mapping = boost::assign::map_list_of
 	   ("scrub_min_interval", pool_opts_t::opt_desc_t(
@@ -1614,11 +1715,13 @@ static opt_mapping_t opt_mapping = boost::assign::map_list_of
 	   ("pct_update_delay", pool_opts_t::opt_desc_t(
              pool_opts_t::PCT_UPDATE_DELAY, pool_opts_t::INT));
 
+// 判断名称是否属于已登记的池选项。
 bool pool_opts_t::is_opt_name(const std::string& name)
 {
   return opt_mapping.count(name);
 }
 
+// 调用方须先确认名称存在，未知选项会触发断言。
 pool_opts_t::opt_desc_t pool_opts_t::get_opt_desc(const std::string& name)
 {
   auto i = opt_mapping.find(name);
@@ -1626,11 +1729,13 @@ pool_opts_t::opt_desc_t pool_opts_t::get_opt_desc(const std::string& name)
   return i->second;
 }
 
+// 检查本池是否显式设置该键，零值也算已设置。
 bool pool_opts_t::is_set(pool_opts_t::key_t key) const
 {
   return opts.count(key);
 }
 
+// 返回已设置值的引用，缺失时不会自动补默认值。
 const pool_opts_t::value_t& pool_opts_t::get(pool_opts_t::key_t key) const
 {
   auto i = opts.find(key);
@@ -1638,6 +1743,7 @@ const pool_opts_t::value_t& pool_opts_t::get(pool_opts_t::key_t key) const
   return i->second;
 }
 
+// 返回是否实际删除了一项池级设置。
 bool pool_opts_t::unset(pool_opts_t::key_t key) {
   return opts.erase(key) > 0;
 }
@@ -1685,16 +1791,20 @@ void pool_opts_t::dump(Formatter* f) const
   }
 }
 
+// 按选项的实际值类型写入类型标签和载荷。
 class pool_opts_encoder_t {
 public:
+  // 访问器借用本次输出缓冲区，并保留对端的格式能力。
   explicit pool_opts_encoder_t(ceph::buffer::list& bl_, uint64_t features)
     : bl(bl_),
       features(features) {}
 
+  // 字符串先写类型标签，再按带长度的字符串布局写入。
   void operator()(const std::string &s) const {
     encode(static_cast<int32_t>(pool_opts_t::STR), bl);
     encode(s, bl);
   }
+  // 只有支持新格式的对端才能接收完整的六十四位整数。
   void operator()(int64_t i) const {
     encode(static_cast<int32_t>(pool_opts_t::INT), bl);
     if (HAVE_FEATURE(features, SERVER_NAUTILUS)) {
@@ -1703,16 +1813,20 @@ public:
       encode(static_cast<int32_t>(i), bl);
     }
   }
+  // 浮点选项用双精度保存，不受整数兼容分支影响。
   void operator()(double d) const {
     encode(static_cast<int32_t>(pool_opts_t::DOUBLE), bl);
     encode(d, bl);
   }
 
 private:
+  // 输出引用随访问器使用，不接管缓冲区所有权。
   ceph::buffer::list& bl;
+  // 保留协商特性以决定整数载荷宽度。
   uint64_t features;
 };
 
+// 将显式设置的选项逐项编码，版本与整数宽度保持一致。
 void pool_opts_t::encode(ceph::buffer::list& bl, uint64_t features) const
 {
   unsigned v = 2;
@@ -1722,6 +1836,7 @@ void pool_opts_t::encode(ceph::buffer::list& bl, uint64_t features) const
   ENCODE_START(v, 1, bl);
   uint32_t n = static_cast<uint32_t>(opts.size());
   encode(n, bl);
+  // 每项先写数字键，再由访问器补上类型和值。
   for (auto i = opts.cbegin(); i != opts.cend(); ++i) {
     encode(static_cast<int32_t>(i->first), bl);
     std::visit(pool_opts_encoder_t(bl, features), i->second);
@@ -1729,11 +1844,13 @@ void pool_opts_t::encode(ceph::buffer::list& bl, uint64_t features) const
   ENCODE_FINISH(bl);
 }
 
+// 从带类型标签的记录重建池选项表。
 void pool_opts_t::decode(ceph::buffer::list::const_iterator& bl)
 {
   DECODE_START(2, bl);
   __u32 n;
   decode(n, bl);
+  // 用新记录替换旧选项，未出现的键不再生效。
   opts.clear();
   while (n--) {
     int32_t k, t;
@@ -1745,6 +1862,7 @@ void pool_opts_t::decode(ceph::buffer::list::const_iterator& bl)
       opts[static_cast<key_t>(k)] = s;
     } else if (t == INT) {
       int64_t i;
+      // 第一版整数先按有符号窄值读取再扩展。
       if (struct_v >= 2) {
 	decode(i, bl);
       } else {
@@ -1758,6 +1876,7 @@ void pool_opts_t::decode(ceph::buffer::list::const_iterator& bl)
       decode(d, bl);
       opts[static_cast<key_t>(k)] = d;
     } else {
+      // 无法推断未知类型的载荷长度，按内部格式错误中止。
       ceph_assert(!"invalid type");
     }
   }
@@ -1787,6 +1906,7 @@ ostream& operator<<(ostream& out, const pool_opts_t& opts)
 
 // -- pg_merge_meta_t --
 
+// 同时保存合并源的历史时期和两端版本，区分合并前的进度。
 void pg_merge_meta_t::encode(ceph::buffer::list& bl) const {
   ENCODE_START(1, 1, bl);
   encode(source_pgid, bl);
@@ -1798,6 +1918,7 @@ void pg_merge_meta_t::encode(ceph::buffer::list& bl) const {
   ENCODE_FINISH(bl);
 }
 
+// 依次还原源 PG、就绪时期、历史记录及源和目标版本。
 void pg_merge_meta_t::decode(ceph::buffer::list::const_iterator& p) {
   DECODE_START(1, p);
   decode(source_pgid, p);
@@ -1935,8 +2056,10 @@ void pg_pool_t::dump(Formatter *f, const CrushWrapper *crush,
   f->close_section(); // application_metadata
 }
 
+// 将按位置排列的 OSD 列表转换成参与 PG 的分片集合。
 void pg_pool_t::convert_to_pg_shards(const vector<int> &from, set<pg_shard_t>* to) const {
   for (size_t i = 0; i < from.size(); ++i) {
+    // 跳过空位但保留原下标，纠删码分片号取原始位置。
     if (from[i] != CRUSH_ITEM_NONE) {
       to->insert(
         pg_shard_t(
@@ -1946,6 +2069,7 @@ void pg_pool_t::convert_to_pg_shards(const vector<int> &from, set<pg_shard_t>* t
   }
 }
 
+// 分别为逻辑 PG 数和放置用 PG 数计算稳定取模掩码。
 void pg_pool_t::calc_pg_masks()
 {
   // Use 1ULL: pg_num==0 makes pg_num-1 wrap to UINT_MAX, cbits() returns 32;
@@ -1954,28 +2078,34 @@ void pg_pool_t::calc_pg_masks()
   pgp_num_mask = static_cast<unsigned>((1ULL << cbits(pgp_num - 1)) - 1);
 }
 
+// 返回该 PG 所占哈希空间份额的分母。
 unsigned pg_pool_t::get_pg_num_divisor(pg_t pgid) const
 {
   if (pg_num == pg_num_mask + 1)
     return pg_num;                    // power-of-2 split
   unsigned mask = pg_num_mask >> 1;
+  // 非二次幂时已分裂的前缀只占未分裂前缀的一半空间。
   if ((pgid.ps() & mask) < (pg_num & mask))
     return pg_num_mask + 1;           // smaller bin size (already split)
   else
     return (pg_num_mask + 1) >> 1;    // bigger bin (not yet split)
 }
 
+// 检查待执行的缩容是否涉及本 PG，命中时可区分源与目标。
 bool pg_pool_t::is_pending_merge(pg_t pgid, bool *target) const
 {
+  // 目标数量没有减少就不存在待合并的 PG。
   if (pg_num_pending >= pg_num) {
     return false;
   }
+  // 即将超出范围的现有种子是合并源。
   if (pgid.ps() >= pg_num_pending && pgid.ps() < pg_num) {
     if (target) {
       *target = false;
     }
     return true;
   }
+  // 枚举待移除种子，检查本 PG 是否为其中一个的直接父级。
   for (unsigned ps = pg_num_pending; ps < pg_num; ++ps) {
     if (pg_t(ps, pgid.pool()).get_parent() == pgid) {
       if (target) {
@@ -1994,24 +2124,29 @@ bool pg_pool_t::is_pending_merge(pg_t pgid, bool *target) const
  *  - user managed snaps
  *    - existence tracked by librados user
  */
+// 用模式标记判断快照目录是否由池维护。
 bool pg_pool_t::is_pool_snaps_mode() const
 {
   return has_flag(FLAG_POOL_SNAPS);
 }
 
+// 检查是否由调用方自行管理快照存续。
 bool pg_pool_t::is_unmanaged_snaps_mode() const
 {
   return has_flag(FLAG_SELFMANAGED_SNAPS);
 }
 
+// 两种模式分别依据存活目录和显式删除集合判定删除。
 bool pg_pool_t::is_removed_snap(snapid_t s) const
 {
+  // 超过当前序号的快照尚未分配，不能仅因目录缺项就判为已删。
   if (is_pool_snaps_mode())
     return s <= get_snap_seq() && snaps.count(s) == 0;
   else
     return removed_snaps.contains(s);
 }
 
+// 在池快照目录按名称查找编号，零表示未命中。
 snapid_t pg_pool_t::snap_exists(std::string_view s) const
 {
   for (auto p = snaps.cbegin(); p != snaps.cend(); ++p)
@@ -2020,8 +2155,10 @@ snapid_t pg_pool_t::snap_exists(std::string_view s) const
   return 0;
 }
 
+// 为池级快照分配新序号并登记名称与创建时间。
 void pg_pool_t::add_snap(const char *n, utime_t stamp)
 {
+  // 已由用户管理快照的池不能混用池级目录。
   ceph_assert(!is_unmanaged_snaps_mode());
   flags |= FLAG_POOL_SNAPS;
   snapid_t s = get_snap_seq() + 1;
@@ -2031,9 +2168,11 @@ void pg_pool_t::add_snap(const char *n, utime_t stamp)
   snaps[s].stamp = stamp;
 }
 
+// 自管理模式只分配编号，存活列表由调用方维护。
 uint64_t pg_pool_t::add_unmanaged_snap(bool preoctopus_compat)
 {
   ceph_assert(!is_pool_snaps_mode());
+  // 首次分配保留编号一，旧协议还需把它标为已删除。
   if (snap_seq == 0) {
     if (preoctopus_compat) {
       // kludge for pre-mimic tracking of pool vs selfmanaged snaps.  after
@@ -2048,12 +2187,14 @@ uint64_t pg_pool_t::add_unmanaged_snap(bool preoctopus_compat)
   return snap_seq;
 }
 
+// 移除已登记快照且保留分配序号，以便识别已删编号。
 void pg_pool_t::remove_snap(snapid_t s)
 {
   ceph_assert(snaps.count(s));
   snaps.erase(s);
 }
 
+// 仅为兼容旧端在池内保留自管理快照的删除记录。
 void pg_pool_t::remove_unmanaged_snap(snapid_t s, bool preoctopus_compat)
 {
   ceph_assert(is_unmanaged_snaps_mode());
@@ -2062,28 +2203,34 @@ void pg_pool_t::remove_unmanaged_snap(snapid_t s, bool preoctopus_compat)
   }
 }
 
+// 构造写请求使用的快照上下文，保留最新分配序号。
 SnapContext pg_pool_t::get_snap_context() const
 {
   vector<snapid_t> s(snaps.size());
   unsigned i = 0;
+  // 按编号从新到旧收集仍存活的池快照。
   for (auto p = snaps.crbegin(); p != snaps.crend(); ++p)
     s[i++] = p->first;
   return SnapContext(get_snap_seq(), s);
 }
 
+// 以池指定的哈希算法计算定位键对应的原始种子。
 uint32_t pg_pool_t::hash_key(const string& key, const string& ns) const
 {
+ // 默认命名空间直接散列键，保持原有对象布局。
  if (ns.empty()) 
     return ceph_str_hash(object_hash, key.data(), key.length());
   int nsl = ns.length();
   int len = key.length() + nsl + 1;
   char buf[len];
   memcpy(&buf[0], ns.data(), nsl);
+  // 非空命名空间与键之间插入单字节分隔符，长度不含终止符。
   buf[nsl] = '\037';
   memcpy(&buf[nsl+1], key.data(), key.length());
   return ceph_str_hash(object_hash, &buf[0], len);
 }
 
+// 按当前逻辑 PG 数将完整哈希收敛为有效种子。
 uint32_t pg_pool_t::raw_hash_to_pg(uint32_t v) const
 {
   return ceph_stable_mod(v, pg_num, pg_num_mask);
@@ -2092,6 +2239,7 @@ uint32_t pg_pool_t::raw_hash_to_pg(uint32_t v) const
 /*
  * map a raw pg (with full precision ps) into an actual pg, for storage
  */
+// 保留池号，只将原始种子折叠到当前存储 PG 范围。
 pg_t pg_pool_t::raw_pg_to_pg(pg_t pg) const
 {
   pg.set_ps(ceph_stable_mod(pg.ps(), pg_num, pg_num_mask));
@@ -2103,8 +2251,10 @@ pg_t pg_pool_t::raw_pg_to_pg(pg_t pg) const
  * pool id in that value so that different pools don't use the same
  * seeds.
  */
+// 按放置用 PG 数生成供 CRUSH 选取 OSD 的种子。
 ps_t pg_pool_t::raw_pg_to_pps(pg_t pg) const
 {
+  // 开启池哈希时将折叠后的种子与池号共同散列。
   if (flags & FLAG_HASHPSPOOL) {
     // Hash the pool id so that pool PGs do not overlap.
     return
@@ -2115,32 +2265,39 @@ ps_t pg_pool_t::raw_pg_to_pps(pg_t pg) const
     // Legacy behavior; add ps and pool together.  This is not a great
     // idea because the PGs from each pool will essentially overlap on
     // top of each other: 0.5 == 1.4 == 2.3 == ...
+    // 旧布局直接加池号，必须保持已有映射。
     return
       ceph_stable_mod(pg.ps(), pgp_num, pgp_num_mask) +
       pg.pool();
   }
 }
 
+// 在指定 PG 覆盖的哈希空间中按输入种子生成位置。
 uint32_t pg_pool_t::get_random_pg_position(pg_t pg, uint32_t seed) const
 {
   uint32_t r = crush_hash32_2(CRUSH_HASH_RJENKINS1, seed, 123);
+  // 等宽划分时所有 PG 使用相同数量的固定低位。
   if (pg_num == pg_num_mask + 1) {
     r &= ~pg_num_mask;
   } else {
     unsigned smaller_mask = pg_num_mask >> 1;
+    // 不等宽时仅为已分裂前缀多清除一位。
     if ((pg.ps() & smaller_mask) < (pg_num & smaller_mask)) {
       r &= ~pg_num_mask;
     } else {
       r &= ~smaller_mask;
     }
   }
+  // 填回 PG 的低位，使位置按稳定取模映回本 PG。
   r |= pg.ps();
   return r;
 }
 
+// 按接收端能力选择池布局，旧分支写完各自支持的字段后直接返回。
 void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
 {
   using ceph::encode;
+  // 最早的布局将快照和删除区间数量提前写入固定部分。
   if (!HAVE_SIGNIFICANT_FEATURE(features, PGPOOL3)) {
     // this encoding matches the old struct ceph_pg_pool
     __u8 struct_v = 2;
@@ -2151,6 +2308,7 @@ void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
     encode(object_hash, bl);
     encode(pg_num, bl);
     encode(pgp_num, bl);
+    // 两个已废弃的本地化数量均写零，维持旧端所需的字段位置。
     __u32 lpg_num = 0, lpgp_num = 0;  // tell old code that there are no localized pgs.
     encode(lpg_num, bl);
     encode(lpgp_num, bl);
@@ -2165,11 +2323,13 @@ void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
 
     encode(auid, bl);
 
+    // 数量已在前面给出，两段变长数据不能再各自带长度。
     encode_nohead(snaps, bl, features);
     encode_nohead(removed_snaps, bl);
     return;
   }
 
+  // 支持新快照容器但缺少通用编码头时沿用第四版。
   if (!HAVE_SIGNIFICANT_FEATURE(features, OSDENC)) {
     __u8 struct_v = 4;
     encode(struct_v, bl);
@@ -2193,6 +2353,7 @@ void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
     return;
   }
 
+  // 缺少池级重发特性时固定输出第十四版，保持各监视器编码一致。
   if (!HAVE_SIGNIFICANT_FEATURE(features, OSD_POOLRESEND)) {
     // we simply added last_force_op_resend here, which is a fully
     // backward compatible change.  however, encoding the same map
@@ -2242,6 +2403,7 @@ void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
     return;
   }
 
+  // 从包含区域数的最新布局开始，按协商结果逐级回退。
   uint8_t v = 35;
   // NOTE: any new encoding dependencies must be reflected by
   // SIGNIFICANT_FEATURES
@@ -2249,6 +2411,7 @@ void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
   // a peer that has it reads the migration fields and the zones whatever
   // release it is, as a kernel client of an earlier release does. Without
   // the bit the format steps down by release.
+  // 旧端依次缺少区域、迁移或纠删码分片映射字段。
   if (!HAVE_SIGNIFICANT_FEATURE(features, OSD_STRETCH_ZONES)) {
     v = 34;
     if (!HAVE_SIGNIFICANT_FEATURE(features, SERVER_VAMPIRE)) {
@@ -2258,6 +2421,7 @@ void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
       v = 32;
     }
   }
+  // 更早的布局还要按请求编码能力和服务端代际降级。
   if (v < 33 && !HAVE_SIGNIFICANT_FEATURE(features, SERVER_TENTACLE)) {
     if (!HAVE_SIGNIFICANT_FEATURE(features, NEW_OSDOP_ENCODING)) {
       // this was the first post-hammer thing we added; if it's missing, encode
@@ -2269,6 +2433,7 @@ void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
       v = 26;
     } else if (!HAVE_SIGNIFICANT_FEATURE(features, SERVER_NAUTILUS)) {
       v = 27;
+    // 同代旧端只有拉伸池需要第三十版的强制对等约束字段。
     } else if (!is_stretch_pool()) {
       v = 29;
     } else {
@@ -2289,16 +2454,20 @@ void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
   encode(last_change, bl);
   encode(snap_seq, bl);
   encode(snap_epoch, bl);
+  // 快照记录也要按接收端能力选择其内部版本。
   encode(snaps, bl, features);
   encode(removed_snaps, bl);
   encode(auid, bl);
+  // 第三十三版起保留全部标志，旧端只接收能识别的位。
   if (v >= 33) {
     encode(flags, bl);
   } else if (v >= 27) {
+    // 在临时副本上屏蔽客户端拆分读标志，不改内存中的池配置。
     auto tmp = flags;
     tmp &= ~FLAG_CLIENT_SPLIT_READS;
     encode(tmp, bl);
   } else {
+    // 更早版本还要剔除快照模式和创建中标志。
     auto tmp = flags;
     tmp &= ~(FLAG_SELFMANAGED_SNAPS | FLAG_POOL_SNAPS | FLAG_CREATING |
              FLAG_CLIENT_SPLIT_READS);
@@ -2306,14 +2475,17 @@ void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
   }
   encode((uint32_t)0, bl); // crash_replay_interval
   // before v35, min_size counts every zone
+  // 老格式没有区域维度，需把每区最低副本数折算成全池门槛。
   const __u8 encoded_min_size = v >= 35 ? min_size : min_size * num_zones;
   encode(encoded_min_size, bl);
+  // 容量配额和对象数配额分别保存，不能由对象平均大小互推。
   encode(quota_max_bytes, bl);
   encode(quota_max_objects, bl);
   encode(tiers, bl);
   encode(tier_of, bl);
   __u8 c = cache_mode;
   encode(c, bl);
+  // 读层和写层可分别指定，恢复路由时需保留两者。
   encode(read_tier, bl);
   encode(write_tier, bl);
   encode(properties, bl);
@@ -2323,14 +2495,17 @@ void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
   encode(stripe_width, bl);
   encode(target_max_bytes, bl);
   encode(target_max_objects, bl);
+  // 缓存脏数据与满容量阈值均按百万分比编码。
   encode(cache_target_dirty_ratio_micro, bl);
   encode(cache_target_full_ratio_micro, bl);
   encode(cache_min_flush_age, bl);
   encode(cache_min_evict_age, bl);
   encode(erasure_code_profile, bl);
+  // 保留旧客户端识别池变化后强制重发所需的时期。
   encode(last_force_op_resend_preluminous, bl);
   encode(min_read_recency_for_promote, bl);
   encode(expected_num_objects, bl);
+  // 按引入顺序追加缓存阈值、提升条件和命中集时间选项。
   if (v >= 19) {
     encode(cache_target_dirty_high_ratio_micro, bl);
   }
@@ -2340,6 +2515,7 @@ void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
   if (v >= 21) {
     encode(use_gmt_hitset, bl);
   }
+  // 快速读取开关和命中集评分参数分别在后续两版出现。
   if (v >= 22) {
     encode(fast_read, bl);
   }
@@ -2347,9 +2523,11 @@ void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
     encode(hit_set_grade_decay_rate, bl);
     encode(hit_set_search_last_n, bl);
   }
+  // 嵌套选项也要使用相同特性集选择整数宽度。
   if (v >= 24) {
     encode(opts, bl, features);
   }
+  // 分代保留强制重发时期，使不同客户端能识别需要重投的请求。
   if (v >= 25) {
     encode(last_force_op_resend_prenautilus, bl);
   }
@@ -2359,6 +2537,7 @@ void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
   if (v >= 27) {
     encode(create_time, bl);
   }
+  // 将最终目标、待生效数量和当前数量分开记录，保留调整中的状态。
   if (v >= 28) {
     encode(pg_num_target, bl);
     encode(pgp_num_target, bl);
@@ -2368,19 +2547,23 @@ void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
     encode(last_force_op_resend, bl);
     encode(pg_autoscale_mode, bl);
   }
+  // 完整合并记录取代前面保留的两个旧时期槽位。
   if (v >= 29) {
     encode(last_pg_merge_meta, bl);
   }
+  // 第三十版固定写四个字段，不能套用后续的可选包装。
   if (v == 30) {
     encode(peering_crush_bucket_count, bl);
     encode(peering_crush_bucket_target, bl);
     encode(peering_crush_bucket_barrier, bl);
     encode(peering_crush_mandatory_member, bl);
   }
+  // 从第三十一版起仅在有约束时携带完整的对等条件。
   if (v >= 31) {
     auto maybe_peering_crush_data1 = maybe_peering_crush_data();
     encode(maybe_peering_crush_data1, bl);
   }
+  // 先记录不能担任主分片的位置，再按版本追加分片映射与数量。
   if (v >= 32) {
     encode(nonprimary_shards, bl);
   }
@@ -2389,6 +2572,7 @@ void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
     encode(ec_data_shard_count, bl);
     encode(ec_coding_shard_count, bl);
   }
+  // 迁移端点和进行中的 PG 集合共同描述迁移进度。
   if (v >= 34) {
     encode(migration_src, bl);
     encode(migration_target, bl);
@@ -2396,6 +2580,7 @@ void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
     encode(lowest_migrated_pg, bl);
     encode(migration_root, bl);
   }
+  // 支持分区布局的接收端可分别恢复副本数和区域数。
   if (v >= 35) {
     encode(replica, bl);
     encode(num_zones, bl);
@@ -2403,6 +2588,7 @@ void pg_pool_t::encode(ceph::buffer::list& bl, uint64_t features) const
   ENCODE_FINISH(bl);
 }
 
+// 还原不同版本的池配置，最后重算路由与命中集所需的派生值。
 void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
 {
   DECODE_START_LEGACY_COMPAT_LEN(35, 5, 5, bl);
@@ -2421,6 +2607,7 @@ void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
   decode(snap_seq, bl);
   decode(snap_epoch, bl);
 
+  // 第三版起容器自带长度，早期格式需先读取两个独立计数。
   if (struct_v >= 3) {
     decode(snaps, bl);
     decode(removed_snaps, bl);
@@ -2434,6 +2621,7 @@ void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
     decode_nohead(m, removed_snaps, bl);
   }
 
+  // 旧版没有标志位，后续还需从快照记录推断管理模式。
   if (struct_v >= 4) {
     decode(flags, bl);
     uint32_t crash_replay_interval;
@@ -2442,6 +2630,7 @@ void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
     flags = 0;
   }
   // upgrade path for selfmanaged vs pool snaps
+  // 已分配快照但没有模式标记时，依据删除集合区分自管理和池快照。
   if (snap_seq > 0 && (flags & (FLAG_SELFMANAGED_SNAPS|FLAG_POOL_SNAPS)) == 0) {
     if (!removed_snaps.empty()) {
       flags |= FLAG_SELFMANAGED_SNAPS;
@@ -2449,15 +2638,18 @@ void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
       flags |= FLAG_POOL_SNAPS;
     }
   }
+  // 缺少最低副本数时取副本总数的一半向上取整。
   if (struct_v >= 7) {
     decode(min_size, bl);
   } else {
     min_size = size - size/2;
   }
+  // 配额按字节数与对象数分别限制。
   if (struct_v >= 8) {
     decode(quota_max_bytes, bl);
     decode(quota_max_objects, bl);
   }
+  // 分层配置出现后才有独立的读写层和缓存模式。
   if (struct_v >= 9) {
     decode(tiers, bl);
     decode(tier_of, bl);
@@ -2470,6 +2662,7 @@ void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
   if (struct_v >= 10) {
     decode(properties, bl);
   }
+  // 缺少命中集参数时采用新建池的周期和保留数量。
   if (struct_v >= 11) {
     decode(hit_set_params, bl);
     decode(hit_set_period, bl);
@@ -2479,11 +2672,13 @@ void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
     hit_set_period = def.hit_set_period;
     hit_set_count = def.hit_set_count;
   }
+  // 条带宽度经设置接口恢复，旧记录按零传入。
   if (struct_v >= 12) {
     decode(stripe_width, bl);
   } else {
     set_stripe_width(0);
   }
+  // 没有缓存目标时将容量、比例与最小年龄一并归零。
   if (struct_v >= 13) {
     decode(target_max_bytes, bl);
     decode(target_max_objects, bl);
@@ -2502,11 +2697,13 @@ void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
   if (struct_v >= 14) {
     decode(erasure_code_profile, bl);
   }
+  // 缺少早期强制重发时期时从零开始。
   if (struct_v >= 15) {
     decode(last_force_op_resend_preluminous, bl);
   } else {
     last_force_op_resend_preluminous = 0;
   }
+  // 老配置将提升所需的近期读次数设为一次。
   if (struct_v >= 16) {
     decode(min_read_recency_for_promote, bl);
   } else {
@@ -2517,16 +2714,19 @@ void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
   } else {
     expected_num_objects = 0;
   }
+  // 没有独立脏数据高水位时复用普通脏数据阈值。
   if (struct_v >= 19) {
     decode(cache_target_dirty_high_ratio_micro, bl);
   } else {
     cache_target_dirty_high_ratio_micro = cache_target_dirty_ratio_micro;
   }
+  // 缺少写提升门槛时同样以一次为准。
   if (struct_v >= 20) {
     decode(min_write_recency_for_promote, bl);
   } else {
     min_write_recency_for_promote = 1;
   }
+  // 旧记录未声明的时间模式和快速读取均按关闭处理。
   if (struct_v >= 21) {
     decode(use_gmt_hitset, bl);
   } else {
@@ -2537,6 +2737,7 @@ void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
   } else {
     fast_read = false;
   }
+  // 没有评分信息时不衰减且仅查最近一组。
   if (struct_v >= 23) {
     decode(hit_set_grade_decay_rate, bl);
     decode(hit_set_search_last_n, bl);
@@ -2544,9 +2745,11 @@ void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
     hit_set_grade_decay_rate = 0;
     hit_set_search_last_n = 1;
   }
+  // 只在含选项表的版本调用嵌套解码器。
   if (struct_v >= 24) {
     decode(opts, bl);
   }
+  // 缺失新一代重发时期时继承更早的重发边界。
   if (struct_v >= 25) {
     decode(last_force_op_resend_prenautilus, bl);
   } else {
@@ -2558,6 +2761,7 @@ void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
   if (struct_v >= 27) {
     decode(create_time, bl);
   }
+  // 第二十八版起区分当前、目标和待生效 PG 数量。
   if (struct_v >= 28) {
     decode(pg_num_target, bl);
     decode(pgp_num_target, bl);
@@ -2567,6 +2771,7 @@ void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
     decode(old_merge_last_epoch_clean, bl);
     decode(last_force_op_resend, bl);
     decode(pg_autoscale_mode, bl);
+    // 缺少完整合并元数据时只从旧槽位恢复两个历史时期。
     if (struct_v >= 29) {
       decode(last_pg_merge_meta, bl);
     } else {
@@ -2574,12 +2779,14 @@ void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
       last_pg_merge_meta.last_epoch_started = old_merge_last_epoch_started;
     }
   } else {
+    // 更早版本默认没有待执行的调整，目标和待生效数量都取现值。
     pg_num_target = pg_num;
     pgp_num_target = pgp_num;
     pg_num_pending = pg_num;
     last_force_op_resend = last_force_op_resend_prenautilus;
     pg_autoscale_mode = pg_autoscale_mode_t::WARN;    // default to warn on upgrade
   }
+  // 第三十版按固定顺序读取四项跨故障域约束。
   if (struct_v == 30) {
     decode(peering_crush_bucket_count, bl);
     decode(peering_crush_bucket_target, bl);
@@ -2589,6 +2796,7 @@ void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
   if (struct_v >= 31) {
     std::optional<std::tuple<uint32_t,uint32_t,uint32_t,uint32_t>> peering_crush_data;
     decode(peering_crush_data, bl);
+    // 可选元组存在才覆盖对等所需的桶数、层级和必选成员。
     if (peering_crush_data) {
         std::tie(peering_crush_bucket_count,
                  peering_crush_bucket_target,
@@ -2596,11 +2804,13 @@ void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
                  peering_crush_mandatory_member) = *peering_crush_data;
     }
   }
+  // 旧池没有禁止担任主分片的位置。
   if (struct_v >= 32) {
     decode(nonprimary_shards, bl);
   } else {
     nonprimary_shards.clear();
   }
+  // 缺少映射时清除分片重排和显式数据、校验分片数。
   if (struct_v >= 33) {
     decode(shard_mapping, bl);
     decode(ec_data_shard_count, bl);
@@ -2610,6 +2820,7 @@ void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
     ec_data_shard_count.reset();
     ec_coding_shard_count.reset();
   }
+  // 旧记录没有迁移上下文，不能沿用上次解码的迁移进度。
   if (struct_v >= 34) {
     decode(migration_src, bl);
     decode(migration_target, bl);
@@ -2623,6 +2834,7 @@ void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
     lowest_migrated_pg = 0;
     migration_root.reset();
   }
+  // 缺少区域字段时把全部副本视作同一区域。
   if (struct_v >= 35) {
     decode(replica, bl);
     decode(num_zones, bl);
@@ -2633,13 +2845,17 @@ void pg_pool_t::decode(ceph::buffer::list::const_iterator& bl)
     replica = size;
   }
   DECODE_FINISH(bl);
+  // 根据最终数量重建两套掩码，后续稳定取模才与池配置一致。
   calc_pg_masks();
+  // 用恢复出的命中集参数重建评分表。
   calc_grade_table();
 }
 
+// 检验候选集合能否满足拉伸池的跨故障域对等要求。
 bool pg_pool_t::stretch_set_can_peer(const set<int>& want, const OSDMap& osdmap,
 				     std::ostream * out) const
 {
+  // 普通池无需额外检查故障域分布。
   if (!is_stretch_pool()) return true;
   const uint32_t barrier_id = peering_crush_bucket_barrier;
   const uint32_t barrier_count = peering_crush_bucket_count;
@@ -2649,21 +2865,26 @@ bool pg_pool_t::stretch_set_can_peer(const set<int>& want, const OSDMap& osdmap,
   // bucket of each device class, as buckets. Both releases peer the same
   // PGs until the upgrade is committed, so they must count alike.
   const bool stretch_zones = osdmap.stretch_zones();
+  // 逐个沿池规则查找指定层级祖先，用集合去重同一故障域。
   for (int osdid : want) {
+    // 分区模式中的空位置不代表真实的 OSD。
     if (stretch_zones && osdid == CRUSH_ITEM_NONE) {
       continue;
     }
     int ancestor = crush->get_parent_of_type(osdid, barrier_id,
 					     crush_rule);
+    // 分区模式将影子桶归回实际桶，避免同一位置重复计数。
     ancestors.insert(stretch_zones ? crush->get_non_shadow_id(ancestor)
                                    : ancestor);
   }
+  // 独立故障域数量不足时即使副本数够也不能通过。
   if (ancestors.size() < barrier_count) {
     if (out) {
       *out << __func__ << ": not enough crush buckets with OSDs in want set "
 	   << want;
     }
     return false;
+  // 配置了必选桶时还要确认候选集合覆盖该桶。
   } else if (peering_crush_mandatory_member != CRUSH_ITEM_NONE &&
 	     !ancestors.count(peering_crush_mandatory_member)) {
     if (out) {
@@ -2916,6 +3137,7 @@ void object_stat_sum_t::dump(Formatter *f) const
   f->dump_int("num_bytes_migrated", num_bytes_migrated);
 }
 
+// 按第二十一版布局保存对象统计，小端快路径依赖字段排列与协议一致。
 void object_stat_sum_t::encode(ceph::buffer::list& bl) const
 {
   ENCODE_START(21, 14, bl);
@@ -2968,6 +3190,7 @@ void object_stat_sum_t::encode(ceph::buffer::list& bl) const
   ENCODE_FINISH(bl);
 }
 
+// 仅小端且版本完全匹配时整块读取统计，其他情况逐字段解码。
 void object_stat_sum_t::decode(ceph::buffer::list::const_iterator& bl)
 {
   bool decode_finish = false;
@@ -2979,6 +3202,7 @@ void object_stat_sum_t::decode(ceph::buffer::list::const_iterator& bl)
     decode_finish = true;
   }
 #endif
+  // 按记录实际版本消费字段，防止旧结构读入下一段数据。
   if (!decode_finish) {
     decode(num_bytes, bl);
     decode(num_objects, bl);
@@ -2987,11 +3211,13 @@ void object_stat_sum_t::decode(ceph::buffer::list::const_iterator& bl)
     decode(num_objects_missing_on_primary, bl);
     decode(num_objects_degraded, bl);
     decode(num_objects_unfound, bl);
+    // 次数和以 KiB 为单位的流量各占独立槽位。
     decode(num_rd, bl);
     decode(num_rd_kb, bl);
     decode(num_wr, bl);
     decode(num_wr_kb, bl);
     decode(num_scrub_errors, bl);
+    // 恢复对象数、字节数和键数用于衡量不同维度的恢复工作量。
     decode(num_objects_recovered, bl);
     decode(num_bytes_recovered, bl);
     decode(num_keys_recovered, bl);
@@ -3013,18 +3239,22 @@ void object_stat_sum_t::decode(ceph::buffer::list::const_iterator& bl)
     decode(num_evict_mode_some, bl);
     decode(num_evict_mode_full, bl);
     decode(num_objects_pinned, bl);
+    // 所有副本的缺失统计与前面仅主副本缺失的计数分别读取。
     decode(num_objects_missing, bl);
+    // 缺少旧快照集计数时用克隆数作为上界。
     if (struct_v >= 16) {
       decode(num_legacy_snapsets, bl);
     } else {
       num_legacy_snapsets = num_object_clones;  // upper bound
     }
+    // 大映射对象数和清单对象数分别由后续版本引入。
     if (struct_v >= 17) {
       decode(num_large_omap_objects, bl);
     }
     if (struct_v >= 18) {
       decode(num_objects_manifest, bl);
     }
+    // 映射占用按字节和键数独立统计。
     if (struct_v >= 19) {
       decode(num_omap_bytes, bl);
       decode(num_omap_keys, bl);
@@ -3032,6 +3262,7 @@ void object_stat_sum_t::decode(ceph::buffer::list::const_iterator& bl)
     if (struct_v >= 20) {
       decode(num_objects_repaired, bl);
     }
+    // 第二十一版开始单独累计迁移对象数和迁移字节数。
     if (struct_v >= 21) {
       decode(num_objects_migrated, bl);
       decode(num_bytes_migrated, bl);
@@ -3089,6 +3320,7 @@ list<object_stat_sum_t> object_stat_sum_t::generate_test_instances()
   return o;
 }
 
+// 合并一份统计增量，分别累计逻辑对象、实际副本及异常状态。
 void object_stat_sum_t::add(const object_stat_sum_t& o)
 {
   num_bytes += o.num_bytes;
@@ -3099,6 +3331,7 @@ void object_stat_sum_t::add(const object_stat_sum_t& o)
   num_objects_missing += o.num_objects_missing;
   num_objects_degraded += o.num_objects_degraded;
   num_objects_misplaced += o.num_objects_misplaced;
+  // 读写操作次数和以 KiB 计的流量分别累计。
   num_rd += o.num_rd;
   num_rd_kb += o.num_rd_kb;
   num_wr += o.num_wr;
@@ -3107,6 +3340,7 @@ void object_stat_sum_t::add(const object_stat_sum_t& o)
   num_scrub_errors += o.num_scrub_errors;
   num_shallow_scrub_errors += o.num_shallow_scrub_errors;
   num_deep_scrub_errors += o.num_deep_scrub_errors;
+  // 恢复工作量分别按对象、字节和键计数。
   num_objects_recovered += o.num_objects_recovered;
   num_bytes_recovered += o.num_bytes_recovered;
   num_keys_recovered += o.num_keys_recovered;
@@ -3135,6 +3369,7 @@ void object_stat_sum_t::add(const object_stat_sum_t& o)
   num_bytes_migrated += o.num_bytes_migrated;
 }
 
+// 从汇总值逐项扣回旧贡献，保留其他来源的统计。
 void object_stat_sum_t::sub(const object_stat_sum_t& o)
 {
   num_bytes -= o.num_bytes;
@@ -3181,6 +3416,7 @@ void object_stat_sum_t::sub(const object_stat_sum_t& o)
   num_bytes_migrated -= o.num_bytes_migrated;
 }
 
+// 比较各项统计值，容量相同的两份统计仍可能有不同的读写或恢复进度。
 bool operator==(const object_stat_sum_t& l, const object_stat_sum_t& r)
 {
   return
@@ -3237,6 +3473,7 @@ void object_stat_collection_t::dump(Formatter *f) const
   f->close_section();
 }
 
+// 保留汇总统计并用空容器占据历史分类统计的位置。
 void object_stat_collection_t::encode(ceph::buffer::list& bl) const
 {
   ENCODE_START(2, 2, bl);
@@ -3245,6 +3482,7 @@ void object_stat_collection_t::encode(ceph::buffer::list& bl) const
   ENCODE_FINISH(bl);
 }
 
+// 旧分类表仍须完整消费，当前结果仅保留总计。
 void object_stat_collection_t::decode(ceph::buffer::list::const_iterator& bl)
 {
   DECODE_START_LEGACY_COMPAT_LEN(2, 2, 2, bl);
@@ -3273,11 +3511,13 @@ list<object_stat_collection_t> object_stat_collection_t::generate_test_instances
 
 // -- pg_stat_t --
 
+// 允许优先匹配主 OSD，未命中仍搜索整个实际服务集合。
 bool pg_stat_t::is_acting_osd(int32_t osd, bool primary) const
 {
   if (primary && osd == acting_primary) {
     return true;
   } else if (!primary) {
+    // 主副本快速匹配失败后，普通成员仍可通过列表匹配。
     for(auto it = acting.cbegin(); it != acting.cend(); ++it)
     {
       if (*it == osd)
@@ -3430,6 +3670,7 @@ std::string pg_stat_t::dump_scrub_schedule() const
   }
 }
 
+// 巡检调度比较还包括正在等待的副本及预留进度。
 bool operator==(const pg_scrubbing_status_t& l, const pg_scrubbing_status_t& r)
 {
   return
@@ -3444,13 +3685,17 @@ bool operator==(const pg_scrubbing_status_t& l, const pg_scrubbing_status_t& r)
     l.m_num_to_reserve == r.m_num_to_reserve;
 }
 
+// 按兼容布局保存 PG 上报版本、状态、成员和统计有效性。
 void pg_stat_t::encode(ceph::buffer::list &bl) const
 {
   ENCODE_START(31, 22, bl);
+  // PG 内容版本和统计上报序号分别推进，需同时保留上报时期。
   encode(version, bl);
   encode(reported_seq, bl);
   encode(reported_epoch, bl);
+  // 旧位置只放低三十二位，扩展状态另存以保持后续字段对齐。
   encode((__u32)state, bl);   // for older peers
+  // 内存日志和磁盘日志的起始版本分别保存。
   encode(log_start, bl);
   encode(ondisk_log_start, bl);
   encode(created, bl);
@@ -3462,6 +3707,7 @@ void pg_stat_t::encode(ceph::buffer::list &bl) const
   encode(stats, bl);
   encode(log_size, bl);
   encode(ondisk_log_size, bl);
+  // 映射选出的成员与实际提供服务的成员在迁移期间可能不同。
   encode(up, bl);
   encode(acting, bl);
   encode(last_fresh, bl);
@@ -3476,6 +3722,7 @@ void pg_stat_t::encode(ceph::buffer::list &bl) const
   encode(last_clean_scrub_stamp, bl);
   encode(last_became_active, bl);
   encode(dirty_stats_invalid, bl);
+  // 两套成员的主副本也要分开记录，不能依靠列表首项推断。
   encode(up_primary, bl);
   encode(acting_primary, bl);
   encode(omap_stats_invalid, bl);
@@ -3488,6 +3735,7 @@ void pg_stat_t::encode(ceph::buffer::list &bl) const
   encode(last_became_peered, bl);
   encode(pin_stats_invalid, bl);
   encode(snaptrimq_len, bl);
+  // 将高位单独写出，供支持扩展状态的读端合并。
   __u32 top_state = (state >> 32);
   encode(top_state, bl);
   encode(purged_snaps, bl);
@@ -3514,6 +3762,7 @@ void pg_stat_t::encode(ceph::buffer::list &bl) const
   ENCODE_FINISH(bl);
 }
 
+// 分版本还原 PG 状态及各项统计能否使用的标志。
 void pg_stat_t::decode(ceph::buffer::list::const_iterator &bl)
 {
   bool tmp;
@@ -3565,8 +3814,10 @@ void pg_stat_t::decode(ceph::buffer::list::const_iterator &bl)
   decode(last_became_peered, bl);
   decode(tmp, bl);
   pin_stats_invalid = tmp;
+  // 快照清理队列长度从第二十三版开始提供。
   if (struct_v >= 23) {
     decode(snaptrimq_len, bl);
+    // 扩展状态需先将高半部提升到六十四位再拼接。
     if (struct_v >= 24) {
       __u32 top_state;
       decode(top_state, bl);
@@ -3575,16 +3826,19 @@ void pg_stat_t::decode(ceph::buffer::list::const_iterator &bl)
     } else {
       state = old_state;
     }
+    // 缺失清单统计有效性标记时保守地判为无效。
     if (struct_v >= 25) {
       decode(tmp, bl);
       manifest_stats_invalid = tmp;
     } else {
       manifest_stats_invalid = true;
     }
+    // 可用性和对象位置计数随第二十六版加入。
     if (struct_v >= 26) {
       decode(avail_no_missing, bl);
       decode(object_location_counts, bl);
     }
+    // 调度状态按固定宽度读入，深浅巡检由布尔值转换为枚举。
     if (struct_v >= 27) {
       decode(last_scrub_duration, bl);
       decode(scrub_sched_status.m_scheduled_at, bl);
@@ -3605,9 +3859,11 @@ void pg_stat_t::decode(ceph::buffer::list::const_iterator &bl)
       decode(objects_trimmed, bl);
       decode(snaptrim_duration, bl);
     }
+    // 去重记录数量单独统计，不能从普通日志长度推断。
     if (struct_v >= 29) {
       decode(log_dups_size, bl);
     }
+    // 旧版本没有副本预留进度，待预留数量置零。
     if (struct_v >= 30) {
       uint16_t osd_to_respond;
       decode(osd_to_respond, bl);
@@ -3620,6 +3876,7 @@ void pg_stat_t::decode(ceph::buffer::list::const_iterator &bl)
     } else {
       scrub_sched_status.m_num_to_reserve = 0;
     }
+    // 缺少最近降级时间时用最近干净时间代替。
     if (struct_v >= 31) {
       decode(last_degraded, bl);
     } else {
@@ -3693,6 +3950,7 @@ list<pg_stat_t> pg_stat_t::generate_test_instances()
   return o;
 }
 
+// 比较 PG 上报快照时同时考虑版本、状态变迁与统计内容。
 bool operator==(const pg_stat_t& l, const pg_stat_t& r)
 {
   return
@@ -3753,6 +4011,7 @@ bool operator==(const pg_stat_t& l, const pg_stat_t& r)
 
 // -- store_statfs_t --
 
+// 比较存储用量时区分逻辑数据、压缩后分配和内部元数据。
 bool store_statfs_t::operator==(const store_statfs_t& other) const
 {
   return total == other.total
@@ -3833,9 +4092,11 @@ void pool_stat_t::dump(Formatter *f) const
   f->dump_int("num_store_stats", num_store_stats);
 }
 
+// 依据 OSD 编码能力选择池汇总统计的外层格式。
 void pool_stat_t::encode(ceph::buffer::list &bl, uint64_t features) const
 {
   using ceph::encode;
+  // 旧端只接收对象统计和日志长度。
   if ((features & CEPH_FEATURE_OSDENC) == 0) {
     __u8 v = 4;
     encode(v, bl);
@@ -3856,6 +4117,7 @@ void pool_stat_t::encode(ceph::buffer::list &bl, uint64_t features) const
   ENCODE_FINISH(bl);
 }
 
+// 把早期平铺计数和后续聚合结构还原到同一份池统计。
 void pool_stat_t::decode(ceph::buffer::list::const_iterator &bl)
 {
   DECODE_START_LEGACY_COMPAT_LEN(7, 5, 5, bl);
@@ -3863,6 +4125,7 @@ void pool_stat_t::decode(ceph::buffer::list::const_iterator &bl)
     decode(stats, bl);
     decode(log_size, bl);
     decode(ondisk_log_size, bl);
+    // 缺少成员数量的旧样本将映射和服务计数都置零。
     if (struct_v >= 6) {
       decode(up, bl);
       decode(acting, bl);
@@ -3870,6 +4133,7 @@ void pool_stat_t::decode(ceph::buffer::list::const_iterator &bl)
       up = 0;
       acting = 0;
     }
+    // 没有存储统计时同时清空汇总量和来源数。
     if (struct_v >= 7) {
       decode(store_stats, bl);
       decode(num_store_stats, bl);
@@ -3879,6 +4143,7 @@ void pool_stat_t::decode(ceph::buffer::list::const_iterator &bl)
     }
 
   } else {
+    // 早期格式直接读字节数并消费多余的 KiB 槽位。
     decode(stats.sum.num_bytes, bl);
     uint64_t num_kb;
     decode(num_kb, bl);
@@ -3889,6 +4154,7 @@ void pool_stat_t::decode(ceph::buffer::list::const_iterator &bl)
     decode(stats.sum.num_objects_degraded, bl);
     decode(log_size, bl);
     decode(ondisk_log_size, bl);
+    // 第二版才有读写次数与流量，第三版才记录未找到的对象。
     if (struct_v >= 2) {
       decode(stats.sum.num_rd, bl);
       decode(stats.sum.num_rd_kb, bl);
@@ -3925,6 +4191,7 @@ list<pool_stat_t> pool_stat_t::generate_test_instances()
 
 // -- pg_history_t --
 
+// 保存决定对等回溯范围的历史时期及重建时间信息。
 void pg_history_t::encode(ceph::buffer::list &bl) const
 {
   ENCODE_START(11, 4, bl);
@@ -3932,6 +4199,7 @@ void pg_history_t::encode(ceph::buffer::list &bl) const
   encode(last_epoch_started, bl);
   encode(last_epoch_clean, bl);
   encode(last_epoch_split, bl);
+  // 区间、映射成员和主副本各自的稳定起点可能不同。
   encode(same_interval_since, bl);
   encode(same_up_since, bl);
   encode(same_primary_since, bl);
@@ -3941,9 +4209,11 @@ void pg_history_t::encode(ceph::buffer::list &bl) const
   encode(last_deep_scrub_stamp, bl);
   encode(last_clean_scrub_stamp, bl);
   encode(last_epoch_marked_full, bl);
+  // 区间起点与区间内发生启动或恢复干净的具体时期分开保存。
   encode(last_interval_started, bl);
   encode(last_interval_clean, bl);
   encode(epoch_pool_created, bl);
+  // 持久化先前可读时间上界，为后续对等判断旧租约提供依据。
   encode(prior_readable_until_ub, bl);
   encode(last_degraded, bl);
   encode(last_clean, bl);
@@ -3954,11 +4224,13 @@ void pg_history_t::encode(ceph::buffer::list &bl) const
   ENCODE_FINISH(bl);
 }
 
+// 还原 PG 的历史边界，旧版缺失的时期只能由已有记录估计。
 void pg_history_t::decode(ceph::buffer::list::const_iterator &bl)
 {
   DECODE_START_LEGACY_COMPAT_LEN(11, 4, 4, bl);
   decode(epoch_created, bl);
   decode(last_epoch_started, bl);
+  // 早期格式借用最近启动时期，不能据此证明当时已干净。
   if (struct_v >= 3)
     decode(last_epoch_clean, bl);
   else
@@ -3981,10 +4253,12 @@ void pg_history_t::decode(ceph::buffer::list::const_iterator &bl)
   if (struct_v >= 7) {
     decode(last_epoch_marked_full, bl);
   }
+  // 缺少区间起点时分别估算最近启动和干净事件所属的区间。
   if (struct_v >= 8) {
     decode(last_interval_started, bl);
     decode(last_interval_clean, bl);
   } else {
+    // 事件位于当前区间时可确定起点，否则仅保留事件本身的时期。
     if (last_epoch_started >= same_interval_since) {
       last_interval_started = same_interval_since;
     } else {
@@ -3996,14 +4270,17 @@ void pg_history_t::decode(ceph::buffer::list::const_iterator &bl)
       last_interval_clean = last_epoch_clean; // best guess
     }
   }
+  // 旧记录以 PG 创建时期代替池创建时期。
   if (struct_v >= 9) {
     decode(epoch_pool_created, bl);
   } else {
     epoch_pool_created = epoch_created;
   }
+  // 第十版开始显式记录先前可读时间上界。
   if (struct_v >= 10) {
     decode(prior_readable_until_ub, bl);
   }
+  // 旧记录缺少重建计时基线时将对应时间和累计量一并清零。
   if (struct_v >= 11) {
     decode(last_degraded, bl);
     decode(last_clean, bl);
@@ -4101,10 +4378,12 @@ std::ostream& operator<<(std::ostream& out, const pg_history_t& h) {
 
 // -- pg_info_t --
 
+// 将 PG 的日志范围、恢复进度和用户可见版本写入完整信息。
 void pg_info_t::encode(ceph::buffer::list &bl) const
 {
   ENCODE_START(34, 26, bl);
   encode(pgid.pgid, bl);
+  // 最新更新与已经完整恢复的版本可能不同，日志尾界另存。
   encode(last_update, bl);
   encode(last_complete, bl);
   encode(log_tail, bl);
@@ -4113,9 +4392,11 @@ void pg_info_t::encode(ceph::buffer::list &bl) const
   history.encode(bl);
   encode(purged_snaps, bl);
   encode(last_epoch_started, bl);
+  // 保留用户版本，不能用内部日志版本直接替代。
   encode(last_user_version, bl);
   encode(hit_set, bl);
   encode(pgid.shard, bl);
+  // 真实回填边界位于分片号之后，前面仅保留旧排序的占位。
   encode(last_backfill, bl);
   encode(true, bl); // was last_backfill_bitwise
   encode(last_interval_started, bl);
@@ -4124,6 +4405,7 @@ void pg_info_t::encode(ceph::buffer::list &bl) const
   ENCODE_FINISH(bl);
 }
 
+// 按完整信息布局还原 PG 标识、日志边界和回填位置。
 void pg_info_t::decode(ceph::buffer::list::const_iterator &bl)
 {
   DECODE_START(34, bl);
@@ -4132,6 +4414,7 @@ void pg_info_t::decode(ceph::buffer::list::const_iterator &bl)
   decode(last_complete, bl);
   decode(log_tail, bl);
   {
+    // 消费旧排序的占位对象，实际回填游标稍后读取。
     hobject_t old_last_backfill;
     decode(old_last_backfill, bl);
   }
@@ -4141,20 +4424,24 @@ void pg_info_t::decode(ceph::buffer::list::const_iterator &bl)
   decode(last_epoch_started, bl);
   decode(last_user_version, bl);
   decode(hit_set, bl);
+  // PG 的分片号与前面读取的逻辑 PG 合成完整身份。
   decode(pgid.shard, bl);
   decode(last_backfill, bl);
   {
     bool last_backfill_bitwise;
+    // 旧排序标志仅用于消费历史布局，不改变已读回填位置。
     decode(last_backfill_bitwise, bl);
     // note: we may see a false value here since the default value for
     // the member was false, so it often didn't get set to true until
     // peering progressed.
   }
+  // 缺少区间起始记录时用最近启动时期近似。
   if (struct_v >= 32) {
     decode(last_interval_started, bl);
   } else {
     last_interval_started = last_epoch_started;
   }
+  // 部分写完成位置及其对应时期分两版加入。
   if (struct_v >= 33) {
     decode(partial_writes_last_complete, bl);
   }
@@ -4262,6 +4549,7 @@ list<pg_info_t> pg_info_t::generate_test_instances()
 }
 
 // -- pg_notify_t --
+// 对等通知携带查询与发送时期，便于接收端关联请求及分片。
 void pg_notify_t::encode(ceph::buffer::list &bl) const
 {
   ENCODE_START(4, 2, bl);
@@ -4275,6 +4563,7 @@ void pg_notify_t::encode(ceph::buffer::list &bl) const
   ENCODE_FINISH(bl);
 }
 
+// 恢复通知的收发分片和本次对等使用的 PG 信息。
 void pg_notify_t::decode(ceph::buffer::list::const_iterator &bl)
 {
   DECODE_START(4, bl);
@@ -4283,6 +4572,7 @@ void pg_notify_t::decode(ceph::buffer::list::const_iterator &bl)
   decode(info, bl);
   decode(to, bl);
   decode(from, bl);
+  // 第三版补充历史区间，第四版再附带 PG 特性。
   if (struct_v >= 3) {
     decode(past_intervals, bl);
   }
@@ -4336,8 +4626,10 @@ ostream &operator<<(ostream &lhs, const pg_notify_t &notify)
 
 // -- pg_fast_info_t --
 
+// 快速记录只保存频繁变化的版本和统计字段，需配合完整信息使用。
 void pg_fast_info_t::encode(ceph::buffer::list& bl) const {
   ENCODE_START(3, 1, bl);
+  // 分别记录更新、完整恢复和用户版本，保留三种进度的差异。
   encode(last_update, bl);
   encode(last_complete, bl);
   encode(last_user_version, bl);
@@ -4354,6 +4646,7 @@ void pg_fast_info_t::encode(ceph::buffer::list& bl) const {
   encode(stats.stats.sum.num_bytes, bl);
   encode(stats.stats.sum.num_objects, bl);
   encode(stats.stats.sum.num_object_copies, bl);
+  // 读写次数和流量随快速记录一起更新。
   encode(stats.stats.sum.num_rd, bl);
   encode(stats.stats.sum.num_rd_kb, bl);
   encode(stats.stats.sum.num_wr, bl);
@@ -4364,6 +4657,7 @@ void pg_fast_info_t::encode(ceph::buffer::list& bl) const {
   ENCODE_FINISH(bl);
 }
 
+// 按快速记录布局读取增量覆盖所需的字段。
 void pg_fast_info_t::decode(ceph::buffer::list::const_iterator& p) {
   DECODE_START(3, p);
   decode(last_update, p);
@@ -4387,6 +4681,7 @@ void pg_fast_info_t::decode(ceph::buffer::list::const_iterator& p) {
   decode(stats.stats.sum.num_wr, p);
   decode(stats.stats.sum.num_wr_kb, p);
   decode(stats.stats.sum.num_objects_dirty, p);
+  // 第二版增加部分写完成位置，第三版再提供该位置所属时期。
   if (struct_v >= 2)
     decode(partial_writes_last_complete, p);
   if (struct_v >= 3)
@@ -4434,6 +4729,7 @@ void pg_fast_info_t::dump(ceph::Formatter *f) const {
 
 // -- pg_interval_t --
 
+// 保存闭区间内的映射、实际服务成员和可能接受写入的判断。
 void PastIntervals::pg_interval_t::encode(ceph::buffer::list& bl) const
 {
   ENCODE_START(4, 2, bl);
@@ -4447,6 +4743,7 @@ void PastIntervals::pg_interval_t::encode(ceph::buffer::list& bl) const
   ENCODE_FINISH(bl);
 }
 
+// 读取历史区间并兼容没有独立主副本字段的布局。
 void PastIntervals::pg_interval_t::decode(ceph::buffer::list::const_iterator& bl)
 {
   DECODE_START_LEGACY_COMPAT_LEN(4, 2, 2, bl);
@@ -4455,12 +4752,14 @@ void PastIntervals::pg_interval_t::decode(ceph::buffer::list::const_iterator& bl
   decode(up, bl);
   decode(acting, bl);
   decode(maybe_went_rw, bl);
+  // 旧记录只能从非空实际服务列表的首项推断主副本。
   if (struct_v >= 3) {
     decode(primary, bl);
   } else {
     if (acting.size())
       primary = acting[0];
   }
+  // 映射主副本也需独立恢复，不能直接沿用实际主副本。
   if (struct_v >= 4) {
     decode(up_primary, bl);
   } else {
@@ -4530,12 +4829,18 @@ auto PastIntervals::pg_interval_t::generate_test_instances() -> list<pg_interval
  * without rebuilding the set from scratch, we'll retain the larger set
  * if it in an older interval.
  */
+// 压缩区间只保留追查历史写入所需的时期范围和分片集合。
 struct compact_interval_t {
+  // 首个适用的映射时期。
   epoch_t first;
+  // 最后一个仍适用的时期，包含端点。
   epoch_t last;
+  // 对等时需要核实的历史服务分片。
   set<pg_shard_t> acting;
+  // 当前集合是旧集合的子集时，联系到当前成员也就覆盖了旧集合。
   bool supersedes(const compact_interval_t &other) {
     for (auto &&i: acting) {
+      // 只要有一个当前成员不属于旧集合，就不能替代旧约束。
       if (!other.acting.count(i))
 	return false;
     }
@@ -4548,6 +4853,7 @@ struct compact_interval_t {
     f->dump_stream("acting") << acting;
     f->close_section();
   }
+  // 按闭区间边界和分片集合保存精简记录。
   void encode(ceph::buffer::list &bl) const {
     ENCODE_START(1, 1, bl);
     encode(first, bl);
@@ -4555,6 +4861,7 @@ struct compact_interval_t {
     encode(acting, bl);
     ENCODE_FINISH(bl);
   }
+  // 从同一条精简记录还原候选分片及适用时期。
   void decode(ceph::buffer::list::const_iterator &bl) {
     DECODE_START(1, bl);
     decode(first, bl);
@@ -4576,10 +4883,14 @@ ostream &operator<<(ostream &o, const compact_interval_t &rhs)
 }
 WRITE_CLASS_ENCODER(compact_interval_t)
 
+// 将查找丢失对象所需的全部参与者与追查写入所需的区间分开保存。
 class pi_compact_rep : public PastIntervals::interval_rep {
+  // 总体起点允许早于首个可能写入的保留区间。
   epoch_t first = 0;
   epoch_t last = 0; // inclusive
+  // 即使某个区间不可能写入，其成员仍可成为对象查找来源。
   set<pg_shard_t> all_participants;
+  // 仅保留尚未被后续更小集合覆盖的可能读写区间。
   list<compact_interval_t> intervals;
   pi_compact_rep(
     bool ec_pool,
@@ -4594,31 +4905,40 @@ public:
   pi_compact_rep &operator=(const pi_compact_rep &) = default;
   pi_compact_rep &operator=(pi_compact_rep &&) = default;
 
+  // 这里统计保留下来的约束条数，不能据此判断是否存在历史。
   size_t size() const override { return intervals.size(); }
+  // 用总体时期范围判断空历史，零起止值代表尚未添加。
   bool empty() const override {
     return first > last || (first == 0 && last == 0);
   }
+  // 同时清空时期边界、全部参与者和精简区间。
   void clear() override {
     *this = pi_compact_rep();
   }
+  // 对外把含尾端的记录转换成左闭右开的范围。
   pair<epoch_t, epoch_t> get_bounds() const override {
     return make_pair(first, last + 1);
   }
+  // 将总体起点回溯到最近干净时期，不虚构新的参与者。
   void adjust_start_backwards(epoch_t last_epoch_clean) override {
     first = last_epoch_clean;
   }
 
+  // 返回历次实际服务成员的并集，分片号已在添加时确定。
   set<pg_shard_t> get_all_participants(
     bool ec_pool) const override {
     return all_participants;
   }
+  // 按时间递增追加历史，同时消除不再需要单独检查的旧集合。
   void add_interval(
     bool ec_pool, const PastIntervals::pg_interval_t &interval) override {
     if (first == 0)
       first = interval.first;
+    // 区间尾端必须前进，逆序追加会破坏从新到旧的回溯。
     ceph_assert(interval.last > last);
     last = interval.last;
     set<pg_shard_t> acting;
+    // 逐位置过滤空槽，纠删码池仍以原下标标识分片。
     for (unsigned i = 0; i < interval.acting.size(); ++i) {
       if (interval.acting[i] == CRUSH_ITEM_NONE)
 	continue;
@@ -4627,6 +4947,7 @@ public:
 	  interval.acting[i],
 	  ec_pool ? shard_id_t(i) : shard_id_t::NO_SHARD));
     }
+    // 先记录全部参与者，再排除不可能接受写入的区间。
     all_participants.insert(acting.begin(), acting.end());
     if (!interval.maybe_went_rw)
       return;
@@ -4634,6 +4955,7 @@ public:
       compact_interval_t{interval.first, interval.last, acting});
     auto plast = intervals.end();
     --plast;
+    // 只拿新增区间和更早记录比较，删除被新集合覆盖的约束。
     for (auto cur = intervals.begin(); cur != plast; ) {
       if (plast->supersedes(*cur)) {
 	intervals.erase(cur++);
@@ -4642,6 +4964,7 @@ public:
       }
     }
   }
+  // 深拷贝历史容器，使后续追加不会改动原记录。
   unique_ptr<PastIntervals::interval_rep> clone() const override {
     return unique_ptr<PastIntervals::interval_rep>(new pi_compact_rep(*this));
   }
@@ -4654,6 +4977,7 @@ public:
     return fmt::format("([{},{}] all_participants={} intervals={})",
                        first, last, all_participants, intervals);
   }
+  // 全体参与者无法从精简列表反推，必须单独写出。
   void encode(ceph::buffer::list &bl) const override {
     ENCODE_START(1, 1, bl);
     encode(first, bl);
@@ -4662,6 +4986,7 @@ public:
     encode(intervals, bl);
     ENCODE_FINISH(bl);
   }
+  // 分别恢复总体边界、全部参与者和保留的写入约束。
   void decode(ceph::buffer::list::const_iterator &bl) override {
     DECODE_START(1, bl);
     decode(first, bl);
@@ -4716,12 +5041,15 @@ public:
 	}));
     return o;
   }
+  // 从最近区间向前枚举可能发生读写的服务集合。
   void iterate_mayberw_back_to(
     epoch_t les,
     std::function<void(epoch_t, const set<pg_shard_t> &)> &&f) const override {
     for (auto i = intervals.rbegin(); i != intervals.rend(); ++i) {
+      // 尾端早于最近启动时期后，更早记录也无需检查。
       if (i->last < les)
 	break;
+      // 回调接收区间起点和当时实际服务的分片集合。
       f(i->first, i->acting);
     }
   }
@@ -4729,16 +5057,19 @@ public:
 };
 WRITE_CLASS_ENCODER(pi_compact_rep)
 
+// 默认创建可直接追加的压缩历史。
 PastIntervals::PastIntervals()
 {
   past_intervals.reset(new pi_compact_rep);
 }
 
+// 复制时克隆底层表示，同时保留空指针状态。
 PastIntervals::PastIntervals(const PastIntervals &rhs)
   : past_intervals(rhs.past_intervals ?
 		   rhs.past_intervals->clone() :
 		   nullptr) {}
 
+// 先完成副本构造再交换，由临时对象回收原表示。
 PastIntervals &PastIntervals::operator=(const PastIntervals &rhs)
 {
   PastIntervals other(rhs);
@@ -4773,6 +5104,7 @@ ostream& operator<<(ostream& out, const PastIntervals::PriorSet &pset)
   return out << pset.fmt_print();
 }
 
+// 用类型标记区分未持有表示和已创建的压缩历史。
 void PastIntervals::encode(ceph::buffer::list &bl) const {
   ENCODE_START(1, 1, bl);
   if (past_intervals) {
@@ -4785,17 +5117,21 @@ void PastIntervals::encode(ceph::buffer::list &bl) const {
   ENCODE_FINISH(bl);
 }
 
+// 依据历史表示标记选择对应的读取方式。
 void PastIntervals::decode(ceph::buffer::list::const_iterator &bl)
 {
   DECODE_START(1, bl);
   __u8 type = 0;
   decode(type, bl);
   switch (type) {
+  // 零标记不消费载荷，也不会重置已有表示。
   case 0:
     break;
+  // 已移除的简单格式无法继续读取，直接中止。
   case 1:
     ceph_abort_msg("pi_simple_rep support removed post-luminous");
     break;
+  // 压缩格式在新容器中还原边界和参与者。
   case 2:
     past_intervals.reset(new pi_compact_rep);
     past_intervals->decode(bl);
@@ -4816,6 +5152,7 @@ list<PastIntervals> PastIntervals::generate_test_instances()
   return o;
 }
 
+// 判断两次映射之间是否有足以改变 PG 对等条件的变化。
 bool PastIntervals::is_new_interval(
   int old_acting_primary,
   int new_acting_primary,
@@ -4850,12 +5187,14 @@ bool PastIntervals::is_new_interval(
   const std::set<pg_t>& old_migrating_pgs,
   const std::set<pg_t>& new_migrating_pgs,
   pg_t pgid) {
+  // 主副本、成员顺序或副本门槛的变化都划出新区间。
   return old_acting_primary != new_acting_primary ||
     new_acting != old_acting ||
     old_up_primary != new_up_primary ||
     new_up != old_up ||
     old_min_size != new_min_size ||
     old_size != new_size ||
+    // 分裂以及合并的准备、撤销和生效都要检查本 PG 是否受影响。
     pgid.is_split(old_pg_num, new_pg_num, 0) ||
     // (is or was) pre-merge source
     pgid.is_merge_source(old_pg_num_pending, new_pg_num_pending, 0) ||
@@ -4867,6 +5206,7 @@ bool PastIntervals::is_new_interval(
     pgid.is_merge_target(new_pg_num_pending, old_pg_num_pending) ||
     // merge target
     pgid.is_merge_target(old_pg_num, new_pg_num) ||
+    // 对象排序、删除恢复方式和故障域约束也会改变对等前提。
     old_sort_bitwise != new_sort_bitwise ||
     old_recovery_deletes != new_recovery_deletes ||
     old_crush_count != new_crush_count ||
@@ -4875,10 +5215,12 @@ bool PastIntervals::is_new_interval(
     old_crush_member != new_crush_member ||
     old_allow_ec_optimizations != new_allow_ec_optimizations ||
     // PG started/finished or pool started/finished migration
+    // 除自身迁移状态外，池内迁移集合从空到非空或相反也触发切换。
     old_migrating_pgs.contains(pgid) != new_migrating_pgs.contains(pgid) ||
     old_migrating_pgs.empty() != new_migrating_pgs.empty();
 }
 
+// 从相邻映射中提取池级约束，处理池消失和区域配置变化。
 bool PastIntervals::is_new_interval(
   int old_acting_primary,
   int new_acting_primary,
@@ -4893,20 +5235,24 @@ bool PastIntervals::is_new_interval(
   pg_t pgid)
 {
   const pg_pool_t *plast = lastmap->get_pg_pool(pgid.pool());
+  // 前一张映射已无此池，就没有旧区间需要结束。
   if (!plast) {
     return false; // after pool is deleted there are no more interval changes
   }
   const pg_pool_t *pi = osdmap->get_pg_pool(pgid.pool());
+  // 本次刚删除池时仍需结束最后一个区间。
   if (!pi) {
     return true;  // pool was deleted this epoch -> (final!) interval change
   }
   // the rules that judge a stretch pool change at the upgrade commit, and
   // what min_size counts changes with num_zones
+  // 区域数量变化或拉伸池的分区模式切换会改变可写条件。
   if (plast->num_zones != pi->num_zones ||
       ((plast->is_stretch_pool() || pi->is_stretch_pool()) &&
        lastmap->stretch_zones() != osdmap->stretch_zones())) {
     return true;
   }
+  // 按新旧映射成对传入成员、数量和恢复策略进行比较。
   return
     is_new_interval(old_acting_primary,
 		    new_acting_primary,
@@ -4937,6 +5283,7 @@ bool PastIntervals::is_new_interval(
 		    pgid);
 }
 
+// 映射改变对等前提时封存旧区间，估计其中是否可能发生写入。
 bool PastIntervals::check_new_interval(
   int old_acting_primary,
   int new_acting_primary,
@@ -5002,6 +5349,7 @@ bool PastIntervals::check_new_interval(
   //  do not change.
   ceph_assert(past_intervals);
   ceph_assert(past_intervals->past_intervals);
+  // 只有形成新区间才追加历史，否则保持原边界。
   if (is_new_interval(
 	old_acting_primary,
 	new_acting_primary,
@@ -5015,6 +5363,7 @@ bool PastIntervals::check_new_interval(
 	lastmap,
 	pgid)) {
     pg_interval_t i;
+    // 新映射生效前一个时期是旧区间的最后一个时期。
     i.first = same_interval_since;
     i.last = osdmap->get_epoch() - 1;
     ceph_assert(i.first <= i.last);
@@ -5024,6 +5373,7 @@ bool PastIntervals::check_new_interval(
     i.up_primary = old_up_primary;
 
     unsigned num_acting = 0;
+    // 空槽不能算作参与写入的实际成员。
     for (auto p = i.acting.cbegin(); p != i.acting.cend(); ++p)
       if (*p != CRUSH_ITEM_NONE)
 	++num_acting;
@@ -5031,8 +5381,10 @@ bool PastIntervals::check_new_interval(
     ceph_assert(lastmap->get_pools().count(pgid.pool()));
     const pg_pool_t& old_pg_pool = lastmap->get_pools().find(pgid.pool())->second;
     set<pg_shard_t> old_acting_shards;
+    // 使用旧池的编码类型还原当时的分片身份。
     old_pg_pool.convert_to_pg_shards(old_acting, &old_acting_shards);
 
+    // 旧集合须有主副本、满足写入门槛且能恢复数据，才可能进入读写状态。
     if (num_acting &&
 	i.primary != -1 &&
 	lastmap->acting_set_writeable(old_pg_pool, old_acting, out) &&
@@ -5042,6 +5394,7 @@ bool PastIntervals::check_new_interval(
 	     << " up_thru " << lastmap->get_up_thru(i.primary)
 	     << " up_from " << lastmap->get_up_from(i.primary)
 	     << " last_epoch_clean " << last_epoch_clean;
+      // 主副本的在线记录覆盖区间起点时，保留该区间作为潜在写入来源。
       if (lastmap->get_up_thru(i.primary) >= i.first &&
 	  lastmap->get_up_from(i.primary) <= i.first) {
 	i.maybe_went_rw = true;
@@ -5051,6 +5404,7 @@ bool PastIntervals::check_new_interval(
 	       << "-" << lastmap->get_up_thru(i.primary)
 	       << " includes interval"
                << std::endl;
+      // 在线记录不足时，区间内的干净时期也可作为曾经活跃的依据。
       } else if (last_epoch_clean >= i.first &&
 		 last_epoch_clean <= i.last) {
 	// If the last_epoch_clean is included in this interval, then
@@ -5076,10 +5430,12 @@ bool PastIntervals::check_new_interval(
                << std::endl;
       }
     } else {
+      // 连基本可写条件都不满足时无需保留写入约束。
       i.maybe_went_rw = false;
       if (out)
 	*out << __func__ << " " << i << " : acting set is too small" << std::endl;
     }
+    // 即使不能写入也要纳入历史范围与对象查找候选。
     past_intervals->past_intervals->add_interval(old_pg_pool.is_erasure(), i);
     return true;
   } else {
@@ -5088,10 +5444,12 @@ bool PastIntervals::check_new_interval(
 }
 
 // true if the given map affects the prior set
+// 判断映射变化是否使先前选定的对等探查和等待条件失效。
 bool PastIntervals::PriorSet::affected_by_map(
   const OSDMap &osdmap,
   const DoutPrefixProvider *dpp) const
 {
+  // 检查要探查的分片所在 OSD 是否新近下线。
   for (auto p = probe.begin(); p != probe.end(); ++p) {
     int o = p->osd;
 
@@ -5103,6 +5461,7 @@ bool PastIntervals::PriorSet::affected_by_map(
 
     // did a down osd in cur get (re)marked as lost?
     auto r = blocked_by.find(o);
+    // 对阻塞对等的成员还要核对它是否被删除或重新标为丢失。
     if (r != blocked_by.end()) {
       if (!osdmap.exists(o)) {
 	ldpp_dout(dpp, 10) << "affected_by_map osd." << o << " no longer exists" << dendl;
@@ -5116,6 +5475,7 @@ bool PastIntervals::PriorSet::affected_by_map(
   }
 
   // did someone in the prior down set go up?
+  // 遍历原先离线的成员，恢复上线和彻底移除都需要重新评估。
   for (auto p = down.cbegin(); p != down.cend(); ++p) {
     int o = *p;
 
@@ -5131,6 +5491,7 @@ bool PastIntervals::PriorSet::affected_by_map(
     }
     // did a down osd in down get (re)marked as lost?
     auto r = blocked_by.find(o);
+    // 仍然离线时也要比较阻塞成员的丢失标记时期。
     if (r != blocked_by.end()) {
       if (osdmap.get_info(o).lost_at != r->second) {
         ldpp_dout(dpp, 10) << "affected_by_map osd." << o << " (re)marked as lost" << dendl;
@@ -5144,6 +5505,7 @@ bool PastIntervals::PriorSet::affected_by_map(
 
 // -- pg_query_t --
 
+// 查询携带日志起始版本及历史，让对端按请求类型选取返回范围。
 void pg_query_t::encode(ceph::buffer::list &bl, uint64_t features) const {
   ENCODE_START(3, 3, bl);
   encode(type, bl);
@@ -5155,6 +5517,7 @@ void pg_query_t::encode(ceph::buffer::list &bl, uint64_t features) const {
   ENCODE_FINISH(bl);
 }
 
+// 还原查询边界、发送时期和收发分片以供对等流程使用。
 void pg_query_t::decode(ceph::buffer::list::const_iterator &bl) {
   DECODE_START(3, bl);
   decode(type, bl);
@@ -5203,6 +5566,7 @@ std::ostream& operator<<(std::ostream& out, const pg_query_t& q) {
 
 // -- pg_lease_t --
 
+// 读租约分别传递可读截止点、截止上界和租约间隔。
 void pg_lease_t::encode(bufferlist& bl) const
 {
   ENCODE_START(1, 1, bl);
@@ -5212,6 +5576,7 @@ void pg_lease_t::encode(bufferlist& bl) const
   ENCODE_FINISH(bl);
 }
 
+// 恢复读租约的两个时间边界和间隔，是否可读由接收方判断。
 void pg_lease_t::decode(bufferlist::const_iterator& p)
 {
   DECODE_START(1, p);
@@ -5247,6 +5612,7 @@ std::ostream& operator<<(std::ostream& out, const pg_lease_t& l) {
 
 // -- pg_lease_ack_t --
 
+// 租约确认只回传可读截止上界。
 void pg_lease_ack_t::encode(bufferlist& bl) const
 {
   ENCODE_START(1, 1, bl);
@@ -5254,6 +5620,7 @@ void pg_lease_ack_t::encode(bufferlist& bl) const
   ENCODE_FINISH(bl);
 }
 
+// 读回对端确认的上界供主副本跟踪租约。
 void pg_lease_ack_t::decode(bufferlist::const_iterator& p)
 {
   DECODE_START(1, p);
@@ -5279,6 +5646,7 @@ std::ostream& operator<<(std::ostream& out, const pg_lease_ack_t& l) {
   return out << "pg_lease_ack(ruub " << l.readable_until_ub << ")";
 }
 
+// 将续列游标和本页对象条目一起返回。
 void pg_ls_response_t::encode(ceph::buffer::list& bl) const {
   using ceph::encode;
   __u8 v = 1;
@@ -5287,6 +5655,7 @@ void pg_ls_response_t::encode(ceph::buffer::list& bl) const {
   encode(entries, bl);
 }
 
+// 校验唯一支持的版本后读取下一页游标及当前页条目。
 void pg_ls_response_t::decode(ceph::buffer::list::const_iterator& bl) {
   using ceph::decode;
   __u8 v;
@@ -5319,49 +5688,58 @@ std::list<pg_ls_response_t> pg_ls_response_t::generate_test_instances() {
 }
 
 // -- ObjectModDesc --
+// 依次解析修改描述中的独立记录，将每项回滚信息交给访问器。
 void ObjectModDesc::visit(Visitor *visitor) const
 {
   auto bp = bl.cbegin();
   try {
+    // 一个对象可累计多项修改，必须按各自记录边界推进游标。
     while (!bp.end()) {
       DECODE_START_UNCHECKED(max_required_version, bp);
       uint8_t code;
       decode(code, bp);
       switch (code) {
+      // 追加操作只需提供写入前的字节长度，供回滚时截短。
       case APPEND: {
 	uint64_t size;
 	decode(size, bp);
 	visitor->append(size);
 	break;
       }
+      // 属性旧值为空选项表示此前没有该属性，区别于值为空串。
       case SETATTRS: {
 	map<string, std::optional<ceph::buffer::list> > attrs;
 	decode(attrs, bp);
 	visitor->setattrs(attrs);
 	break;
       }
+      // 删除记录用版本定位保留的旧对象。
       case DELETE: {
 	version_t old_version;
 	decode(old_version, bp);
 	visitor->rmobject(old_version);
 	break;
       }
+      // 创建记录没有旧数据，访问器据此识别原先不存在的对象。
       case CREATE: {
 	visitor->create();
 	break;
       }
+      // 交给访问器的是修改前的快照成员集合。
       case UPDATE_SNAPS: {
 	set<snapid_t> snaps;
 	decode(snaps, bp);
 	visitor->update_snaps(snaps);
 	break;
       }
+      // 条件删除单独分派，允许访问器区别于确定发生的删除。
       case TRY_DELETE: {
 	version_t old_version;
 	decode(old_version, bp);
 	visitor->try_rmobject(old_version);
 	break;
       }
+      // 范围回滚需要旧数据所在的代次和待恢复的字节区间。
       case ROLLBACK_EXTENTS: {
 	vector<pair<uint64_t, uint64_t>> extents;
 	version_t gen;
@@ -5369,6 +5747,7 @@ void ObjectModDesc::visit(Visitor *visitor) const
 	vector<shard_id_set> shards;
 	decode(gen, bp);
 	decode(extents, bp);
+	// 老格式没有未填充对象的实际大小，用最大值避免额外截断。
 	if (struct_v < 3) {
 	  // Object size is used by optimized EC pools that do not pad objects to a
 	  // multiple of the strip size. Rollback clone operations for each shard
@@ -5381,9 +5760,11 @@ void ObjectModDesc::visit(Visitor *visitor) const
 	  decode(object_size, bp);
 	  decode(shards, bp);
 	}
+	// 将代次、区间、对象长度和分片范围作为一组交给回滚实现。
 	visitor->rollback_extents(gen, extents, object_size, shards);
 	break;
       }
+      // 纠删码映射更新还需传递清空标志、可选表头及有序修改。
       case EC_OMAP: {
         bool clear_omap;
         std::optional<ceph::buffer::list> omap_header;
@@ -5394,11 +5775,13 @@ void ObjectModDesc::visit(Visitor *visitor) const
         visitor->ec_omap(clear_omap, omap_header, omap_updates);
         break;
       }
+      // 未知操作无法安全解释后续载荷，直接中止。
       default:
 	ceph_abort_msg("Invalid rollback code");
       }
       DECODE_FINISH(bp);
     }
+  // 遍历中抛出的异常统一按无效编码中止，不能跳过一项继续回滚。
   } catch (...) {
     ceph_abort_msg("Invalid encoding");
   }
@@ -5461,13 +5844,16 @@ struct DumpVisitor : public ObjectModDesc::Visitor {
   }
 };
 
+// 每条修改记录以单字节操作码选择后续载荷布局。
 void ObjectModDesc::append_id(ModID id) {
   using ceph::encode;
   uint8_t _id(id);
   encode(_id, bl);
 }
 
+// 在追加数据之前记录原长度，供本地回滚使用。
 void ObjectModDesc::append(uint64_t old_size) {
+  // 已失去本地回滚能力或信息已收齐时不再追加旧长度。
   if (!can_local_rollback || rollback_info_completed) {
     return;
   }
@@ -5477,7 +5863,9 @@ void ObjectModDesc::append(uint64_t old_size) {
   ENCODE_FINISH(bl);
 }
 
+// 保存被覆盖属性原本的存在状态和内容。
 void ObjectModDesc::setattrs(std::map<std::string, std::optional<ceph::buffer::list>> &old_attrs) {
+  // 仅在仍需补充回滚信息时保留旧属性。
   if (!can_local_rollback || rollback_info_completed) {
     return;
   }
@@ -5487,7 +5875,9 @@ void ObjectModDesc::setattrs(std::map<std::string, std::optional<ceph::buffer::l
   ENCODE_FINISH(bl);
 }
 
+// 记录可恢复的删除版本，返回本次是否写入删除描述。
 bool ObjectModDesc::rmobject(version_t deletion_version) {
+  // 无法回滚或已有完整描述时返回假，调用方无需再为此记录保留旧对象。
   if (!can_local_rollback || rollback_info_completed) {
     return false;
   }
@@ -5495,12 +5885,15 @@ bool ObjectModDesc::rmobject(version_t deletion_version) {
   append_id(DELETE);
   encode(deletion_version, bl);
   ENCODE_FINISH(bl);
+  // 删除已界定原对象的恢复来源，后续普通修改不能继续追加描述。
   rollback_info_completed = true;
   return true;
 }
 
+// 保存纠删码对象的映射修改序列及可选表头。
 void ObjectModDesc::ec_omap(bool clear_omap, std::optional<ceph::buffer::list> omap_header,
                             std::vector<std::pair<OmapUpdateType, ceph::buffer::list>> &omap_updates) {
+  // 这里只检查能否本地回滚，普通描述已收齐也可追加映射信息。
   if(!can_local_rollback) {
     return;
   }
@@ -5512,7 +5905,9 @@ void ObjectModDesc::ec_omap(bool clear_omap, std::optional<ceph::buffer::list> o
   ENCODE_FINISH(bl);
 }
 
+// 用独立操作码记录可能发生的删除，保留相应版本。
 bool ObjectModDesc::try_rmobject(version_t deletion_version) {
+  // 不能再接收回滚信息时不生成条件删除记录。
   if (!can_local_rollback || rollback_info_completed) {
     return false;
   }
@@ -5520,11 +5915,14 @@ bool ObjectModDesc::try_rmobject(version_t deletion_version) {
   append_id(TRY_DELETE);
   encode(deletion_version, bl);
   ENCODE_FINISH(bl);
+  // 成功写入条件删除后同样封闭普通修改描述。
   rollback_info_completed = true;
   return true;
 }
 
+// 标出修改前没有对象，回滚无需还原旧内容。
 void ObjectModDesc::create() {
+  // 已有完整记录时不能用创建标记覆盖先前的恢复依据。
   if (!can_local_rollback || rollback_info_completed) {
     return;
   }
@@ -5534,7 +5932,9 @@ void ObjectModDesc::create() {
   ENCODE_FINISH(bl);
 }
 
+// 保存更新前对象所属的快照集合。
 void ObjectModDesc::update_snaps(const std::set<snapid_t> &old_snaps) {
+  // 只为尚未收齐信息的可回滚操作保留旧集合。
   if (!can_local_rollback || rollback_info_completed) {
     return;
   }
@@ -5544,12 +5944,15 @@ void ObjectModDesc::update_snaps(const std::set<snapid_t> &old_snaps) {
   ENCODE_FINISH(bl);
 }
 
+// 记录精确对象长度和分片范围，供未按条带填充的对象回滚。
 void ObjectModDesc::rollback_extents(const version_t gen,
 				     const std::vector<std::pair<uint64_t, uint64_t>> &extents,
 				     const uint64_t object_size,
 				     const std::vector<shard_id_set> &shards) {
+  // 范围回滚要求仍可追加描述，违反前提时直接触发断言。
   ceph_assert(can_local_rollback);
   ceph_assert(!rollback_info_completed);
+  // 范围操作要求外层至少为第二版，内部第三版另带长度和分片。
   if (max_required_version < 2) {
     max_required_version = 2;
   }
@@ -5562,11 +5965,14 @@ void ObjectModDesc::rollback_extents(const version_t gen,
   ENCODE_FINISH(bl);
 }
 
+// 旧式范围记录只包含保存旧数据的代次及区间。
 void ObjectModDesc::rollback_extents(
    const version_t gen,
    const std::vector<std::pair<uint64_t, uint64_t>> &extents) {
+  // 调用方必须事先保证允许本地回滚且描述尚未封闭。
   ceph_assert(can_local_rollback);
   ceph_assert(!rollback_info_completed);
+  // 提高最低读取版本，防止只理解基础操作的读端误读范围记录。
   if (max_required_version < 2) {
     max_required_version = 2;
   }
@@ -5614,6 +6020,7 @@ list<ObjectModDesc> ObjectModDesc::generate_test_instances()
   return o;
 }
 
+// 按内部操作要求的最低版本封装回滚能力、完成标志和记录流。
 void ObjectModDesc::encode(ceph::buffer::list &_bl) const
 {
   ENCODE_START(max_required_version, max_required_version, _bl);
@@ -5622,6 +6029,7 @@ void ObjectModDesc::encode(ceph::buffer::list &_bl) const
   encode(bl, _bl);
   ENCODE_FINISH(_bl);
 }
+// 恢复回滚状态并保留内部记录流，具体操作留到访问时解析。
 void ObjectModDesc::decode(ceph::buffer::list::const_iterator &_bl)
 {
   DECODE_START(2, _bl);
@@ -5630,22 +6038,27 @@ void ObjectModDesc::decode(ceph::buffer::list::const_iterator &_bl)
   decode(rollback_info_completed, _bl);
   decode(bl, _bl);
   // ensure bl does not pin a larger ceph::buffer in memory
+  // 重整缓冲区并将长期保留的描述计入 PG 日志内存池。
   bl.rebuild();
   bl.reassign_to_mempool(mempool::mempool_osd_pglog);
   DECODE_FINISH(_bl);
 }
 
+// 设置干净区间数量上限，已有区间在后续裁剪时才受影响。
 void ObjectCleanRegions::set_max_num_intervals(uint32_t num)
 {
   max_num_intervals = num;
 }
 
+// 超过上限时舍弃最短的干净区间，宁可多恢复数据也不漏掉修改。
 void ObjectCleanRegions::trim()
 {
+  // 每次删除后重新检查数量，直到剩余区间满足限制。
   while(clean_offsets.num_intervals() > max_num_intervals) {
     typename interval_set<uint64_t>::iterator shortest_interval = clean_offsets.begin();
     if (shortest_interval == clean_offsets.end())
       break;
+    // 遍历当前区间找出最短者，等长时保留先选中的候选。
     for (typename interval_set<uint64_t>::iterator it = clean_offsets.begin();
         it != clean_offsets.end();
         ++it) {
@@ -5656,37 +6069,47 @@ void ObjectCleanRegions::trim()
   }
 }
 
+// 合并多次修改时只保留双方都能确认干净的部分。
 void ObjectCleanRegions::merge(const ObjectCleanRegions &other)
 {
   clean_offsets.intersection_of(other.clean_offsets);
+  // 两份记录都未改动映射时才允许复用原映射。
   clean_omap = clean_omap && other.clean_omap;
+  // 求交可能把长区间切碎，需要重新限制区间数。
   trim();
 }
 
+// 从可复用范围中排除从指定字节偏移开始的修改长度。
 void ObjectCleanRegions::mark_data_region_dirty(uint64_t offset, uint64_t len)
 {
   interval_set<uint64_t> clean_region;
+  // 先构造本次写入范围的补集，再与旧集合求交以保留既有脏区。
   clean_region.insert(0, (uint64_t)-1);
   clean_region.erase(offset, len);
   clean_offsets.intersection_of(clean_region);
+  // 写入可能将一个连续范围分成两段，需再次裁剪。
   trim();
 }
 
+// 只有整个请求范围都包含在干净集合中才可跳过恢复。
 bool ObjectCleanRegions::is_clean_region(uint64_t offset, uint64_t len) const
 {
   return clean_offsets.contains(offset, len);
 }
 
+// 单独使映射失效，不改变数据区间。
 void ObjectCleanRegions::mark_omap_dirty()
 {
   clean_omap = false;
 }
 
+// 标记对象为新建，恢复时不能假设目标已有旧对象。
 void ObjectCleanRegions::mark_object_new()
 {
   new_object = true;
 }
 
+// 缺少可靠的增量依据时同时放弃数据、映射和旧对象存在性假设。
 void ObjectCleanRegions::mark_fully_dirty()
 {
   mark_data_region_dirty(0, (uint64_t)-1);
@@ -5694,6 +6117,7 @@ void ObjectCleanRegions::mark_fully_dirty()
   mark_object_new();
 }
 
+// 在表示的整个偏移空间内取补集，结果尚未按实际对象大小裁切。
 interval_set<uint64_t> ObjectCleanRegions::get_dirty_regions() const
 {
    interval_set<uint64_t> dirty_region;
@@ -5702,16 +6126,19 @@ interval_set<uint64_t> ObjectCleanRegions::get_dirty_regions() const
    return dirty_region;
 }
 
+// 将内部可复用标志反转为是否需要恢复映射。
 bool ObjectCleanRegions::omap_is_dirty() const
 {
   return !clean_omap;
 }
 
+// 依据新建标志判断能否假定旧对象存在，这里不查询存储。
 bool ObjectCleanRegions::object_is_exist() const
 {
   return !new_object;
 }
 
+// 将可复用的字节范围、映射状态和对象新建标志一起保存。
 void ObjectCleanRegions::encode(bufferlist &bl) const
 {
   ENCODE_START(1, 1, bl);
@@ -5722,6 +6149,7 @@ void ObjectCleanRegions::encode(bufferlist &bl) const
   ENCODE_FINISH(bl);
 }
 
+// 直接还原记录中的干净范围及两个独立标志。
 void ObjectCleanRegions::decode(bufferlist::const_iterator &bl)
 {
   DECODE_START(1, bl);
@@ -5765,12 +6193,14 @@ ostream& operator<<(ostream& out, const ObjectCleanRegions& ocr)
 
 // -- pg_log_op_return_item_t --
 
+// 为重复请求保存单个子操作的返回值和输出字节。
 void pg_log_op_return_item_t::encode(ceph::buffer::list& p) const {
   using ceph::encode;
   encode(rval, p);
   encode(bl, p);
 }
 
+// 恢复一个子操作结果，外层向量维持原请求顺序。
 void pg_log_op_return_item_t::decode(ceph::buffer::list::const_iterator& p) {
   using ceph::decode;
   decode(rval, p);
@@ -5788,21 +6218,26 @@ std::ostream& operator<<(std::ostream& out, const pg_log_op_return_item_t& i) {
 
 // -- pg_log_entry_t --
 
+// 普通日志键取内部 PG 版本，按请求号查重另由日志索引完成。
 string pg_log_entry_t::get_key_name() const
 {
   return version.get_key_name();
 }
 
+// 为单条持久化日志封装原始载荷及其校验值。
 void pg_log_entry_t::encode_with_checksum(ceph::buffer::list& bl) const
 {
   using ceph::encode;
   ceph::buffer::list ebl(sizeof(*this)*2);
+  // 先完整编码到独立缓冲区，防止把目标缓冲区已有内容算入校验。
   this->encode(ebl);
+  // 校验只覆盖条目本身，不包括外层长度和随后写入的校验值。
   __u32 crc = ebl.crc32c(0);
   encode(ebl, bl);
   encode(crc, bl);
 }
 
+// 读取带校验的日志记录，验证通过后才解析对象和版本字段。
 void pg_log_entry_t::decode_with_checksum(ceph::buffer::list::const_iterator& p)
 {
   using ceph::decode;
@@ -5810,17 +6245,22 @@ void pg_log_entry_t::decode_with_checksum(ceph::buffer::list::const_iterator& p)
   decode(bl, p);
   __u32 crc;
   decode(crc, p);
+  // 校验不符直接抛出损坏输入异常，不能把该条目用作去重依据。
   if (crc != bl.crc32c(0))
     throw ceph::buffer::malformed_input("bad checksum on pg_log_entry_t");
   auto q = bl.cbegin();
+  // 在已验证的载荷内单独推进解码游标。
   this->decode(q);
 }
 
+// 用一条日志关联对象变更、内部版本、原请求及可重放的回复。
 void pg_log_entry_t::encode(ceph::buffer::list &bl) const
 {
   ENCODE_START(15, 4, bl);
+  // 操作类型决定后续版本和返回码槽位，对象标识确定变更作用的对象。
   encode(op, bl);
   encode(soid, bl);
+  // 这个版本用于排序和等待提交，能查到记录本身不能证明写入已提交。
   encode(version, bl);
 
   /**
@@ -5830,37 +6270,50 @@ void pg_log_entry_t::encode(ceph::buffer::list &bl) const
    * allow older code to decode reverting_to
    * into prior_version as expected.
    */
+  // 丢失回退操作把目标版本放在旧读端预期的前版槽位。
   if (op == LOST_REVERT)
     encode(reverting_to, bl);
   else
     encode(prior_version, bl);
 
+  // 请求号供主 PG 识别重投，同一对象的不同写入可有不同请求号。
   encode(reqid, bl);
   encode(mtime, bl);
+  // 回退操作额外保存真正的前一版本，避免与回退目标混淆。
   if (op == LOST_REVERT)
     encode(prior_version, bl);
   encode(snaps, bl);
+  // 用户可见版本独立于内部版本，重复回复需要保留原值。
   encode(user_version, bl);
+  // 回滚描述用于恢复旧状态，附带请求列表则扩展可查重的请求范围。
   encode(mod_desc, bl);
   encode(extra_reqids, bl);
+  // 错误日志沿用较早的返回码槽位，后面不能再写一次。
   if (op == ERROR)
     encode(return_code, bl);
+  // 附带请求非空才写按列表下标关联的返回码。
   if (!extra_reqids.empty())
     encode(extra_reqid_return_codes, bl);
+  // 保留仍可复用的区域，供缺失对象增量恢复。
   encode(clean_regions, bl);
+  // 普通操作的整体结果放在干净区间之后。
   if (op != ERROR)
     encode(return_code, bl);
+  // 分项结果按原请求顺序编码，使允许返回向量的重试能复用输出。
   encode(op_returns, bl);
+  // 记录本次写入涉及的分片并保留后续空集合槽位。
   encode(written_shards, bl);
   shard_id_set unused;
   encode(unused, bl);
   ENCODE_FINISH(bl);
 }
 
+// 按历史布局恢复日志，缺失恢复依据时采用保守策略。
 void pg_log_entry_t::decode(ceph::buffer::list::const_iterator &bl)
 {
   DECODE_START_LEGACY_COMPAT_LEN(15, 4, 4, bl);
   decode(op, bl);
+  // 最早的对象标识只提供名称和快照，无法直接用于哈希定位。
   if (struct_v < 2) {
     sobject_t old_soid;
     decode(old_soid, bl);
@@ -5870,21 +6323,26 @@ void pg_log_entry_t::decode(ceph::buffer::list::const_iterator &bl)
   } else {
     decode(soid, bl);
   }
+  // 第三版以前的哈希即使存在也不能作为可靠路由依据。
   if (struct_v < 3)
     invalid_hash = true;
   decode(version, bl);
 
+  // 第六版起回退操作把首个历史版本解释为回退目标。
   if (struct_v >= 6 && op == LOST_REVERT)
     decode(reverting_to, bl);
   else
     decode(prior_version, bl);
 
+  // 请求号对应原始操作，重试匹配时无需重新解释对象内容。
   decode(reqid, bl);
 
   decode(mtime, bl);
+  // 第五版之前的池标识需要外层补全。
   if (struct_v < 5)
     invalid_pool = true;
 
+  // 新版另读原先版本，旧版只能复用唯一保存的历史版本。
   if (op == LOST_REVERT) {
     if (struct_v >= 6) {
       decode(prior_version, bl);
@@ -5892,39 +6350,51 @@ void pg_log_entry_t::decode(ceph::buffer::list::const_iterator &bl)
       reverting_to = prior_version;
     }
   }
+  // 旧版只有克隆操作带快照载荷，其他操作不能多读这一段。
   if (struct_v >= 7 ||  // for v >= 7, this is for all ops.
       op == CLONE) {    // for v < 7, it's only present for CLONE.
     decode(snaps, bl);
     // ensure snaps does not pin a larger ceph::buffer in memory
+    // 将长期持有的快照数据整理后计入 PG 日志内存池。
     snaps.rebuild();
     snaps.reassign_to_mempool(mempool::mempool_osd_pglog);
   }
 
+  // 缺少独立用户版本时借用内部版本的序号部分。
   if (struct_v >= 8)
     decode(user_version, bl);
   else
     user_version = version.version;
 
+  // 没有修改描述的历史记录无法据此执行本地回滚。
   if (struct_v >= 9)
     decode(mod_desc, bl);
   else
     mod_desc.mark_unrollbackable();
+  // 第十版开始保留附带请求号及其用户版本。
   if (struct_v >= 10)
     decode(extra_reqids, bl);
+  // 错误条目只从旧位置恢复返回码。
   if (struct_v >= 11 && op == ERROR)
     decode(return_code, bl);
+  // 附带返回码同时依赖版本和非空请求列表，顺序须与编码端一致。
   if (struct_v >= 12 && !extra_reqids.empty())
     decode(extra_reqid_return_codes, bl);
+  // 旧记录没有干净区域证明，恢复时按整个对象失效处理。
   if (struct_v >= 13)
     decode(clean_regions, bl);
   else
     clean_regions.mark_fully_dirty();
+  // 第十四版补齐普通操作的返回码及所有操作的分项结果。
   if (struct_v >= 14) {
+    // 错误条目已经读过整体返回码，直接进入分项结果。
     if (op != ERROR) {
       decode(return_code, bl);
     }
+    // 允许返回分项结果的请求可据此复原各子操作的返回值和数据。
     decode(op_returns, bl);
   }
+  // 第十五版增加写入分片集合，后面的保留集合也要消费。
   if (struct_v >= 15) {
     decode(written_shards, bl);
     shard_id_set unused;
@@ -6039,34 +6509,42 @@ std::string pg_log_entry_t::fmt_print() const
 
 // -- pg_log_dup_t --
 
+// 精简去重键在定长版本前加独立前缀，与普通日志键分开排序。
 std::string pg_log_dup_t::get_key_name() const
 {
   static const char prefix[] = "dup_";
   std::string key(36, ' ');
   memcpy(&key[0], prefix, 4);
+  // 复用相同的时期和序号宽度，使前缀内仍按版本排列。
   version.get_key_name(&key[4]);
   key.resize(35); // remove the null terminator
   return key;
 }
 
+// 普通日志裁剪后用精简记录保留识别重试和重建回复所需的信息。
 void pg_log_dup_t::encode(ceph::buffer::list &bl) const
 {
   ENCODE_START(2, 1, bl);
+  // 请求号用于匹配，内部版本用于等待，用户版本用于原样应答。
   encode(reqid, bl);
   encode(version, bl);
   encode(user_version, bl);
+  // 整体返回码与各子操作输出分别保存，失败结果也可以被重放。
   encode(return_code, bl);
   encode(op_returns, bl);
   ENCODE_FINISH(bl);
 }
 
+// 还原去重索引所需的请求号和命中后应返回的历史结果。
 void pg_log_dup_t::decode(ceph::buffer::list::const_iterator &bl)
 {
   DECODE_START(2, bl);
   decode(reqid, bl);
+  // 内部版本供主 PG 判断提交进度，用户版本用于构造回复。
   decode(version, bl);
   decode(user_version, bl);
   decode(return_code, bl);
+  // 第一版没有分项结果向量，只能读到整体返回码。
   if (struct_v >= 2) {
     decode(op_returns, bl);
   }
@@ -6152,42 +6630,51 @@ void pg_log_t::filter_log(spg_t import_pgid, const OSDMap &curmap,
   }
 }
 
+// 将日志边界、普通记录、回滚水位和精简去重记录一起传输。
 void pg_log_t::encode(ceph::buffer::list& bl) const
 {
   ENCODE_START(7, 3, bl);
+  // 普通日志覆盖尾界之后到头版本为止的变更，精简记录可早于该范围。
   encode(head, bl);
   encode(tail, bl);
   encode(log, bl);
+  // 可回滚到的位置与回滚信息已裁剪到的位置分别记录。
   encode(can_rollback_to, bl);
   encode(rollback_info_trimmed_to, bl);
   encode(dups, bl);
   ENCODE_FINISH(bl);
 }
  
+// 兼容旧 PG 日志的额外字段和缺失的池号。
 void pg_log_t::decode(ceph::buffer::list::const_iterator &bl, int64_t pool)
 {
   DECODE_START_LEGACY_COMPAT_LEN(7, 3, 3, bl);
   decode(head, bl);
   decode(tail, bl);
+  // 早期积压日志标志已废弃，仍须读过才能定位条目列表。
   if (struct_v < 2) {
     bool backlog;
     decode(backlog, bl);
   }
   decode(log, bl);
+  // 第五版才显式携带可回滚边界。
   if (struct_v >= 5)
     decode(can_rollback_to, bl);
 
+  // 缺少回滚信息裁剪水位时以日志尾界为准。
   if (struct_v >= 6)
     decode(rollback_info_trimmed_to, bl);
   else
     rollback_info_trimmed_to = tail;
 
+  // 第七版起单独传递被裁剪条目的去重结果。
   if (struct_v >= 7)
     decode(dups, bl);
 
   DECODE_FINISH(bl);
 
   // handle hobject_t format change
+  // 老格式仅为缺池号的普通对象补入外层池号，保留最大对象哨兵。
   if (struct_v < 4) {
     for (auto i = log.begin(); i != log.end(); ++i) {
       if (!i->soid.is_max() && i->soid.pool == -1)
@@ -6231,46 +6718,58 @@ list<pg_log_t> pg_log_t::generate_test_instances()
   return o;
 }
 
+// 复制日志后按目标头版本补齐保留窗口内的去重记录。
 static void _handle_dups(CephContext* cct, pg_log_t &target, const pg_log_t &other, unsigned maxdups)
 {
+  // 按版本序号计算含下界的窗口，头部不足窗口宽度时避免无符号下溢。
   auto earliest_dup_version =
 	        target.head.version < maxdups ? 0u : target.head.version - maxdups + 1;
   lgeneric_subdout(cct, osd, 20) << __func__ << " earliest_dup_version "
 				 << earliest_dup_version << dendl;
 
+  // 先复制源日志中已经精简且仍落在窗口内的记录。
   for (auto d = other.dups.cbegin(); d != other.dups.cend(); ++d) {
     if (d->version.version >= earliest_dup_version) {
       lgeneric_subdout(cct, osd, 20)
 	      << "copy_up_to/copy_after copy dup version "
 	      << d->version << dendl;
+      // 已有精简记录直接复制，保留原返回码及分项结果。
       target.dups.push_back(pg_log_dup_t(*d));
     }
   }
 
+  // 再从旧到新检查未随普通日志复制的前缀。
   for (auto i = other.log.cbegin(); i != other.log.cend(); ++i) {
     ceph_assert(i->version > other.tail);
+    // 超过目标尾界的条目已经作为普通日志保留，无需再转成去重记录。
     if (i->version > target.tail)
       break;
+    // 仅为仍在窗口内的旧条目提取原请求及回复。
     if (i->version.version >= earliest_dup_version) {
       lgeneric_subdout(cct, osd, 20)
 		<< "copy_up_to/copy_after copy dup from log version "
 		<< i->version << dendl;
+      // 转换保留主请求号、两种版本和返回结果，不再保存对象修改描述。
       target.dups.push_back(pg_log_dup_t(*i));
     }
   }
 }
 
 
+// 复制严格晚于指定版本的日志后缀，并保留有限的更早去重信息。
 void pg_log_t::copy_after(CephContext* cct, const pg_log_t &other, eversion_t v)
 {
+  // 先沿用源回滚边界和日志范围，遇到截断点再收紧尾界。
   can_rollback_to = other.can_rollback_to;
   head = other.head;
   tail = other.tail;
   lgeneric_subdout(cct, osd, 20) << __func__ << " v " << v
 				 << " dups.size()=" << dups.size()
 				 << " other.dups.size()=" << other.dups.size() << dendl;
+  // 从最新条目逆向扫描，头插使结果仍按版本递增。
   for (auto i = other.log.crbegin(); i != other.log.crend(); ++i) {
     ceph_assert(i->version > other.tail);
+    // 首个不晚于请求边界的版本只作为尾界，不进入普通日志。
     if (i->version <= v) {
       // make tail accurate.
       tail = i->version;
@@ -6279,12 +6778,14 @@ void pg_log_t::copy_after(CephContext* cct, const pg_log_t &other, eversion_t v)
     lgeneric_subdout(cct, osd, 20) << __func__ << " copy log version " << i->version << dendl;
     log.push_front(*i);
   }
+  // 按已确定的目标尾界补齐去重窗口，避免重试依赖完整旧日志。
   _handle_dups(cct, *this, other, cct->_conf->osd_pg_log_dups_tracked);
   lgeneric_subdout(cct, osd, 20) << __func__ << " END v " << v
 				 << " dups.size()=" << dups.size()
 				 << " other.dups.size()=" << other.dups.size() << dendl;
 }
 
+// 复制最近至多指定条数的普通日志，去重窗口另行计算。
 void pg_log_t::copy_up_to(CephContext* cct, const pg_log_t &other, int max)
 {
   can_rollback_to = other.can_rollback_to;
@@ -6294,8 +6795,10 @@ void pg_log_t::copy_up_to(CephContext* cct, const pg_log_t &other, int max)
   lgeneric_subdout(cct, osd, 20) << __func__ << " max " << max
 				<< " dups.size()=" << dups.size()
 				<< " other.dups.size()=" << other.dups.size() << dendl;
+  // 逆序选取最新记录，保留源日志的正向排列。
   for (auto i = other.log.crbegin(); i != other.log.crend(); ++i) {
     ceph_assert(i->version > other.tail);
+    // 达到数量限制后把首个未选中的版本设为排他尾界。
     if (n++ >= max) {
       tail = i->version;
       break;
@@ -6303,6 +6806,7 @@ void pg_log_t::copy_up_to(CephContext* cct, const pg_log_t &other, int max)
     lgeneric_subdout(cct, osd, 20) << __func__ << " copy log version " << i->version << dendl;
     log.push_front(*i);
   }
+  // 即使普通条数限制为零，仍按配置决定要带走的历史回复。
   _handle_dups(cct, *this, other, cct->_conf->osd_pg_log_dups_tracked);
   lgeneric_subdout(cct, osd, 20) << __func__ << " END max " << max
 				 << " dups.size()=" << dups.size()
@@ -6329,19 +6833,23 @@ std::ostream& operator<<(std::ostream& out, const pg_log_t& log)
 
 // -- pg_missing_item -
 
+// 按对端能力选择是否在缺失项中附带可复用区域。
 void pg_missing_item::encode(ceph::buffer::list& bl, uint64_t features) const {
   using ceph::encode;
   if (HAVE_FEATURE(features, SERVER_OCTOPUS)) {
     // encoding a zeroed eversion_t to differentiate between OSD_RECOVERY_DELETES、
     // SERVER_OCTOPUS and legacy unversioned encoding - a need value of 0'0 is not
     // possible. This can be replaced with the legacy encoding
+    // 新布局在空版本后再写全一哨兵，实际所需版本随其后。
     encode(eversion_t(), bl);
     encode(eversion_t(-1, -1), bl);
+    // 所需版本标明恢复目标，已有版本描述本地可以利用的起点。
     encode(need, bl);
     encode(have, bl);   
     encode(static_cast<uint8_t>(flags), bl);
     encode(clean_regions, bl);
   } else {
+    // 旧布局第二个版本直接表示恢复目标，不带干净区域。
     encode(eversion_t(), bl);
     encode(need, bl);
     encode(have, bl);
@@ -6349,11 +6857,13 @@ void pg_missing_item::encode(ceph::buffer::list& bl, uint64_t features) const {
   }
 }
 
+// 通过第二个版本槽位识别缺失记录布局。
 void pg_missing_item::decode(ceph::buffer::list::const_iterator& bl) {
   using ceph::decode;
   eversion_t e, l;
   decode(e, bl);
   decode(l, bl);
+  // 遇到扩展标记后才读取所需版本、已有版本和可复用区域。
   if(l == eversion_t(-1, -1)) {
     // support all
     decode(need, bl);
@@ -6364,11 +6874,13 @@ void pg_missing_item::decode(ceph::buffer::list::const_iterator& bl) {
     decode(clean_regions, bl);
   } else {
     // support OSD_RECOVERY_DELETES
+    // 老布局已读到所需版本，接下来只需消费已有版本和标志。
     need = l;
     decode(have, bl);
     uint8_t f;
     decode(f, bl);
     flags = static_cast<missing_flags_t>(f); 
+    // 没有区间信息就不能假设目标保留了任何干净数据。
     clean_regions.mark_fully_dirty();
   }
 }
@@ -6433,6 +6945,7 @@ std::list<pg_nls_response_template<librados::ListObjectImpl>> pg_nls_response_te
 
 // -- pg_missing_set -
 
+// 序列化按对象索引的缺失表，并标明其中是否可能包含删除。
 template <bool TrackChanges>
 void pg_missing_set<TrackChanges>::encode(ceph::buffer::list &bl, uint64_t features) const {
   ENCODE_START(5, 2, bl)
@@ -6441,17 +6954,22 @@ void pg_missing_set<TrackChanges>::encode(ceph::buffer::list &bl, uint64_t featu
   ENCODE_FINISH(bl);
 }
 
+// 替换缺失表时跟踪受影响对象，并按所需版本建立反向索引。
 template <bool TrackChanges>
 void pg_missing_set<TrackChanges>::decode(ceph::buffer::list::const_iterator &bl, int64_t pool) {
+  // 先登记旧键，让本次消失的对象也能被变更跟踪器发现。
   for (auto const &i: missing)
     tracker.changed(i.first);
   DECODE_START_LEGACY_COMPAT_LEN(5, 2, 2, bl);
   decode(missing, bl);
+  // 第四版起才明确标识删除也可能进入缺失集合。
   if (struct_v >= 4) {
+    // 此标志允许缺失表表示尚未应用的删除，不能将所有缺项都解释为需要复制数据。
     decode(may_include_deletes, bl);
   }
   DECODE_FINISH(bl);
 
+  // 旧键缺少池号时需重新插入，因为有序映射的键不能原地修改。
   if (struct_v < 3) {
     // Handle hobject_t upgrade
     std::map<hobject_t, item> tmp;
@@ -6459,24 +6977,29 @@ void pg_missing_set<TrackChanges>::decode(ceph::buffer::list::const_iterator &bl
            missing.begin();
          i != missing.end();
       ) {
+      // 只修复缺失池号的普通对象，跳过最大对象哨兵。
       if (!i->first.is_max() && i->first.pool == -1) {
         hobject_t to_insert(i->first);
         to_insert.pool = pool;
         tmp[to_insert] = i->second;
+        // 先推进迭代器再删除旧键，避免遍历时访问失效位置。
         missing.erase(i++);
       } else {
         ++i;
       }
     }
+    // 扫描结束后统一放回修正过的键。
     missing.insert(tmp.begin(), tmp.end());
   }
 
+  // 使用最终对象标识建立从所需版本到缺失对象的反向查找。
   for (std::map<hobject_t,item>::iterator it =
          missing.begin();
        it != missing.end();
        ++it) {
     rmissing_insert(it->second.need, it->first);
   }
+  // 再登记新表全部键，覆盖新增和内容变化的对象。
   for (auto const &i: missing)
     tracker.changed(i.first);
 }
@@ -6500,6 +7023,7 @@ template class pg_missing_set<true>;
 
 // -- object_copy_cursor_t --
 
+// 记录分段复制的属性完成标志、数据字节偏移和映射键位置。
 void object_copy_cursor_t::encode(ceph::buffer::list& bl) const
 {
   ENCODE_START(1, 1, bl);
@@ -6511,6 +7035,7 @@ void object_copy_cursor_t::encode(ceph::buffer::list& bl) const
   ENCODE_FINISH(bl);
 }
 
+// 恢复各部分的独立游标，不能仅由数据复制完成推断整个对象完成。
 void object_copy_cursor_t::decode(ceph::buffer::list::const_iterator &bl)
 {
   DECODE_START(1, bl);
@@ -6551,6 +7076,7 @@ list<object_copy_cursor_t> object_copy_cursor_t::generate_test_instances()
 
 // -- object_copy_data_t --
 
+// 将本轮复制载荷与续传位置及对象元数据一起编码。
 void object_copy_data_t::encode(ceph::buffer::list& bl, uint64_t features) const
 {
   ENCODE_START(9, 5, bl);
@@ -6559,6 +7085,7 @@ void object_copy_data_t::encode(ceph::buffer::list& bl, uint64_t features) const
   encode(attrs, bl);
   encode(data, bl);
   encode(omap_data, bl);
+  // 游标描述本批之后的复制进度，映射表头独立于键值载荷。
   encode(cursor, bl);
   encode(omap_header, bl);
   encode(snaps, bl);
@@ -6566,17 +7093,21 @@ void object_copy_data_t::encode(ceph::buffer::list& bl, uint64_t features) const
   encode(flags, bl);
   encode(data_digest, bl);
   encode(omap_digest, bl);
+  // 保留历史请求、截断边界和对应结果，供目标端接续对象状态。
   encode(reqids, bl);
   encode(truncate_seq, bl);
   encode(truncate_size, bl);
   encode(reqid_return_codes, bl);
+  // 观察者地址也需遵循对端支持的编码特性。
   encode(watchers, bl, features);
   ENCODE_FINISH(bl);
 }
 
+// 统一读取旧式映射容器和新版已编码的复制载荷。
 void object_copy_data_t::decode(ceph::buffer::list::const_iterator& bl)
 {
   DECODE_START(9, bl);
+  // 第五版以前还需消费废弃分类并转换原始映射表。
   if (struct_v < 5) {
     // old
     decode(size, bl);
@@ -6590,22 +7121,27 @@ void object_copy_data_t::decode(ceph::buffer::list::const_iterator& bl)
     {
       map<string,ceph::buffer::list> omap;
       decode(omap, bl);
+      // 先清空目标缓冲区，旧映射为空时不生成额外内容。
       omap_data.clear();
       if (!omap.empty()) {
 	using ceph::encode;
+	// 把旧键值表重新编码为当前复制流程接收的字节流。
 	encode(omap, omap_data);
       }
     }
     decode(cursor, bl);
+    // 映射表头和快照信息分别从第二版和第三版开始提供。
     if (struct_v >= 2)
       decode(omap_header, bl);
     if (struct_v >= 3) {
       decode(snaps, bl);
       decode(snap_seq, bl);
     } else {
+      // 缺少快照信息时清空列表并归零序号。
       snaps.clear();
       snap_seq = 0;
     }
+    // 第四版开始同时提供标志和两类摘要。
     if (struct_v >= 4) {
       decode(flags, bl);
       decode(data_digest, bl);
@@ -6617,6 +7153,7 @@ void object_copy_data_t::decode(ceph::buffer::list::const_iterator& bl)
     decode(mtime, bl);
     decode(attrs, bl);
     decode(data, bl);
+    // 新布局直接保留已编码的映射数据，无需逐键转换。
     decode(omap_data, bl);
     decode(cursor, bl);
     decode(omap_header, bl);
@@ -6627,16 +7164,20 @@ void object_copy_data_t::decode(ceph::buffer::list::const_iterator& bl)
       decode(data_digest, bl);
       decode(omap_digest, bl);
     }
+    // 第六版增加可随对象复制的请求历史。
     if (struct_v >= 6) {
       decode(reqids, bl);
     }
+    // 第七版增加截断序号及对应字节边界。
     if (struct_v >= 7) {
       decode(truncate_seq, bl);
       decode(truncate_size, bl);
     }
+    // 第八版起可恢复历史请求各自的返回码。
     if (struct_v >= 8) {
       decode(reqid_return_codes, bl);
     }
+    // 第九版以前的这一分支清空观察者，避免沿用其他对象的订阅。
     if (struct_v >= 9) {
       decode(watchers,bl);
     } else {
@@ -6740,6 +7281,7 @@ void object_copy_data_t::dump(Formatter *f) const
 
 // -- pg_create_t --
 
+// 把创建时期、父 PG 和分裂位数一起写入创建记录。
 void pg_create_t::encode(ceph::buffer::list &bl) const
 {
   ENCODE_START(1, 1, bl);
@@ -6749,6 +7291,7 @@ void pg_create_t::encode(ceph::buffer::list &bl) const
   ENCODE_FINISH(bl);
 }
 
+// 还原创建来源和分裂位数，供接收方辨识新 PG。
 void pg_create_t::decode(ceph::buffer::list::const_iterator &bl)
 {
   DECODE_START(1, bl);
@@ -6784,6 +7327,7 @@ std::ostream& operator<<(std::ostream& out, const ObjectExtent &ex)
 
 // -- pg_hit_set_info_t --
 
+// 用起止时间和版本标识一段命中集归档，并记录时间命名方式。
 void pg_hit_set_info_t::encode(ceph::buffer::list& bl) const
 {
   ENCODE_START(2, 1, bl);
@@ -6794,12 +7338,14 @@ void pg_hit_set_info_t::encode(ceph::buffer::list& bl) const
   ENCODE_FINISH(bl);
 }
 
+// 恢复归档时间范围及其对应的 PG 版本。
 void pg_hit_set_info_t::decode(ceph::buffer::list::const_iterator& p)
 {
   DECODE_START(2, p);
   decode(begin, p);
   decode(end, p);
   decode(version, p);
+  // 第一版没有格林尼治时间标记，按旧命名方式解释。
   if (struct_v >= 2) {
     decode(using_gmt, p);
   } else {
@@ -6829,11 +7375,13 @@ list<pg_hit_set_info_t> pg_hit_set_info_t::generate_test_instances()
 
 // -- pg_hit_set_history_t --
 
+// 保存当前命中集更新水位和归档列表。
 void pg_hit_set_history_t::encode(ceph::buffer::list& bl) const
 {
   ENCODE_START(1, 1, bl);
   encode(current_last_update, bl);
   {
+    // 已废弃的时间和信息槽仍需写入空值，保持归档列表的位置。
     utime_t dummy_stamp;
     encode(dummy_stamp, bl);
   }
@@ -6845,6 +7393,7 @@ void pg_hit_set_history_t::encode(ceph::buffer::list& bl) const
   ENCODE_FINISH(bl);
 }
 
+// 读取当前更新版本，越过两项旧占位后再恢复归档历史。
 void pg_hit_set_history_t::decode(ceph::buffer::list::const_iterator& p)
 {
   DECODE_START(1, p);
@@ -6884,45 +7433,56 @@ list<pg_hit_set_history_t> pg_hit_set_history_t::generate_test_instances()
 }
 
 // -- GuardedMap --
+// 将超级块记录的本地映射时期区间作为一个整体编码。
 void OSDSuperblock::GuardedMap::encode(ceph::buffer::list &bl) const
 {
+  // 与插入时期和删除最老映射共用互斥锁，防止遍历期间区间被拆并。
   std::lock_guard lock(map_lock);
   ::encode(maps, bl);
 }
 
+// 从超级块载荷恢复本地持有的映射区间。
 void OSDSuperblock::GuardedMap::decode(ceph::buffer::list::const_iterator &bl)
 {
+  // 替换区间时阻止并发查询读到中间状态，退出作用域即释放锁。
   std::lock_guard lock(map_lock);
   ::decode(maps, bl);
 }
 
 // -- OSDSuperblock --
 
+// 将 OSD 身份、挂载进度及保留的映射范围写入超级块。
 void OSDSuperblock::encode(ceph::buffer::list &bl) const
 {
   ENCODE_START(11, 5, bl);
   encode(cluster_fsid, bl);
   encode(whoami, bl);
   encode(current_epoch, bl);
+  // 新格式将旧首尾时期留空，实际范围由末尾区间集合表示。
   encode((epoch_t)0, bl); // oldest_map
   encode((epoch_t)0, bl); // newest_map
   encode(weight, bl);
+  // 兼容特性用于识别读取该存储所需的能力。
   compat_features.encode(bl);
   encode(clean_thru, bl);
   encode(mounted, bl);
   encode(osd_fsid, bl);
   encode((epoch_t)0, bl);  // epoch_t last_epoch_marked_full
   encode((uint32_t)0, bl);  // map<int64_t,epoch_t> pool_last_epoch_marked_full
+  // 保留快照清理进度和集群允许裁剪映射的下界。
   encode(purged_snaps_last, bl);
   encode(last_purged_snaps_scrub, bl);
   encode(cluster_osdmap_trim_lower_bound, bl);
+  // 在区间集合自身的锁内编码，锁不覆盖前面其他超级块字段。
   mapc.encode(bl);
   ENCODE_FINISH(bl);
 }
 
+// 兼容历史超级块布局并恢复本地可用的映射时期。
 void OSDSuperblock::decode(ceph::buffer::list::const_iterator &bl)
 {
   DECODE_START_LEGACY_COMPAT_LEN(11, 5, 5, bl);
+  // 第三版以前先消费旧魔数字符串才能读到集群标识。
   if (struct_v < 3) {
     string magic;
     decode(magic, bl);
@@ -6930,10 +7490,12 @@ void OSDSuperblock::decode(ceph::buffer::list::const_iterator &bl)
   decode(cluster_fsid, bl);
   decode(whoami, bl);
   decode(current_epoch, bl);
+  // 暂存旧首尾时期，缺少区间表时再用于重建范围。
   epoch_t oldest_map, newest_map;
   decode(oldest_map, bl);
   decode(newest_map, bl);
   decode(weight, bl);
+  // 最早版本没有特性集合，补入基础不兼容特性。
   if (struct_v >= 2) {
     compat_features.decode(bl);
   } else { //upgrade it!
@@ -6941,8 +7503,10 @@ void OSDSuperblock::decode(ceph::buffer::list::const_iterator &bl)
   }
   decode(clean_thru, bl);
   decode(mounted, bl);
+  // 第四版开始独立保存本地 OSD 的文件系统标识。
   if (struct_v >= 4)
     decode(osd_fsid, bl);
+  // 两代已废弃的满状态记录仍要按各自引入版本读过。
   if (struct_v >= 6) {
     epoch_t last_map_marked_full;
     decode(last_map_marked_full, bl);
@@ -6951,17 +7515,20 @@ void OSDSuperblock::decode(ceph::buffer::list::const_iterator &bl)
     map<int64_t,epoch_t> pool_last_map_marked_full;
     decode(pool_last_map_marked_full, bl);
   }
+  // 没有清理水位的旧超级块从零开始跟踪。
   if (struct_v >= 9) {
     decode(purged_snaps_last, bl);
     decode(last_purged_snaps_scrub, bl);
   } else {
     purged_snaps_last = 0;
   }
+  // 缺少集群裁剪下界时不假定任何正时期已可裁剪。
   if (struct_v >= 10) {
     decode(cluster_osdmap_trim_lower_bound, bl);
   } else {
     cluster_osdmap_trim_lower_bound = 0;
   }
+  // 第十一版可以表示不连续的映射，旧版只能按含两端的连续范围恢复。
   if (struct_v >= 11) {
     mapc.decode(bl);
   } else {
@@ -7020,10 +7587,12 @@ std::ostream& operator<<(std::ostream& out, const OSDSuperblock& sb)
 
 // -- SnapSet --
 
+// 保存对象快照序号和各克隆的共享范围、大小及快照成员。
 void SnapSet::encode(ceph::buffer::list& bl) const
 {
   ENCODE_START(3, 2, bl);
   encode(seq, bl);
+  // 旧头对象标志与快照列表只写兼容占位，不代表当前头对象实际存在。
   encode(true, bl);  // head_exists
   std::vector<snapid_t> snaps;
   encode(snaps, bl);
@@ -7034,16 +7603,19 @@ void SnapSet::encode(ceph::buffer::list& bl) const
   ENCODE_FINISH(bl);
 }
 
+// 从快照集合属性恢复克隆关系及共享字节区间。
 void SnapSet::decode(ceph::buffer::list::const_iterator& bl)
 {
   DECODE_START_LEGACY_COMPAT_LEN(3, 2, 2, bl);
   decode(seq, bl);
+  // 略过旧存在标记并消费历史列表，实际成员按克隆读取。
   bl += 1u;  // skip legacy head_exists (always true)
   std::vector<snapid_t> snaps;
   decode(snaps, bl);
   decode(clones, bl);
   decode(clone_overlap, bl);
   decode(clone_size, bl);
+  // 第三版之前没有逐克隆快照表，需清除已有成员映射。
   if (struct_v >= 3) {
     decode(clone_snaps, bl);
   } else {
@@ -7102,6 +7674,7 @@ ostream& operator<<(ostream& out, const SnapSet& cs)
   return out << cs.seq << "=" << cs.clone_snaps;
 }
 
+// 将客户端列出的快照关系转换为 OSD 使用的克隆索引。
 void SnapSet::from_snap_set(const librados::snap_set_t& ss, bool legacy)
 {
   // NOTE: our reconstruction of snaps (and the snapc) is not strictly
@@ -7114,14 +7687,18 @@ void SnapSet::from_snap_set(const librados::snap_set_t& ss, bool legacy)
   seq = ss.seq;
   set<snapid_t> _snaps;
   set<snapid_t> _clones;
+  // 遍历返回的各个版本，头对象不加入历史克隆集合。
   for (auto p = ss.clones.cbegin(); p != ss.clones.cend(); ++p) {
     if (p->cloneid != librados::SNAP_HEAD) {
       _clones.insert(p->cloneid);
       _snaps.insert(p->snaps.begin(), p->snaps.end());
       clone_size[p->cloneid] = p->size;
+      // 即使没有共享字节也要建立空区间项，后续计量要求此键存在。
       clone_overlap[p->cloneid];  // the entry must exist, even if it's empty.
+      // 将每个共享段的字节偏移和长度并入对应克隆。
       for (auto q = p->overlap.cbegin(); q != p->overlap.cend(); ++q)
 	clone_overlap[p->cloneid].insert(q->first, q->second);
+      // 仅新格式保存逐克隆成员，倒序写入使较新快照排在前面。
       if (!legacy) {
 	// p->snaps is ascending; clone_snaps is descending
 	vector<snapid_t>& v = clone_snaps[p->cloneid];
@@ -7133,29 +7710,36 @@ void SnapSet::from_snap_set(const librados::snap_set_t& ss, bool legacy)
   }
 
   // ascending
+  // 从有序集合重建克隆编号列表，去重并维持递增顺序。
   clones.clear();
   clones.reserve(_clones.size());
   for (auto p = _clones.begin(); p != _clones.end(); ++p)
     clones.push_back(*p);
 }
 
+// 从克隆逻辑长度扣除共享范围，得到单独计入该克隆的字节数。
 uint64_t SnapSet::get_clone_bytes(snapid_t clone) const
 {
+  // 长度和共享范围都必须按同一个克隆编号登记。
   ceph_assert(clone_size.count(clone));
   uint64_t size = clone_size.find(clone)->second;
   ceph_assert(clone_overlap.count(clone));
   const interval_set<uint64_t> &overlap = clone_overlap.find(clone)->second;
+  // 共享总长度不能超过克隆长度，否则无符号减法会下溢。
   ceph_assert(size >= (uint64_t)overlap.size());
   return size - overlap.size();
 }
 
+// 按给定序号筛选克隆记录中的快照，无法补出未登记在克隆上的成员。
 SnapContext SnapSet::get_ssc_as_of(snapid_t as_of) const {
   SnapContext out;
   out.seq = as_of;
+  // 从最新克隆开始回溯，使结果保持由新到旧的顺序。
   for (auto p = clone_snaps.rbegin();
        p != clone_snaps.rend();
        ++p) {
     for (auto snap : p->second) {
+      // 跳过指定时期之后才出现的快照，保留边界本身。
       if (snap <= as_of) {
 	out.snaps.push_back(snap);
       }
@@ -7164,15 +7748,18 @@ SnapContext SnapSet::get_ssc_as_of(snapid_t as_of) const {
   return out;
 }
 
+// 判断删除头对象时是否仍需留下白化标记以维持快照语义。
 bool should_whiteout(
   const SnapSet &ss,
   const SnapContext &client_snapc) {
+  // 已有克隆或客户端带来尚未反映到对象的更新快照时都需要留标记。
   return !ss.clones.empty() ||
     (!client_snapc.snaps.empty() && client_snapc.snaps[0] > ss.seq);
 }
 
 // -- watch_info_t --
 
+// 保存观察者的注册标识、以秒计的超时和协商格式的地址。
 void watch_info_t::encode(ceph::buffer::list& bl, uint64_t features) const
 {
   ENCODE_START(4, 3, bl);
@@ -7182,15 +7769,18 @@ void watch_info_t::encode(ceph::buffer::list& bl, uint64_t features) const
   ENCODE_FINISH(bl);
 }
 
+// 恢复持久化的观察者信息，兼容未携带地址的记录。
 void watch_info_t::decode(ceph::buffer::list::const_iterator& bl)
 {
   DECODE_START_LEGACY_COMPAT_LEN(4, 3, 3, bl);
   decode(cookie, bl);
+  // 最早版本多出的版本号位于注册标识和超时之间。
   if (struct_v < 2) {
     uint64_t ver;
     decode(ver, bl);
   }
   decode(timeout_seconds, bl);
+  // 第四版起才可以从注册记录直接还原地址。
   if (struct_v >= 4) {
     decode(addr, bl);
   }
@@ -7243,6 +7833,7 @@ std::ostream& operator<<(std::ostream& out, const notify_info_t& n) {
 	     << " " << n.timeout << "s)";
 }
 
+// 列举观察者时同时返回实体名和注册标识，区分同一实体的多次注册。
 void watch_item_t::encode(ceph::buffer::list &bl, uint64_t features) const {
   ENCODE_START(2, 1, bl);
   encode(name, bl);
@@ -7252,6 +7843,7 @@ void watch_item_t::encode(ceph::buffer::list &bl, uint64_t features) const {
   ENCODE_FINISH(bl);
 }
 
+// 按回复版本读取注册信息，第一版在秒级超时之后结束。
 void watch_item_t::decode(ceph::buffer::list::const_iterator &bl) {
   DECODE_START(2, bl);
   decode(name, bl);
@@ -7291,12 +7883,14 @@ std::list<watch_item_t> watch_item_t::generate_test_instances() {
   return o;
 }
 
+// 把协商特性传入每条观察者记录以选择地址布局。
 void obj_list_watch_response_t::encode(ceph::buffer::list& bl, uint64_t features) const {
   ENCODE_START(1, 1, bl);
   encode(entries, bl, features);
   ENCODE_FINISH(bl);
 }
 
+// 从列表回复恢复各观察者及其注册信息。
 void obj_list_watch_response_t::decode(ceph::buffer::list::const_iterator& bl) {
   DECODE_START(1, bl);
   decode(entries, bl);
@@ -7325,6 +7919,7 @@ std::list<obj_list_watch_response_t> obj_list_watch_response_t::generate_test_in
   return o;
 }
 
+// 用克隆编号关联快照成员、共享区间和逻辑字节数。
 void clone_info::encode(ceph::buffer::list& bl) const {
   ENCODE_START(1, 1, bl);
   encode(cloneid, bl);
@@ -7334,6 +7929,7 @@ void clone_info::encode(ceph::buffer::list& bl) const {
   ENCODE_FINISH(bl);
 }
 
+// 恢复单个克隆的成员及重叠范围，供客户端重建快照关系。
 void clone_info::decode(ceph::buffer::list::const_iterator& bl) {
   DECODE_START(1, bl);
   decode(cloneid, bl);
@@ -7382,6 +7978,7 @@ std::list<clone_info> clone_info::generate_test_instances() {
   return o;
 }
 
+// 在克隆列表之后附上整个快照集合的序号。
 void obj_list_snap_response_t::encode(ceph::buffer::list& bl) const {
   ENCODE_START(2, 1, bl);
   encode(clones, bl);
@@ -7389,6 +7986,7 @@ void obj_list_snap_response_t::encode(ceph::buffer::list& bl) const {
   ENCODE_FINISH(bl);
 }
 
+// 还原快照列表，旧版没有序号时返回无快照哨兵。
 void obj_list_snap_response_t::decode(ceph::buffer::list::const_iterator& bl) {
   DECODE_START(2, bl);
   decode(clones, bl);
@@ -7432,6 +8030,7 @@ std::list<obj_list_snap_response_t> obj_list_snap_response_t::generate_test_inst
 
 // -- chunk_info_t --
 
+// 记录目标块内偏移、字节长度、对象标识及固定宽度的标志。
 void chunk_info_t::encode(ceph::buffer::list& bl) const
 {
   ENCODE_START(1, 1, bl);
@@ -7443,6 +8042,7 @@ void chunk_info_t::encode(ceph::buffer::list& bl) const
   ENCODE_FINISH(bl);
 }
 
+// 从目标范围和对象标识恢复块引用，并将整数标志转回枚举。
 void chunk_info_t::decode(ceph::buffer::list::const_iterator& bl)
 {
   DECODE_START(1, bl);
@@ -7475,13 +8075,16 @@ std::list<chunk_info_t> chunk_info_t::generate_test_instances()
   return o;
 }
 
+// 块比较由左侧记录是否带指纹决定所需字段。
 bool chunk_info_t::operator==(const chunk_info_t& cit) const
 {
+  // 带指纹时仅比较对象名，偏移和长度不参与这条路径。
   if (has_fingerprint()) {
     if (oid.oid.name == cit.oid.oid.name) {
       return true;
     }
   } else {
+    // 普通块还必须在目标对象中覆盖相同的字节范围。
     if (offset == cit.offset && length == cit.length &&
 	oid.oid.name == cit.oid.oid.name) {
       return true;
@@ -7491,6 +8094,7 @@ bool chunk_info_t::operator==(const chunk_info_t& cit) const
   return false;
 }
 
+// 清单条目还要求源对象中的逻辑偏移相同。
 bool operator==(const std::pair<const long unsigned int, chunk_info_t> & l,
 		const std::pair<const long unsigned int, chunk_info_t> & r) 
 {
@@ -7512,6 +8116,7 @@ std::ostream& operator<<(std::ostream& out, const object_ref_delta_t & ci)
   return out << ci.ref_delta << std::endl;
 }
 
+// 计算设置清单后相邻克隆共享引用的净变化，只累计差值。
 void object_manifest_t::calc_refs_to_inc_on_set(
   const object_manifest_t* _g,
   const object_manifest_t* _l,
@@ -7519,6 +8124,7 @@ void object_manifest_t::calc_refs_to_inc_on_set(
 {
   /* avoid to increment the same reference on adjacent clones */
   auto iter = chunk_map.begin();
+  // 用当前逻辑偏移向相邻清单查找同一块，缺少相邻清单视作未命中。
   auto find_chunk = [](decltype(iter) &i, const object_manifest_t* cur)
     -> bool {
     if (cur) {
@@ -7550,23 +8156,28 @@ void object_manifest_t::calc_refs_to_inc_on_set(
    * --> decrement the reference of ccc
    *
    */
+  // 逐块核对两侧，只有一侧匹配时沿用已有引用。
   for (; iter != chunk_map.end(); ++iter) {
     auto found_g = find_chunk(iter, _g);
     auto found_l = find_chunk(iter, _l);
+    // 两侧都不持有该块时新增一份独立引用。
     if (!found_g && !found_l) {
       refs.inc_ref(iter->second.oid);
+    // 两侧都匹配时新块连接原本分开的两段共享关系，需减去一份。
     } else if (found_g && found_l) {
       refs.dec_ref(iter->second.oid);
     }
   }
 }
 
+// 对头对象被修改的块计算应释放的引用，保留旧克隆仍需的块。
 void object_manifest_t::calc_refs_to_drop_on_modify(
   const object_manifest_t* _l,
   const ObjectCleanRegions& clean_regions,
   object_ref_delta_t &refs) const
 {
   for (auto &p : chunk_map) {
+    // 整块都干净才可跳过，局部覆盖也要检查旧引用。
     if (!clean_regions.is_clean_region(p.first, p.second.length)) {
       // has previous snapshot
       if (_l) {
@@ -7580,21 +8191,26 @@ void object_manifest_t::calc_refs_to_drop_on_modify(
 	* (head: [6, 2) and 20: [6, 2)) are different. 
 	*
 	*/
+	// 在相邻克隆相同逻辑偏移处查找原块。
 	auto c = _l->chunk_map.find(p.first);
 	if (c != _l->chunk_map.end()) {
+	  // 旧克隆仍引用同一块时不能因头对象改写而扣减。
 	  if (p.second == c->second) {
 	    continue;
 	  }
 	}
+	// 相邻克隆缺少该位置或引用不同块时才释放原引用。
 	refs.dec_ref(p.second.oid);
       } else {
 	// decrement the reference of the updated chunks if the manifest object has no snapshot 
+	// 没有相邻克隆时直接扣除被改写块的引用。
 	refs.dec_ref(p.second.oid);
       }
     }
   }
 }
 
+// 计算移除中间版本后消失的独占引用以及两侧新合并的共享引用。
 void object_manifest_t::calc_refs_to_drop_on_removal(
   const object_manifest_t* _g,
   const object_manifest_t* _l,
@@ -7615,6 +8231,7 @@ void object_manifest_t::calc_refs_to_drop_on_removal(
 
   // Paper over possibly missing _g or _l -- nullopt is semantically the same
   // as an empty chunk_map
+  // 缺少任一邻居时用空清单参与同一次有序遍历。
   static const object_manifest_t empty;
   const object_manifest_t &g = _g ? *_g : empty;
   const object_manifest_t &l = _l ? *_l : empty;
@@ -7624,6 +8241,7 @@ void object_manifest_t::calc_refs_to_drop_on_removal(
   auto liter = l.chunk_map.begin();
 
   // Translate iter, map pair to the current offset, end() -> max
+  // 到达末尾的游标用最大偏移参与比较，让未耗尽的清单继续前进。
   auto get_offset = [](decltype(iter) &i, const object_manifest_t &manifest)
     -> uint64_t {
     return i == manifest.chunk_map.end() ?
@@ -7638,6 +8256,7 @@ void object_manifest_t::calc_refs_to_drop_on_removal(
    * will pick up all chunks at the offest being considered, each offset
    * will be considered once, and all offsets will be considered.
    */
+  // 仅消费恰好位于本轮偏移的块，其他游标留待下一轮。
   auto get_chunk = [](
     uint64_t current, decltype(iter) &i, const object_manifest_t &manifest)
     -> const chunk_info_t * {
@@ -7648,6 +8267,7 @@ void object_manifest_t::calc_refs_to_drop_on_removal(
     }
   };
 
+  // 三份清单任一仍有条目就继续，逐轮选取最小剩余偏移。
   while (giter != g.chunk_map.end() ||
 	 iter != chunk_map.end() ||
 	 liter != l.chunk_map.end()) {
@@ -7655,16 +8275,19 @@ void object_manifest_t::calc_refs_to_drop_on_removal(
       std::min(get_offset(giter, g), get_offset(iter, *this)),
       get_offset(liter, l));
 
+    // 同时取出这一偏移的两侧块和当前块，缺项用空指针表示。
     auto gchunk = get_chunk(current, giter, g);
     auto chunk = get_chunk(current, iter, *this);
     auto lchunk = get_chunk(current, liter, l);
 
+    // 两侧块相同而中间原本隔断共享时，移除后两份引用合为一份。
     if (gchunk && lchunk && *gchunk == *lchunk &&
 	(!chunk || *gchunk != *chunk)) {
       // case 1 from above: l and g match, chunk does not
       refs.dec_ref(gchunk->oid);
     }
 
+    // 再独立按对象标识检查当前块是否仅由被删版本持有，同一位置可能扣两次。
     if (chunk &&
 	(!gchunk || chunk->oid != gchunk->oid) &&
 	(!lchunk || chunk->oid != lchunk->oid)) {
@@ -7674,6 +8297,7 @@ void object_manifest_t::calc_refs_to_drop_on_removal(
   }
 }
 
+// 根据清单类型选择无载荷、整对象重定向或按偏移分块的布局。
 void object_manifest_t::encode(ceph::buffer::list& bl) const
 {
   ENCODE_START(1, 1, bl);
@@ -7686,12 +8310,14 @@ void object_manifest_t::encode(ceph::buffer::list& bl) const
     case TYPE_CHUNKED:
       encode(chunk_map, bl);
       break;
+    // 未知类型没有对应的载荷格式，不能继续编码。
     default:
       ceph_abort();
   }
   ENCODE_FINISH(bl);
 }
 
+// 先读取清单类型，再按类型恢复目标对象或块映射。
 void object_manifest_t::decode(ceph::buffer::list::const_iterator& bl)
 {
   DECODE_START(1, bl);
@@ -7704,6 +8330,7 @@ void object_manifest_t::decode(ceph::buffer::list::const_iterator& bl)
     case TYPE_CHUNKED:
       decode(chunk_map, bl);
       break;
+    // 无法识别的类型直接中止，避免按错误布局解释引用。
     default:
       ceph_abort();
   }
@@ -7751,25 +8378,30 @@ ostream& operator<<(ostream& out, const object_manifest_t& om)
 
 // -- object_info_t --
 
+// 复制用户数据相关的元信息，保留目标对象自身的标识和内部版本。
 void object_info_t::copy_user_bits(const object_info_t& other)
 {
   // these bits are copied from head->clone.
   size = other.size;
   mtime = other.mtime;
   local_mtime = other.local_mtime;
+  // 最近请求号和截断边界随用户状态复制。
   last_reqid = other.last_reqid;
   truncate_seq = other.truncate_seq;
   truncate_size = other.truncate_size;
   flags = other.flags;
+  // 用户版本和摘要必须对应同一份内容。
   user_version = other.user_version;
   data_digest = other.data_digest;
   omap_digest = other.omap_digest;
 }
 
+// 编码对象属性，保留历史布局所需的定位器和观察者副本。
 void object_info_t::encode(ceph::buffer::list& bl, uint64_t features) const
 {
   object_locator_t myoloc(soid);
   map<entity_name_t, watch_info_t> old_watchers;
+  // 旧观察者表仅用实体名作键，同一实体多次注册只能保留首次插入项。
   for (auto i = watchers.cbegin(); i != watchers.cend(); ++i) {
     old_watchers.insert(make_pair(i->first.second, i->second));
   }
@@ -7777,40 +8409,50 @@ void object_info_t::encode(ceph::buffer::list& bl, uint64_t features) const
   encode(soid, bl);
   encode(myoloc, bl);	//Retained for compatibility
   encode((__u32)0, bl); // was category, no longer used
+  // 内部版本及前版描述对象变更关系，最近请求号只记录最近一次操作。
   encode(version, bl);
   encode(prior_version, bl);
   encode(last_reqid, bl);
   encode(size, bl);
   encode(mtime, bl);
+  // 头对象和克隆使用不同的废弃槽位，必须按快照类型选择写法。
   if (soid.snap == CEPH_NOSNAP)
     encode(osd_reqid_t(), bl);  // used to be wrlock_by
   else
     encode((uint32_t)0, bl);    // was legacy_snaps
+  // 截断序号与截断后的字节长度共同界定旧写入的有效范围。
   encode(truncate_seq, bl);
   encode(truncate_size, bl);
   encode(is_lost(), bl);
   encode(old_watchers, bl, features);
   /* shenanigans to avoid breaking backwards compatibility in the disk format.
    * When we can, switch this out for simply putting the version_t on disk. */
+  // 用户版本借用时期为零的版本结构保存，不能当作 PG 日志键。
   eversion_t user_eversion(0, user_version);
   encode(user_eversion, bl);
   encode(test_flag(FLAG_USES_TMAP), bl);
+  // 新表用注册标识与实体名联合索引，保留同一实体的不同观察者。
   encode(watchers, bl, features);
   __u32 _flags = flags;
   encode(_flags, bl);
   encode(local_mtime, bl);
+  // 两个摘要分别对应数据和映射，是否有效还需检查各自标志。
   encode(data_digest, bl);
   encode(omap_digest, bl);
+  // 预期对象和写入大小属于分配提示，不能用来判断实际对象长度。
   encode(expected_object_size, bl);
   encode(expected_write_size, bl);
   encode(alloc_hint_flags, bl);
+  // 仅在标志声明存在清单时写入变长载荷。
   if (has_manifest()) {
     encode(manifest, bl);
   }
+  // 分片版本紧随可选清单，未设置清单时仍要写入。
   encode(shard_versions, bl);
   ENCODE_FINISH(bl);
 }
 
+// 从对象属性恢复内部版本链、用户版本及可选的观察和分片状态。
 void object_info_t::decode(ceph::buffer::list::const_iterator& bl)
 {
   object_locator_t myoloc;
@@ -7822,15 +8464,18 @@ void object_info_t::decode(ceph::buffer::list::const_iterator& bl)
     string category;
     decode(category, bl);  // no longer used
   }
+  // 前版和最近请求号随对象恢复，历史请求去重还需查询 PG 日志。
   decode(version, bl);
   decode(prior_version, bl);
   decode(last_reqid, bl);
   decode(size, bl);
   decode(mtime, bl);
+  // 头对象读过废弃的写锁拥有者字段，不据此恢复运行时对象锁。
   if (soid.snap == CEPH_NOSNAP) {
     osd_reqid_t wrlock_by;
     decode(wrlock_by, bl);
   } else {
+    // 克隆对应位置存放旧快照数组，需按容器布局消费。
     vector<snapid_t> legacy_snaps;
     decode(legacy_snaps, bl);
   }
@@ -7840,6 +8485,7 @@ void object_info_t::decode(ceph::buffer::list::const_iterator& bl)
   // if this is struct_v >= 13, we will overwrite this
   // below since this field is just here for backwards
   // compatibility
+  // 先从旧的单字节丢失状态初始化标志，后续版本可能提供完整位图。
   __u8 lo;
   decode(lo, bl);
   flags = (flag_t)lo;
@@ -7847,8 +8493,10 @@ void object_info_t::decode(ceph::buffer::list::const_iterator& bl)
   decode(old_watchers, bl);
   eversion_t user_eversion;
   decode(user_eversion, bl);
+  // 只取序号作为用户可见版本，忽略兼容结构中的时期。
   user_version = user_eversion.version;
 
+  // 没有独立旧映射标志的早期记录默认使用旧映射。
   if (struct_v >= 9) {
     bool uses_tmap = false;
     decode(uses_tmap, bl);
@@ -7857,8 +8505,10 @@ void object_info_t::decode(ceph::buffer::list::const_iterator& bl)
   } else {
     set_flag(FLAG_USES_TMAP);
   }
+  // 旧对象标识未保存有效池号时从兼容定位器取回。
   if (struct_v < 10)
     soid.pool = myoloc.pool;
+  // 优先读取联合键表，旧版则从观察者值中取注册标识补成联合键。
   if (struct_v >= 11) {
     decode(watchers, bl);
   } else {
@@ -7868,16 +8518,19 @@ void object_info_t::decode(ceph::buffer::list::const_iterator& bl)
 	  make_pair(i->second.cookie, i->first), i->second));
     }
   }
+  // 第十三版起用完整标志位图替换前面推断的兼容状态。
   if (struct_v >= 13) {
     __u32 _flags;
     decode(_flags, bl);
     flags = (flag_t)_flags;
   }
+  // 没有本地修改时间时置零，避免与用户修改时间混用。
   if (struct_v >= 14) {
     decode(local_mtime, bl);
   } else {
     local_mtime = utime_t();
   }
+  // 缺少摘要时同时重置数值和有效位，不能把哨兵当成有效摘要。
   if (struct_v >= 15) {
     decode(data_digest, bl);
     decode(omap_digest, bl);
@@ -7886,6 +8539,7 @@ void object_info_t::decode(ceph::buffer::list::const_iterator& bl)
     clear_flag(FLAG_DATA_DIGEST);
     clear_flag(FLAG_OMAP_DIGEST);
   }
+  // 旧版没有分配提示，两个预期大小和提示位均清零。
   if (struct_v >= 16) {
     decode(expected_object_size, bl);
     decode(expected_write_size, bl);
@@ -7895,11 +8549,13 @@ void object_info_t::decode(ceph::buffer::list::const_iterator& bl)
     expected_write_size = 0;
     alloc_hint_flags = 0;
   }
+  // 版本支持且标志存在时才消费清单，否则游标直接指向下一字段。
   if (struct_v >= 17) {
     if (has_manifest()) {
       decode(manifest, bl);
     }
   }
+  // 第十八版才包含各分片的版本记录。
   if (struct_v >= 18) {
     decode(shard_versions, bl);
   }
@@ -7986,6 +8642,7 @@ ostream& operator<<(ostream& out, const object_info_t& oi)
 }
 
 // -- ObjectRecovery --
+// 用首批标志以及数据和映射的独立进度描述恢复断点。
 void ObjectRecoveryProgress::encode(ceph::buffer::list &bl) const
 {
   ENCODE_START(1, 1, bl);
@@ -7997,6 +8654,7 @@ void ObjectRecoveryProgress::encode(ceph::buffer::list &bl) const
   ENCODE_FINISH(bl);
 }
 
+// 分别还原数据字节位置、映射键位置和各自完成状态。
 void ObjectRecoveryProgress::decode(ceph::buffer::list::const_iterator &bl)
 {
   DECODE_START(1, bl);
@@ -8054,14 +8712,17 @@ void ObjectRecoveryProgress::dump(Formatter *f) const
   f->dump_string("omap_recovered_to", omap_recovered_to);
 }
 
+// 指定要恢复的对象版本、目标大小及各段数据来源。
 void ObjectRecoveryInfo::encode(ceph::buffer::list &bl, uint64_t features) const
 {
   ENCODE_START(4, 1, bl);
   encode(soid, bl);
   encode(version, bl);
   encode(size, bl);
+  // 对象属性与快照集合共同描述该版本对应的内容和克隆关系。
   encode(oi, bl, features);
   encode(ss, bl);
+  // 分开记录需要传输的区间和可从其他克隆取回的区间。
   encode(copy_subset, bl);
   encode(clone_subset, bl);
   encode(object_exist, bl);
@@ -8069,6 +8730,7 @@ void ObjectRecoveryInfo::encode(ceph::buffer::list &bl, uint64_t features) const
   ENCODE_FINISH(bl);
 }
 
+// 恢复传输计划并修正旧格式中的对象和克隆池号。
 void ObjectRecoveryInfo::decode(ceph::buffer::list::const_iterator &bl,
 				int64_t pool)
 {
@@ -8080,21 +8742,25 @@ void ObjectRecoveryInfo::decode(ceph::buffer::list::const_iterator &bl,
   decode(ss, bl);
   decode(copy_subset, bl);
   decode(clone_subset, bl);
+  // 缺少存在性字段时不能假定目标端已有对象。
   if (struct_v > 2) {
     decode(object_exist, bl);
   } else {
     object_exist = false;
   }
+  // 旧版没有映射键数时填零，不能据此判断恢复是否完成。
   if (struct_v > 3) {
     decode(num_omap_keys, bl);
   } else {
     num_omap_keys = 0;
   }
   DECODE_FINISH(bl);
+  // 第一版中普通对象可能没有池号，最大对象哨兵必须保留。
   if (struct_v < 2) {
     if (!soid.is_max() && soid.pool == -1)
       soid.pool = pool;
     map<hobject_t, interval_set<uint64_t>> tmp;
+    // 先移出原映射，逐键修正池号后再转移对应区间。
     tmp.swap(clone_subset);
     for (auto i = tmp.begin(); i != tmp.end(); ++i) {
       hobject_t first(i->first);
@@ -8164,6 +8830,7 @@ list<PushReplyOp> PushReplyOp::generate_test_instances()
   return o;
 }
 
+// 推送应答仅携带对象标识，进度由发起方关联。
 void PushReplyOp::encode(ceph::buffer::list &bl) const
 {
   ENCODE_START(1, 1, bl);
@@ -8171,6 +8838,7 @@ void PushReplyOp::encode(ceph::buffer::list &bl) const
   ENCODE_FINISH(bl);
 }
 
+// 读出应答所指对象以便查找在途恢复操作。
 void PushReplyOp::decode(ceph::buffer::list::const_iterator &bl)
 {
   DECODE_START(1, bl);
@@ -8195,8 +8863,10 @@ ostream& operator<<(ostream& out, const PushReplyOp &op)
   return op.print(out);
 }
 
+// 按队列策略估算处理恢复应答的调度成本。
 uint64_t PushReplyOp::cost(CephContext *cct) const
 {
+  // 使用时钟调度时给应答最低成本，便于尽快推进下一批或解除对象阻塞。
   if (cct->_conf->osd_op_queue == "mclock_scheduler") {
     /* In general, we really never want to throttle PushReplyOp messages.
      * As long as the object is smaller than osd_recovery_max_chunk (8M at
@@ -8222,6 +8892,7 @@ uint64_t PushReplyOp::cost(CephContext *cct) const
      * meaningful amount of throttling.  This branch should be removed after
      * Reef.
      */
+    // 旧队列按单对象开销加最大恢复块计费。
     return cct->_conf->osd_push_per_object_cost +
       cct->_conf->osd_recovery_max_chunk;
   }
@@ -8241,6 +8912,7 @@ list<PullOp> PullOp::generate_test_instances()
   return o;
 }
 
+// 拉取请求同时发送对象恢复计划和已经完成的位置。
 void PullOp::encode(ceph::buffer::list &bl, uint64_t features) const
 {
   ENCODE_START(1, 1, bl);
@@ -8250,6 +8922,7 @@ void PullOp::encode(ceph::buffer::list &bl, uint64_t features) const
   ENCODE_FINISH(bl);
 }
 
+// 还原拉取目标与续传进度，使发送方能选出下一批范围。
 void PullOp::decode(ceph::buffer::list::const_iterator &bl)
 {
   DECODE_START(1, bl);
@@ -8288,8 +8961,10 @@ ostream& operator<<(ostream& out, const PullOp &op)
   return op.print(out);
 }
 
+// 按调度器选择一次拉取的计费方式。
 uint64_t PullOp::cost(CephContext *cct) const
 {
+  // 时钟调度按剩余数据量估算，下限为一，上限为单次恢复块大小。
   if (cct->_conf->osd_op_queue == "mclock_scheduler") {
     return std::clamp<uint64_t>(
       recovery_progress.estimate_remaining_data_to_recover(recovery_info),
@@ -8301,6 +8976,7 @@ uint64_t PullOp::cost(CephContext *cct) const
      * meaningful amount of throttling.  This branch should be removed after
      * Reef.
      */
+    // 其他队列沿用固定的单对象加最大块成本。
     return cct->_conf->osd_push_per_object_cost +
       cct->_conf->osd_recovery_max_chunk;
   }
@@ -8320,22 +8996,26 @@ list<PushOp> PushOp::generate_test_instances()
   return o;
 }
 
+// 推送一个版本的数据片段，并携带本批前后的两个恢复断点。
 void PushOp::encode(ceph::buffer::list &bl, uint64_t features) const
 {
   ENCODE_START(1, 1, bl);
   encode(soid, bl);
   encode(version, bl);
+  // 数据缓冲区与对象内覆盖区间成对传输，支持不连续范围。
   encode(data, bl);
   encode(data_included, bl);
   encode(omap_header, bl);
   encode(omap_entries, bl);
   encode(attrset, bl);
   encode(recovery_info, bl, features);
+  // 协议先写完成本批后的进度，再写开始本批前的进度。
   encode(after_progress, bl);
   encode(before_progress, bl);
   ENCODE_FINISH(bl);
 }
 
+// 还原本批推送的对象版本、数据区间和附属元数据。
 void PushOp::decode(ceph::buffer::list::const_iterator &bl)
 {
   DECODE_START(1, bl);
@@ -8346,6 +9026,7 @@ void PushOp::decode(ceph::buffer::list::const_iterator &bl)
   decode(omap_header, bl);
   decode(omap_entries, bl);
   decode(attrset, bl);
+  // 恢复计划描述整体范围，后续两个断点只描述本批推进量。
   decode(recovery_info, bl);
   decode(after_progress, bl);
   decode(before_progress, bl);
@@ -8399,9 +9080,11 @@ ostream& operator<<(ostream& out, const PushOp &op)
   return op.print(out);
 }
 
+// 按本批数据区间总长度、映射值字节数和固定对象开销估算成本。
 uint64_t PushOp::cost(CephContext *cct) const
 {
   uint64_t cost = data_included.size();
+  // 逐项累加值长度，这里不另计键名和属性长度。
   for (auto i = omap_entries.cbegin(); i != omap_entries.cend(); ++i) {
     cost += i->second.length();
   }
@@ -8411,12 +9094,16 @@ uint64_t PushOp::cost(CephContext *cct) const
 
 // -- ScrubMap --
 
+// 将连续版本的增量巡检结果合并进现有对象表。
 void ScrubMap::merge_incr(const ScrubMap &l)
 {
+  // 增量起点必须等于现有有效版本，不能跨过未覆盖的更新。
   ceph_assert(valid_through == l.incr_since);
   valid_through = l.valid_through;
 
+  // 每个增量条目要么撤销旧对象，要么替换该对象的完整巡检结果。
   for (auto p = l.objects.cbegin(); p != l.objects.cend(); ++p){
+    // 负条目只删除已有记录，目标不存在时不创建占位。
     if (p->second.negative) {
       auto q = objects.find(p->first);
       if (q != objects.end()) {
@@ -8428,6 +9115,7 @@ void ScrubMap::merge_incr(const ScrubMap &l)
   }
 }          
 
+// 序列化对象巡检表及其版本覆盖范围，保留旧属性和日志槽位。
 void ScrubMap::encode(ceph::buffer::list& bl) const
 {
   ENCODE_START(3, 2, bl);
@@ -8440,6 +9128,7 @@ void ScrubMap::encode(ceph::buffer::list& bl) const
   ENCODE_FINISH(bl);
 }
 
+// 读取巡检结果和增量起点，兼容对象标识缺少池号的记录。
 void ScrubMap::decode(ceph::buffer::list::const_iterator& bl, int64_t pool)
 {
   DECODE_START_LEGACY_COMPAT_LEN(3, 2, 2, bl);
@@ -8455,11 +9144,13 @@ void ScrubMap::decode(ceph::buffer::list::const_iterator& bl, int64_t pool)
   DECODE_FINISH(bl);
 
   // handle hobject_t upgrade
+  // 旧格式需要以修正后的对象标识重建有序表。
   if (struct_v < 3) {
     map<hobject_t, object> tmp;
     tmp.swap(objects);
     for (auto i = tmp.begin(); i != tmp.end(); ++i) {
       hobject_t first(i->first);
+      // 只为缺失池号的普通对象填入外层池号。
       if (!first.is_max() && first.pool == -1)
 	first.pool = pool;
       objects[first] = i->second;
@@ -8500,13 +9191,16 @@ list<ScrubMap> ScrubMap::generate_test_instances()
 
 // -- ScrubMap::object --
 
+// 保存单对象巡检结果，同时向旧端提供合并后的读错误标志。
 void ScrubMap::object::encode(ceph::buffer::list& bl) const
 {
+  // 任一纠删码摘要或长度异常都应让旧端看到读错误。
   bool compat_read_error = read_error || ec_hash_mismatch || ec_size_mismatch;
   ENCODE_START(10, 7, bl);
   encode(size, bl);
   encode(negative, bl);
   encode(attrs, bl);
+  // 数据和映射的摘要各有存在标志，不能用摘要数值判断是否计算过。
   encode(digest, bl);
   encode(digest_present, bl);
   encode((uint32_t)0, bl);  // obsolete nlinks
@@ -8515,6 +9209,7 @@ void ScrubMap::object::encode(ceph::buffer::list& bl) const
   encode(omap_digest_present, bl);
   encode(compat_read_error, bl);
   encode(stat_error, bl);
+  // 新布局单独保留读失败、分片摘要异常和长度异常。
   encode(read_error, bl);
   encode(ec_hash_mismatch, bl);
   encode(ec_size_mismatch, bl);
@@ -8526,6 +9221,7 @@ void ScrubMap::object::encode(ceph::buffer::list& bl) const
   ENCODE_FINISH(bl);
 }
 
+// 还原对象巡检状态并将历史合并错误映射到可用的细分字段。
 void ScrubMap::object::decode(ceph::buffer::list::const_iterator& bl)
 {
   DECODE_START(10, bl);
@@ -8538,6 +9234,7 @@ void ScrubMap::object::decode(ceph::buffer::list::const_iterator& bl)
   decode(tmp, bl);
   digest_present = tmp;
   {
+    // 消费旧链接计数和快照集合以对齐映射摘要。
     uint32_t nlinks;
     decode(nlinks, bl);
     set<snapid_t> snapcolls;
@@ -8549,6 +9246,7 @@ void ScrubMap::object::decode(ceph::buffer::list::const_iterator& bl)
   decode(compat_read_error, bl);
   decode(tmp, bl);
   stat_error = tmp;
+  // 第八版起才能区分普通读取错误和纠删码校验异常。
   if (struct_v >= 8) {
     decode(tmp, bl);
     read_error = tmp;
@@ -8558,14 +9256,17 @@ void ScrubMap::object::decode(ceph::buffer::list::const_iterator& bl)
     ec_size_mismatch = tmp;
   }
   // If older encoder found a read_error, set read_error
+  // 只有旧错误位存在且没有具体原因时才回退为一般读错误。
   if (compat_read_error && !read_error && !ec_hash_mismatch && !ec_size_mismatch)
     read_error = true;
+  // 超大映射报告附带触发检测的键数和值大小。
   if (struct_v >= 9) {
     decode(tmp, bl);
     large_omap_object_found = tmp;
     decode(large_omap_object_key_count, bl);
     decode(large_omap_object_value_size, bl);
   }
+  // 第十版另存本对象映射的总字节数和键数。
   if (struct_v >= 10) {
     decode(object_omap_bytes, bl);
     decode(object_omap_keys, bl);
@@ -8631,18 +9332,23 @@ std::string ScrubMapBuilder::fmt_print() const
 
 // -- pool_pg_num_history_t --
 
+// 裁剪映射历史时为仍需查询的池保留边界之前最近一次数量变化。
 void pool_pg_num_history_t::prune(epoch_t oldest_epoch) {
   auto i = deleted_pools.begin();
+  // 删除记录按时期排列，遇到仍在保留范围内的首项就停止。
   while (i != deleted_pools.end()) {
     if (i->first >= oldest_epoch) {
       break;
     }
+    // 先移除已过期池的全部数量历史，再移除对应删除记录。
     pg_nums.erase(i->second);
     i = deleted_pools.erase(i);
   }
+  // 逐池寻找首个不早于保留边界的变化。
   for (auto& j : pg_nums) {
     auto k = j.second.lower_bound(oldest_epoch);
     // keep this and the entry before it (just to be paranoid)
+    // 若存在前驱则保留它，才能推断边界时期之前已生效的 PG 数量。
     if (k != j.second.begin()) {
       --k;
       j.second.erase(j.second.begin(), k);
@@ -8650,6 +9356,7 @@ void pool_pg_num_history_t::prune(epoch_t oldest_epoch) {
   }
 }
 
+// 保存历史进度、各池数量变化和按时期排列的删除记录。
 void pool_pg_num_history_t::encode(ceph::buffer::list& bl) const {
   ENCODE_START(1, 1, bl);
   encode(epoch, bl);
@@ -8658,6 +9365,7 @@ void pool_pg_num_history_t::encode(ceph::buffer::list& bl) const {
   ENCODE_FINISH(bl);
 }
 
+// 还原数量历史及删除索引，供后续按映射时期裁剪。
 void pool_pg_num_history_t::decode(ceph::buffer::list::const_iterator& p) {
   DECODE_START(1, p);
   decode(epoch, p);
@@ -8816,26 +9524,33 @@ ostream& operator<<(ostream& out, const OSDOp& op)
 }
 
 
+// 按回复头中的子操作长度把连续数据拆回原操作顺序。
 void OSDOp::split_osd_op_vector_out_data(vector<OSDOp>& ops, ceph::buffer::list& in)
 {
   auto datap = in.begin();
+  // 所有子操作共用同一游标，零长度项不占用任何回复字节。
   for (unsigned i = 0; i < ops.size(); i++) {
     if (ops[i].op.payload_len) {
+      // 按声明的字节数推进游标，载荷不足会由缓冲区读取报告错误。
       datap.copy(ops[i].op.payload_len, ops[i].outdata);
     }
   }
 }
 
+// 按请求顺序拼接子操作输出，同时回填回复头中的字节长度。
 void OSDOp::merge_osd_op_vector_out_data(vector<OSDOp>& ops, ceph::buffer::list& out)
 {
   for (unsigned i = 0; i < ops.size(); i++) {
+    // 即使没有输出也要写零，防止沿用请求阶段的载荷长度。
     ops[i].op.payload_len = ops[i].outdata.length();
+    // 非空输出依次追加，接收端依靠前面的长度字段划分边界。
     if (ops[i].outdata.length()) {
       out.append(ops[i].outdata);
     }
   }
 }
 
+// 为 PG 元数据事务准备待写键值和待删键，返回时尚未提交事务。
 int prepare_info_keymap(
   CephContext* cct,
   map<string,bufferlist> *km,
@@ -8850,6 +9565,7 @@ int prepare_info_keymap(
   PerfCounters *logger,
   DoutPrefixProvider *dpp)
 {
+  // 映射时期单独写键，即使后面仅生成快速记录也要保留这次变化。
   if (dirty_epoch) {
     encode(epoch, (*km)[string(epoch_key)]);
   }
@@ -8858,13 +9574,19 @@ int prepare_info_keymap(
     logger->inc(l_osd_pg_info);
 
   // try to do info efficiently?
+  // 大字段未变、允许快速写且更新版本前进时才尝试缩小写入范围。
   if (!dirty_big_info && try_fast_info &&
       info.last_update > last_written_info.last_update) {
     pg_fast_info_t fast;
+    // 从当前信息提取快速格式能表示的版本和高频统计。
     fast.populate_from(info);
+    // 在上次写入的内存副本上试用快速记录，这一步会推进副本版本。
     bool did = fast.try_apply_to(&last_written_info);
+    // 快速记录只接受严格更新的版本，上面的版本比较保证本次能够应用。
     ceph_assert(did);  // we verified last_update increased above
+    // 试用后与当前信息相等才说明快速格式足以表达本轮变化。
     if (info == last_written_info) {
+      // 仅写快速键即可重建当前信息，直接返回并保留原完整记录。
       encode(fast, (*km)[string(fastinfo_key)]);
       if (logger)
 	logger->inc(l_osd_pg_fastinfo);
@@ -8885,23 +9607,30 @@ int prepare_info_keymap(
       }
       *_dout << dendl;
     }
+  // 版本未前进时旧快速记录可能在重载后覆盖回退结果。
   } else if (info.last_update <= last_written_info.last_update) {
     // clean up any potentially stale fastinfo key resulting from last_update
     // not moving forwards (e.g., a backwards jump during peering)
+    // 只交回待删键名，调用方会将删除和元数据更新放入同一事务。
     *key_to_remove = fastinfo_key;
   }
 
+  // 快速写未命中时以当前完整状态替换内存基线。
   last_written_info = info;
 
   // info.  store purged_snaps separately.
   interval_set<snapid_t> purged_snaps;
+  // 临时移出已清理快照集合，普通信息键无需重复保存大字段。
   purged_snaps.swap(info.purged_snaps);
   encode(info, (*km)[string(info_key)]);
+  // 编码后立即换回集合，供后续大字段写入和内存查询。
   purged_snaps.swap(info.purged_snaps);
 
+  // 仅大字段有变化时才重写历史区间和已清理快照。
   if (dirty_big_info) {
     // potentially big stuff
     bufferlist& bigbl = (*km)[string(biginfo_key)];
+    // 两项共用一个键，读取时须按区间在前、快照在后的顺序解析。
     encode(past_intervals, bigbl);
     encode(info.purged_snaps, bigbl);
     //dout(20) << "write_info bigbl " << bigbl.length() << dendl;
@@ -8909,70 +9638,86 @@ int prepare_info_keymap(
       logger->inc(l_osd_pg_biginfo);
   }
 
+  // 返回成功表示键值准备完毕，写入和删除仍由调用方安排。
   return 0;
 }
 
+// 将 PG 分片集合的创建加入调用方事务。
 void create_pg_collection(
   ceph::os::Transaction& t, spg_t pgid, int bits)
 {
   coll_t coll(pgid);
+  // 分裂位数决定集合覆盖的对象哈希范围，此处尚未执行创建。
   t.create_collection(coll, bits);
 }
 
+// 在同一事务中设置集合提示并初始化 PG 元数据对象。
 void init_pg_ondisk(
   ceph::os::Transaction& t,
   spg_t pgid,
   const pg_pool_t *pool)
 {
   coll_t coll(pgid);
+  // 有池配置时才可按当前 PG 数摊分预期对象总数。
   if (pool) {
     // Give a hint to the PG collection
     bufferlist hint;
     uint32_t pg_num = pool->get_pg_num();
+    // 整除得到每个 PG 的预期对象数，仅用于存储布局提示。
     uint64_t expected_num_objects_pg = pool->expected_num_objects / pg_num;
     encode(pg_num, hint);
     encode(expected_num_objects_pg, hint);
     uint32_t hint_type = ceph::os::Transaction::COLL_HINT_EXPECTED_NUM_OBJECTS;
+    // 把总 PG 数与单 PG 估计值作为一份集合提示交给存储层。
     t.collection_hint(coll, hint_type, hint);
   }
 
+  // 从分片标识派生元数据对象，先确保对象存在再设置键值。
   ghobject_t pgmeta_oid(pgid.make_pgmeta_oid());
   t.touch(coll, pgmeta_oid);
+  // 仅为 Crimson 池的元数据对象附加日志用途提示。
   if (pool && pool->is_crimson()) {
     t.set_alloc_hint(coll, pgmeta_oid,
       0, 0, CEPH_OSD_ALLOC_HINT_FLAG_LOG);
   }
   map<string,bufferlist> values;
   __u8 struct_v = pg_latest_struct_v;
+  // 写入当前磁盘结构版本，供以后加载 PG 时判断布局。
   encode(struct_v, values[string(infover_key)]);
   t.omap_setkeys(coll, pgmeta_oid, values);
 }
 
+// 过滤器构造时尚未绑定运行上下文。
 PGLSFilter::PGLSFilter() : cct(nullptr)
 {
 }
 
+// 基类析构不承担额外的过滤状态清理。
 PGLSFilter::~PGLSFilter()
 {
 }
 
+// 从列举参数读取要匹配的扩展属性名和期望值。
 int PGLSPlainFilter::init(ceph::bufferlist::const_iterator &params)
 {
   try {
     decode(xattr, params);
     decode(val, params);
+  // 参数被截断或格式错误时向请求方返回无效参数。
   } catch (ceph::buffer::error &e) {
     return -EINVAL;
   }
   return 0;
 }
 
+// 按完整字节内容比较属性值，内嵌零字节也参与匹配。
 bool PGLSPlainFilter::filter(const hobject_t& obj,
                              const ceph::bufferlist& xattr_data) const
 {
   return xattr_data.contents_equal(val.c_str(), val.size());
 }
 
+// 将已选请求队列转换成配置名称，未知枚举返回占位名。
 std::string_view get_op_queue_type_name(const op_queue_type_t &q)
 {
   switch (q) {
@@ -8987,6 +9732,7 @@ std::string_view get_op_queue_type_name(const op_queue_type_t &q)
   }
 }
 
+// 按大小写精确识别队列名字，未知名称不给出默认策略。
 std::optional<op_queue_type_t> get_op_queue_type_by_name(
   const std::string_view &s)
 {
@@ -8996,6 +9742,7 @@ std::optional<op_queue_type_t> get_op_queue_type_by_name(
     return op_queue_type_t::mClockScheduler;
   } else if (s == "PrioritizedQueue") {
     return op_queue_type_t::PrioritizedQueue;
+  // 返回空选项，让调用方决定如何处理无法识别的配置。
   } else {
     return std::nullopt;
   }
