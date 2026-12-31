@@ -6,7 +6,9 @@
 
 namespace crimson::os::seastore {
 
+// 工厂把逻辑映射实现固定为 B 树，设备后端在事务管理器中另行选择。
 LBAManagerRef lba::create_lba_manager(Cache &cache, store_index_t store_index) {
+  // 将同一分片的缓存和存储索引传给树，管理器所有权交给调用方。
   return LBAManagerRef(new lba::BtreeLBAManager(cache, store_index));
 }
 
