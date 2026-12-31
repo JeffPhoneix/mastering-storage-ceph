@@ -17,10 +17,12 @@ template <typename> class EncryptionFormat;
 
 namespace util {
 
+// 将已就绪的格式移交镜像，并在对象分派链注册加密层。
 template <typename ImageCtxT = librbd::ImageCtx>
 void set_crypto(ImageCtxT *image_ctx,
                 decltype(ImageCtxT::encryption_format) encryption_format);
 
+// 按密钥字节数选择后端，以字节指定加密块大小和数据区起点，成功才替换输出。
 int build_crypto(
         CephContext* cct, const unsigned char* key, uint32_t key_length,
         uint64_t block_size, uint64_t data_offset,

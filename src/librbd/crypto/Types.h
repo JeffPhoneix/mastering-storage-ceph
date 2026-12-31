@@ -7,8 +7,11 @@
 namespace librbd {
 namespace crypto {
 
+// 后端创建上下文时确定方向，归还时沿用同一取值。
 enum CipherMode {
+    // 将明文转换为对象中存放的密文。
     CIPHER_MODE_ENC,
+    // 读回密文后恢复明文。
     CIPHER_MODE_DEC,
 };
 
