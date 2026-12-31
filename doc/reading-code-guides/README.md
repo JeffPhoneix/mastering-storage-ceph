@@ -131,7 +131,7 @@
 | 0063 | crush · CrushWrapper | 1 | [03 CRUSH 放置与 OSDMap](03-placement.md) | [CrushWrapper.cc](../../src/crush/CrushWrapper.cc#L5073) |
 | 0064 | mds · 目录缓存 · CDir | 2 | [21 MDS 请求、缓存与锁](21-mds.md) | [CDir.cc](../../src/mds/CDir.cc#L2555) |
 | 0065 | rgw · 生命周期 · rgw_lc | 2 | [26 网关多站点同步与回收](26-multisite.md) | [rgw_lc.cc](../../src/rgw/rgw_lc.cc#L2538) |
-| 0066 | rgw/driver/dbstore/common · dbstore | 2 | [25 对象网关写入与索引](25-put.md) | [dbstore.cc](../../src/rgw/driver/dbstore/common/dbstore.cc#L2258) |
+| 0066 | rgw/driver/dbstore/common · dbstore | 2 | [25 对象网关写入与索引](25-put.md) | [dbstore.cc](../../src/rgw/driver/dbstore/common/dbstore.cc#L2260) |
 | 0067 | os/bluestore · 对象写入 · BlueStore_objects | 2 | [08 对象事务与 BlueStore](08-bluestore.md) | [BlueStore_objects.cc](../../src/os/bluestore/BlueStore_objects.cc#L2852) |
 | 0068 | pybind/rados · rados | 2 | [01 RADOS 客户端提交与异步完成](01-aio.md) | [rados.pyx](../../src/pybind/rados/rados.pyx#L5273) |
 | 0069 | mgr · 服务与会话 · DaemonServer | 2 | [16 Manager 与集群调节](16-manager.md) | [DaemonServer.cc](../../src/mgr/DaemonServer.cc#L918) |

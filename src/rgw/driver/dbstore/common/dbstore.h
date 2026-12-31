@@ -161,7 +161,7 @@ struct DBOpObjectDataInfo {
   uint64_t part_num;
   // 普通对象使用 0.0，分段上传另带上传及段信息。
   std::string multipart_part_str;
-  // 当前数据行在对象中的起始字节位置。
+  // 对象内的起始字节偏移，SQLite 写入时用 32 位 sqlite3_bind_int 绑定。
   uint64_t offset;
   // 该行实际写入字节数，读路径以零表示未命中。
   uint64_t size;
@@ -692,7 +692,7 @@ class ObjectOp {
     std::shared_ptr<class GetObjectDataOp> GetObjectData;
     // 按内部标识直接删除对应数据。
     std::shared_ptr<class DeleteObjectDataOp> DeleteObjectData;
-    // 供后台清理超过等待期的无引用数据。
+    // 后台按编码时间和对象行引用筛选待删尾块。
     std::shared_ptr<class DeleteStaleObjectDataOp> DeleteStaleObjectData;
 
     // 派生类负责构造上述操作，基类默认不填充。
@@ -1513,7 +1513,7 @@ class ListUserBucketsOp: virtual public DBOp {
 // 普通写完成和创建删除标记共用对象行插入入口。
 class PutObjectOp: virtual public DBOp {
   private:
-    // 主键冲突时替换对象行，头部和关联尾块的标识一起改变。
+    // 同桶同名同实例时整行替换，头部与 ObjID 一并写入，未比较旧 ETag。
     static constexpr std::string_view Query =
       "INSERT OR REPLACE INTO '{}' \
       (ObjName, ObjInstance, ObjNS, BucketName, ACLs, IndexVer, Tag, \
@@ -1788,7 +1788,7 @@ class UpdateObjectOp: virtual public DBOp {
 // 单独保存尾块，同键重写时替换该数据行。
 class PutObjectDataOp: virtual public DBOp {
   private:
-    // 数据表主键能区分同名对象的不同内部标识及不同上传段。
+    // 同一批数据按上传段和块号判重，偏移不在主键中，改偏移重写同一块会替换原行。
     static constexpr std::string_view Query =
       "INSERT OR REPLACE INTO '{}' \
       (ObjName, ObjInstance, ObjNS, BucketName, ObjID, MultipartPartStr, PartNum, Offset, Size, Mtime, Data) \
@@ -2097,7 +2097,7 @@ class DB {
     // XXX: default ObjStripeSize or ObjChunk size - 4M, make them configurable?
     // 默认把开头一千零二十四字节留在对象行。
     uint64_t ObjHeadSize = 1024; /* 1K - default head data size */
-    // 基类构造时调用本类实现，零减一千发生无符号回绕，所得值并非后端实际容量。
+    // 基类构造时 get_blob_limit() 返回零，减法回绕使普通尾块通常要等空输入才刷新。
     uint64_t ObjChunkSize = (get_blob_limit() - 1000); /* 1000 to accommodate other fields */
     // Below mutex is to protect objectmap and other shared
     // objects if any.
@@ -2434,7 +2434,7 @@ class DB {
       bool stop_signalled = false;
       // 轮间等待按该值的十倍计毫秒，默认值对应八百六十四秒。
       uint32_t gc_interval = 24*60*60; //sec ; default: 24*60*60
-      // 孤立数据最短等待秒数，默认一小时。
+      // 计算回收截止时间时减去的秒数，默认一小时，SQL 实际比较编码后的时间。
       uint32_t gc_obj_min_wait = 60*60; //60*60sec default
       // 已处理的桶名作为下一页的排他起点。
       std::string bucket_marker;
@@ -2534,7 +2534,7 @@ class DB {
 
         /* XXX: Handle ordered and unordered separately.
          * For now returning only ordered entries */
-        // 对象与去重后的公共前缀共用页容量，截断标志由调用方提供。
+        // 对象与公共前缀共用页容量，遍历自然结束时不清零截断标志，调用方须先初始化。
         int list_objects(const DoutPrefixProvider *dpp, int64_t max,
 			   std::vector<rgw_bucket_dir_entry> *result,
 			   std::map<std::string, bool> *common_prefixes, bool *is_truncated);
@@ -2681,7 +2681,7 @@ class DB {
           std::optional<uint64_t> olh_epoch;
           // SAL 传入的过期时刻，当前函数没有据此安排删除。
           ceph::real_time delete_at;
-          // 写入收尾无条件置真，不能代替执行返回码。
+          // 初值为假，写完对象行即使成功也置真，须以 write_meta 返回码判断成败。
           bool canceled;
           // 可选用户数据由调用者持有。
           const std::string *user_data;
@@ -2867,7 +2867,7 @@ class DB {
     int get_head(const std::string& oid, rgw::sal::LCHead& head);
     // 以当前进度替换该分片原头记录。
     int put_head(const std::string& oid, const rgw::sal::LCHead& head);
-    // 按等待秒数计算截止点，清除无引用的过期尾块。
+    // 按等待秒数计算截止点，清理时只检查对象行引用和时间，不查询在途写入。
     int delete_stale_objs(const DoutPrefixProvider *dpp, const std::string& bucket,
                           uint32_t min_wait);
     // 创建后台扫描线程，连接须保持有效。

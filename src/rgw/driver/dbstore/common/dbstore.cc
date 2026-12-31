@@ -64,7 +64,7 @@ int DB::Initialize(string logfile, int loglevel)
   return ret;
 }
 
-// 单独启动后台回收，初始化连接本身不会启动线程。
+// DBStore::initialize 在生命周期线程开关之外单独启动回收线程。
 int DB::createGC(const DoutPrefixProvider *dpp) {
   int ret = 0;
   /* create gc thread */
@@ -300,7 +300,7 @@ int DB::ProcessOp(const DoutPrefixProvider *dpp, std::string_view Op, DBOpParams
   int ret = -1;
   shared_ptr<class DBOp> db_op;
 
-  // 取得共享引用后，即使映射移除也能持有这项操作。
+  // 共享引用只延长执行器的寿命，调用期间仍需保持数据库连接有效。
   db_op = getDBOp(dpp, Op, params);
 
   // 找不到执行器返回负一，与查询成功却无记录不同。
@@ -308,7 +308,8 @@ int DB::ProcessOp(const DoutPrefixProvider *dpp, std::string_view Op, DBOpParams
     ldpp_dout(dpp, 0)<<"No db_op found for Op("<<Op<<")" << dendl;
     return ret;
   }
-  // 直接转交后端，多个调用之间没有由此函数提供的事务。
+  // SQLite 同步执行到语句结束或出错，逐行回调也在返回前完成。
+  // 每次分派独立返回，这里没有把尾块和对象行合成一次事务。
   ret = db_op->Execute(dpp, params);
 
   if (ret) {
@@ -1129,7 +1130,7 @@ int DB::Bucket::List::list_objects(const DoutPrefixProvider *dpp, int64_t max,
   // 翻页只取名字作为含端点下界，实例和命名空间不参与续查。
   db_params.op.obj.min_marker = params.marker.name;
   db_params.op.obj.max_marker = params.end_marker.name;
-  // 直接追加通配符构造 LIKE 模式。
+  // 直接追加通配符，前缀中已有的 % 和 _ 也会按 LIKE 通配符解释。
   db_params.op.obj.prefix = params.prefix + "%";
   // 多取一行探测截断，上限在版本过滤和前缀合并之前生效。
   db_params.op.list_max_count = max + 1; /* +1 for next_marker */
@@ -1176,10 +1177,11 @@ int DB::Bucket::List::list_objects(const DoutPrefixProvider *dpp, int64_t max,
     // 在判断页容量前更新相邻行比较依据。
     prev_obj = entry.key.name;
 
-    // 已集满时用首个未输出的候选键做续查标记。
+    // 只有页满后再遇到通过版本筛选的行才在这里报告截断。
     if (count >= max) {
       *is_truncated = true;
       next_marker.name = entry.key.name;
+      // 虽然交回了实例名，下一页仍从同名首行开始，版本列表可能重复。
       next_marker.instance = entry.key.instance;
       break;
     }
@@ -1873,7 +1875,7 @@ int DB::Object::Read::prepare(const DoutPrefixProvider *dpp)
     // 去掉请求中的引号后再检查必须匹配的条件。
     if (conds.if_match) {
       string if_match_str = rgw_string_unquote(conds.if_match);
-      // 星号只要求前面的存在性检查通过。
+      // 星号跳过值比较，前面的标签读取仍须成功。
       if (if_match_str.compare("*") != 0) {
         ldpp_dout(dpp, 10) << "ETag: " << string(etag.c_str(), etag.length()) << " " << " If-Match: " << if_match_str << dendl;
         // 按已存标签长度比较请求前段，不符则前置条件失败。
@@ -2093,7 +2095,7 @@ int DB::Object::Read::iterate(const DoutPrefixProvider *dpp, int64_t ofs, int64_
   // 借用回调直到同步遍历返回，不移交所有权。
   db_get_obj_data data(store, cb, ofs);
 
-  // 使用准备阶段的对象键和后端块上限启动遍历。
+  // 传入准备阶段的键，但遍历会重新查状态，未锁定先前读到的版本。
   int r = source->iterate_obj(dpp, source->get_bucket_info(), state.obj,
       ofs, end, chunk_size, _get_obj_iterate_cb, &data);
   // 只向上返回错误，成功字节数在内部驱动迭代。
@@ -2142,7 +2144,7 @@ int DB::Object::iterate_obj(const DoutPrefixProvider *dpp,
     uint64_t read_len = std::min(len, max_chunk_size);
 
     /* XXX: Handle multipart_str */
-    // 尾块描述沿用当前版本和内部标识。
+    // 实例取自本轮状态，内部标识仍来自 prepare，两次查询之间可能发生覆盖。
     raw_obj read_obj(store, get_bucket_info().bucket.name, astate->obj.key.name, 
         astate->obj.key.instance, astate->obj.key.ns, obj_id, "0.0", part_num);
     // 由实际头部长度决定回调能否直接用状态中的数据。
@@ -2210,7 +2212,7 @@ int DB::Object::Write::write_data(const DoutPrefixProvider* dpp,
   /* tail_obj ofs should be greater than max_head_size */
   // 普通对象由 SAL 单独缓存头部，上传分段不受这个起点限制。
   if (mp_part_str == "0.0")  { // ensure not multipart meta object
-    // 普通尾写若落入预留头部，直接拒绝本次输入。
+    // 首个尾字节的偏移可以等于头部上限，落在头部内才报错。
     if (ofs < store->get_max_head_size()) {
       return -1;
     }
@@ -2306,7 +2308,7 @@ int DB::Object::Write::_do_write_meta(const DoutPrefixProvider *dpp,
   // 固定对象行的修改时间，后续输出使用同一值。
   state->mtime = meta.set_mtime;
 
-  // 有头部缓冲区时随元数据写入，无需为它另建尾块行。
+  // 普通写借用 DBAtomicWriter 的头部缓冲区，在本次同步调用中复制到对象行参数。
   if (meta.data) {
     /* if we want to overwrite the data, we also want to overwrite the
        xattrs, so just remove the object */
@@ -2343,7 +2345,7 @@ int DB::Object::Write::_do_write_meta(const DoutPrefixProvider *dpp,
     const string& name = iter->first;
     bufferlist& bl = iter->second;
 
-    // 空缓冲区被跳过，不表示删除已有属性。
+    // 空值不加入新属性集，整行替换时也不会自动保留旧行的同名属性。
     if (!bl.length())
       continue;
 
@@ -2372,7 +2374,7 @@ int DB::Object::Write::_do_write_meta(const DoutPrefixProvider *dpp,
   // 将合并结果复制到执行参数，存在位此时只是待写状态。
   params.op.obj.state = *state ;
   params.op.obj.state.exists = true;
-  // 正文长度和计费长度分列，单位均为字节。
+  // 两列都以字节计，DBAtomicWriter::complete 将两者都设为累计接收量。
   params.op.obj.state.size = size;
   params.op.obj.state.accounted_size = accounted_size;
   // 此处取桶属主，类别由写入方指定。
@@ -2398,9 +2400,10 @@ int DB::Object::Write::_do_write_meta(const DoutPrefixProvider *dpp,
     /* versioned object */
     params.op.obj.flags |= rgw_bucket_dir_entry::FLAG_VER;
   }
-  // 列表查询读取这张对象表，尾块写入本身没有发布新名字。
+  // 此处未检查 SAL 传入的 if_match 和 if_nomatch，SQLite 按主键插入或替换。
+  // 对象行写入后才有本次写入的列表候选，列桶还要筛选版本和删除标记。
   ret = store->ProcessOp(dpp, "PutObject", &params);
-  // 对象行写入失败不撤销尾块，失去引用的数据由后续回收按条件筛选。
+  // 写行失败不回滚尾块，只有无对象行引用且满足时间条件的尾块才进入回收范围。
   if (ret) {
     ldpp_dout(dpp, 0)<<"In PutObject failed err:(" <<ret<<")" << dendl;
     goto out;
@@ -2412,7 +2415,7 @@ out:
     ldpp_dout(dpp, 0) << "ERROR: do_write_meta returned ret=" << ret << dendl;
   }
 
-  // 成败都置真，调用方应以返回码判定结果。
+  // 成败都置真，DBAtomicWriter 仅在调用方提供输出指针时回传此值。
   meta.canceled = true;
 
   return ret;
@@ -2820,7 +2823,7 @@ out:
   return ret;
 }
 
-// 回收指定桶中超过等待期且找不到对象行引用的尾块。
+// 在指定桶中筛选无对象行引用且编码时间小于截止值的尾块。
 int DB::delete_stale_objs(const DoutPrefixProvider *dpp, const std::string& bucket,
                           uint32_t min_wait) {
   DBOpParams params = {};
@@ -2862,7 +2865,7 @@ int DB::delete_stale_objs(const DoutPrefixProvider *dpp, const std::string& buck
 // 后台按桶分页清理孤立数据，收到停止信号后结束。
 void *DB::GC::entry() {
   do {
-    // 扫描时持有线程自身的锁，停止方要等到条件等待释放锁才能设置标志。
+    // 扫描时持有线程锁，条件等待会释放它，停止方才能进入并设置标志。
     std::unique_lock<std::mutex> lk(mtx);
 
     ldpp_dout(dpp, 2) << " DB GC started " << dendl;
@@ -2918,7 +2921,7 @@ void *DB::GC::entry() {
     bucket_marker.clear();
     // 实际等待单位为毫秒，默认乘十后为八百六十四秒。
     cv.wait_for(lk, std::chrono::milliseconds(gc_interval*10));
-  // 轮间等待结束后检查停止标志。
+  // 离开循环体时 lk 已析构，这次读取没有像桶间检查那样持锁。
   } while(! stop_signalled);
 
 done:
