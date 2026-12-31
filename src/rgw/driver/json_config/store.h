@@ -18,6 +18,8 @@
 
 namespace rgw::sal {
 
+// 文件读取或解析失败时抛出异常，成功时调用方独占只读配置仓库。
+// 当前实现只用文件做解析和解码检查，返回的配置由工厂另行补齐默认值。
 /// Create an immutable ConfigStore by parsing the zonegroup and zone from the
 /// given json filename.
 auto create_json_config_store(const DoutPrefixProvider* dpp,
