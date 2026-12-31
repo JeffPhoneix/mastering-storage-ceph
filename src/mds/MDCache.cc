@@ -135,7 +135,7 @@ set<int> SimpleLock::empty_gather_set;
  * All non-I/O contexts that require a reference
  * to an MDCache instance descend from this.
  */
-// 缓存异步回调通过所属缓存找到执行完成逻辑的 MDS rank。
+// 普通缓存回调借缓存定位 rank，调用 complete 时当前线程须已持有该 rank 的 mds_lock。
 class MDCacheContext : public virtual MDSContext {
 protected:
   // 派生回调借用缓存，生命周期由所属 rank 维持。
@@ -151,7 +151,7 @@ public:
   explicit MDCacheContext(MDCache *mdc_) : mdcache(mdc_) {}
 };
 
-// 日志完成回调沿用日志上下文的完成约定，并能回到提交变更的缓存。
+// 日志回调从外部 I/O 路径进入 complete 时由基类取得 mds_lock，再执行派生类的 finish。
 class MDCacheLogContext : public virtual MDSLogContextBase {
 protected:
   // 保留提交方指针，供派生类在日志完成后应用投影。
@@ -163,7 +163,7 @@ protected:
     return mdcache->mds;
   }
 public:
-  // 日志回调与普通缓存回调分别初始化各自的基类。
+  // 这里只借用缓存，跨日志等待所需的请求或变更引用由派生回调另行保存。
   explicit MDCacheLogContext(MDCache *mdc_) : mdcache(mdc_) {}
 };
 
@@ -178,11 +178,11 @@ struct QuiesceInodeState {
   MDRequestRef qrmdr;
   // 各级请求向同一份统计汇报进度。
   std::shared_ptr<MDCache::QuiesceStatistics> qs;
-  // 按毫秒推迟调度，零表示不额外延迟。
+  // 普通静默按此毫秒数延后分派子请求，隔离遍历直接分派子项。
   std::chrono::milliseconds delay = 0ms;
   // 记录是否允许把静默范围分给多个权威端。
   bool splitauth = false;
-  // 标识此次静默是否服务于隔离操作。
+  // 隔离遍历重估能力并通知客户端，跳过普通静默的限速和取锁步骤。
   bool quarantine = false;
   // 区分设置隔离和解除隔离等操作。
   unsigned qtine_op = 0;
@@ -2772,7 +2772,7 @@ struct C_MDC_CommittedLeader : public MDCacheLogContext {
   }
 };
 
-// 协调端收齐参与者确认后追加最终提交标记。
+// 协调端不再等待任何参与者时追加最终提交标记，恢复结束时也可补记。
 void MDCache::log_leader_commit(metareqid_t reqid)
 {
   dout(10) << "log_leader_commit " << reqid << dendl;
@@ -3836,6 +3836,7 @@ void MDCache::handle_resolve_ack(const cref_t<MMDSResolveAck> &ack)
 				     new C_MDC_PeerCommit(this, from, p.first));
       mds->mdlog->flush();
 
+      // 本地未决记录此时即可撤销，发回 OP_COMMITTED 仍由上面的日志回调负责。
       finish_uncommitted_peer(p.first);
     } else {
       MDRequestRef mdr = request_get(p.first);
@@ -6024,7 +6025,7 @@ void MDCache::rejoin_open_ino_finish(inodeno_t ino, int ret)
   ceph_assert(cap_imports_num_opening > 0);
   cap_imports_num_opening--;
 
-  // 只有最后一个并行查找完成者负责推进重连。
+  // 在途数归零后，按本端尚在收集声明还是等待确认，分别续做能力导入或重连收尾。
   if (cap_imports_num_opening == 0) {
     if (rejoin_gather.empty() && rejoin_ack_gather.count(mds->get_nodeid()))
       rejoin_gather_finish();
@@ -7339,6 +7340,7 @@ void MDCache::truncate_inode(CInode *in, LogSegmentRef const& ls)
 	   << " on " << *in
 	   << dendl;
 
+  // 缩小文件的请求可先应答，后续对象操作靠原日志段、截断引用和权威固定独立收尾。
   ls->truncating_inodes.insert(in);
   in->get(CInode::PIN_TRUNCATING);
   in->auth_pin(this);
@@ -7358,7 +7360,7 @@ void MDCache::truncate_inode(CInode *in, LogSegmentRef const& ls)
 
 // 加密末块写回后保留块大小，用于计算随后截断的覆盖范围。
 struct C_IO_MDC_TruncateWriteFinish : public MDCacheIOContext {
-  // 跨越首块写回等待保留原截断对象。
+  // 末块写回期间由 PIN_TRUNCATING 保证此指针有效。
   CInode *in;
   // 即使日志已经切段，收尾仍须匹配原段中的截断。
   LogSegmentRef ls;
@@ -7692,6 +7694,7 @@ void MDCache::purge_inodes(const interval_set<inodeno_t>& inos, LogSegmentRef co
   // FIXME: handle non-default data pool and namespace
 
   auto cb = new LambdaContext([this, inos, ls](int r){
+      // 汇聚结果只接受成功或对象已不存在，其他错误会触发断言。
       ceph_assert(r == 0 || r == -2);
       // 先投影编号表版本，将该版本与原日志段一起写入清除事件。
       mds->inotable->project_release_ids(inos);
@@ -7707,7 +7710,7 @@ void MDCache::purge_inodes(const interval_set<inodeno_t>& inos, LogSegmentRef co
   SnapContext nullsnapc;
   for (const auto& [start, len] : inos) {
     for (auto i = start; i < start + len ; i += 1) {
-      // 此处使用默认文件布局，范围从对象零开始且长度为一个对象。
+      // 每个编号只清除默认布局的第零个对象，此路径未处理自定义数据池和命名空间。
       filer.purge_range(i, &default_file_layout, nullsnapc, 0, 1,
 			ceph::real_clock::now(), 0, gather.new_sub());
     }
@@ -8595,6 +8598,7 @@ void MDCache::handle_cache_expire(const cref_t<MCacheExpire> &m)
       if (!dir) {
 	CInode *diri = get_inode(q.first.ino);
 	if (diri) {
+	  // 本端尚未发出重连确认且对端已无目录 inode 副本时，逐片撤销该端残留的副本登记。
 	  if (mds->is_rejoin() &&
 	      rejoin_ack_gather.count(mds->get_nodeid()) && // haven't sent rejoin ack yet
 	      !diri->is_replica(from)) {
@@ -8736,7 +8740,7 @@ void MDCache::inode_remove_replica(CInode *in, mds_rank_t from, bool rejoin,
   // If 'rejoin' is true and the scatter lock is in LOCK_MIX_* state.
   // Don't remove the recovering mds from lock's gathering list because
   // it may hold rejoined wrlocks.
-  // 分散锁还要区分重连期间与正常运行时的副本退出。
+  // 重连时对端可能仍持有恢复出的写锁，处于 LOCK_MIX_* 的分散锁要保留对它的等待。
   if (in->dirfragtreelock.remove_replica(from, rejoin)) gather_locks.insert(&in->dirfragtreelock);
   if (in->filelock.remove_replica(from, rejoin)) gather_locks.insert(&in->filelock);
   if (in->nestlock.remove_replica(from, rejoin)) gather_locks.insert(&in->nestlock);
@@ -9301,7 +9305,7 @@ int MDCache::path_traverse(const MDRequestRef& mdr, MDSContextFactory& cf,
   bool forward = !discover;
   // 区分调用方已锁定路径与本轮需要逐段取得读锁两种条件。
   bool path_locked = (flags & MDS_TRAVERSE_PATH_LOCKED);
-  // 允许只取名称槽位，因此末项为空也可能满足调用约定。
+  // WANT_DENTRY 允许返回空的末项，即使同时指定 WANT_INODE 也由上层判断能否创建。
   bool want_dentry = (flags & MDS_TRAVERSE_WANT_DENTRY);
   bool want_inode = (flags & MDS_TRAVERSE_WANT_INODE);
   bool want_auth = (flags & MDS_TRAVERSE_WANT_AUTH);
@@ -9704,7 +9708,7 @@ int MDCache::path_traverse(const MDRequestRef& mdr, MDSContextFactory& cf,
 	  }
 	  if (dn) {
 	    pdnvec->push_back(dn);
-	    // 只要名称槽位即可结束遍历，需要实际目标的请求仍会收到不存在错误。
+	    // 请求目录项时把空槽交给上层检查，否则保留末项轨迹并返回 ENOENT。
 	    if (want_dentry)
 	      break;
 	  } else {
@@ -10105,7 +10109,7 @@ void MDCache::_open_ino_backtrace_fetched(inodeno_t ino, bufferlist& bl, int err
 		      new C_OnFinisher(fin, mds->finisher));
       return;
     }
-  // 数据池未找到对象时再尝试元数据池，以覆盖目录等对象。
+  // 仅在对象不存在时回退到元数据池，其他读取错误不触发换池。
   } else if (err == -ENOENT) {
     int64_t meta_pool = mds->get_metadata_pool();
     if (info.pool != meta_pool) {
@@ -10118,6 +10122,7 @@ void MDCache::_open_ino_backtrace_fetched(inodeno_t ino, bufferlist& bl, int err
 		      new C_OnFinisher(fin, mds->finisher));
       return;
     }
+    // 元数据池也没有对象时按空祖先链处理，若无先前错误，最终返回 ESTALE。
     err = 0; // backtrace.ancestors.empty() is checked below
   }
 
@@ -10348,7 +10353,7 @@ void MDCache::open_ino_finish(inodeno_t ino, open_ino_info_t& info, int ret)
 // 在询问其他端、读取反向路径和递归打开父目录之间推进查找。
 void MDCache::do_open_ino(inodeno_t ino, open_ino_info_t& info, int err)
 {
-  // 非临时错误重置已询问集合，允许重新寻找迁移后的权威端。
+  // 除 EAGAIN 外的负值重启对端查询和反向路径读取，EAGAIN 沿现有阶段继续。
   if (err < 0 && err != -EAGAIN) {
     info.checked.clear();
     info.checking = MDS_RANK_NONE;
@@ -10392,7 +10397,7 @@ void MDCache::do_open_ino(inodeno_t ino, open_ino_info_t& info, int err)
   }
 }
 
-// 优先查询权威提示指向的可用端，否则逐一尝试未查过的成员。
+// 有指向其他 rank 的权威提示时只尝试该端，没有这类提示才轮询未查过的成员。
 void MDCache::do_open_ino_peer(inodeno_t ino, open_ino_info_t& info)
 {
   set<mds_rank_t> all, active;
@@ -10409,6 +10414,7 @@ void MDCache::do_open_ino_peer(inodeno_t ino, open_ino_info_t& info)
   mds_rank_t whoami = mds->get_nodeid();
   mds_rank_t peer = MDS_RANK_NONE;
   if (info.auth_hint >= 0 && info.auth_hint != whoami) {
+    // 提示端尚未就绪时保留提示，等成员状态变化后由 kick_open_ino_peers 再选。
     if (active.count(info.auth_hint)) {
       peer = info.auth_hint;
       info.auth_hint = MDS_RANK_NONE;
@@ -10703,7 +10709,7 @@ void MDCache::_do_find_ino_peer(find_ino_peer_info_t& fip)
       dout(10) << "_do_find_ino_peer waiting for more peers to be active" << dendl;
     } else {
       dout(10) << "_do_find_ino_peer failed on " << fip.ino << dendl;
-      // 所有候选都已查过且无法定位时以陈旧引用结束。
+      // ESTALE 只结束本轮对端查找，Server 仍可对未在清除的目标调用 open_ino。
       fip.fin->complete(-ESTALE);
       find_ino_peer.erase(fip.tid);
     }
@@ -10736,6 +10742,7 @@ void MDCache::handle_find_ino(const cref_t<MMDSFindIno> &m)
      * the C_MDS_openc_finish and link_primary_inode are called at most
      * 5 seconds later.
      */
+    // 新建对象可能还在等日志回调建立主链接，主动刷新以缩短对端反复查找的时间。
     if (!in->get_parent_dn() && in->is_auth()) {
       mds->mdlog->flush();
     }
@@ -10781,6 +10788,7 @@ void MDCache::handle_find_ino_reply(const cref_t<MMDSFindInoReply> &m)
 	return; 
       dout(0) << "handle_find_ino_reply failed with " << r << " on " << m->path 
 	      << ", retrying" << dendl;
+      // 路径遍历未挂起时重新询问，只有入口处按原 inode 号命中缓存才算找到目标。
       fip.checked.clear();
       _do_find_ino_peer(fip);
     } else {
@@ -10840,7 +10848,7 @@ MDRequestRef MDCache::request_start(const cref_t<MClientRequest>& req)
     } else {
       dout(10) << "request_start already processing " << *mdr << ", dropping new msg" << dendl;
     }
-    // 已有普通请求执行时不再创建第二个执行者。
+    // 两种冲突都不分派新请求，只有与参与端冲突时才保留这条消息。
     return MDRequestRef();
   }
 
@@ -11173,20 +11181,21 @@ void MDCache::request_cleanup(const MDRequestRef& mdr)
       break;
   }
 
-  // 先让锁管理器处理请求持有的锁，再释放保障权威稳定的本地固定。
+  // Locker 先通知远端结束再放本地锁，反序可能漏发 OP_FINISH，留下远端权威固定。
   mds->locker->request_drop_locks(mdr);
 
   // drop (local) auth pins
   mdr->drop_local_auth_pins();
 
   // drop stickydirs
-  // 解除目录常驻要求后继续处理请求推迟的能力释放。
+  // 解除请求对目录分片的常驻要求。
   mdr->put_stickydirs();
 
+  // 按释放时的序号重新评估能力，序号已变则跳过，inode 冻结则等解冻再试。
   mds->locker->kick_cap_releases(mdr);
 
   // drop cache pins
-  // 锁和能力操作结束后才撤掉对象引用，允许缓存再次淘汰它们。
+  // 撤销本请求持有的缓存引用，其他持有者仍可阻止淘汰。
   mdr->drop_pins();
 
   // remove from session
@@ -11198,7 +11207,7 @@ void MDCache::request_cleanup(const MDRequestRef& mdr)
   active_requests.erase(mdr->reqid);
 
   // queue next replay op?
-  // 每个参与重放的请求最多推进一次后续重放。
+  // journal_and_reply 可能在等日志时已排入下一笔重放，这里只补排尚未推进的请求。
   if (mdr->is_queued_for_replay() && !mdr->get_queued_next_replay_op()) {
     mdr->set_queued_next_replay_op();
     mds->queue_one_replay();
@@ -12235,7 +12244,7 @@ void MDCache::handle_discover_reply(const cref_t<MDiscoverReply> &m)
   }
 
   // waiters
-  // 确定缺失的回调立即收到错误，其余回调排队后重新检查缓存。
+  // 错误队列同步收到 ENOENT，已取得副本的等待者另行排队，尚在重新发现的仍挂在原对象上。
   finish_contexts(g_ceph_context, error, -ENOENT);  // finish errors directly
   mds->queue_waiters(finished);
 }
@@ -13763,6 +13772,7 @@ void MDCache::_fragment_stored(const MDRequestRef& mdr)
   if (info.notify_ack_waiting.empty()) {
     fragment_drop_locks(info);
   } else {
+    // 先释放其他写锁，保留分片树锁，防止副本在收到布局通知前淘汰目录。
     mds->locker->drop_locks_for_fragment_unfreeze(mdr.get());
   }
 }
@@ -13821,6 +13831,7 @@ void MDCache::_fragment_old_purged(dirfrag_t basedirfrag, int bits, const MDRequ
   EFragment *le = new EFragment(mds->mdlog, EFragment::OP_FINISH, basedirfrag, bits);
   mds->mdlog->submit_entry(le);
 
+  // 结束事件入队后即撤销原日志段的未决记录，这里没有等待该事件写入完成。
   finish_uncommitted_fragment(basedirfrag, EFragment::OP_FINISH);
 
   if (mds->logger) {
@@ -13835,7 +13846,7 @@ void MDCache::_fragment_old_purged(dirfrag_t basedirfrag, int bits, const MDRequ
     auto it = fragments.find(basedirfrag);
     ceph_assert(it != fragments.end());
     it->second.finishing = true;
-    // 如仍欠确认，最终解除权威固定的工作交给最后一条回执。
+    // 若仍欠确认，等最后一个副本回执或故障处理清空等待集合后再解除权威固定。
     if (it->second.notify_ack_waiting.empty())
       fragment_maybe_finish(it);
     else
@@ -13856,6 +13867,7 @@ MDCache::fragment_info_iterator MDCache::fragment_maybe_finish(const fragment_in
 {
   ceph_assert(kill_dirfrag_at != dirfrag_killpoint::FRAGMENT_MAYBE_FINISH);
 
+  // 副本确认可能先于旧对象清理到齐，此时只结束持锁请求，清理回调还要使用分片记录。
   if (!it->second.finishing)
     return it;
 
@@ -15797,7 +15809,7 @@ void MDCache::dispatch_quiesce_path(const MDRequestRef& mdr)
 
   {
     int myrc = 0;
-    // 子请求完成后从共享统计读取失败原因，避免把回调唤醒当成成功。
+    // 重试回调不传递子请求错误，遍历共享失败记录后用最后读到的错误应答。
     for (auto& [qimdr, rc] : qs.get_failed()) {
       dout(5) << __func__ << ": op " << *qimdr << " failed with " << rc << "!" << dendl;
       myrc = rc;
@@ -16285,7 +16297,7 @@ void MDCache::file_blockdiff(CInode *in1, snapid_t snapid1,
   ceph_assert(snapid1 <= snapid2);
 
   auto view2 = inode_snapshot_view(in2, snapid2);
-  // 只有新版本在本地权威时，旧版本无法核实就保守报告新文件全长。
+  // 新视图可用而旧 inode 归其他 rank 管理时，保守报告新文件全长。
   if (view2 && !in1->is_auth()) {
     // in1 is authoritative on another rank. The request is not forwarded
     // there because in2 decides where it runs, so report the whole file as
@@ -16560,7 +16572,7 @@ void MDCache::aggregate_snap_sets(const std::vector<std::unique_ptr<SnapSetConte
     }
   }
 
-  // 保留批次状态供调用者决定是否续扫，成功回调本身返回零。
+  // 本批成功时 rval 保留 1 表示可续扫，回调收到 0，失败时两处都返回原错误。
   block_diff->rval = r;
   if (r >= 0) {
     r = 0;
@@ -16580,7 +16592,7 @@ void MDCache::aggregate_snap_sets(const std::vector<std::unique_ptr<SnapSetConte
   on_finish->complete(r);
 }
 
-// 隔离工作回调衔接根对象变更和整棵子树的能力撤销。
+// 根对象更新排队后即可启动子树能力遍历，两项工作由隔离管理器分别计数。
 class C_MDC_quarantine_inode : public MDCacheContext {
   // 保留触发此轮隔离工作的内部请求。
   MDRequestRef mdr;
@@ -16614,7 +16626,7 @@ class C_MDC_quarantine_inode : public MDCacheContext {
       // 只有根仍在缓存中时才启动递归撤销。
       if (root) {
         auto qmgr = qtine_mgr;
-        // 为异步遍历另持管理器引用，子任务结束后归还并报告完成。
+        // 遍历回调持有独立引用，无论返回码为何都只结清预留工作项并归还引用。
         qtine_mgr->get();
         mdcache->start_quarantine_cap_revocation(
             root, qtine_op,

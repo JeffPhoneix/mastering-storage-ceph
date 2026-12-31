@@ -75,7 +75,7 @@
 | 0007 | osd · 路由视图 · OSDMap | 1 | [03 CRUSH 放置与 OSDMap](03-placement.md) | [OSDMap.cc](../../src/osd/OSDMap.cc#L3400) |
 | 0008 | mon · 共识 · OSDMonitor | 1 | [14 集群映射变更与订阅](14-epochs.md) | [OSDMonitor.cc](../../src/mon/OSDMonitor.cc#L2474) |
 | 0009 | osd · 副本状态 · PeeringState | 1 | [10 Peering、日志与恢复](10-peering.md) | [PeeringState.cc](../../src/osd/PeeringState.cc#L2022) |
-| 0010 | mds · 目录缓存 · MDCache | 1 | [21 MDS 请求、缓存与锁](21-mds.md) | [MDCache.cc](../../src/mds/MDCache.cc#L15384) |
+| 0010 | mds · 目录缓存 · MDCache | 1 | [21 MDS 请求、缓存与锁](21-mds.md) | [MDCache.cc](../../src/mds/MDCache.cc#L15396) |
 | 0011 | mds · 请求执行 · Server | 2 | [21 MDS 请求、缓存与锁](21-mds.md) | [Server.cc](../../src/mds/Server.cc#L2425) |
 | 0012 | client · Client | 1 | [20 CephFS 客户端和文件条带](20-striper.md) | [Client.cc](../../src/client/Client.cc#L13370) |
 | 0013 | rgw · 对象写入 · rgw_op | 1 | [25 对象网关写入与索引](25-put.md) | [rgw_op.cc](../../src/rgw/rgw_op.cc#L5567) |
