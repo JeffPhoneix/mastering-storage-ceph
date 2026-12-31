@@ -137,8 +137,11 @@ using ceph::timespan_str;
 using namespace std::literals;
 
 #define dout_subsys ceph_subsys_mon
+// 单独保存仍在创建的 PG，恢复映射时还要恢复未完成的创建任务。
 static const string OSD_PG_CREATING_PREFIX("osd_pg_creating");
+// 按 OSD 编号保存启动时上报的元数据。
 static const string OSD_METADATA_PREFIX("osd_metadata");
+// 快照清除记录同时支持按版本补发和按池查找区间。
 static const string OSD_SNAP_PREFIX("osd_snap");
 
 // where the documentation says when going to one zone makes PGs unavailable
@@ -184,18 +187,27 @@ static constexpr std::string_view pool_not_converted_doc =
 using namespace TOPNSPC::common;
 namespace {
 
+// 将两种映射缓存接入优先级分配器，分别核算预算与实际占用。
 struct OSDMemCache : public PriorityCache::PriCache {
+  // 借用所属服务访问缓存，适配器本身不持有映射内容。
   OSDMonitor *osdmon;
+  // 用优先级枚举作下标，零表示该档尚未分到字节。
   int64_t cache_bytes[PriorityCache::Priority::LAST+1] = {0};
+  // 保存最近一次按分配粒度调整后的字节数，供调整缓存上限时读取。
   int64_t committed_bytes = 0;
+  // 记录参与分配的相对份额，注册后再由服务设置。
   double cache_ratio = 0;
 
+  // 绑定实际提供用量统计的监视器。
   OSDMemCache(OSDMonitor *m) : osdmon(m) {};
 
+  // 由具体缓存报告当前占用的字节数。
   virtual uint64_t _get_used_bytes() const = 0;
 
+  // 只为第一优先级申报尚未覆盖的实际用量，本轮总预算不参与差额计算。
   virtual int64_t request_cache_bytes(
       PriorityCache::Priority pri, uint64_t total_cache) const {
+    // 已分配的份额不能在后续轮次重复申请。
     int64_t assigned = get_cache_bytes(pri);
 
     switch (pri) {
@@ -203,21 +215,26 @@ struct OSDMemCache : public PriorityCache::PriCache {
     case PriorityCache::Priority::PRI1:
       {
         int64_t request = _get_used_bytes();
+        // 已覆盖全部占用时返回零，避免负差额被当作错误。
         return (request > assigned) ? request - assigned : 0;
       }
     default:
       break;
     }
+    // 其余档位不支持按需申请，与支持但无需追加的零值区分。
     return -EOPNOTSUPP;
   }
 
+  // 读取单档预算，供分配器逐档调整。
   virtual int64_t get_cache_bytes(PriorityCache::Priority pri) const {
       return cache_bytes[pri];
   }
 
+  // 合计本轮所有档位的预算，尚未按块调整。
   virtual int64_t get_cache_bytes() const {
     int64_t total = 0;
 
+    // LAST 本身也是有效下标。
     for (int i = 0; i < PriorityCache::Priority::LAST + 1; i++) {
       PriorityCache::Priority pri = static_cast<PriorityCache::Priority>(i);
       total += get_cache_bytes(pri);
@@ -225,89 +242,121 @@ struct OSDMemCache : public PriorityCache::PriCache {
     return total;
   }
 
+  // 重新分配时用新字节数覆盖这一档。
   virtual void set_cache_bytes(PriorityCache::Priority pri, int64_t bytes) {
     cache_bytes[pri] = bytes;
   }
+  // 在已有份额上追加本轮分得的字节。
   virtual void add_cache_bytes(PriorityCache::Priority pri, int64_t bytes) {
     cache_bytes[pri] += bytes;
   }
+  // 按总缓存预算确定分配粒度，保留结果供后续应用。
   virtual int64_t commit_cache_size(uint64_t total_cache) {
     committed_bytes = PriorityCache::get_chunk(
         get_cache_bytes(), total_cache);
     return committed_bytes;
   }
+  // 返回最近确定的额度，即使下一轮已开始改动各档预算。
   virtual int64_t get_committed_size() const {
     return committed_bytes;
   }
+  // 读取分配器使用的缓存权重。
   virtual double get_cache_ratio() const {
     return cache_ratio;
   }
+  // 配置变化时替换该缓存的目标占比。
   virtual void set_cache_ratio(double ratio) {
     cache_ratio = ratio;
   }
+  // 映射缓存不按访问历史分桶，无需滚动窗口。
   virtual void shift_bins() {
   }
+  // 外部分桶统计不参与映射缓存的用量计算。
   virtual void import_bins(const std::vector<uint64_t> &bins) {
   }
+  // 优先级按字节记账，无需设置桶边界。
   virtual void set_bins(PriorityCache::Priority pri, uint64_t end_bin) {
   }
+  // 返回零表示该档没有可报告的桶。
   virtual uint64_t get_bins(PriorityCache::Priority pri) const {
     return 0;
   }
 
+  // 让分配器能区分全量与增量缓存。
   virtual string get_cache_name() const = 0;
 };
 
+// 增量缓存只统计按版本差异编码的条目。
 struct IncCache : public OSDMemCache {
+  // 沿用所属监视器的增量缓存。
   IncCache(OSDMonitor *m) : OSDMemCache(m) {};
 
+  // 以增量缓存实占字节计算申请量。
   virtual uint64_t _get_used_bytes() const {
     return osdmon->inc_osd_cache.get_bytes();
   }
 
+  // 注册时标明该预算用于增量。
   virtual string get_cache_name() const {
     return "OSDMap Inc Cache";
   }
 
+  // 条目数与字节数分开统计，同一版本可能有多种编码。
   uint64_t _get_num_osdmaps() const {
     return osdmon->inc_osd_cache.get_size();
   }
 };
 
+// 全图占用独立核算，避免与增量共用一份额度。
 struct FullCache : public OSDMemCache {
+  // 通过服务访问全图缓存实例。
   FullCache(OSDMonitor *m) : OSDMemCache(m) {};
 
+  // 从全图缓存取得实际占用字节。
   virtual uint64_t _get_used_bytes() const {
     return osdmon->full_osd_cache.get_bytes();
   }
 
+  // 用独立名称标识全图预算。
   virtual string get_cache_name() const {
     return "OSDMap Full Cache";
   }
 
+  // 返回缓存条目数，不能用作最新映射版本。
   uint64_t _get_num_osdmaps() const {
     return osdmon->full_osd_cache.get_size();
   }
 };
 
+// 保留增量适配器供注册和后续调额共用。
 std::shared_ptr<IncCache> inc_cache;
+// 保留全图适配器以便单独读取已分配额度。
 std::shared_ptr<FullCache> full_cache;
 
+// 限制单个池可登记的应用数。
 const uint32_t MAX_POOL_APPLICATIONS = 4;
+// 每个应用分别限制元数据键数。
 const uint32_t MAX_POOL_APPLICATION_KEYS = 64;
+// 应用名及元数据的长度检查使用此上限。
 const uint32_t MAX_POOL_APPLICATION_LENGTH = 128;
 
+// 判断一条 OSD 授权能否为非托管快照提供写权限。
 bool is_osd_writable(const OSDCapGrant& grant, const std::string* pool_name) {
   // Note: this doesn't include support for the application tag match
+  // 没有写位时，即使池名吻合也不能凭此授权放行。
   if ((grant.spec.allow & OSD_CAP_W) != 0) {
     auto& match = grant.match;
+    // 无范围限制的授权也适用于尚无法解析池名的请求。
     if (match.is_match_all()) {
       return true;
+    // 有范围限制时必须先找到目标池。
     } else if (pool_name != nullptr) {
+      // 显式指定池名时只比较该名称。
       if (!match.pool_namespace.pool_name.empty()) {
         if (match.pool_namespace.pool_name == *pool_name) {
           return true;
         }
+      // 没有限定池名时还要排除受标签限制的授权。
       } else if (match.pool_tag.is_match_all()) {
         return true;
       }
@@ -316,6 +365,7 @@ bool is_osd_writable(const OSDCapGrant& grant, const std::string* pool_name) {
   return false;
 }
 
+// 先检查监视器命令权限，再尝试从认证库中的 OSD 写授权取得许可。
 bool is_unmanaged_snap_op_permitted(CephContext* cct,
                                     const KeyServer& key_server,
                                     const EntityName& entity_name,
@@ -328,6 +378,7 @@ bool is_unmanaged_snap_op_permitted(CephContext* cct,
   if (mon_caps.is_capable(
 	cct, entity_name, "osd",
 	"osd pool op unmanaged-snap",
+	// 池不存在时不提供池名参数，不能靠指定某个池的权限通过。
 	(pool_name == nullptr ?
 	 CommandArgs{} /* pool DNE, require unrestricted cap */ :
 	 CommandArgs{{"poolname", *pool_name}}),
@@ -337,6 +388,7 @@ bool is_unmanaged_snap_op_permitted(CephContext* cct,
   }
 
   AuthCapsInfo caps_info;
+  // 会话中的监视器权限不足时，按实体名查 OSD 服务权限。
   if (!key_server.get_service_caps(entity_name, CEPH_ENTITY_TYPE_OSD,
                                    caps_info)) {
     dout(10) << "unable to locate OSD cap data for " << entity_name
@@ -346,9 +398,11 @@ bool is_unmanaged_snap_op_permitted(CephContext* cct,
 
   string caps_str;
   if (caps_info.caps.length() > 0) {
+    // 认证库存的是编码后的字符串，先解码再解析授权语法。
     auto p = caps_info.caps.cbegin();
     try {
       decode(caps_str, p);
+    // 数据损坏时拒绝请求，不能将解析失败当作无限制。
     } catch (const ceph::buffer::error &err) {
       derr << "corrupt OSD cap data for " << entity_name << " in auth db"
            << dendl;
@@ -357,6 +411,7 @@ bool is_unmanaged_snap_op_permitted(CephContext* cct,
   }
 
   OSDCap osd_cap;
+  // 语法无效时也不得继续匹配部分授权。
   if (!osd_cap.parse(caps_str, nullptr)) {
     dout(10) << "unable to parse OSD cap data for " << entity_name
              << " in auth db" << dendl;
@@ -365,17 +420,20 @@ bool is_unmanaged_snap_op_permitted(CephContext* cct,
 
   // if the entity has write permissions in one or all pools, permit
   // usage of unmanaged-snapshots
+  // 全权授权无需逐条展开。
   if (osd_cap.allow_all()) {
     return true;
   }
 
   for (auto& grant : osd_cap.grants) {
+    // 预定义配置要逐条检查展开后的权限，任一写授权匹配即可。
     if (grant.profile.is_valid()) {
       for (auto& profile_grant : grant.profile_grants) {
         if (is_osd_writable(profile_grant, pool_name)) {
           return true;
         }
       }
+    // 普通授权直接按目标池检查。
     } else if (is_osd_writable(grant, pool_name)) {
       return true;
     }
@@ -386,23 +444,29 @@ bool is_unmanaged_snap_op_permitted(CephContext* cct,
 
 } // anonymous namespace
 
+// 记录池内各 PG 最近一次干净的版本，维护裁剪所需的下界。
 void LastEpochClean::Lec::report(unsigned pg_num, ps_t ps,
 				 epoch_t last_epoch_clean)
 {
+  // 池缩小后可能收到旧编号的报告，不能用它访问当前数组。
   if (ps >= pg_num) {
     // removed PG
     return;
   }
+  // 新增槽位先填零，等实际报告到达后才算覆盖。
   epoch_by_pg.resize(pg_num, 0);
   const auto old_lec = epoch_by_pg[ps];
+  // 重复或乱序的旧报告不能让已知进度倒退。
   if (old_lec >= last_epoch_clean) {
     // stale lec
     return;
   }
   epoch_by_pg[ps] = last_epoch_clean;
+  // 新报告低于池下界时可以直接降低下界。
   if (last_epoch_clean < floor) {
     floor = last_epoch_clean;
   } else if (last_epoch_clean > floor) {
+    // 只有原来贡献最小值的槽位前进，才需要重新扫描全池。
     if (old_lec == floor) {
       // probably should increase floor?
       auto new_floor = std::min_element(std::begin(epoch_by_pg),
@@ -410,9 +474,11 @@ void LastEpochClean::Lec::report(unsigned pg_num, ps_t ps,
       floor = *new_floor;
     }
   }
+  // 填补其他位置不会改变第一个缺报位置。
   if (ps != next_missing) {
     return;
   }
+  // 跳过此前乱序到达的连续报告，停在下一个零值处。
   for (; next_missing < epoch_by_pg.size(); next_missing++) {
     if (epoch_by_pg[next_missing] == 0) {
       break;
@@ -420,11 +486,13 @@ void LastEpochClean::Lec::report(unsigned pg_num, ps_t ps,
   }
 }
 
+// 删除池时一并丢弃其裁剪进度。
 void LastEpochClean::remove_pool(uint64_t pool)
 {
   report_by_pool.erase(pool);
 }
 
+// 先按池隔离报告，再用池内 PG 序号定位槽位。
 void LastEpochClean::report(unsigned pg_num, const pg_t& pg,
 			    epoch_t last_epoch_clean)
 {
@@ -432,17 +500,22 @@ void LastEpochClean::report(unsigned pg_num, const pg_t& pg,
   return lec.report(pg_num, pg.ps(), last_epoch_clean);
 }
 
+// 取当前映射中所有池都能证明的干净版本。
 epoch_t LastEpochClean::get_lower_bound_by_pool(const OSDMap& latest) const
 {
+  // 以最新版本封顶，空池集合不会额外阻塞裁剪。
   auto floor = latest.get_epoch();
   for (auto& pool : latest.get_pools()) {
     auto reported = report_by_pool.find(pool.first);
+    // 任一池完全没有报告就无法给出正下界。
     if (reported == report_by_pool.end()) {
       return 0;
     }
+    // 对照当前 PG 数检查覆盖范围，扩容后旧数组可能尚未增长。
     if (reported->second.next_missing < pool.second.get_pg_num()) {
       return 0;
     }
+    // 最落后的池决定整个集群可用的下界。
     if (reported->second.floor < floor) {
       floor = reported->second.floor;
     }
@@ -464,18 +537,25 @@ void LastEpochClean::dump(Formatter *f) const
   f->close_section();
 }
 
+// 在后台 PG 映射完成后重新确定创建消息的投递对象。
 class C_UpdateCreatingPGs : public Context {
 public:
+  // 回调借用服务，关闭时需中止尚未完成的映射工作。
   OSDMonitor *osdmon;
+  // 记录作业启动时间以计算耗时。
   utime_t start;
+  // 保存提交作业时的版本供完成日志辨识。
   epoch_t epoch;
+  // 创建回调时固定版本和计时起点。
   C_UpdateCreatingPGs(OSDMonitor *osdmon, epoch_t e) :
     osdmon(osdmon), start(ceph_clock_now()), epoch(e) {}
+  // 中止的作业不能用未完成的结果刷新订阅。
   void finish(int r) override {
     if (r >= 0) {
       utime_t end = ceph_clock_now();
       dout(10) << "osdmap epoch " << epoch << " mapping took "
 	       << (end - start) << " seconds" << dendl;
+      // 先按新主 OSD 重排创建任务，再检查等候中的订阅。
       osdmon->update_creating_pgs();
       osdmon->check_pg_creates_subs();
     }
@@ -490,6 +570,7 @@ static ostream& _prefix(std::ostream *_dout, Monitor &mon, const OSDMap& osdmap)
 		<< ").osd e" << osdmap.get_epoch() << " ";
 }
 
+// 初始化 Paxos 服务、两套映射缓存和共享 CPU 线程池上的映射器。
 OSDMonitor::OSDMonitor(
   CephContext *cct,
   Monitor &mn,
@@ -497,15 +578,20 @@ OSDMonitor::OSDMonitor(
   const string& service_name)
  : PaxosService(mn, p, service_name),
    cct(cct),
+   // 两套缓存先按配置的条目上限启动，自动调节另设字节额度。
    inc_osd_cache(g_conf()->mon_osd_cache_size),
    full_osd_cache(g_conf()->mon_osd_cache_size),
+   // 在读取持久化清单之前不假设已有稀疏全图。
    has_osdmap_manifest(false),
    mapper(mn.cct, &mn.cpu_tp)
 {
+  // 将两个适配器分别绑定到本服务，注册分配器时仍使用这两个对象。
   inc_cache = std::make_shared<IncCache>(this);
   full_cache = std::make_shared<FullCache>(this);
+  // 注册配置观察者，使运行期预算变更能传到缓存。
   cct->_conf.add_observer(this);
   int r = _set_cache_sizes();
+  // 初始化参数不合法时保留构造时的缓存设置。
   if (r < 0) {
     derr << __func__ << " using default osd cache size - mon_osd_cache_size ("
          << g_conf()->mon_osd_cache_size
@@ -514,6 +600,7 @@ OSDMonitor::OSDMonitor(
   }
 }
 
+// 只订阅影响内存目标、自动调节开关和数据库缓存的配置。
 std::vector<std::string> OSDMonitor::get_tracked_keys() const noexcept
 {
   return {
@@ -523,14 +610,17 @@ std::vector<std::string> OSDMonitor::get_tracked_keys() const noexcept
   };
 }
 
+// 依据发生变化的键决定是否重建分配器和重算额度。
 void OSDMonitor::handle_conf_change(const ConfigProxy& conf,
                                     const std::set<std::string> &changed)
 {
   dout(10) << __func__ << " " << changed << dendl;
 
+  // 只有开关改变时也要及时撤下或注册分配器。
   if (changed.count("mon_memory_autotune")) {
     _set_cache_autotuning();
   }
+  // 目标或数据库额度变化也可能需要先注册缓存。
   if (changed.count("mon_memory_target") ||
       changed.count("rocksdb_cache_size")) {
     _set_cache_autotuning();
@@ -546,21 +636,26 @@ void OSDMonitor::handle_conf_change(const ConfigProxy& conf,
   }
 }
 
+// 按当前开关接入或撤下共享内存分配器。
 void OSDMonitor::_set_cache_autotuning()
 {
   if (!g_conf()->mon_memory_autotune && pcm != nullptr) {
     // Disable cache autotuning
+    // 与周期调额互斥，避免调额期间释放正在使用的分配器。
     std::lock_guard l(balancer_lock);
     pcm = nullptr;
   }
 
+  // 仅在尚无分配器时注册，避免重复加入同一缓存。
   if (g_conf()->mon_memory_autotune && pcm == nullptr) {
+    // 注册阶段还依赖数据库提供优先级缓存接口。
     int r = register_cache_with_pcm();
     if (r < 0) {
       dout(10) << __func__
                << " Error while registering osdmon caches with pcm."
                << " Cache auto tuning not enabled."
                << dendl;
+      // 注册失败后停止自动调额，保留原有上限。
       mon_memory_autotune = false;
     } else {
       mon_memory_autotune = true;
@@ -568,19 +663,23 @@ void OSDMonitor::_set_cache_autotuning()
   }
 }
 
+// 校验并应用新的监视器内存目标，比例无效时恢复旧配置值。
 int OSDMonitor::_update_mon_cache_settings()
 {
+  // 目标必须容纳最低缓存预算，数据库份额也必须为正。
   if (g_conf()->mon_memory_target <= 0 ||
       g_conf()->mon_memory_target < mon_memory_min ||
       g_conf()->rocksdb_cache_size <= 0) {
     return -EINVAL;
   }
 
+  // 没有可调整的分配器和数据库缓存时拒绝更新。
   if (pcm == nullptr && rocksdb_binned_kv_cache == nullptr) {
     derr << __func__ << " not using pcm and rocksdb" << dendl;
     return -EINVAL;
   }
 
+  // 暂存旧值以便比例计算失败时回退。
   uint64_t old_mon_memory_target = mon_memory_target;
   uint64_t old_rocksdb_cache_size = rocksdb_cache_size;
 
@@ -594,28 +693,33 @@ int OSDMonitor::_update_mon_cache_settings()
   uint64_t min = mon_memory_min;
   uint64_t max = min;
 
+  // 先扣除预期碎片，再扣基础开销，剩余不足时沿用最低额度。
   uint64_t ltarget = (1.0 - fragmentation) * target;
   if (ltarget > base + min) {
     max = ltarget - base;
   }
 
+  // 两类映射与数据库共享预算，目标变化后需重算比例。
   int r = _set_cache_ratios();
   if (r < 0) {
     derr << __func__ << " Cache ratios for pcm could not be set."
          << " Review the kv (rocksdb) and mon_memory_target sizes."
          << dendl;
+    // 恢复旧的目标和数据库额度，避免下轮以无效占比调额。
     mon_memory_target = old_mon_memory_target;
     rocksdb_cache_size = old_rocksdb_cache_size;
     return -EINVAL;
   }
 
   if (mon_memory_autotune && pcm != nullptr) {
+    // 在同一临界区更新上下限并完成本轮分配，避免周期任务混用两轮预算。
     std::lock_guard l(balancer_lock);
     // set pcm cache levels
     pcm->set_target_memory(target);
     pcm->set_min_memory(min);
     pcm->set_max_memory(max);
     // tune memory based on new values
+    // 先调总量，再分配给各缓存，最后写入实际容量限制。
     pcm->tune_memory();
     pcm->balance();
     _set_new_cache_sizes();
@@ -628,16 +732,19 @@ int OSDMonitor::_update_mon_cache_settings()
   return 0;
 }
 
+// 自动调节开启时才把两套缓存切到字节预算。
 int OSDMonitor::_set_cache_sizes()
 {
   if (g_conf()->mon_memory_autotune) {
     // set the new osdmon cache targets to be managed by pcm
     mon_osd_cache_size = g_conf()->mon_osd_cache_size;
     rocksdb_cache_size = g_conf()->rocksdb_cache_size;
+    // 基础开销和预期碎片比例取自对应的 OSD 内存配置。
     mon_memory_base = cct->_conf.get_val<Option::size_t>("osd_memory_base");
     mon_memory_fragmentation = cct->_conf.get_val<double>("osd_memory_expected_fragmentation");
     mon_memory_target = g_conf()->mon_memory_target;
     mon_memory_min = g_conf()->mon_osd_cache_size_min;
+    // 非正目标或最低额度不能用来初始化自动分配。
     if (mon_memory_target <= 0 || mon_memory_min <= 0) {
       derr << __func__ << " mon_memory_target:" << mon_memory_target
            << " mon_memory_min:" << mon_memory_min
@@ -646,6 +753,7 @@ int OSDMonitor::_set_cache_sizes()
       return -EINVAL;
     }
     // Set the initial inc and full LRU cache sizes
+    // 在分配器首次平衡前，两套缓存各自使用初始最低额度。
     inc_osd_cache.set_bytes(mon_memory_min);
     full_osd_cache.set_bytes(mon_memory_min);
     mon_memory_autotune = g_conf()->mon_memory_autotune;
@@ -653,22 +761,27 @@ int OSDMonitor::_set_cache_sizes()
   return 0;
 }
 
+// 有编码后的 CRUSH 内容才表示本轮已经修改布局。
 bool OSDMonitor::_have_pending_crush()
 {
   return pending_inc.crush.length() > 0;
 }
 
+// 返回已生效的 CRUSH 引用，供检查当前布局。
 CrushWrapper &OSDMonitor::_get_stable_crush()
 {
   return *osdmap.crush;
 }
 
+// 解码独立副本，让同一提案内的后续变更继承此前修改。
 CrushWrapper OSDMonitor::_get_pending_crush()
 {
   bufferlist bl;
+  // 优先使用待提交内容，避免从稳定图重新开始覆盖前一条命令。
   if (pending_inc.crush.length())
     bl = pending_inc.crush;
   else
+    // 尚无改动时通过编码再解码隔离稳定图。
     osdmap.crush->encode(bl, CEPH_FEATURES_SUPPORTED_DEFAULT);
 
   auto p = bl.cbegin();
@@ -677,6 +790,7 @@ CrushWrapper OSDMonitor::_get_pending_crush()
   return crush;
 }
 
+// 为第一个提案构造完整映射，后续版本才能在此基础上重放。
 void OSDMonitor::create_initial()
 {
   dout(10) << "create_initial for " << mon.monmap->fsid << dendl;
@@ -684,14 +798,19 @@ void OSDMonitor::create_initial()
   OSDMap newmap;
 
   bufferlist bl;
+  // 优先读取建库时预置的映射。
   mon.store->get("mkfs", "osdmap", bl);
 
   if (bl.length()) {
+    // 先还原预置拓扑，再用当前集群标识覆盖种子图中的标识。
     newmap.decode(bl);
+    // 即使使用外部预置图，也以当前监视器集群的标识为准。
     newmap.set_fsid(mon.monmap->fsid);
   } else {
+    // 没有预置图时构造基础布局。
     newmap.build_simple(cct, 0, mon.monmap->fsid, 0);
   }
+  // 初始版本固定为一，创建和修改时间取同一时刻。
   newmap.set_epoch(1);
   newmap.created = newmap.modified = ceph_clock_now();
 
@@ -702,6 +821,7 @@ void OSDMonitor::create_initial()
     CEPH_OSDMAP_RECOVERY_DELETES |
     CEPH_OSDMAP_PURGED_SNAPDIRS |
     CEPH_OSDMAP_PGLOG_HARDLIMIT;
+  // 三个容量阈值都接受比例或大于一的百分数，图中统一存比例。
   newmap.full_ratio = g_conf()->mon_osd_full_ratio;
   if (newmap.full_ratio > 1.0) newmap.full_ratio /= 100;
   newmap.backfillfull_ratio = g_conf()->mon_osd_backfillfull_ratio;
@@ -721,6 +841,7 @@ void OSDMonitor::create_initial()
   } else {
     newmap.require_osd_release = ceph_release_t::vampire;
   }
+  // 只有满足分区版本门槛才启用相应标志并补全默认纠删码配置。
   if (newmap.require_osd_release >= NUM_ZONES_RELEASE) {
     newmap.set_flag(CEPH_OSDMAP_STRETCH_ZONES);
     if (newmap.has_erasure_code_profile("default")) {
@@ -732,6 +853,7 @@ void OSDMonitor::create_initial()
     newmap.flags &= ~CEPH_OSDMAP_STRETCH_ZONES;
   }
 
+  // 最低客户端版本必须能解析，否则不能生成可发布的初始图。
   ceph_release_t r = ceph_release_from_name(g_conf()->mon_osd_initial_require_min_compat_client);
   if (!r) {
     ceph_abort_msg("mon_osd_initial_require_min_compat_client is not valid");
@@ -739,13 +861,16 @@ void OSDMonitor::create_initial()
   newmap.require_min_compat_client = r;
 
   // encode into pending incremental
+  // 按映射要求编码全图，并把校验值随首个增量传递。
   uint64_t features = newmap.get_encoding_features();
   newmap.encode(pending_inc.fullmap,
                 features | CEPH_FEATURE_RESERVED);
+  // 增量中的校验值来自刚刚编码的首版全图。
   pending_inc.full_crc = newmap.get_crc();
   dout(20) << " full crc " << pending_inc.full_crc << dendl;
 }
 
+// 同步服务数据时连同创建进度、设备元数据和快照记录一起复制。
 void OSDMonitor::get_store_prefixes(std::set<string>& s) const
 {
   s.insert(service_name);
@@ -754,14 +879,17 @@ void OSDMonitor::get_store_prefixes(std::set<string>& s) const
   s.insert(OSD_SNAP_PREFIX);
 }
 
+// 从已提交版本追平内存映射，再通知订阅者和依赖布局的后台任务。
 void OSDMonitor::update_from_paxos(bool *need_bootstrap)
 {
   // we really don't care if the version has been updated, because we may
   // have trimmed without having increased the last committed; yet, we may
   // need to update the in-memory manifest.
+  // 裁剪清单可能单独变化，即使映射版本未变也要先加载。
   load_osdmap_manifest();
 
   version_t version = get_last_committed();
+  // 已追平时无需重复发布，正常回放不允许版本倒退。
   if (version == osdmap.epoch)
     return;
   ceph_assert(version > osdmap.epoch);
@@ -771,11 +899,13 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
 
   int prev_num_up_osd = osdmap.num_up_osd;
 
+  // 切换映射前撤下旧任务，防止继续使用即将替换的布局。
   if (mapping_job) {
     if (!mapping_job->is_done()) {
       dout(1) << __func__ << " mapping job "
 	      << mapping_job.get() << " did not complete, "
 	      << mapping_job->shards << " left, canceling" << dendl;
+      // 停止仍在读取旧映射的后台计算，已完成的任务只需释放引用。
       mapping_job->abort();
     }
     mapping_job.reset();
@@ -793,10 +923,12 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
    * full maps from the incremental versions.  But don't panic!  We make sure
    * that the following conditions find whichever full map version is newer.
    */
+  // 先选最近的完整基线，缺少指针时尝试裁剪后的首个保留版本。
   version_t latest_full = get_version_latest_full();
   if (latest_full == 0 && get_first_committed() > 1)
     latest_full = get_first_committed();
 
+  // 指针落在保留范围之前时，必须在现存版本中重新定位全图。
   if (get_first_committed() > 1 &&
       latest_full < get_first_committed()) {
     // the monitor could be just sync'ed with its peer, and the latest_full key
@@ -809,8 +941,10 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
 	     << " [" << fc << ", " << lc << "]" << dendl;
 
     latest_full = 0;
+    // 从新到旧查找实际存在的全图键，命中即停止。
     for (version_t v = lc; v >= fc; v--) {
       string full_key = "full_" + stringify(v);
+      // 找到第一个真实存在的键就确定了最新可用基线。
       if (mon.store->exists(get_service_name(), full_key)) {
         dout(10) << __func__ << " found latest full map v " << v << dendl;
         latest_full = v;
@@ -820,24 +954,30 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
 
     ceph_assert(latest_full > 0);
     auto t(std::make_shared<MonitorDBStore::Transaction>());
+    // 把修复后的指针写回本地库，避免下次启动重复搜索。
     put_version_latest_full(t, latest_full);
     mon.store->apply_transaction(t);
     dout(10) << __func__ << " updated the on-disk full map version to "
              << latest_full << dendl;
   }
 
+  // 只有比内存图更新的基线才能缩短重放路径。
   if ((latest_full > 0) && (latest_full > osdmap.epoch)) {
     bufferlist latest_bl;
+    // 基线读取走全图缓存和历史重建路径，不能用空结果替换当前图。
     get_version_full(latest_full, latest_bl);
     ceph_assert(latest_bl.length() != 0);
     dout(7) << __func__ << " loading latest full map e" << latest_full << dendl;
+    // 清空旧对象后解码，避免残留上一个版本的状态。
     osdmap = OSDMap();
     osdmap.decode(latest_bl);
   }
 
   bufferlist bl;
+  // 有创建记录时同步恢复，缺少该键时不解码空缓冲区。
   if (!mon.store->get(OSD_PG_CREATING_PREFIX, "creating", bl)) {
     auto p = bl.cbegin();
+    // 与映射完成回调互斥，避免重排任务时替换创建集合。
     std::lock_guard<std::mutex> l(creating_pgs_lock);
     creating_pgs.decode(p);
     dout(7) << __func__ << " loading creating_pgs last_scan_epoch "
@@ -851,13 +991,17 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
   // walk through incrementals
   MonitorDBStore::TransactionRef t;
   size_t tx_size = 0;
+  // 从当前版本的直接后继逐版推进，不能跳过中间的状态翻转。
   while (version > osdmap.epoch) {
     bufferlist inc_bl;
+    // 每次都用已应用的内存版本加一，只有成功应用后循环才会前进。
     int err = get_version(osdmap.epoch+1, inc_bl);
+    // 已提交区间内的增量必须存在且非空。
     ceph_assert(err == 0);
     ceph_assert(inc_bl.length());
     // set priority cache manager levels if the osdmap is
     // being populated for the first time.
+    // 回放时若自动调节尚未注册，尝试接入共享分配器。
     if (mon_memory_autotune && pcm == nullptr) {
       int r = register_cache_with_pcm();
       if (r < 0) {
@@ -871,6 +1015,7 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
     dout(7) << "update_from_paxos  applying incremental " << osdmap.epoch+1
 	    << dendl;
     OSDMap::Incremental inc(inc_bl);
+    // 将本版差异应用到上一版内存图，失败意味着无法继续顺序回放。
     err = osdmap.apply_incremental(inc);
     ceph_assert(err == 0);
 
@@ -881,21 +1026,27 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
     // map with the same features as the incremental.  If we don't
     // know, use the quorum features.  If we don't know those either,
     // encode with all features.
+    // 优先复用写入增量时的特性位，使全图校验有相同的编码基础。
     uint64_t f = inc.encode_features;
     if (!f)
       f = mon.get_quorum_con_features();
     if (!f)
       f = -1;
     bufferlist full_bl;
+    // 使用原特性重编码本地全图，以便与提案中的校验值对照。
     osdmap.encode(full_bl, f | CEPH_FEATURE_RESERVED);
+    // 按编码字节累计本地事务规模。
     tx_size += full_bl.length();
 
     bufferlist orig_full_bl;
+    // 读取同版持久化全图，区分可直接核对的新格式和需补图的旧格式。
     get_version_full(osdmap.epoch, orig_full_bl);
     dout(20) << __func__ << " mon is running version: " << ceph_version_to_str() << dendl;
+    // 已有对应全图时，用增量携带的校验值检查本地重建结果。
     if (orig_full_bl.length()) {
       // the primary provided the full map
       ceph_assert(inc.have_crc);
+      // 不匹配时不能继续在当前重建结果上叠加下一版增量。
       if (inc.full_crc != osdmap.crc) {
 	// This will happen if the mons were running mixed versions in
 	// the past or some other circumstance made the full encoded
@@ -918,6 +1069,7 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
 	full_bl.hexdump(*_dout);
 	*_dout << dendl;
 
+	// 校验不符时改用库中原始全图，后续增量从修正后的状态继续。
 	osdmap = OSDMap();
 	osdmap.decode(orig_full_bl);
 
@@ -930,49 +1082,61 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
 	*_dout << dendl;
       }
     } else {
+      // 兼容没有全图校验值的旧增量，在本地补存重建的全图。
       ceph_assert(!inc.have_crc);
       put_version_full(t, osdmap.epoch, full_bl);
     }
+    // 在同一事务推进最近全图指针。
     put_version_latest_full(t, osdmap.epoch);
 
     // share
     dout(1) << osdmap << dendl;
 
+    // 第一版生效后即可删除建库时的种子图。
     if (osdmap.epoch == 1) {
       t->erase("mkfs", "osdmap");
     }
 
+    // 超过两倍同步载荷上限便分批写库，限制回放时积累的缓冲区。
     if (tx_size > g_conf()->mon_sync_max_payload_size*2) {
+      // 先应用本地事务再重置累计大小，下一版另起一批。
       mon.store->apply_transaction(t);
       t = MonitorDBStore::TransactionRef();
       tx_size = 0;
     }
     for (auto [osd, state] : inc.new_state) {
+      // 上下线位发生翻转时清除旧实例的报告时间和版本记录。
       if (state & CEPH_OSD_UP) {
 	// could be marked up *or* down, but we're too lazy to check which
+	// 上一实例的信标时间与裁剪进度都不能证明新实例的状态。
 	last_osd_report.erase(osd);
 	osd_epochs.erase(osd);
       }
     }
   }
 
+  // 循环退出后仍需写入未达到分批阈值的尾批。
   if (t) {
+    // 将最后的全图及指针写回后再检查依赖这些版本的订阅。
     mon.store->apply_transaction(t);
   }
 
   bool marked_osd_down = false;
   for (int o = 0; o < osdmap.get_max_osd(); o++) {
+    // 已移出放置集合的 OSD 无需再启动自动移出计时。
     if (osdmap.is_out(o))
       continue;
     auto found = down_pending_out.find(o);
     if (osdmap.is_down(o)) {
       // populate down -> out map
+      // 首次发现离线才记录起点，反复刷新映射不能延长等待期。
       if (found == down_pending_out.end()) {
         dout(10) << " adding osd." << o << " to down_pending_out map" << dendl;
         down_pending_out[o] = ceph_clock_now();
 	marked_osd_down = true;
       }
     } else {
+      // 重新上线后撤销待移出计时。
       if (found != down_pending_out.end()) {
         dout(10) << " removing osd." << o << " from down_pending_out map" << dendl;
         down_pending_out.erase(found);
@@ -981,22 +1145,29 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
   }
   // XXX: need to trim MonSession connected with a osd whose id > max_osd?
 
+  // 订阅检查使用已经追平的映射，随后再向随机 OSD 扩散。
   check_osdmap_subs();
+  // 创建订阅另有映射就绪条件，第一次检查未发送时可由作业回调补发。
   check_pg_creates_subs();
 
+  // 向随机在线设备主动扩散不依赖显式订阅。
   share_map_with_random_osd();
   update_logger();
+  // 用生效后的状态唤醒等待故障结果的报告方。
   process_failures();
 
   // make sure our feature bits reflect the latest map
+  // 版本要求变化后同步调整连接协商所需的特性。
   update_msgr_features();
 
+  // 非主监视器在此启动映射，主监视器另有提案阶段的调度。
   if (!mon.is_leader()) {
     // will be called by on_active() on the leader, avoid doing so twice
     start_mapping();
   }
   if (osdmap.stretch_mode_enabled) {
     dout(20) << "Stretch mode enabled in this map" << dendl;
+    // 本地监视器根据已应用的跨站点标志接续状态切换。
     mon.try_engage_stretch_mode();
     if (osdmap.degraded_stretch_mode) {
       dout(20) << "Degraded stretch mode set in this map" << dendl;
@@ -1006,6 +1177,7 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
   dout(20) << "osdmap.num_up_osd: " << osdmap.num_up_osd << dendl;
   dout(20) << "osdmap.num_osd: " << osdmap.num_osd << dendl;
   dout(20) << "mon_stretch_cluster_recovery_ratio: " << cct->_conf.get_val<double>("mon_stretch_cluster_recovery_ratio") << dendl;
+	// 在线数量回升、比例超过门槛且没有失联监视器站点时才尝试恢复。
 	if (prev_num_up_osd < osdmap.num_up_osd &&
 	    (osdmap.num_up_osd / (double)osdmap.num_osd) >
 	    cct->_conf.get_val<double>("mon_stretch_cluster_recovery_ratio") &&
@@ -1023,6 +1195,7 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
     } else {
       mon.set_healthy_stretch_mode();
     }
+    // 新发现离线设备时重新判断是否需要进入降级状态。
     if (marked_osd_down &&
 	(!osdmap.degraded_stretch_mode || osdmap.recovering_stretch_mode)) {
       dout(20) << "Checking degraded stretch mode due to osd changes" << dendl;
@@ -1033,6 +1206,7 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
   }
 }
 
+// 为数据库和两类映射缓存建立共同的内存分配器。
 int OSDMonitor::register_cache_with_pcm()
 {
   if (mon_memory_target <= 0 || mon_memory_min <= 0) {
@@ -1051,17 +1225,20 @@ int OSDMonitor::register_cache_with_pcm()
   // Apply the same logic as in bluestore to set the max amount
   // of memory to use for cache. Assume base memory for OSDMaps
   // and then add in some overhead for fragmentation.
+  // 预留碎片和基础开销后，以最低额度托底。
   uint64_t ltarget = (1.0 - fragmentation) * target;
   if (ltarget > base + min) {
     max = ltarget - base;
   }
 
+  // 数据库必须提供优先级缓存接口，否则不能共同调额。
   rocksdb_binned_kv_cache = mon.store->get_priority_cache();
   if (!rocksdb_binned_kv_cache) {
     derr << __func__ << " not using rocksdb" << dendl;
     return -EINVAL;
   }
 
+  // 比例校验通过后才创建管理器，避免注册一半就退出。
   int r = _set_cache_ratios();
   if (r < 0) {
     derr << __func__ << " Cache ratios for pcm could not be set."
@@ -1072,6 +1249,7 @@ int OSDMonitor::register_cache_with_pcm()
 
   pcm = std::make_shared<PriorityCache::Manager>(
       cct, min, max, target, true);
+  // 三个名字分别对应数据库、增量和全图的独立预算。
   pcm->insert("kv", rocksdb_binned_kv_cache, true);
   pcm->insert("inc", inc_cache, true);
   pcm->insert("full", full_cache, true);
@@ -1083,12 +1261,14 @@ int OSDMonitor::register_cache_with_pcm()
   return 0;
 }
 
+// 先按配置划出数据库份额，剩余部分由两种映射平分。
 int OSDMonitor::_set_cache_ratios()
 {
   double old_cache_kv_ratio = cache_kv_ratio;
 
   // Set the cache ratios for kv(rocksdb), inc and full caches
   cache_kv_ratio = (double)rocksdb_cache_size / (double)mon_memory_target;
+  // 数据库占满目标时恢复旧比例并报告参数错误。
   if (cache_kv_ratio >= 1.0) {
     derr << __func__ << " Cache kv ratio (" << cache_kv_ratio
          << ") must be in range [0,<1.0]."
@@ -1097,6 +1277,7 @@ int OSDMonitor::_set_cache_ratios()
     return -EINVAL;
   }
   rocksdb_binned_kv_cache->set_cache_ratio(cache_kv_ratio);
+  // 数据库以外的比例在增量和全图之间等分。
   cache_inc_ratio = cache_full_ratio = (1.0 - cache_kv_ratio) / 2;
   inc_cache->set_cache_ratio(cache_inc_ratio);
   full_cache->set_cache_ratio(cache_full_ratio);
@@ -1108,20 +1289,25 @@ int OSDMonitor::_set_cache_ratios()
   return 0;
 }
 
+// 在当前稳定图上异步计算所有 PG 的放置结果。
 void OSDMonitor::start_mapping()
 {
   // initiate mapping job
+  // 替换任务前中止上一轮，避免旧结果继续更新创建队列。
   if (mapping_job) {
     dout(10) << __func__ << " canceling previous mapping_job " << mapping_job.get()
 	     << dendl;
     mapping_job->abort();
   }
+  // 空图没有 PG 可分片计算，也无需安装完成回调。
   if (!osdmap.get_pools().empty()) {
     auto fin = new C_UpdateCreatingPGs(this, osdmap.get_epoch());
+    // 将稳定图分块交给映射器，完成通知与任务本身分开注册。
     mapping_job = mapping.start_update(osdmap, mapper,
 				       g_conf()->mon_osd_mapping_pgs_per_chunk);
     dout(10) << __func__ << " started mapping job " << mapping_job.get()
 	     << " at " << fin->start << dendl;
+    // 把创建任务重排和订阅检查交给映射完成事件。
     mapping_job->set_finish_event(fin);
   } else {
     dout(10) << __func__ << " no pools, no mapping job" << dendl;
@@ -1129,6 +1315,7 @@ void OSDMonitor::start_mapping()
   }
 }
 
+// 将映射要求的特性按对端类型同步到消息策略。
 void OSDMonitor::update_msgr_features()
 {
   const int types[] = {
@@ -1139,22 +1326,27 @@ void OSDMonitor::update_msgr_features()
   };
   for (int type : types) {
     uint64_t mask;
+    // 同时取得掩码，只替换由映射负责的特性位。
     uint64_t features = osdmap.get_features(type, &mask);
     if ((mon.messenger->get_policy(type).features_required & mask) != features) {
       dout(0) << "crush map has features " << features << ", adjusting msgr requires" << dendl;
       ceph::net::Policy p = mon.messenger->get_policy(type);
+      // 保留认证等其他来源设置的必要特性。
       p.features_required = (p.features_required & ~mask) | features;
+      // 将修订过的策略写回对应实体类型，不影响其他类型的连接要求。
       mon.messenger->set_policy(type, p);
     }
   }
 }
 
+// 服务重新激活后按选举结果接续待处理工作。
 void OSDMonitor::on_active()
 {
   update_logger();
 
   if (mon.is_leader()) {
     mon.clog->debug() << "osdmap " << osdmap;
+    // 主监视器只在首次需要时转换旧池优先级。
     if (!priority_convert) {
       // Only do this once at start-up
       convert_pool_priorities();
@@ -1162,33 +1354,40 @@ void OSDMonitor::on_active()
     }
   } else {
     list<MonOpRequestRef> ls;
+    // 失去主角色后先取出滞留报告，再重新分派给当前主监视器。
     take_all_failures(ls);
     while (!ls.empty()) {
       MonOpRequestRef op = ls.front();
       op->mark_osdmon_event(__func__);
+      // 原请求仍由列表持有，重新分派后才移除当前引用。
       dispatch(op);
       ls.pop_front();
     }
   }
+  // 为这次激活后的稳定图重新开始计算放置。
   start_mapping();
 }
 
+// 重启后不沿用上一轮观测到的心跳时间。
 void OSDMonitor::on_restart()
 {
   last_osd_report.clear();
 }
 
+// 停服时中止映射作业并释放尚未答复的故障报告引用。
 void OSDMonitor::on_shutdown()
 {
   dout(10) << __func__ << dendl;
   if (mapping_job) {
     dout(10) << __func__ << " canceling previous mapping_job " << mapping_job.get()
 	     << dendl;
+    // 作业可能持有回调中的服务指针，关闭时先中止作业。
     mapping_job->abort();
   }
 
   // discard failure info, waiters
   list<MonOpRequestRef> ls;
+  // 停服时只释放取出的请求，区别于角色变更后的重新分派。
   take_all_failures(ls);
   ls.clear();
 }
@@ -1203,9 +1402,11 @@ void OSDMonitor::update_logger()
   mon.cluster_logger->set(l_cluster_osd_epoch, osdmap.get_epoch());
 }
 
+// 每轮从稳定图的下一版本开始，清空上一轮设备元数据变更。
 void OSDMonitor::create_pending()
 {
   pending_inc = OSDMap::Incremental(osdmap.epoch+1);
+  // 绑定集群标识，使增量只能接续本集群的映射。
   pending_inc.fsid = mon.monmap->fsid;
   pending_metadata.clear();
   pending_metadata_rm.clear();
@@ -1214,6 +1415,7 @@ void OSDMonitor::create_pending()
 
   // safety checks (this shouldn't really happen)
   {
+    // 旧图缺失容量门槛时才补默认值，已经设置的阈值保持不变。
     if (osdmap.backfillfull_ratio <= 0) {
       pending_inc.new_backfillfull_ratio = g_conf()->mon_osd_backfillfull_ratio;
       if (pending_inc.new_backfillfull_ratio > 1.0)
@@ -1221,6 +1423,7 @@ void OSDMonitor::create_pending()
       dout(1) << __func__ << " setting backfillfull_ratio = "
 	      << pending_inc.new_backfillfull_ratio << dendl;
     }
+    // 写满阈值和回填阈值分别判断，允许旧图只缺其中一项。
     if (osdmap.full_ratio <= 0) {
       pending_inc.new_full_ratio = g_conf()->mon_osd_full_ratio;
       if (pending_inc.new_full_ratio > 1.0)
@@ -1228,6 +1431,7 @@ void OSDMonitor::create_pending()
       dout(1) << __func__ << " setting full_ratio = "
 	      << pending_inc.new_full_ratio << dendl;
     }
+    // 接近满的阈值同样按比例存储。
     if (osdmap.nearfull_ratio <= 0) {
       pending_inc.new_nearfull_ratio = g_conf()->mon_osd_nearfull_ratio;
       if (pending_inc.new_nearfull_ratio > 1.0)
@@ -1238,6 +1442,7 @@ void OSDMonitor::create_pending()
   }
 }
 
+// 从已有创建记录推导本次提案应持久化的 PG 创建进度。
 creating_pgs_t
 OSDMonitor::update_pending_pgs(const OSDMap::Incremental& inc,
 			       const OSDMap& nextmap)
@@ -1245,24 +1450,29 @@ OSDMonitor::update_pending_pgs(const OSDMap::Incremental& inc,
   dout(10) << __func__ << dendl;
   creating_pgs_t pending_creatings;
   {
+    // 在锁内复制创建集合，避免与后台映射完成后的重排交错。
     std::lock_guard<std::mutex> l(creating_pgs_lock);
     pending_creatings = creating_pgs;
   }
   // check for new or old pools
+  // 只为尚未扫描的版本收集新池和创建确认。
   if (pending_creatings.last_scan_epoch < inc.epoch) {
     unsigned queued = 0;
     // a pool's rule may be created in the same map as the pool
+    // 扫描已有池时也使用下一版规则，因为缺失的规则可能刚在本轮建立。
     queued += scan_for_creating_pgs(osdmap.get_pools(),
 				    inc.old_pools,
 				    inc.modified,
 				    *nextmap.crush,
 				    &pending_creatings);
+    // 再扫描新增和修改的池，使同轮创建的池无需等下一次外部写入。
     queued += scan_for_creating_pgs(inc.new_pools,
 				    inc.old_pools,
 				    inc.modified,
 				    *nextmap.crush,
 				    &pending_creatings);
     dout(10) << __func__ << " " << queued << " pools queued" << dendl;
+    // 删除池时同时移除创建任务和已干净版本跟踪。
     for (auto deleted_pool : inc.old_pools) {
       auto removed = pending_creatings.remove_pool(deleted_pool);
       dout(10) << __func__ << " " << removed
@@ -1275,14 +1485,17 @@ OSDMonitor::update_pending_pgs(const OSDMap::Incremental& inc,
     // creating_pgs could be stale in comparison with the one of osdmon. let's
     // trim them here. otherwise, they will be added back after being erased.
     unsigned removed = 0;
+    // 将 OSD 确认过的 PG 从待创建集合中消去。
     for (auto& pg : pending_created_pgs) {
       dout(20) << __func__ << " noting created pg " << pg << dendl;
       pending_creatings.created_pools.insert(pg.pool());
       removed += pending_creatings.pgs.erase(pg);
     }
+    // 本批确认已并入候选结果，后续提案无需重复消费。
     pending_created_pgs.clear();
     dout(10) << __func__ << " " << removed
 	     << " pgs removed because they're created" << dendl;
+    // 扫描标记使用当前稳定版本，供完成后的映射版本判断是否足够新。
     pending_creatings.last_scan_epoch = osdmap.get_epoch();
   }
 
@@ -1290,6 +1503,7 @@ OSDMonitor::update_pending_pgs(const OSDMap::Incremental& inc,
   {
     auto i = pending_creatings.pgs.begin();
     while (i != pending_creatings.pgs.end()) {
+      // 依据候选图过滤缩容后已不存在的 PG。
       if (!nextmap.pg_exists(i->first)) {
 	dout(10) << __func__ << " removing pg " << i->first
 		 << " which should not exist" << dendl;
@@ -1302,6 +1516,7 @@ OSDMonitor::update_pending_pgs(const OSDMap::Incremental& inc,
 
   // process queue
   const auto total = pending_creatings.pgs.size();
+  // 按池展开队列中的编号区间，保存创建时的版本和时间。
   while (!pending_creatings.queue.empty()) {
     auto p = pending_creatings.queue.begin();
     int64_t poolid = p->first;
@@ -1310,6 +1525,7 @@ OSDMonitor::update_pending_pgs(const OSDMap::Incremental& inc,
 	     << " modified " << p->second.modified
 	     << " [" << p->second.start << "-" << p->second.end << ")"
 	     << dendl;
+    // 逐个展开左闭右开的池内编号范围，沿用队列中保存的创建信息。
     for (ps_t ps = p->second.start; ps < p->second.end; ++ps) {
       const pg_t pgid{ps, static_cast<uint64_t>(poolid)};
       // The current epoch must be the pool creation epoch
@@ -1320,6 +1536,7 @@ OSDMonitor::update_pending_pgs(const OSDMap::Incremental& inc,
       dout(10) << __func__ << " adding " << pgid << dendl;
     }
     p->second.start = p->second.end;
+    // 区间已耗尽才删除队列项。
     if (p->second.done()) {
       dout(10) << __func__ << " done with queue for " << poolid << dendl;
       pending_creatings.queue.erase(p);
@@ -1332,6 +1549,7 @@ OSDMonitor::update_pending_pgs(const OSDMap::Incremental& inc,
   dout(10) << __func__ << " queue remaining: " << pending_creatings.queue.size()
 	   << " pools" << dendl;
 
+  // 支持创建历史的监视器还要为每个未完成的 PG 维护区间。
   if (mon.monmap->min_mon_release >= ceph_release_t::octopus) {
     // walk creating pgs' history and past_intervals forward
     for (auto& i : pending_creatings.pgs) {
@@ -1339,18 +1557,24 @@ OSDMonitor::update_pending_pgs(const OSDMap::Incremental& inc,
       pg_t pgid = i.first;
 
       // this is a bit imprecise, but sufficient?
+      // 为创建中的 PG 提供区间判断所需的可恢复性条件。
       struct min_size_predicate_t : public IsPGRecoverablePredicate {
+	// 借用候选图中该 PG 所属的池配置。
 	const pg_pool_t *pi;
+	// 以已有分片数是否达到池的最低值近似判断可恢复性。
 	bool operator()(const set<pg_shard_t> &have) const {
 	  return have.size() >= pi->min_size;
 	}
+	// 将本次检查限定在当前池的最小可用数量上。
 	explicit min_size_predicate_t(const pg_pool_t *i) : pi(i) {}
       } min_size_predicate(nextmap.get_pg_pool(pgid.pool()));
 
       vector<int> up, acting;
       int up_primary, acting_primary;
+      // 在下一版布局上同时计算目标集合和实际服务集合。
       nextmap.pg_to_up_acting_osds(
 	pgid, &up, &up_primary, &acting, &acting_primary);
+      // 首次记录直接建立历史，此后才能比较相邻区间。
       if (i.second.history.epoch_created == 0) {
 	// new pg entry, set it up
 	i.second.up = up;
@@ -1369,6 +1593,7 @@ OSDMonitor::update_pending_pgs(const OSDMap::Incremental& inc,
 		 << dendl;
      } else {
 	std::stringstream debug;
+	// 根据前后两版放置及池参数判断是否跨越对等协商区间。
 	if (PastIntervals::check_new_interval(
 	      i.second.acting_primary, acting_primary,
 	      i.second.acting, acting,
@@ -1384,12 +1609,14 @@ OSDMonitor::update_pending_pgs(const OSDMap::Incremental& inc,
 	      &debug)) {
 	  epoch_t e = inc.epoch;
 	  i.second.history.same_interval_since = e;
+	  // 目标集合和实际主副本各有自己的连续起始版本。
 	  if (i.second.up != up) {
 	    i.second.history.same_up_since = e;
 	  }
 	  if (i.second.acting_primary != acting_primary) {
 	    i.second.history.same_primary_since = e;
 	  }
+	  // 只有此次 PG 数变化确实导致该 PG 分裂才更新分裂版本。
 	  if (pgid.is_split(
 		osdmap.get_pg_num(pgid.pool()),
 		nextmap.get_pg_num(pgid.pool()),
@@ -1406,6 +1633,7 @@ OSDMonitor::update_pending_pgs(const OSDMap::Incremental& inc,
 		   << " past_intervals " << i.second.past_intervals
 		   << dendl;
 	  dout(20) << "  debug: " << debug.str() << dendl;
+	  // 保存新集合，供下一轮区间判断使用。
 	  i.second.up = up;
 	  i.second.acting = acting;
 	  i.second.up_primary = up_primary;
@@ -1421,14 +1649,17 @@ OSDMonitor::update_pending_pgs(const OSDMap::Incremental& inc,
   return pending_creatings;
 }
 
+// 估计放置变化的影响范围，选择全量或定向预填临时映射。
 void OSDMonitor::maybe_prime_pg_temp()
 {
   bool all = false;
+  // CRUSH 规则变化可能影响任意 PG。
   if (pending_inc.crush.length()) {
     dout(10) << __func__ << " new crush map, all" << dendl;
     all = true;
   }
 
+  // 新上线设备可能接收原先与它无关的 PG。
   if (!pending_inc.new_up_client.empty()) {
     dout(10) << __func__ << " new up osds, all" << dendl;
     all = true;
@@ -1439,6 +1670,7 @@ void OSDMonitor::maybe_prime_pg_temp()
   for (auto p = pending_inc.new_state.begin();
        !all && p != pending_inc.new_state.end();
        ++p) {
+    // 离线影响可沿原实际副本集合反查。
     if ((p->second & CEPH_OSD_UP) &&
 	osdmap.is_up(p->first)) {
       osds.insert(p->first);
@@ -1447,6 +1679,7 @@ void OSDMonitor::maybe_prime_pg_temp()
   for (auto p = pending_inc.new_weight.begin();
        !all && p != pending_inc.new_weight.end();
        ++p) {
+    // 降权只收集原有 PG，增权可能吸引其他 PG，需扩大扫描。
     if (osdmap.exists(p->first) && p->second < osdmap.get_weight(p->first)) {
       // weight reduction
       osds.insert(p->first);
@@ -1457,10 +1690,12 @@ void OSDMonitor::maybe_prime_pg_temp()
     }
   }
 
+  // 没有受影响设备且无需全扫时省去候选图复制。
   if (!all && osds.empty())
     return;
 
   if (!all) {
+    // 用首个设备上的 PG 数估计总工作量，超过比例阈值则改用全扫。
     unsigned estimate =
       mapping.get_osd_acting_pgs(*osds.begin()).size() * osds.size();
     if (estimate > mapping.get_num_pgs() *
@@ -1478,6 +1713,7 @@ void OSDMonitor::maybe_prime_pg_temp()
   }
 
   OSDMap next;
+  // 在副本上预演增量，保持当前映射可供对照。
   next.deepish_copy_from(osdmap);
   next.apply_incremental(pending_inc);
 
@@ -1485,13 +1721,16 @@ void OSDMonitor::maybe_prime_pg_temp()
     dout(10) << __func__ << " no pools, no pg_temp priming" << dendl;
   } else if (all) {
     PrimeTempJob job(next, this);
+    // 按配置分块投递，等待时间受提案阶段的预填预算限制。
     mapper.queue(&job, g_conf()->mon_osd_mapping_pgs_per_chunk, {});
+    // 全量预填允许等待的时长由配置限定，超时后中止未完成部分。
     if (job.wait_for(g_conf()->mon_osd_prime_pg_temp_max_time)) {
       dout(10) << __func__ << " done in " << job.get_duration() << dendl;
     } else {
       dout(10) << __func__ << " did not finish in "
 	       << g_conf()->mon_osd_prime_pg_temp_max_time
 	       << ", stopping" << dendl;
+      // 超时中止剩余工作，不让预填无限拖延提案。
       job.abort();
     }
   } else {
@@ -1505,10 +1744,12 @@ void OSDMonitor::maybe_prime_pg_temp()
       auto& pgs = mapping.get_osd_acting_pgs(osd);
       dout(20) << __func__ << " osd." << osd << " " << pgs << dendl;
       for (auto pgid : pgs) {
+	// 多个受影响设备可能同属一个 PG，每个 PG 只计算一次。
 	if (!did_pgs.insert(pgid).second) {
 	  continue;
 	}
 	prime_pg_temp(next, pgid);
+	// 每千个候选检查一次截止时间，限制读时钟的开销。
 	if (--n <= 0) {
 	  n = chunk;
 	  if (ceph_clock_now() > stop) {
@@ -1524,14 +1765,17 @@ void OSDMonitor::maybe_prime_pg_temp()
   }
 }
 
+// 比较单个 PG 前后两版的服务集合，决定是否预置临时覆盖。
 void OSDMonitor::prime_pg_temp(
   const OSDMap& next,
   pg_t pgid)
 {
   // TODO: remove this creating_pgs direct access?
+  // 创建中的 PG 还没有需要保留的稳定服务集合。
   if (creating_pgs.pgs.count(pgid)) {
     return;
   }
+  // 旧图中不存在的 PG 无法从已计算的映射中取值。
   if (!osdmap.pg_exists(pgid)) {
     return;
   }
@@ -1543,6 +1787,7 @@ void OSDMonitor::prime_pg_temp(
   int next_up_primary, next_acting_primary;
   next.pg_to_up_acting_osds(pgid, &next_up, &next_up_primary,
 			    &next_acting, &next_acting_primary);
+  // 放置没有相关变化时无需增加临时条目。
   if (acting == next_acting &&
       !(up != acting && next_up == next_acting))
     return;  // no change since last epoch
@@ -1551,6 +1796,7 @@ void OSDMonitor::prime_pg_temp(
     return;  // if previously empty now we can be no worse off
   const pg_pool_t *pool = next.get_pg_pool(pgid.pool());
   // acting.size() counts the holes of an EC acting set, as before
+  // 跨区池还需按分区约束判断旧集合能否满足最低要求。
   bool below_min_size = pool &&
     (pool->is_stretch_pool() ? next.num_acting_below_min_size(*pool, acting)
                              : acting.size() < pool->min_size);
@@ -1558,6 +1804,7 @@ void OSDMonitor::prime_pg_temp(
     return;  // can be no worse off than before
   }
 
+  // 新图的实际集合已与目标一致时，用空向量表示清除覆盖。
   if (next_up == next_acting) {
     acting.clear();
     dout(20) << __func__ << " next_up == next_acting now, clear pg_temp"
@@ -1569,10 +1816,13 @@ void OSDMonitor::prime_pg_temp(
 	   << ", priming " << acting
 	   << dendl;
   {
+    // 多个分片任务可能同时写同一个增量，在锁内插入各自的结果。
     std::lock_guard l(prime_pg_temp_lock);
     // do not touch a mapping if a change is pending
+    // 按池要求调整主副本顺序，再复制到映射内存池。
     std::vector<int> pg_temp = pool ? next.pgtemp_primaryfirst(*pool, acting) :
                                       acting;
+    // 仅在键不存在时插入，保留本轮已明确提交的临时放置请求。
     pending_inc.new_pg_temp.emplace(
       pgid,
       mempool::osdmap::vector<int>(pg_temp.begin(), pg_temp.end()));
@@ -1583,34 +1833,42 @@ void OSDMonitor::prime_pg_temp(
  * @note receiving a transaction in this function gives a fair amount of
  * freedom to the service implementation if it does need it. It shouldn't.
  */
+// 把候选映射及其配套记录编码进 Paxos 事务，提交后才对订阅者可见。
 void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
 {
   dout(10) << "encode_pending e " << pending_inc.epoch
 	   << dendl;
 
+  // 可稀疏化的历史全图和清单变更也归入本次事务。
   if (do_prune(t)) {
     dout(1) << __func__ << " osdmap full prune encoded e"
             << pending_inc.epoch << dendl;
   }
 
   // finalize up pending_inc
+  // 固定这一版的修改时间，供状态变化时间戳共用。
   pending_inc.modified = ceph_clock_now();
 
+  // 基池属性先传给缓存层，再按一致的池参数计算布局。
   int r = pending_inc.propagate_base_properties_to_tiers(cct, osdmap);
   ceph_assert(r == 0);
 
   if (mapping_job) {
+    // 未完成的放置计算不能作预填依据，直接中止。
     if (!mapping_job->is_done()) {
       dout(1) << __func__ << " skipping prime_pg_temp; mapping job "
 	      << mapping_job.get() << " did not complete, "
 	      << mapping_job->shards << " left" << dendl;
       mapping_job->abort();
+    // 已完成但落后于稳定图的结果也不能用于推演。
     } else if (mapping.get_epoch() < osdmap.get_epoch()) {
       dout(1) << __func__ << " skipping prime_pg_temp; mapping job "
 	      << mapping_job.get() << " is prior epoch "
 	      << mapping.get_epoch() << dendl;
     } else {
+      // 只有作业已完成、版本足够新且开关开启时才预填。
       if (g_conf()->mon_osd_prime_pg_temp) {
+	// 复用已经算好的原放置结果，只推演本轮可能受影响的 PG。
 	maybe_prime_pg_temp();
       }
     } 
@@ -1624,6 +1882,7 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
   // CEPH_OSD_UP (and almost certainly not what we want!).
   auto p = pending_inc.new_state.begin();
   while (p != pending_inc.new_state.end()) {
+    // 同一状态位翻转两次会抵消，删除空掩码以免被解释为上下线变化。
     if (p->second == 0) {
       dout(10) << "new_state for osd." << p->first << " is 0, removing" << dendl;
       p = pending_inc.new_state.erase(p);
@@ -1634,16 +1893,19 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
       ++p;
     }
   }
+  // 新客户端地址也意味着上线变化，即使没有单独的状态翻转。
   if (!pending_inc.new_up_client.empty()) {
     pending_inc.new_last_up_change = pending_inc.modified;
   }
   for (auto& i : pending_inc.new_weight) {
+    // 新编号没有旧权重槽位，只有非零权重才表示加入。
     if (i.first >= osdmap.max_osd) {
       if (i.second) {
 	// new osd is already marked in
 	pending_inc.new_last_in_change = pending_inc.modified;
         break;
       }
+    // 现有设备只有跨过零权重边界才改变加入或移出时间。
     } else if (!!i.second != !!osdmap.osd_weight[i.first]) {
       // existing osd marked in or out
       pending_inc.new_last_in_change = pending_inc.modified;
@@ -1653,10 +1915,12 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
 
   {
     OSDMap tmp;
+    // 先试用候选图检查临时放置，后续修正仍写回增量。
     tmp.deepish_copy_from(osdmap);
     tmp.apply_incremental(pending_inc);
 
     // clean pg_temp mappings
+    // 清除已冗余或失效的临时映射。
     OSDMap::clean_temps(cct, osdmap, tmp, &pending_inc);
 
     // clean inappropriate pg_upmap/pg_upmap_items (if any)
@@ -1665,6 +1929,7 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
       // until we could reliably identify certain cases to ignore,
       // which is obviously the hard part TBD..
       vector<pg_t> pgs_to_check;
+      // 收集有显式放置覆盖的 PG，按数量决定是否并行清理。
       tmp.get_upmap_pgs(&pgs_to_check);
       if (pgs_to_check.size() <
 	  static_cast<uint64_t>(g_conf()->mon_clean_pg_upmaps_per_chunk * 2)) {
@@ -1672,36 +1937,44 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
         tmp.clean_pg_upmaps(cct, &pending_inc);
       } else {
         CleanUpmapJob job(cct, tmp, pending_inc);
+        // 将显式覆盖按 PG 分给工作线程，所有分片共享本轮待修正增量。
         mapper.queue(&job, g_conf()->mon_clean_pg_upmaps_per_chunk, pgs_to_check);
+        // 等所有分片写完修正，再生成创建记录。
         job.wait();
       }
     }
 
     // update creating pgs first so that we can remove the created pgid and
     // process the pool flag removal below in the same osdmap epoch.
+    // 创建任务与候选映射必须来自同一轮布局演算。
     auto pending_creatings = update_pending_pgs(pending_inc, tmp);
     bufferlist creatings_bl;
     uint64_t features = CEPH_FEATURES_ALL;
+    // 老监视器仍在集群中时使用其可解码的创建记录格式。
     if (mon.monmap->min_mon_release < ceph_release_t::octopus) {
       dout(20) << __func__ << " encoding pending pgs without octopus features"
 	       << dendl;
       features &= ~CEPH_FEATURE_SERVER_OCTOPUS;
     }
     encode(pending_creatings, creatings_bl, features);
+    // 将创建进度与对应的映射版本放入同一事务。
     t->put(OSD_PG_CREATING_PREFIX, "creating", creatings_bl);
 
     // remove any old (or incompat) POOL_CREATING flags
     for (auto& i : tmp.get_pools()) {
+      // 老设备不识别创建中标志，需要从待发送的池配置里移除。
       if (tmp.require_osd_release < ceph_release_t::nautilus) {
 	// pre-nautilus OSDMaps shouldn't get this flag.
 	if (pending_inc.new_pools.count(i.first)) {
 	  pending_inc.new_pools[i.first].flags &= ~pg_pool_t::FLAG_CREATING;
 	}
       }
+      // 该池已无待创建任务时才能清除创建中标志。
       if (i.second.has_flag(pg_pool_t::FLAG_CREATING) &&
 	  !pending_creatings.still_creating_pool(i.first)) {
 	dout(10) << __func__ << " done creating pool " << i.first
 		 << ", clearing CREATING flag" << dendl;
+	// 已经有待提交池副本时直接沿用，避免覆盖其他字段修改。
 	if (pending_inc.new_pools.count(i.first) == 0) {
 	  pending_inc.new_pools[i.first] = i.second;
 	}
@@ -1715,10 +1988,12 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
     set<int64_t> full_pool_ids;
     set<int64_t> backfillfull_pool_ids;
     set<int64_t> nearfull_pool_ids;
+    // 按候选放置汇总受各级容量告警影响的池。
     tmp.get_full_pools(cct,
 		       &full_pool_ids,
 		       &backfillfull_pool_ids,
                          &nearfull_pool_ids);
+    // 某级集合整体为空时仍要扫描旧标志，否则解除告警的池会被遗漏。
     if (full_pool_ids.empty() ||
 	backfillfull_pool_ids.empty() ||
 	nearfull_pool_ids.empty()) {
@@ -1748,12 +2023,14 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
 	}
 	if (tmp.get_pg_pool(p)->has_flag(pg_pool_t::FLAG_FULL) &&
 	    full_pool_ids.empty()) {
+	  // 配额触发的写满限制独立于设备容量，不能在此解除。
 	  if (tmp.get_pg_pool(p)->has_flag(pg_pool_t::FLAG_FULL_QUOTA)) {
 	    // set by EQUOTA, skipping
 	    continue;
 	  }
 	  dout(10) << __func__ << " clearing pool '" << tmp.pool_name[p]
 		   << "'s full flag" << dendl;
+	  // 仅解除由设备容量引起的写满限制，保留同轮其他池修改。
 	  if (pending_inc.new_pools.count(p) == 0) {
 	    pending_inc.new_pools[p] = pool.second;
 	  }
@@ -1764,6 +2041,7 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
     if (!full_pool_ids.empty()) {
       dout(10) << __func__ << " marking pool(s) " << full_pool_ids
 	       << " as full" << dendl;
+      // 只给新进入写满集合的池补标志。
       for (auto &p: full_pool_ids) {
 	if (tmp.get_pg_pool(p)->has_flag(pg_pool_t::FLAG_FULL)) {
 	  continue;
@@ -1782,6 +2060,7 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
 	  // skip pools we have just marked as full above
 	  continue;
 	}
+	// 跳过未写满或仍受配额限制的池。
 	if (!tmp.get_pg_pool(p)->has_flag(pg_pool_t::FLAG_FULL) ||
 	    tmp.get_pg_pool(p)->has_flag(pg_pool_t::FLAG_FULL_QUOTA)) {
 	  // don't touch if currently is not full
@@ -1798,6 +2077,7 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
     }
     if (!backfillfull_pool_ids.empty()) {
       for (auto &p: backfillfull_pool_ids) {
+	// 已写满的池不再按较低级别的回填限制处理。
 	if (full_pool_ids.count(p)) {
 	  // skip pools we have already considered as full above
 	  continue;
@@ -1824,6 +2104,7 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
       // which are no longer backfillfull too
       for (auto &pool: tmp.get_pools()) {
 	auto p = pool.first;
+	// 排除仍受更高或同级容量限制的池，再清理旧回填标志。
 	if (full_pool_ids.count(p) || backfillfull_pool_ids.count(p)) {
 	  // skip pools we have just marked as backfillfull/full above
 	  continue;
@@ -1842,6 +2123,7 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
     }
     if (!nearfull_pool_ids.empty()) {
       for (auto &p: nearfull_pool_ids) {
+	// 接近满的标志只对未命中更高等级的池单独处理。
 	if (full_pool_ids.count(p) || backfillfull_pool_ids.count(p)) {
 	  continue;
 	}
@@ -1866,6 +2148,7 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
       // which are no longer nearfull too
       for (auto &pool: tmp.get_pools()) {
 	auto p = pool.first;
+	// 仍在任一告警集合中的池不能按完全恢复处理。
 	if (full_pool_ids.count(p) ||
 	    backfillfull_pool_ids.count(p) ||
 	    nearfull_pool_ids.count(p)) {
@@ -1887,6 +2170,7 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
     }
 
     // min_compat_client?
+    // 旧图未声明最低客户端版本时从实际使用的特性推导。
     if (!tmp.require_min_compat_client) {
       auto mv = tmp.get_min_compat_client();
       dout(1) << __func__ << " setting require_min_compat_client to currently "
@@ -1896,6 +2180,7 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
       pending_inc.new_require_min_compat_client = mv;
     }
 
+    // 跨过版本门槛时一次性迁移创建标志和封禁地址表示。
     if (osdmap.require_osd_release < ceph_release_t::nautilus &&
 	tmp.require_osd_release >= ceph_release_t::nautilus) {
       dout(10) << __func__ << " first nautilus+ epoch" << dendl;
@@ -1913,18 +2198,21 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
       // adjust blocklist items to all be TYPE_ANY
       for (auto& i : tmp.blocklist) {
 	auto a = i.first;
+	// 将旧地址替换为通用协议类型，保留原过期时间。
 	a.set_type(entity_addr_t::TYPE_ANY);
 	pending_inc.new_blocklist[a] = i.second;
 	pending_inc.old_blocklist.push_back(i.first);
       }
     }
 
+    // 首次升级到支持新快照索引的版本时兼做旧池数据迁移。
     if (osdmap.require_osd_release < ceph_release_t::octopus &&
 	tmp.require_osd_release >= ceph_release_t::octopus) {
       dout(10) << __func__ << " first octopus+ epoch" << dendl;
 
       // adjust obsoleted cache modes
       for (auto& [poolid, pi] : tmp.pools) {
+	// 将旧转发模式转换为代理模式，继承同轮其他池变更。
 	if (pi.cache_mode == pg_pool_t::CACHEMODE_FORWARD) {
 	  if (pending_inc.new_pools.count(poolid) == 0) {
 	    pending_inc.new_pools[poolid] = pi;
@@ -1945,7 +2233,9 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
       }
 
       // clear removed_snaps for every pool
+      // 旧池中已移除的快照集合在新格式中不再随池保存。
       for (auto& [poolid, pi] : tmp.pools) {
+	// 没有旧快照区间的池无需为升级额外复制。
 	if (pi.removed_snaps.empty()) {
 	  continue;
 	}
@@ -1962,15 +2252,18 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
       // the last pre-octopus epoch, just prior to the one we're
       // encoding now).
       auto it = mon.store->get_iterator(OSD_SNAP_PREFIX);
+      // 从按池索引的清除记录重建按版本补发所需的历史。
       it->lower_bound("purged_snap_");
       map<int64_t,snap_interval_set_t> combined;
       while (it->valid()) {
+	// 扫出键前缀后停止，避免将其他快照元数据当作区间。
 	if (it->key().find("purged_snap_") != 0) {
 	  break;
 	}
 	string k = it->key();
 	long long unsigned pool;
 	int n = sscanf(k.c_str(), "purged_snap_%llu_", &pool);
+	// 无法从键解析池号时跳过该记录，继续检查后续键。
 	if (n != 1) {
 	  derr << __func__ << " invalid purged_snaps key '" << k << "'" << dendl;
 	} else {
@@ -1979,11 +2272,13 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
 	  snapid_t begin, end;
 	  ceph::decode(begin, p);
 	  ceph::decode(end, p);
+	  // 记录以右开端点编码，插入区间集合时换算为长度。
 	  combined[pool].insert(begin, end - begin);
 	}
 	it->next();
       }
       if (!combined.empty()) {
+	// 合并历史记在升级前一版，为本版新清除记录留出独立键。
 	string k = make_purged_snap_epoch_key(pending_inc.epoch - 1);
 	bufferlist v;
 	ceph::encode(combined, v);
@@ -1998,10 +2293,12 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
 
       // clean out the old removed_snap_ and removed_epoch keys
       // ('`' is ASCII '_' + 1)
+      // 清理已废弃的两类移除索引，保留清除索引。
       t->erase_range(OSD_SNAP_PREFIX, "removed_snap_", "removed_snap`");
       t->erase_range(OSD_SNAP_PREFIX, "removed_epoch_", "removed_epoch`");
     }
 
+    // 升级到新池格式时为旧纠删码池补齐分片数量。
     if (osdmap.require_osd_release < ceph_release_t::umbrella &&
           tmp.require_osd_release >= ceph_release_t::umbrella) {
       dout(10) << __func__ << " first umbrella+ epoch" << dendl;
@@ -2012,6 +2309,7 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
           ErasureCodeInterfaceRef erasure_code;
           stringstream err_str;
           int err = get_erasure_code(pool.erasure_code_profile, &erasure_code, &err_str);
+          // 仅在成功加载配置后写入数据和校验分片数。
           if (err == 0) {
             pool.ec_data_shard_count = erasure_code->get_data_chunk_count();
             pool.ec_coding_shard_count = erasure_code->get_coding_chunk_count();
@@ -2024,6 +2322,7 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
       }
 
       for (auto& [id, pool] : tmp.pools) {
+        // 根据池类型和后端能力决定能否启用客户端拆分读取。
         if ((pool.is_replicated() ||
              (pool.allows_ecoptimizations() &&
               !pool.has_flag(pg_pool_t::FLAG_CRIMSON))) &&
@@ -2040,6 +2339,7 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
       for (auto& [pool_id, pool] : tmp.get_pools()) {
         if (!pool.has_flag(pg_pool_t::FLAG_OMAP) &&
             (pool.is_replicated() || pool.allows_ecoptimizations())) {
+          // 沿用已有候选池，避免补写对象映射标志时冲掉先前修改。
           auto it = pending_inc.new_pools.try_emplace(pool_id, pool).first;
           it->second.flags |= pg_pool_t::FLAG_OMAP;
           dout(10) << __func__ << " replicated pool " << pool_id
@@ -2050,18 +2350,22 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
 
     // after the blocks above, which may replace pending pools
     bool stretch_zones = osdmap.stretch_zones();
+    // 首次跨过分区版本门槛时将集群标志和池转换一起提交。
     if (!stretch_zones &&
         osdmap.require_osd_release < NUM_ZONES_RELEASE &&
         tmp.require_osd_release >= NUM_ZONES_RELEASE) {
       dout(10) << __func__ << " upgrade to pools over zones committed"
                << dendl;
       pending_inc.new_flags = tmp.get_flags() | CEPH_OSDMAP_STRETCH_ZONES;
+      // 将可均分的旧池折算成每区副本数，升级后仍不能转换的池另行告警。
       convert_stretch_pools_at_commit(
         tmp, pending_inc,
         g_conf().get_val<uint64_t>("mon_stretch_pool_min_size"));
       stretch_zones = true;
     }
+    // 提高最低 OSD 版本后重新检查在线设备能否加入。
     if (tmp.require_osd_release > osdmap.require_osd_release) {
+      // 以即将生效的版本和分区能力检查在线设备，不能只看旧图。
       mark_down_osds_that_cannot_join(tmp.require_osd_release, stretch_zones);
     }
   }
@@ -2076,6 +2380,7 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
       // Reset laggy parameters if failure interval exceeds a threshold.
       const osd_xinfo_t& xi = osdmap.get_xinfo(i->first);
       if ((xi.laggy_probability || xi.laggy_interval) && xi.down_stamp.sec()) {
+        // 用本次修改时间与上次离线时间的秒差判断是否重置迟滞参数。
         int last_failure_interval = pending_inc.modified.sec() - xi.down_stamp.sec();
         if (grace_interval_threshold_exceeded(last_failure_interval)) {
           set_default_laggy_params(i->first);
@@ -2109,41 +2414,51 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
   // encode full map and determine its crc
   OSDMap tmp;
   {
+    // 从稳定图重新应用最终增量，纳入预演之后补写的字段。
     tmp.deepish_copy_from(osdmap);
     tmp.apply_incremental(pending_inc);
+    // 池编码格式改变且未携带整图时，需要把池按新格式重新发送。
     if (!pending_inc.fullmap.length() &&
         OSDMap::pool_format_changes(osdmap, tmp)) {
       // the OSDs judge such a client's shards by the same test, so its pools
       // and their rule must change in the same epoch
       dout(10) << __func__ << " pool format changes for clients with"
                << " OSD_STRETCH_ZONES alone, resending pools" << dendl;
+      // 把需要重新编码的池放回增量，避免接收方沿用旧格式字段。
       pending_inc.resend_pools(tmp);
+      // 重发池也改变增量内容，重新演算后才能计算全图校验值。
       tmp.deepish_copy_from(osdmap);
       tmp.apply_incremental(pending_inc);
     }
 
     // determine appropriate features
+    // 以最终映射选择编码特性，所有必要位都须由监视器仲裁组支持。
     features = tmp.get_encoding_features();
     dout(10) << __func__ << " encoding full map with "
 	     << tmp.require_osd_release
 	     << " features " << features << dendl;
 
     // the features should be a subset of the mon quorum's features!
+    // 写入格式所需的每一位都必须在仲裁组共同特性内。
     ceph_assert((features & ~mon.get_quorum_con_features()) == 0);
 
     bufferlist fullbl;
+    // 先编码全图，再把此次编码的校验值带入增量。
     encode(tmp, fullbl, features | CEPH_FEATURE_RESERVED);
     pending_inc.full_crc = tmp.get_crc();
 
     // include full map in the txn.  note that old monitors will
     // overwrite this.  new ones will now skip the local full map
     // encode and reload from this.
+    // 把同版本全图留作直接读取和重放校验失败时的恢复基线。
     put_version_full(t, pending_inc.epoch, fullbl);
   }
 
   // encode
+  // 增量必须紧接已提交版本，接收端才能逐版重放。
   ceph_assert(get_last_committed() + 1 == pending_inc.epoch);
   bufferlist bl;
+  // 增量与刚才的全图使用一致的版本特性和校验依据。
   encode(pending_inc, bl, features | CEPH_FEATURE_RESERVED);
 
   dout(1) << "encode_pending e" << pending_inc.epoch
@@ -2155,39 +2470,49 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
 	   << " inc_crc " << pending_inc.inc_crc << dendl;
 
   /* put everything in the transaction */
+  // 版本内容和最新提交指针同写事务，此时仍在组装提案。
   put_version(t, pending_inc.epoch, bl);
+  // 记录本服务最新版本的写操作仍属于同一个未提交事务。
   put_last_committed(t, pending_inc.epoch);
 
   // metadata, too!
+  // 将启动时收集的设备元数据按编号写入同一事务。
   for (map<int,bufferlist>::iterator p = pending_metadata.begin();
        p != pending_metadata.end();
        ++p) {
     Metadata m;
     auto mp = p->second.cbegin();
     decode(m, mp);
+    // 将设备启动信息和对应的上线版本一起提交，避免先看到新地址却仍读到旧元数据。
     t->put(OSD_METADATA_PREFIX, stringify(p->first), p->second);
   }
+  // 删除集合随后生效，避免移除设备后留下元数据。
   for (set<int>::iterator p = pending_metadata_rm.begin();
        p != pending_metadata_rm.end();
        ++p) {
     t->erase(OSD_METADATA_PREFIX, stringify(*p));
   }
+  // 数据已转交事务，清空本轮暂存容器。
   pending_metadata.clear();
   pending_metadata_rm.clear();
 
   // purged_snaps
+  // 新版快照清除信息同时服务按版本补发和按池查询。
   if (tmp.require_osd_release >= ceph_release_t::octopus &&
       !pending_inc.new_purged_snaps.empty()) {
     // all snaps purged this epoch (across all pools)
     string k = make_purged_snap_epoch_key(pending_inc.epoch);
     bufferlist v;
     encode(pending_inc.new_purged_snaps, v);
+    // 按版本保存这一批清除区间，供设备按缺失版本补取。
     t->put(OSD_SNAP_PREFIX, k, v);
   }
+  // 遍历每个池的连续区间，把相邻历史合并进按池索引。
   for (auto& i : pending_inc.new_purged_snaps) {
     for (auto q = i.second.begin();
 	 q != i.second.end();
 	 ++q) {
+      // 按池合并相邻区间，便于按单个快照编号判断是否已清除。
       insert_purged_snap_update(i.first, q.get_start(), q.get_end(),
 				pending_inc.epoch,
 				t);
@@ -2195,21 +2520,26 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
   }
 
   // health
+  // 健康检查使用最终候选图，结果随该版一起更新。
   auto& next = get_health_checks_pending_writeable();
   tmp.check_health(cct, &next);
+  // 补充只有监视器掌握的升级转换告警。
   check_unconverted_stretch_pools(tmp, &next);
 }
 
+// 从监视器库按设备编号读取并解码启动元数据。
 int OSDMonitor::load_metadata(int osd, map<string, string>& m, ostream *err)
 {
   bufferlist bl;
   int r = mon.store->get(OSD_METADATA_PREFIX, stringify(osd), bl);
+  // 读取失败直接保留数据库错误码，区分记录缺失与解码失败。
   if (r < 0)
     return r;
   try {
     auto p = bl.cbegin();
     decode(m, p);
   }
+  // 内容无法解码时按输入输出错误返回，按需补充设备编号。
   catch (ceph::buffer::error& e) {
     if (err)
       *err << "osd." << osd << " metadata is corrupt";
@@ -2258,6 +2588,7 @@ void OSDMonitor::get_versions(std::map<string, list<string>> &versions)
   }
 }
 
+// 从设备元数据取得后端类型，缺少该字段单独返回未找到。
 int OSDMonitor::get_osd_objectstore_type(int osd, string *type)
 {
   map<string, string> metadata;
@@ -2273,6 +2604,7 @@ int OSDMonitor::get_osd_objectstore_type(int osd, string *type)
 }
 
 
+// 抽查池的放置结果以发现非 BlueStore 后端。
 bool OSDMonitor::is_pool_currently_all_bluestore(int64_t pool_id,
 						 const pg_pool_t &pool,
 						 ostream *err)
@@ -2280,16 +2612,19 @@ bool OSDMonitor::is_pool_currently_all_bluestore(int64_t pool_id,
   // just check a few pgs for efficiency - this can't give a guarantee anyway,
   // since filestore osds could always join the pool later
   set<int> checked_osds;
+  // 最多查看前八个 PG，抽查通过不能证明全部设备类型。
   for (unsigned ps = 0; ps < std::min(8u, pool.get_pg_num()); ++ps) {
     vector<int> up, acting;
     pg_t pgid(ps, pool_id);
     osdmap.pg_to_up_acting_osds(pgid, up, acting);
     for (int osd : up) {
+      // 多个 PG 可能映射到同一设备，避免重复读库。
       if (checked_osds.find(osd) != checked_osds.end())
 	continue;
       string objectstore_type;
       int r = get_osd_objectstore_type(osd, &objectstore_type);
       // allow with missing metadata, e.g. due to an osd never booting yet
+      // 查不到元数据也会跳过，只有明确识别到其他后端才否决。
       if (r < 0 || objectstore_type == "bluestore") {
 	checked_osds.insert(osd);
 	continue;
@@ -2334,6 +2669,7 @@ void OSDMonitor::print_nodes(Formatter *f)
   dump_services(f, osds, "osd");
 }
 
+// 从当前会话中选择一个在线 OSD 主动扩散最近的映射。
 void OSDMonitor::share_map_with_random_osd()
 {
   if (osdmap.get_num_up_osds() == 0) {
@@ -2342,6 +2678,7 @@ void OSDMonitor::share_map_with_random_osd()
   }
 
   MonSession *s = mon.session_map.get_random_osd_session(&osdmap);
+  // 图中有在线设备也可能没有本地连接，此时放弃这次扩散。
   if (!s) {
     dout(10) << __func__ << " no up osd on our session map" << dendl;
     return;
@@ -2355,20 +2692,24 @@ void OSDMonitor::share_map_with_random_osd()
   uint64_t features = s->con_features ? s->con_features :
                                         mon.get_quorum_con_features();
   // whatev, they'll request more if they need it
+  // 仅推送最近区间，不推进会话的补图进度。
   MOSDMap *m = build_incremental(osdmap.get_epoch() - 1, osdmap.get_epoch(), features);
   s->con->send_message(m);
   // NOTE: do *not* record osd has up to this epoch (as we do
   // elsewhere) as they may still need to request older values.
 }
 
+// 计算可保留为新起点的版本，零表示本轮不推进裁剪。
 version_t OSDMonitor::get_trim_to() const
 {
+  // 未形成仲裁组时不根据局部报告删除历史。
   if (mon.get_quorum().empty()) {
     dout(10) << __func__ << " quorum not formed, trim_to = 0" << dendl;
     return 0;
   }
 
   {
+    // 与创建集合更新互斥，尚有 PG 创建时保留其可能需要的历史。
     std::lock_guard<std::mutex> l(creating_pgs_lock);
     if (!creating_pgs.pgs.empty()) {
       dout(10) << __func__ << " pgs creating, trim_to = 0" << dendl;
@@ -2385,6 +2726,7 @@ version_t OSDMonitor::get_trim_to() const
   }
 
   {
+    // 先按干净进度和设备报告取下界，再考虑强制裁剪配置。
     epoch_t floor = get_min_last_epoch_clean();
     dout(10) << " min_last_epoch_clean " << floor << dendl;
     if (g_conf()->mon_osd_force_trim_to > 0 &&
@@ -2394,12 +2736,14 @@ version_t OSDMonitor::get_trim_to() const
                << " explicit mon_osd_force_trim_to = " << floor << dendl;
     }
     unsigned min = g_conf()->mon_min_osdmap_epochs;
+    // 强制指定的起点仍受最少保留版本数约束。
     if (floor + min > get_last_committed()) {
       if (min < get_last_committed())
 	floor = get_last_committed() - min;
       else
 	floor = 0;
     }
+    // 不超过当前首版时没有新的历史可删。
     if (floor > get_first_committed()) {
       dout(10) << __func__ << " trim_to = " << floor << dendl;
       return floor;
@@ -2418,9 +2762,11 @@ version_t OSDMonitor::get_trim_to() const
  * For constraint 2, we take the min over osd_epochs, which is populated with
  * MOSDBeacon::version, see OSDMonitor::prepare_beacon
  */
+// 用设备报告的映射版本进一步收紧各池给出的干净下界。
 epoch_t OSDMonitor::get_min_last_epoch_clean() const
 {
   auto floor = last_epoch_clean.get_lower_bound_by_pool(osdmap);
+  // 设备所持版本可能早于所有 PG 的干净进度，仍需保留它之后的历史。
   for (auto [osd, epoch] : osd_epochs) {
     if (epoch < floor) {
       ceph_assert(osdmap.is_up(osd));
@@ -2430,14 +2776,17 @@ epoch_t OSDMonitor::get_min_last_epoch_clean() const
   return floor;
 }
 
+// 裁剪时确保新首版能独立解码，不再依赖即将删除的增量。
 void OSDMonitor::encode_trim_extra(MonitorDBStore::TransactionRef tx,
 				   version_t first)
 {
   dout(10) << __func__ << " including full map for e " << first << dendl;
   bufferlist bl;
+  // 先取出或重建首版全图，再随裁剪事务写回。
   get_version_full(first, bl);
   put_version_full(tx, first, bl);
 
+  // 裁剪越过首个固定版本时同步收缩稀疏全图清单。
   if (has_osdmap_manifest &&
       first > osdmap_manifest.get_first_pinned()) {
     _prune_update_trimmed(tx, first);
@@ -2450,11 +2799,13 @@ void OSDMonitor::encode_trim_extra(MonitorDBStore::TransactionRef tx,
  * for more information, please refer to doc/dev/mon-osdmap-prune.rst
  */
 
+// 从本地库刷新记录保留全图位置的清单。
 void OSDMonitor::load_osdmap_manifest()
 {
   bool store_has_manifest =
     mon.store->exists(get_service_name(), "osdmap_manifest");
 
+  // 库中清单消失时也要撤下旧内存状态。
   if (!store_has_manifest) {
     if (!has_osdmap_manifest) {
       return;
@@ -2487,6 +2838,7 @@ void OSDMonitor::load_osdmap_manifest()
            << dendl;
 }
 
+// 判断排除最近保留区之后是否还有完整间隔可稀疏化。
 bool OSDMonitor::should_prune() const
 {
   version_t first = get_first_committed();
@@ -2505,6 +2857,7 @@ bool OSDMonitor::should_prune() const
   // If any of these conditions fails, we will not prune, regardless of
   // whether we have an on-disk manifest with an on-going pruning state.
   //
+  // 历史跨度尚未超过保留窗口时不能删全图。
   if ((last - first) <= min_osdmap_epochs) {
     // between the first and last committed epochs, we don't have
     // enough epochs to trim, much less to prune.
@@ -2531,6 +2884,7 @@ bool OSDMonitor::should_prune() const
              << dendl;
     return false;
 
+  // 上次固定点到上限不足一个间隔时等待更多版本。
   } else if (last_pinned + prune_interval > last_to_pin) {
     dout(10) << __func__
              << " not enough epochs to form an interval (last pinned: "
@@ -2547,6 +2901,7 @@ bool OSDMonitor::should_prune() const
   return true;
 }
 
+// 在清单副本上改写裁剪边界，提交前不改变当前查询依据。
 void OSDMonitor::_prune_update_trimmed(
     MonitorDBStore::TransactionRef tx,
     version_t first)
@@ -2558,15 +2913,18 @@ void OSDMonitor::_prune_update_trimmed(
 
   osdmap_manifest_t manifest = osdmap_manifest;
 
+  // 新首版已有全图保障，可以作为新的重放锚点。
   if (!manifest.is_pinned(first)) {
     manifest.pin(first);
   }
 
   set<version_t>::iterator p_end = manifest.pinned.find(first);
   set<version_t>::iterator p = manifest.pinned.begin();
+  // 清除严格早于新起点的固定版本。
   manifest.pinned.erase(p, p_end);
   ceph_assert(manifest.get_first_pinned() == first);
 
+  // 剩余区间没有全图空洞时直接删除清单键。
   if (manifest.get_last_pinned() == first+1 ||
       manifest.pinned.size() == 1) {
     // we reached the end of the line, as pinned maps go; clean up our
@@ -2581,6 +2939,7 @@ void OSDMonitor::_prune_update_trimmed(
   tx->put(get_service_name(), "osdmap_manifest", bl);
 }
 
+// 首次稀疏化从保留首版开始，后续从上次最后一个固定点继续。
 void OSDMonitor::prune_init(osdmap_manifest_t& manifest)
 {
   dout(1) << __func__ << dendl;
@@ -2597,6 +2956,7 @@ void OSDMonitor::prune_init(osdmap_manifest_t& manifest)
     ceph_assert(!mon.store->exists(get_service_name(), "osdmap_manifest"));
     pin_first = get_first_committed();
 
+  // 已有清单时接续最后固定点，不能按当前配置重算旧区间。
   } else {
     // we must have pruned in the past AND its state is still relevant
     // (i.e., even if we trimmed, we still hold pinned maps in the manifest,
@@ -2616,6 +2976,7 @@ void OSDMonitor::prune_init(osdmap_manifest_t& manifest)
   manifest.pin(pin_first);
 }
 
+// 检查间隔和每笔事务的删除上限能否容纳一个完整区间。
 bool OSDMonitor::_prune_sanitize_options() const
 {
   uint64_t prune_interval =
@@ -2627,6 +2988,7 @@ bool OSDMonitor::_prune_sanitize_options() const
 
   bool r = true;
 
+  // 间隔为零无法前进，为一则没有可删的中间版本。
   if (prune_interval == 0) {
     derr << __func__
          << " prune is enabled BUT prune interval is zero; abort."
@@ -2654,6 +3016,7 @@ bool OSDMonitor::_prune_sanitize_options() const
     r = false;
   }
 
+  // 一轮至少要能删除两个固定点之间的全部全图。
   if (txsize < prune_interval - 1) {
     derr << __func__
          << " 'mon_osdmap_full_prune_txsize' (" << txsize
@@ -2664,10 +3027,12 @@ bool OSDMonitor::_prune_sanitize_options() const
   return r;
 }
 
+// 配置开关决定是否尝试稀疏化。
 bool OSDMonitor::is_prune_enabled() const {
   return g_conf().get_val<bool>("mon_osdmap_full_prune_enabled");
 }
 
+// 查询监视器要求的特性集合是否包含稀疏全图支持。
 bool OSDMonitor::is_prune_supported() const {
   return mon.get_required_mon_features().contains_any(
       ceph::features::mon::FEATURE_OSDMAP_PRUNE);
@@ -2677,6 +3042,7 @@ bool OSDMonitor::is_prune_supported() const {
  *
  * @returns true if has side-effects; false otherwise.
  */
+// 在给定事务中删除部分历史全图，保留用于重建的逐版增量。
 bool OSDMonitor::do_prune(MonitorDBStore::TransactionRef tx)
 {
   bool enabled = is_prune_enabled();
@@ -2685,6 +3051,7 @@ bool OSDMonitor::do_prune(MonitorDBStore::TransactionRef tx)
           << ( enabled ? "enabled" : "disabled")
           << dendl;
 
+  // 开关关闭、参数不合法或空间不足均不向事务追加删除。
   if (!enabled || !_prune_sanitize_options() || !should_prune()) {
     return false;
   }
@@ -2703,6 +3070,7 @@ bool OSDMonitor::do_prune(MonitorDBStore::TransactionRef tx)
   version_t first = get_first_committed();
   version_t last = get_last_committed();
 
+  // 从最新版本向前预留最少连续全图数量，剩余部分才可选作固定点。
   version_t last_to_pin = last - g_conf()->mon_min_osdmap_epochs;
   version_t last_pinned = manifest.get_last_pinned();
   uint64_t prune_interval =
@@ -2710,6 +3078,7 @@ bool OSDMonitor::do_prune(MonitorDBStore::TransactionRef tx)
   uint64_t txsize =
     g_conf().get_val<uint64_t>("mon_osdmap_full_prune_txsize");
 
+  // 清单副本选好起点后再按完整间隔推进，持久化清单暂不改变。
   prune_init(manifest);
 
   // we need to get rid of some osdmaps
@@ -2760,9 +3129,11 @@ bool OSDMonitor::do_prune(MonitorDBStore::TransactionRef tx)
   ceph_assert(removal_interval > 0);
 
   uint64_t num_pruned = 0;
+  // 以完整区间为单位消耗删除额度，不能留下半个未登记的区间。
   while (num_pruned + removal_interval <= txsize) { 
     last_pinned = manifest.get_last_pinned();
 
+    // 最近的连续全图保留区不能越过。
     if (last_pinned + prune_interval > last_to_pin) {
       break;
     }
@@ -2770,6 +3141,7 @@ bool OSDMonitor::do_prune(MonitorDBStore::TransactionRef tx)
 
     version_t next_pinned = last_pinned + prune_interval;
     ceph_assert(next_pinned <= last_to_pin);
+    // 先记下右端固定点，再删除两端之间的全图。
     manifest.pin(next_pinned);
 
     dout(20) << __func__
@@ -2783,11 +3155,13 @@ bool OSDMonitor::do_prune(MonitorDBStore::TransactionRef tx)
     ceph_assert(map_exists(last_pinned));
     ceph_assert(map_exists(next_pinned));
 
+    // 两端都保留，缺失的中间版本可从左端逐版重放。
     for (version_t v = last_pinned+1; v < next_pinned; ++v) {
       ceph_assert(!manifest.is_pinned(v));
 
       dout(20) << __func__ << "   pruning full osdmap e" << v << dendl;
       string full_key = mon.store->combine_strings("full", v);
+      // 只删除全图键，重建该版仍依赖同编号的增量。
       tx->erase(get_service_name(), full_key);
       ++num_pruned;
     }
@@ -2796,6 +3170,7 @@ bool OSDMonitor::do_prune(MonitorDBStore::TransactionRef tx)
   ceph_assert(num_pruned > 0);
 
   bufferlist bl;
+  // 清单和删除操作同批提交，读者才能正确区分缺图与异常。
   manifest.encode(bl);
   tx->put(get_service_name(), "osdmap_manifest", bl);
 
@@ -2805,6 +3180,7 @@ bool OSDMonitor::do_prune(MonitorDBStore::TransactionRef tx)
 
 // -------------
 
+// 预处理返回真表示请求已在此消化，返回假才继续走写路径。
 bool OSDMonitor::preprocess_query(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -2816,25 +3192,30 @@ bool OSDMonitor::preprocess_query(MonOpRequestRef op)
   case MSG_MON_COMMAND:
     try {
       return preprocess_command(op);
+    // 命令参数类型错误直接向请求方答复，无需主监视器提案。
     } catch (const bad_cmd_get& e) {
       bufferlist bl;
       mon.reply_command(op, -EINVAL, e.what(), bl, get_last_committed());
       return true;
     }
+  // 指定版本区间的取图请求只读已提交历史。
   case CEPH_MSG_MON_GET_OSDMAP:
     return preprocess_get_osdmap(op);
 
     // damp updates
+  // 主动离线和单独标死有不同前提，后者要求目标已经离线。
   case MSG_OSD_MARK_ME_DOWN:
     return preprocess_mark_me_down(op);
   case MSG_OSD_MARK_ME_DEAD:
     return preprocess_mark_me_dead(op);
   case MSG_OSD_FULL:
     return preprocess_full(op);
+  // 先排除针对旧实例的举报，避免把无效请求转给主监视器计票。
   case MSG_OSD_FAILURE:
     return preprocess_failure(op);
   case MSG_OSD_BOOT:
     return preprocess_boot(op);
+  // 已满足的存活进度可在可读副本上直接答图。
   case MSG_OSD_ALIVE:
     return preprocess_alive(op);
   case MSG_OSD_PG_CREATED:
@@ -2845,8 +3226,10 @@ bool OSDMonitor::preprocess_query(MonOpRequestRef op)
     return preprocess_pg_stop_merge(op);
   case MSG_OSD_PG_MIGRATED_POOL:
     return preprocess_pg_migrated_pool(op);
+  // 临时放置先筛掉无效来源和没有变化的请求。
   case MSG_OSD_PGTEMP:
     return preprocess_pgtemp(op);
+  // 信标通过权限检查后才由主监视器维护报告时间。
   case MSG_OSD_BEACON:
     return preprocess_beacon(op);
 
@@ -2857,6 +3240,7 @@ bool OSDMonitor::preprocess_query(MonOpRequestRef op)
     return preprocess_remove_snaps(op);
 
   case MSG_MON_GET_PURGED_SNAPS:
+    // 清除快照的历史查询直接读取已提交的版本索引。
     return preprocess_get_purged_snaps(op);
 
   default:
@@ -2865,12 +3249,14 @@ bool OSDMonitor::preprocess_query(MonOpRequestRef op)
   }
 }
 
+// 主监视器按消息类型准备更新，返回值表示是否需要进入提案判断。
 bool OSDMonitor::prepare_update(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
   Message *m = op->get_req();
   dout(7) << "prepare_update " << *m << " from " << m->get_orig_source_inst() << dendl;
 
+  // 自报离线、故障举报和启动报告各自检查本轮已有的状态变化。
   switch (m->get_type()) {
     // damp updates
   case MSG_OSD_MARK_ME_DOWN:
@@ -2881,18 +3267,21 @@ bool OSDMonitor::prepare_update(MonOpRequestRef op)
     return prepare_full(op);
   case MSG_OSD_FAILURE:
     return prepare_failure(op);
+  // 启动可能先提交旧实例下线，存活报告则只推进当前实例的进度。
   case MSG_OSD_BOOT:
     return prepare_boot(op);
   case MSG_OSD_ALIVE:
     return prepare_alive(op);
   case MSG_OSD_PG_CREATED:
     return prepare_pg_created(op);
+  // 临时放置请求与 PG 合并请求修改不同的增量字段。
   case MSG_OSD_PGTEMP:
     return prepare_pgtemp(op);
   case MSG_OSD_PG_READY_TO_MERGE:
     return prepare_pg_ready_to_merge(op);
   case MSG_OSD_PG_STOP_MERGE:
     return prepare_pg_stop_merge(op);
+  // 迁移完成报告推进源池的在途集合，信标通常仅刷新本地计时。
   case MSG_OSD_PG_MIGRATED_POOL:
     return prepare_pg_migrated_pool(op);
   case MSG_OSD_BEACON:
@@ -2902,11 +3291,13 @@ bool OSDMonitor::prepare_update(MonOpRequestRef op)
     try {
       return prepare_command(op);
     } catch (const bad_cmd_get& e) {
+      // 在此直接答复命令参数错误，本次请求不再触发提案。
       bufferlist bl;
       mon.reply_command(op, -EINVAL, e.what(), bl, get_last_committed());
       return false; /* nothing to propose */
     }
 
+  // 池操作走独立消息协议，完成后用原事务号答复。
   case CEPH_MSG_POOLOP:
     return prepare_pool_op(op);
 
@@ -2921,18 +3312,22 @@ bool OSDMonitor::prepare_update(MonOpRequestRef op)
   return false;
 }
 
+// 决定本轮是否立即提交，普通增量沿用服务层合并等待策略。
 bool OSDMonitor::should_propose(double& delay)
 {
   dout(10) << "should_propose" << dendl;
 
   // if full map, propose immediately!  any subsequent changes will be clobbered.
+  // 携带全图时立即提案，防止后续增量被整图替换覆盖。
   if (pending_inc.fullmap.length())
     return true;
 
   // adjust osd weights?
+  // 收齐编号空间对应的权重后统一调整，清掉样本并取消等待。
   if (!osd_weight.empty() &&
       osd_weight.size() == (unsigned)osdmap.get_max_osd()) {
     dout(0) << " adjusting osd weights based on " << osd_weight << dendl;
+    // 收齐样本才将设备间的权重调整合入同一轮增量。
     osdmap.adjust_osd_weights(osd_weight, pending_inc);
     delay = 0.0;
     osd_weight.clear();
@@ -2947,12 +3342,14 @@ bool OSDMonitor::should_propose(double& delay)
 // ---------------------------
 // READs
 
+// 将主动取图请求的两个版本区间分别与可用历史求交。
 bool OSDMonitor::preprocess_get_osdmap(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
   auto m = op->get_req<MMonGetOSDMap>();
 
   uint64_t features = mon.get_quorum_con_features();
+  // 优先按请求会话编码，缺少协商信息时采用仲裁组特性。
   if (op->get_session() && op->get_session()->con_features)
     features = op->get_session()->con_features;
 
@@ -2962,24 +3359,31 @@ bool OSDMonitor::preprocess_get_osdmap(MonOpRequestRef op)
   epoch_t last = osdmap.get_epoch();
   int max = g_conf()->osd_map_message_max;
   ssize_t max_bytes = g_conf()->osd_map_message_max_bytes;
+  // 全图先消耗消息条数和字节预算，两个边界版本均可包含。
   for (epoch_t e = std::max(first, m->get_full_first());
        e <= std::min(last, m->get_full_last()) && max > 0 && max_bytes > 0;
        ++e, --max) {
     bufferlist& bl = reply->maps[e];
+    // 全图可以从固定点重建，调用方只需按会话特性取得最终编码。
     int r = get_version_full(e, features, bl);
     ceph_assert(r >= 0);
+    // 编码后才扣减长度，最后一张图可能使余额变负。
     max_bytes -= bl.length();
   }
+  // 增量只能使用全图阶段剩下的额度。
   for (epoch_t e = std::max(first, m->get_inc_first());
        e <= std::min(last, m->get_inc_last()) && max > 0 && max_bytes > 0;
        ++e, --max) {
     bufferlist& bl = reply->incremental_maps[e];
+    // 增量放到独立版本表，接收端据此区分需要重放和可直接解码的内容。
     int r = get_version(e, features, bl);
     ceph_assert(r >= 0);
     max_bytes -= bl.length();
   }
+  // 回报集群保留下界与最新版本，供请求方继续补齐未返回的部分。
   reply->cluster_osdmap_trim_lower_bound = first;
   reply->newest_map = last;
+  // 即使区间无交集也回复可用边界，让对端修正下一次请求。
   mon.send_reply(op, reply);
   return true;
 }
@@ -2990,9 +3394,11 @@ bool OSDMonitor::preprocess_get_osdmap(MonOpRequestRef op)
 
 // failure --
 
+// 检查报告方会话、执行权限和集群标识，返回真表示来源有问题。
 bool OSDMonitor::check_source(MonOpRequestRef op, uuid_d fsid) {
   // check permissions
   MonSession *session = op->get_session();
+  // 无会话时无法判断执行权限，按非法来源结束。
   if (!session)
     return true;
   if (!session->is_capable("osd", MON_CAP_X)) {
@@ -3000,6 +3406,7 @@ bool OSDMonitor::check_source(MonOpRequestRef op, uuid_d fsid) {
 	    << session->caps << dendl;
     return true;
   }
+  // 即使权限足够，也不能用其他集群的报告更新当前映射。
   if (fsid != mon.monmap->fsid) {
     dout(0) << "check_source: on fsid " << fsid
 	    << " != " << mon.monmap->fsid << dendl;
@@ -3009,6 +3416,7 @@ bool OSDMonitor::check_source(MonOpRequestRef op, uuid_d fsid) {
 }
 
 
+// 在稳定图上排除失效的举报者、已离线目标和针对旧实例的报告。
 bool OSDMonitor::preprocess_failure(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -3017,17 +3425,20 @@ bool OSDMonitor::preprocess_failure(MonOpRequestRef op)
   int badboy = m->get_target_osd();
 
   // check permissions
+  // 来源已经被拒绝时不再进入按举报目标聚合的路径。
   if (check_source(op, m->fsid))
     goto didit;
 
   // first, verify the reporting host is valid
   if (m->get_orig_source().is_osd()) {
     int from = m->get_orig_source().num();
+    // 离线举报者不能新增故障，但仍可能撤销此前的举报。
     if (!osdmap.exists(from) ||
 	!osdmap.get_addrs(from).legacy_equals(m->get_orig_source_addrs()) ||
 	(osdmap.is_down(from) && m->if_osd_failed())) {
       dout(5) << "preprocess_failure from dead osd." << from
 	      << ", ignoring" << dendl;
+      // 将举报者缺少的后续映射发回，让它更新判断依据。
       send_incremental(op, m->get_epoch()+1);
       goto didit;
     }
@@ -3035,6 +3446,7 @@ bool OSDMonitor::preprocess_failure(MonOpRequestRef op)
 
 
   // weird?
+  // 当前图已判目标离线时只需帮助落后的举报方追平。
   if (osdmap.is_down(badboy)) {
     dout(5) << "preprocess_failure dne(/dup?): osd." << m->get_target_osd()
 	    << " " << m->get_target_addrs()
@@ -3043,6 +3455,7 @@ bool OSDMonitor::preprocess_failure(MonOpRequestRef op)
       send_incremental(op, m->get_epoch()+1);
     goto didit;
   }
+  // 同一编号重新启动后地址可能已变，旧地址的故障不能归给新实例。
   if (osdmap.get_addrs(badboy) != m->get_target_addrs()) {
     dout(5) << "preprocess_failure wrong osd: report osd." << m->get_target_osd()
 	    << " " << m->get_target_addrs()
@@ -3054,6 +3467,7 @@ bool OSDMonitor::preprocess_failure(MonOpRequestRef op)
   }
 
   // already reported?
+  // 若本次上线晚于报告所依据的版本，也要丢弃旧报告。
   if (osdmap.is_down(badboy) ||
       osdmap.get_up_from(badboy) > m->get_epoch()) {
     dout(5) << "preprocess_failure dup/old: osd." << m->get_target_osd()
@@ -3064,6 +3478,7 @@ bool OSDMonitor::preprocess_failure(MonOpRequestRef op)
     goto didit;
   }
 
+  // 即使报告有效，禁止下线策略仍可阻止本次变更。
   if (!can_mark_down(badboy)) {
     dout(5) << "preprocess_failure ignoring report of osd."
 	    << m->get_target_osd() << " " << m->get_target_addrs()
@@ -3081,17 +3496,22 @@ bool OSDMonitor::preprocess_failure(MonOpRequestRef op)
   return true;
 }
 
+// 复用原请求构造离线确认，重试时仍能取得原消息。
 class C_AckMarkedDown : public C_MonOp {
+  // 借用服务发送确认或重新分派请求。
   OSDMonitor *osdmon;
 public:
+  // 保留请求引用直到确认回调结束。
   C_AckMarkedDown(
     OSDMonitor *osdmon,
     MonOpRequestRef op)
     : C_MonOp(op), osdmon(osdmon) {}
 
+  // 根据提案结果选择确认或重试。
   void _finish(int r) override {
     if (r == 0) {
       auto m = op->get_req<MOSDMarkMeDown>();
+      // 确认消息关闭再次确认的请求位，避免双方循环应答。
       osdmon->mon.send_reply(
         op,
         new MOSDMarkMeDown(
@@ -3100,6 +3520,7 @@ public:
           m->target_addrs,
           m->get_epoch(),
           false));   // ACK itself does not request an ack
+    // 主角色变化等可重试结果交回完整分派流程重新校验。
     } else if (r == -EAGAIN) {
         osdmon->dispatch(op);
     } else {
@@ -3110,6 +3531,7 @@ public:
   }
 };
 
+// 校验主动离线请求，区分需要修改映射和仅需结束确认的情况。
 bool OSDMonitor::preprocess_mark_me_down(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -3124,6 +3546,7 @@ bool OSDMonitor::preprocess_mark_me_down(MonOpRequestRef op)
   if (!m->get_orig_source().is_osd())
     goto reply;
 
+  // 旧实例不应把同编号的新实例标为离线。
   if (!osdmap.exists(from) ||
       osdmap.is_down(from) ||
       osdmap.get_addrs(from) != m->target_addrs) {
@@ -3142,13 +3565,16 @@ bool OSDMonitor::preprocess_mark_me_down(MonOpRequestRef op)
   return false;
 
  reply:
+  // 已无需提案时也可立即确认，收到确认并不总意味着发生了状态变化。
   if (m->request_ack) {
     Context *c(new C_AckMarkedDown(this, op));
+    // 同步完成确认回调，不再把它加入提案等待队列。
     c->complete(0);
   }
   return true;
 }
 
+// 将当前在线位的翻转加入提案，按请求决定是否等待确认。
 bool OSDMonitor::prepare_mark_me_down(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -3159,18 +3585,22 @@ bool OSDMonitor::prepare_mark_me_down(MonOpRequestRef op)
   ceph_assert(osdmap.get_addrs(target_osd) == m->target_addrs);
 
   mon.clog->info() << "osd." << target_osd << " marked itself " << ((m->down_and_dead) ? "down and dead" : "down");
+  // 当前已在线，所以写入在线位掩码的效果是让它离线。
   pending_inc.new_state[target_osd] = CEPH_OSD_UP;
+  // 同时报死时保留扩展信息的其他字段，只更新死亡版本。
   if (m->down_and_dead) {
     if (!pending_inc.new_xinfo.count(target_osd)) {
       pending_inc.new_xinfo[target_osd] = osdmap.osd_xinfo[target_osd];
     }
     pending_inc.new_xinfo[target_osd].dead_epoch = m->get_epoch();
   }
+  // 需要应答的写请求把确认推迟到提案完成。
   if (m->request_ack)
     wait_for_finished_proposal(op, new C_AckMarkedDown(this, op));
   return true;
 }
 
+// 检查单独上报死亡版本的实体和实例身份。
 bool OSDMonitor::preprocess_mark_me_dead(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -3200,6 +3630,7 @@ bool OSDMonitor::preprocess_mark_me_dead(MonOpRequestRef op)
   return true;
 }
 
+// 为已离线设备补写死亡版本，成功提交后静默结束请求。
 bool OSDMonitor::prepare_mark_me_dead(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -3210,10 +3641,13 @@ bool OSDMonitor::prepare_mark_me_dead(MonOpRequestRef op)
 
   mon.clog->info() << "osd." << target_osd << " marked itself dead as of e"
 		    << m->get_epoch();
+  // 优先沿用本轮已有扩展信息，避免丢失同版其他更新。
   if (!pending_inc.new_xinfo.count(target_osd)) {
     pending_inc.new_xinfo[target_osd] = osdmap.osd_xinfo[target_osd];
   }
+  // 记录的是设备报告的死亡版本，与此后承载它的提案版本可以不同。
   pending_inc.new_xinfo[target_osd].dead_epoch = m->get_epoch();
+  // 提交回调捕获原请求，成功时调用无应答收尾，不发送确认消息。
   wait_for_commit(
     op,
     new LambdaContext(
@@ -3226,8 +3660,10 @@ bool OSDMonitor::prepare_mark_me_dead(MonOpRequestRef op)
   return true;
 }
 
+// 在已有待提交变化基础上检查禁下线标志和最低在线比例。
 bool OSDMonitor::can_mark_down(int i)
 {
+  // 禁止下线的策略优先于在线比例检查。
   if (osdmap.is_nodown(i)) {
     dout(5) << __func__ << " osd." << i << " is marked as nodown, "
             << "will not mark it down" << dendl;
@@ -3235,10 +3671,12 @@ bool OSDMonitor::can_mark_down(int i)
   }
 
   int num_osds = osdmap.get_num_osds();
+  // 没有设备时无法计算比例。
   if (num_osds == 0) {
     dout(5) << __func__ << " no osds" << dendl;
     return false;
   }
+  // 扣掉本轮净下线数，避免一批报告各自只看稳定图。
   int up = osdmap.get_num_up_osds() - pending_inc.get_net_marked_down(&osdmap);
   float up_ratio = (float)up / (float)num_osds;
   if (up_ratio < g_conf()->mon_osd_min_up_ratio) {
@@ -3250,6 +3688,7 @@ bool OSDMonitor::can_mark_down(int i)
   return true;
 }
 
+// 按设备适用的禁止上线标志决定是否接受启动。
 bool OSDMonitor::can_mark_up(int i)
 {
   if (osdmap.is_noup(i)) {
@@ -3265,8 +3704,10 @@ bool OSDMonitor::can_mark_up(int i)
  * @note the parameter @p i apparently only exists here so we can output the
  *	 osd's id on messages.
  */
+// 判断是否允许继续移出设备，负编号用于批量检查。
 bool OSDMonitor::can_mark_out(int i)
 {
+  // 单个设备或其所属范围设有禁止移出限制时直接拒绝。
   if (osdmap.is_noout(i)) {
     dout(5) << __func__ << " osd." << i << " is marked as noout, "
             << "will not mark it out" << dendl;
@@ -3278,6 +3719,7 @@ bool OSDMonitor::can_mark_out(int i)
     dout(5) << __func__ << " no osds" << dendl;
     return false;
   }
+  // 将本轮净移出数计入仍参与放置的设备比例。
   int in = osdmap.get_num_in_osds() - pending_inc.get_net_marked_out(&osdmap);
   float in_ratio = (float)in / (float)num_osds;
   if (in_ratio < g_conf()->mon_osd_min_in_ratio) {
@@ -3295,6 +3737,7 @@ bool OSDMonitor::can_mark_out(int i)
   return true;
 }
 
+// 禁止加入放置集合时，即使设备已上线也不能自动恢复权重。
 bool OSDMonitor::can_mark_in(int i)
 {
   if (osdmap.is_noin(i)) {
@@ -3306,16 +3749,19 @@ bool OSDMonitor::can_mark_in(int i)
   return true;
 }
 
+// 定期重审积累的举报，即使没有新消息也能越过宽限期。
 bool OSDMonitor::check_failures(utime_t now)
 {
   bool found_failure = false;
   auto p = failure_info.begin();
   while (p != failure_info.end()) {
     auto& [target_osd, fi] = *p;
+    // 每一轮都要重新核对策略，之前累积的举报可能已不能触发下线。
     if (can_mark_down(target_osd) &&
 	check_failure(now, target_osd, fi)) {
       found_failure = true;
       ++p;
+    // 过期且未触发下线的记录应释放，避免陈旧票数长期累积。
     } else if (is_failure_stale(now, fi)) {
       dout(10) << " dropping stale failure_info for osd." << target_osd
 	       << " from " << fi.reporters.size() << " reporters"
@@ -3328,11 +3774,13 @@ bool OSDMonitor::check_failures(utime_t now)
   return found_failure;
 }
 
+// 按目标和举报者的历史迟滞调整心跳宽限期。
 utime_t OSDMonitor::get_grace_time(utime_t now,
 				   int target_osd,
 				   failure_info_t& fi) const
 {
   utime_t orig_grace(g_conf()->osd_heartbeat_grace, 0);
+  // 关闭动态调整时直接使用配置的秒数。
   if (!g_conf()->mon_osd_adjust_heartbeat_grace) {
     return orig_grace;
   }
@@ -3343,11 +3791,13 @@ utime_t OSDMonitor::get_grace_time(utime_t now,
   // scale grace period based on historical probability of 'lagginess'
   // (false positive failures due to slowness).
   const osd_xinfo_t& xi = osdmap.get_xinfo(target_osd);
+  // 故障持续越久，历史迟滞对额外等待时间的影响越小。
   const utime_t failed_for = now - fi.get_failed_since();
   double decay = exp((double)failed_for * decay_k);
   dout(20) << " halflife " << halflife << " decay_k " << decay_k
 	   << " failed_for " << failed_for << " decay " << decay << dendl;
   double my_grace = decay * (double)xi.laggy_interval * xi.laggy_probability;
+  // 用迟滞时长与历史概率的乘积估计目标自身引入的附加宽限。
   grace += my_grace;
 
   // consider the peers reporting a failure a proxy for a potential
@@ -3356,6 +3806,7 @@ utime_t OSDMonitor::get_grace_time(utime_t now,
   // help us localize the grace correction to a subset of the system
   // (say, a rack with a bad switch) that is unhappy.
   double peer_grace = 0;
+  // 同时考虑举报方所在环境可能造成的心跳延迟。
   for (auto& [reporter, report] : fi.reporters) {
     if (osdmap.exists(reporter)) {
       const osd_xinfo_t& xi = osdmap.get_xinfo(reporter);
@@ -3375,9 +3826,11 @@ utime_t OSDMonitor::get_grace_time(utime_t now,
   return grace;
 }
 
+// 只有独立故障域数量和持续时长都达标才安排下线。
 bool OSDMonitor::check_failure(utime_t now, int target_osd, failure_info_t& fi)
 {
   // already pending failure?
+  // 本轮已翻转在线位时无需再次累加举报。
   if (pending_inc.new_state.count(target_osd) &&
       pending_inc.new_state[target_osd] & CEPH_OSD_UP) {
     dout(10) << " already pending failure" << dendl;
@@ -3387,11 +3840,13 @@ bool OSDMonitor::check_failure(utime_t now, int target_osd, failure_info_t& fi)
   set<string> reporters_by_subtree;
   auto reporter_subtree_level = g_conf().get_val<string>("mon_osd_reporter_subtree_level");
   ceph_assert(fi.reporters.size());
+  // 逐个核对举报者在当前 CRUSH 中的位置，剔除已删除设备。
   for (auto p = fi.reporters.begin(); p != fi.reporters.end();) {
     // get the parent bucket whose type matches with "reporter_subtree_level".
     // fall back to OSD if the level doesn't exist.
     if (osdmap.exists(p->first)) {
       auto reporter_loc = osdmap.crush->get_full_location(p->first);
+      // 找不到指定层级时以设备名区分，否则同一子树只算一票。
       if (auto iter = reporter_loc.find(reporter_subtree_level);
           iter == reporter_loc.end()) {
         reporters_by_subtree.insert("osd." + to_string(p->first));
@@ -3401,14 +3856,17 @@ bool OSDMonitor::check_failure(utime_t now, int target_osd, failure_info_t& fi)
       ++p;
     } else {
       fi.cancel_report(p->first);;
+      // 已从图中消失的举报者不能继续贡献故障域票数。
       p = fi.reporters.erase(p);
     }
   }
+  // 独立来源不足时保留报告，等更多来源或过期。
   if (reporters_by_subtree.size() < g_conf().get_val<uint64_t>("mon_osd_min_down_reporters")) {
     return false;
   }
   const utime_t failed_for = now - fi.get_failed_since();
   const utime_t grace = get_grace_time(now, target_osd, fi);
+  // 达到宽限期才在增量中翻转在线位。
   if (failed_for >= grace) {
     dout(1) << " we have enough reporters to mark osd." << target_osd
 	    << " down" << dendl;
@@ -3427,6 +3885,7 @@ bool OSDMonitor::check_failure(utime_t now, int target_osd, failure_info_t& fi)
   return false;
 }
 
+// 超过心跳宽限期与陈旧期限之和的报告可以遗忘。
 bool OSDMonitor::is_failure_stale(utime_t now, failure_info_t& fi) const
 {
   // if it takes too long to either cancel the report to mark the osd down,
@@ -3435,12 +3894,15 @@ bool OSDMonitor::is_failure_stale(utime_t now, failure_info_t& fi) const
   const utime_t failed_for = now - fi.get_failed_since();
   auto heartbeat_grace = cct->_conf.get_val<int64_t>("osd_heartbeat_grace");
   auto heartbeat_stale = cct->_conf.get_val<int64_t>("osd_heartbeat_stale");
+  // 此处采用固定的心跳宽限与过期时长，区别于判定离线的动态宽限。
   return failed_for >= (heartbeat_grace + heartbeat_stale);
 }
 
+// 立即故障路径绕过普通投票等待，同时记录死亡版本。
 void OSDMonitor::force_failure(int target_osd, int by)
 {
   // already pending failure?
+  // 已安排翻转时直接返回，避免重复写入。
   if (pending_inc.new_state.count(target_osd) &&
       pending_inc.new_state[target_osd] & CEPH_OSD_UP) {
     dout(10) << " already pending failure" << dendl;
@@ -3452,6 +3914,7 @@ void OSDMonitor::force_failure(int target_osd, int by)
   if (!pending_inc.new_xinfo.count(target_osd)) {
     pending_inc.new_xinfo[target_osd] = osdmap.osd_xinfo[target_osd];
   }
+  // 强制故障同时以待提交版本标死，普通举报达到门槛时只翻转在线位。
   pending_inc.new_xinfo[target_osd].dead_epoch = pending_inc.epoch;
 
   mon.clog->info() << "osd." << target_osd << " failed ("
@@ -3460,6 +3923,7 @@ void OSDMonitor::force_failure(int target_osd, int by)
   return;
 }
 
+// 主监视器按目标聚合举报，撤销消息只移除相应来源。
 bool OSDMonitor::prepare_failure(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -3479,10 +3943,12 @@ bool OSDMonitor::prepare_failure(MonOpRequestRef op)
   if (m->if_osd_failed()) {
     // calculate failure time
     utime_t now = ceph_clock_now();
+    // 从收包时刻倒推故障开始时间，排队耗时不应推迟起点。
     utime_t failed_since =
       m->get_recv_stamp() - utime_t(m->failed_for, 0);
 
     // add a report
+    // 立即故障请求直接生成状态变更。
     if (m->is_immediate()) {
       mon.clog->debug() << "osd." << m->get_target_osd()
 			 << " reported immediately failed by "
@@ -3494,6 +3960,7 @@ bool OSDMonitor::prepare_failure(MonOpRequestRef op)
 		      << m->get_orig_source();
 
     failure_info_t& fi = failure_info[target_osd];
+    // 暂存请求供映射生效后补图，并用新票数重新判断。
     fi.add_report(reporter, failed_since, op);
     return check_failure(now, target_osd, fi);
   } else {
@@ -3503,7 +3970,9 @@ bool OSDMonitor::prepare_failure(MonOpRequestRef op)
 		       << m->get_orig_source();
     if (failure_info.count(target_osd)) {
       failure_info_t& fi = failure_info[target_osd];
+      // 恢复报告只撤销该举报者的一票，其他独立来源仍然有效。
       fi.cancel_report(reporter);
+      // 撤销最后一票后不再保留该目标的故障上下文。
       if (fi.reporters.empty()) {
 	dout(10) << " removing last failure_info for osd." << target_osd
 		 << dendl;
@@ -3520,16 +3989,19 @@ bool OSDMonitor::prepare_failure(MonOpRequestRef op)
   return false;
 }
 
+// 映射更新后取出已经离线目标的举报请求，告知举报方最新状态。
 void OSDMonitor::process_failures()
 {
   map<int,failure_info_t>::iterator p = failure_info.begin();
   while (p != failure_info.end()) {
+    // 仍在线的目标继续等待其他报告或超时。
     if (osdmap.is_up(p->first)) {
       ++p;
     } else {
       dout(10) << "process_failures osd." << p->first << dendl;
       list<MonOpRequestRef> ls;
       p->second.take_report_messages(ls);
+      // 先从跟踪表移除再逐一补图，避免下一轮重复消费。
       failure_info.erase(p++);
 
       while (!ls.empty()) {
@@ -3537,6 +4009,7 @@ void OSDMonitor::process_failures()
         if (o) {
           o->mark_event(__func__);
           MOSDFailure *m = o->get_req<MOSDFailure>();
+          // 从举报消息携带的版本补图，使发送方看到离线结果。
           send_latest(o, m->get_epoch());
 	  mon.no_reply(o);
         }
@@ -3546,6 +4019,7 @@ void OSDMonitor::process_failures()
   }
 }
 
+// 角色切换或停服时集中取走所有被故障表持有的请求。
 void OSDMonitor::take_all_failures(list<MonOpRequestRef>& ls)
 {
   dout(10) << __func__ << " on " << failure_info.size() << " osds" << dendl;
@@ -3555,18 +4029,22 @@ void OSDMonitor::take_all_failures(list<MonOpRequestRef>& ls)
        ++p) {
     p->second.take_report_messages(ls);
   }
+  // 请求引用已经转交输出列表，清空按目标聚合的计票状态。
   failure_info.clear();
 }
 
+// 取得判断上次故障是否已足够久远的时间门槛。
 int OSDMonitor::get_grace_interval_threshold()
 {
   int halflife = g_conf()->mon_osd_laggy_halflife;
   // Scale the halflife period (default: 1_hr) by
   // a factor (48) to calculate the threshold.
   int grace_threshold_factor = 48;
+  // 用四十八个迟滞半衰期作为重置门槛，单位为秒。
   return halflife * grace_threshold_factor;
 }
 
+// 严格超过间隔阈值才允许重置历史参数。
 bool OSDMonitor::grace_interval_threshold_exceeded(int last_failed_interval)
 {
   int grace_interval_threshold_secs = get_grace_interval_threshold();
@@ -3579,6 +4057,7 @@ bool OSDMonitor::grace_interval_threshold_exceeded(int last_failed_interval)
   return false;
 }
 
+// 在候选扩展信息中重设迟滞基准，保留无关设备属性。
 void OSDMonitor::set_default_laggy_params(int target_osd)
 {
   if (pending_inc.new_xinfo.count(target_osd) == 0) {
@@ -3594,6 +4073,7 @@ void OSDMonitor::set_default_laggy_params(int target_osd)
 
 // boot --
 
+// 在接受启动前核验权限、集群身份、兼容性及设备实例。
 bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -3602,6 +4082,7 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
 
   // check permissions, ignore if failed (no response expected)
   MonSession *session = op->get_session();
+  // 没有可验证的会话时走静默结束路径，不能登记启动地址。
   if (!session)
     goto ignore;
   if (!session->is_capable("osd", MON_CAP_X)) {
@@ -3610,12 +4091,14 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
     goto ignore;
   }
 
+  // 超级块中的集群标识必须与本集群一致。
   if (m->sb.cluster_fsid != mon.monmap->fsid) {
     dout(0) << "preprocess_boot on fsid " << m->sb.cluster_fsid
 	    << " != " << mon.monmap->fsid << dendl;
     goto ignore;
   }
 
+  // 空地址不能作为其他节点访问此设备的端点。
   if (m->get_orig_source_inst().addr.is_blank_ip()) {
     dout(0) << "preprocess_boot got blank addr for " << m->get_orig_source_inst() << dendl;
     goto ignore;
@@ -3624,6 +4107,7 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
   ceph_assert(m->get_orig_source_inst().name.is_osd());
 
   // lower bound of N-2
+  // 按启动消息声明的特性排除不满足最低版本的设备。
   if (!HAVE_FEATURE(m->osd_features, SERVER_TENTACLE)) {
     mon.clog->info() << "disallowing boot of OSD "
 		     << m->get_orig_source_inst()
@@ -3632,6 +4116,7 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
   }
 
   // make sure osd versions do not span more than 3 releases
+  // 新设备版本过高也可能超出当前集群允许的混合版本跨度。
   if (HAVE_FEATURE(m->osd_features, SERVER_UMBRELLA) &&
     osdmap.require_osd_release < ceph_release_t::squid) {
     mon.clog->info() << "disallowing boot of umbrella+ OSD "
@@ -3639,6 +4124,7 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
                       << " because require_osd_release < squid";
     goto ignore;
   }
+  // 声明更新一代服务特性的设备要求集群先提升最低版本。
   if (HAVE_FEATURE(m->osd_features, SERVER_VAMPIRE) &&
     osdmap.require_osd_release < ceph_release_t::tentacle) {
     mon.clog->info() << "disallowing boot of vampire+ OSD "
@@ -3647,6 +4133,7 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
     goto ignore;
   }
 
+  // 用当前生效的版本和分区要求判断设备能否加入。
   if (auto why = why_osd_cannot_join(m->osd_features); !why.empty()) {
     mon.clog->info() << "disallowing boot of OSD "
                      << m->get_orig_source_inst() << " because it " << why;
@@ -3659,6 +4146,7 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
     const auto &otype = type_iter->second;
     // m->metadata["osd_type"] must be "crimson", classic doesn't send osd_type
     if (otype == "crimson") {
+      // Crimson 设备还需要集群明确允许这种后端。
       if (!osdmap.get_allow_crimson()) {
 	mon.clog->info()
 	  << "Disallowing boot of crimson-osd without allow_crimson "
@@ -3678,6 +4166,7 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
     }
   }
 
+  // 跨站点集群不能接纳不理解该布局的设备。
   if (osdmap.stretch_mode_enabled &&
       !(m->osd_features & CEPH_FEATUREMASK_STRETCH_MODE)) {
     mon.clog->info() << "disallowing boot of OSD "
@@ -3687,6 +4176,7 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
   }
 
   // already booted?
+  // 在线且两套地址都匹配时按重复启动补图，无需再改在线位。
   if (osdmap.is_up(from) &&
       osdmap.get_addrs(from).legacy_equals(m->get_orig_source_addrs()) &&
       osdmap.get_cluster_addrs(from).legacy_equals(m->cluster_addrs)) {
@@ -3694,10 +4184,12 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
     dout(7) << "preprocess_boot dup from " << m->get_orig_source()
 	    << " " << m->get_orig_source_addrs()
 	    << " =~ " << osdmap.get_addrs(from) << dendl;
+    // 重复启动仍要提供后续版本，但不重复记录上线事件。
     _booted(op, false);
     return true;
   }
 
+  // 已绑定非零设备标识的编号不能被另一块设备直接占用。
   if (osdmap.exists(from) &&
       !osdmap.get_uuid(from).is_zero() &&
       osdmap.get_uuid(from) != m->sb.osd_fsid) {
@@ -3708,6 +4200,7 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
     goto ignore;
   }
 
+  // 同一地址的旧启动消息若早于最近上线版本，只补图不重新上线。
   if (osdmap.exists(from) &&
       osdmap.get_info(from).up_from > m->version &&
       osdmap.get_most_recent_addrs(from).legacy_equals(
@@ -3718,6 +4211,7 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
   }
 
   // noup?
+  // 禁止上线期间仍向发送方提供缺失的映射。
   if (!can_mark_up(from)) {
     dout(7) << "preprocess_boot ignoring boot from " << m->get_orig_source_inst() << dendl;
     send_latest(op, m->sb.current_epoch+1);
@@ -3731,6 +4225,7 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
   return true;
 }
 
+// 按提案内状态决定先让旧实例离线，还是直接登记新实例。
 bool OSDMonitor::prepare_boot(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -3746,6 +4241,7 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
   ceph_assert(m->get_orig_source().is_osd());
   int from = m->get_orig_source().num();
 
+  // 写入前再检查待提交的升级要求，防止同轮接纳不兼容设备。
   if (auto why = why_osd_cannot_join(m->osd_features, true); !why.empty()) {
     dout(1) << "refusing boot from osd." << from << ", which " << why
             << dendl;
@@ -3753,6 +4249,7 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
   }
 
   // does this osd exist?
+  // 设备号越过已分配范围时不能用它访问后续按编号排列的数组。
   if (from >= osdmap.get_max_osd()) {
     dout(1) << "boot from osd." << from << " >= max_osd "
 	    << osdmap.get_max_osd() << dendl;
@@ -3760,10 +4257,12 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
   }
 
   int oldstate = osdmap.exists(from) ? osdmap.get_state(from) : CEPH_OSD_NEW;
+  // 状态增量是异或掩码，先还原本轮预期状态。
   if (pending_inc.new_state.count(from))
     oldstate ^= pending_inc.new_state[from];
 
   // already up?  mark down first?
+  // 原实例仍在线时分两版完成切换，先提交离线再重试启动。
   if (osdmap.is_up(from)) {
     dout(7) << __func__ << " was up, first marking down osd." << from << " "
 	    << osdmap.get_addrs(from) << dendl;
@@ -3778,19 +4277,24 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
       // mark previous guy down
       pending_inc.new_state[from] = CEPH_OSD_UP;
     }
+    // 提案完成后重新进入分派流程，按新的稳定图复核身份。
     wait_for_finished_proposal(op, new C_RetryMessage(this, op));
+  // 同编号已有待启动实例时也要等本轮结束，不能覆盖地址。
   } else if (pending_inc.new_up_client.count(from)) {
     // already prepared, just wait
     dout(7) << __func__ << " already prepared, waiting on "
 	    << m->get_orig_source_addr() << dendl;
+    // 等已有启动请求形成稳定状态，再重新判断两次启动是否重复。
     wait_for_finished_proposal(op, new C_RetryMessage(this, op));
   } else {
     // mark new guy up.
+    // 成组登记客户端、集群和前后心跳地址。
     pending_inc.new_up_client[from] = m->get_orig_source_addrs();
     pending_inc.new_up_cluster[from] = m->cluster_addrs;
     pending_inc.new_hb_back_up[from] = m->hb_back_addrs;
     pending_inc.new_hb_front_up[from] = m->hb_front_addrs;
 
+    // 接受启动后停止旧的离线移出计时。
     down_pending_out.erase(from);  // if any
 
     if (m->sb.weight)
@@ -3799,6 +4303,7 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
     // set uuid?
     dout(10) << " setting osd." << from << " uuid to " << m->sb.osd_fsid
 	     << dendl;
+    // 首次登记设备时补写持久标识。
     if (!osdmap.exists(from) || osdmap.get_uuid(from) != m->sb.osd_fsid) {
       // preprocess should have caught this;  if not, assert.
       ceph_assert(!osdmap.exists(from) || osdmap.get_uuid(from).is_zero());
@@ -3806,6 +4311,7 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
     }
 
     // fresh osd?
+    // 没有本地历史图的已有编号可能丢失过数据，按上次上线记录判断。
     if (m->sb.get_newest_map() == 0 && osdmap.exists(from)) {
       const osd_info_t& i = osdmap.get_info(from);
       if (i.up_from > i.lost_at) {
@@ -3817,12 +4323,15 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
     // metadata
     bufferlist osd_metadata;
     encode(m->metadata, osd_metadata);
+    // 按编号暂存本次启动信息，映射编码时再写入同一笔事务。
     pending_metadata[from] = osd_metadata;
+    // 新元数据已到达，撤销同轮对该编号的删除。
     pending_metadata_rm.erase(from);
 
     // adjust last clean unmount epoch?
     const osd_info_t& info = osdmap.get_info(from);
     dout(10) << " old osd_info: " << info << dendl;
+    // 仅在挂载或干净区间推进时采纳超级块信息。
     if (m->sb.mounted > info.last_clean_begin ||
 	(m->sb.mounted == info.last_clean_begin &&
 	 m->sb.clean_thru > info.last_clean_end)) {
@@ -3840,6 +4349,7 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
     if (pending_inc.new_xinfo.count(from) == 0)
       pending_inc.new_xinfo[from] = osdmap.osd_xinfo[from];
     osd_xinfo_t& xi = pending_inc.new_xinfo[from];
+    // 区分首次启动和有启动版本的恢复，分别更新迟滞估计。
     if (m->boot_epoch == 0) {
       xi.laggy_probability *= (1.0 - g_conf()->mon_osd_laggy_weight);
       xi.laggy_interval *= (1.0 - g_conf()->mon_osd_laggy_weight);
@@ -3848,10 +4358,12 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
       if (xi.down_stamp.sec()) {
         int interval = ceph_clock_now().sec() -
 	  xi.down_stamp.sec();
+        // 限制单次离线间隔对后续宽限期的影响。
         if (g_conf()->mon_osd_laggy_max_interval &&
 	    (interval > g_conf()->mon_osd_laggy_max_interval)) {
           interval =  g_conf()->mon_osd_laggy_max_interval;
         }
+        // 将这次离线时长按配置权重并入历史估计。
         xi.laggy_interval =
 	  interval * g_conf()->mon_osd_laggy_weight +
 	  xi.laggy_interval * (1.0 - g_conf()->mon_osd_laggy_weight);
@@ -3863,17 +4375,20 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
     }
 
     // set features shared by the osd
+    // 优先采用设备明确声明的能力，旧消息缺失该字段时再取连接特性。
     if (m->osd_features)
       xi.features = m->osd_features;
     else
       xi.features = m->get_connection()->get_features();
 
     // mark in?
+    // 根据自动移出记录及配置决定是否恢复参与放置。
     if ((g_conf()->mon_osd_auto_mark_auto_out_in &&
 	 (oldstate & CEPH_OSD_AUTOOUT)) ||
 	(g_conf()->mon_osd_auto_mark_new_in && (oldstate & CEPH_OSD_NEW)) ||
 	(g_conf()->mon_osd_auto_mark_in)) {
       if (can_mark_in(from)) {
+	// 有历史权重先恢复原值，否则使用标准加入权重。
 	if (xi.old_weight > 0) {
 	  pending_inc.new_weight[from] = xi.old_weight;
 	  xi.old_weight = 0;
@@ -3887,11 +4402,13 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
     }
 
     // wait
+    // 提案完成后由启动回调补图，可重试结果重新分派。
     wait_for_finished_proposal(op, new C_Booted(this, op));
   }
   return true;
 }
 
+// 启动完成和重复启动共用补图逻辑，只有前者需要记录上线事件。
 void OSDMonitor::_booted(MonOpRequestRef op, bool logit)
 {
   op->mark_osdmon_event(__func__);
@@ -3904,6 +4421,7 @@ void OSDMonitor::_booted(MonOpRequestRef op, bool logit)
 		      << " boot";
   }
 
+  // 从设备当前持有版本的下一版开始发送。
   send_latest(op, m->sb.current_epoch+1);
 }
 
@@ -3911,6 +4429,7 @@ void OSDMonitor::_booted(MonOpRequestRef op, bool logit)
 // -------------
 // full
 
+// 核验容量报告的权限和地址，已达到目标状态时直接补图。
 bool OSDMonitor::preprocess_full(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -3935,6 +4454,7 @@ bool OSDMonitor::preprocess_full(MonOpRequestRef op)
 	    << m->get_orig_source_inst() << dendl;
     goto ignore;
   }
+  // 离线时匹配最近地址或在线时地址不符的报告都被忽略。
   if ((!osdmap.is_up(from) &&
        osdmap.get_most_recent_addrs(from).legacy_equals(
 	 m->get_orig_source_addrs())) ||
@@ -3947,6 +4467,7 @@ bool OSDMonitor::preprocess_full(MonOpRequestRef op)
 
   OSDMap::calc_state_set(osdmap.get_state(from), state);
 
+  // 仅比较容量相关位，其他状态差异无需触发容量更新。
   if ((osdmap.get_state(from) & mask) == m->state) {
     dout(7) << __func__ << " state already " << state << " for osd." << from
 	    << " " << m->get_orig_source_inst() << dendl;
@@ -3962,6 +4483,7 @@ bool OSDMonitor::preprocess_full(MonOpRequestRef op)
   return true;
 }
 
+// 将本轮已有的容量位变化与新报告合并成相对稳定图的翻转掩码。
 bool OSDMonitor::prepare_full(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -3972,7 +4494,9 @@ bool OSDMonitor::prepare_full(MonOpRequestRef op)
   const unsigned want_state = m->state & mask;  // safety first
 
   unsigned cur_state = osdmap.get_state(from);
+  // 先找本轮已有的翻转记录，避免按原始容量状态重复翻转。
   auto p = pending_inc.new_state.find(from);
+  // 先应用待提交掩码，得到本轮预计的当前值。
   if (p != pending_inc.new_state.end()) {
     cur_state ^= p->second;
   }
@@ -3983,6 +4507,7 @@ bool OSDMonitor::prepare_full(MonOpRequestRef op)
   OSDMap::calc_state_set(cur_state, cur_state_set);
 
   if (cur_state != want_state) {
+    // 先清除原容量掩码，再写入新差异，保留其他状态位。
     if (p != pending_inc.new_state.end()) {
       p->second &= ~mask;
     } else {
@@ -3991,11 +4516,13 @@ bool OSDMonitor::prepare_full(MonOpRequestRef op)
     pending_inc.new_state[from] |= (osdmap.get_state(from) & mask) ^ want_state;
     dout(7) << __func__ << " osd." << from << " " << cur_state_set
 	    << " -> " << want_state_set << dendl;
+  // 候选值已吻合也要等待当前提案，不能按尚未生效的状态提前确认。
   } else {
     dout(7) << __func__ << " osd." << from << " " << cur_state_set
 	    << " = wanted " << want_state_set << ", just waiting" << dendl;
   }
 
+  // 等提案结束后按报告方版本补图。
   wait_for_finished_proposal(op, new C_ReplyMap(this, op, m->version));
   return true;
 }
@@ -4003,6 +4530,7 @@ bool OSDMonitor::prepare_full(MonOpRequestRef op)
 // -------------
 // alive
 
+// 检查当前实例要求的存活进度是否已由稳定图覆盖。
 bool OSDMonitor::preprocess_alive(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -4019,6 +4547,7 @@ bool OSDMonitor::preprocess_alive(MonOpRequestRef op)
     goto ignore;
   }
 
+  // 只允许在线且地址一致的实例推进自身存活进度。
   if (!osdmap.is_up(from) ||
       !osdmap.get_addrs(from).legacy_equals(m->get_orig_source_addrs())) {
     dout(7) << "preprocess_alive ignoring alive message from down "
@@ -4027,6 +4556,7 @@ bool OSDMonitor::preprocess_alive(MonOpRequestRef op)
     goto ignore;
   }
 
+  // 已满足请求下界时立即答图，省去重复提案。
   if (osdmap.get_up_thru(from) >= m->want) {
     // yup.
     dout(7) << "preprocess_alive want up_thru " << m->want << " dup from " << m->get_orig_source_inst() << dendl;
@@ -4043,6 +4573,7 @@ bool OSDMonitor::preprocess_alive(MonOpRequestRef op)
   return true;
 }
 
+// 按设备实际持有的映射版本推进存活记录。
 bool OSDMonitor::prepare_alive(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -4056,21 +4587,26 @@ bool OSDMonitor::prepare_alive(MonOpRequestRef op)
   dout(7) << "prepare_alive want up_thru " << m->want << " have " << m->version
 	  << " from " << m->get_orig_source_inst() << dendl;
 
+  // 请求下界用于预检查，写入的是消息携带的实际版本。
   update_up_thru(from, m->version); // set to the latest map the OSD has
+  // 把原请求和补图起点交给提案完成回调。
   wait_for_finished_proposal(op, new C_ReplyMap(this, op, m->version));
   return true;
 }
 
+// 统一将需要答图的完成事件转为会话补图请求。
 void OSDMonitor::_reply_map(MonOpRequestRef op, epoch_t e)
 {
   op->mark_osdmon_event(__func__);
   dout(7) << "_reply_map " << e
 	  << " from " << op->get_req()->get_orig_source_inst()
 	  << dendl;
+  // 直接沿用回调保存的起点，是否跳过已发送版本由会话补图逻辑判断。
   send_latest(op, e);
 }
 
 // pg_created
+// 创建确认需要发送方具有 OSD 执行权限。
 bool OSDMonitor::preprocess_pg_created(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -4091,6 +4627,7 @@ bool OSDMonitor::preprocess_pg_created(MonOpRequestRef op)
   return false;
 }
 
+// 将有效确认暂存到本轮，编码时再从创建集合消去。
 bool OSDMonitor::prepare_pg_created(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -4098,6 +4635,7 @@ bool OSDMonitor::prepare_pg_created(MonOpRequestRef op)
   dout(10) << __func__ << " " << *m << dendl;
   auto src = m->get_orig_source();
   auto from = src.num();
+  // 防止旧实例或已离线设备确认新一轮创建任务。
   if (!src.is_osd() ||
       !mon.osdmon()->osdmap.is_up(from) ||
       !mon.osdmon()->osdmap.get_addrs(from).legacy_equals(
@@ -4105,10 +4643,12 @@ bool OSDMonitor::prepare_pg_created(MonOpRequestRef op)
     dout(1) << __func__ << " ignoring stats from non-active osd." << dendl;
     return false;
   }
+  // 创建确认留到下一次编码合并，不能直接修改当前稳定的创建索引。
   pending_created_pgs.push_back(m->pgid);
   return true;
 }
 
+// 仅接受当前池尾部且处于待缩减范围内的 PG 合并报告。
 bool OSDMonitor::preprocess_pg_ready_to_merge(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -4116,6 +4656,7 @@ bool OSDMonitor::preprocess_pg_ready_to_merge(MonOpRequestRef op)
   dout(10) << __func__ << " " << *m << dendl;
   const pg_pool_t *pi;
   auto session = op->get_session();
+  // 缺少会话时无法认证合并报告，不推进池的实际 PG 数。
   if (!session) {
     dout(10) << __func__ << ": no monitor session!" << dendl;
     goto ignore;
@@ -4130,14 +4671,17 @@ bool OSDMonitor::preprocess_pg_ready_to_merge(MonOpRequestRef op)
     derr << __func__ << " pool for " << m->pgid << " dne" << dendl;
     goto ignore;
   }
+  // 编号已超出当前池范围时合并可能已经完成。
   if (pi->get_pg_num() <= m->pgid.ps()) {
     dout(20) << " pg_num " << pi->get_pg_num() << " already < " << m->pgid << dendl;
     goto ignore;
   }
+  // 一次只从最高编号开始收缩。
   if (pi->get_pg_num() != m->pgid.ps() + 1) {
     derr << " OSD trying to merge wrong pgid " << m->pgid << dendl;
     goto ignore;
   }
+  // 尚未安排缩减到该编号时无需接受合并。
   if (pi->get_pg_num_pending() > m->pgid.ps()) {
     dout(20) << " pg_num_pending " << pi->get_pg_num_pending() << " > " << m->pgid << dendl;
     goto ignore;
@@ -4149,6 +4693,7 @@ bool OSDMonitor::preprocess_pg_ready_to_merge(MonOpRequestRef op)
   return true;
 }
 
+// 在候选池上复核缩容目标，决定完成合并或撤回本次尝试。
 bool OSDMonitor::prepare_pg_ready_to_merge(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -4159,6 +4704,7 @@ bool OSDMonitor::prepare_pg_ready_to_merge(MonOpRequestRef op)
     p = pending_inc.new_pools[m->pgid.pool()];
   else
     p = *osdmap.get_pg_pool(m->pgid.pool());
+  // 本轮已有变更使前提不再成立时等提案结束后重试。
   if (p.get_pg_num() != m->pgid.ps() + 1 ||
       p.get_pg_num_pending() > m->pgid.ps()) {
     dout(10) << __func__
@@ -4169,6 +4715,7 @@ bool OSDMonitor::prepare_pg_ready_to_merge(MonOpRequestRef op)
   }
 
   bool allow_merge = true;
+  // Crimson 池还需显式允许合并。
   if (m->ready && p.has_flag(pg_pool_t::FLAG_CRIMSON)) {
     if (!p.has_flag(pg_pool_t::FLAG_CRIMSON_ALLOW_PG_MERGE)) {
       allow_merge = false;
@@ -4180,7 +4727,9 @@ bool OSDMonitor::prepare_pg_ready_to_merge(MonOpRequestRef op)
     }
   }
 
+  // 就绪且获准时连同源、目标版本及历史一起缩减 PG 数。
   if (m->ready && allow_merge) {
+    // 连同源和目标的最后版本写入合并历史，供后续区间识别。
     p.dec_pg_num(m->pgid,
 		 pending_inc.epoch,
 		 m->source_version,
@@ -4200,13 +4749,16 @@ bool OSDMonitor::prepare_pg_ready_to_merge(MonOpRequestRef op)
               << " pg " << m->pgid << " not ready to merge, backing off"
               << dendl;
     }
+    // 回退时把待生效数量恢复为当前数量。
     p.set_pg_num_pending(p.get_pg_num());
   }
 
   // force pre-nautilus clients to resend their ops, since they
   // don't understand pg_num_pending changes form a new interval
+  // 旧客户端不理解待合并区间，强制其按新图重发。
   p.last_force_op_resend_prenautilus = pending_inc.epoch;
 
+  // 将完成或回退后的池参数写回同一轮增量。
   pending_inc.new_pools[m->pgid.pool()] = p;
 
   auto prob = g_conf().get_val<double>("mon_inject_pg_merge_bounce_probability");
@@ -4229,6 +4781,7 @@ bool OSDMonitor::prepare_pg_ready_to_merge(MonOpRequestRef op)
   return true;
 }
 
+// 校验停止合并报告的权限及目标池是否存在。
 bool OSDMonitor::preprocess_pg_stop_merge(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -4255,6 +4808,7 @@ bool OSDMonitor::preprocess_pg_stop_merge(MonOpRequestRef op)
   return true;
 }
 
+// 停止 Crimson 合并时同时收回尚未完成的缩容目标。
 bool OSDMonitor::prepare_pg_stop_merge(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -4262,11 +4816,13 @@ bool OSDMonitor::prepare_pg_stop_merge(MonOpRequestRef op)
   dout(10) << __func__ << " " << *m << dendl;
 
   pg_pool_t p;
+  // 本轮可能已经调整过合并目标，应基于候选值回退。
   if (pending_inc.new_pools.count(m->pool))
     p = pending_inc.new_pools[m->pool];
   else
     p = *osdmap.get_pg_pool(m->pool);
 
+  // 普通池不执行这条专用回退路径。
   if (!p.is_crimson()) {
     dout(10) << __func__ << " pool " << m->pool << " is not crimson, ignoring"
 	     << dendl;
@@ -4287,6 +4843,7 @@ bool OSDMonitor::prepare_pg_stop_merge(MonOpRequestRef op)
 
   // Cancel any in-flight shrink; keep current pg_num as-is.
   p.set_pg_num_pending(p.get_pg_num());
+  // 只撤销缩小方向的目标，保留扩容要求。
   if (p.get_pg_num_target() < p.get_pg_num()) {
     p.set_pg_num_target(p.get_pg_num());
   }
@@ -4295,10 +4852,12 @@ bool OSDMonitor::prepare_pg_stop_merge(MonOpRequestRef op)
   }
   p.unset_flag(pg_pool_t::FLAG_CRIMSON_ALLOW_PG_MERGE);
   p.last_pg_merge_meta = pg_merge_meta_t{};
+  // 合并目标撤回后标记变化版本，让旧客户端重新定位请求。
   p.last_change = pending_inc.epoch;
   p.last_force_op_resend_prenautilus = pending_inc.epoch;
 
   pending_inc.new_pools[m->pool] = p;
+  // 提案完成后把恢复后的布局发给报告方。
   wait_for_finished_proposal(op, new C_ReplyMap(this, op, m->version));
   return true;
 }
@@ -4306,6 +4865,7 @@ bool OSDMonitor::prepare_pg_stop_merge(MonOpRequestRef op)
 // -------------
 // pg_temp changes
 
+// 在稳定图上检查临时放置请求是否有实际变化。
 bool OSDMonitor::preprocess_pgtemp(MonOpRequestRef op)
 {
   auto m = op->get_req<MOSDPGTemp>();
@@ -4324,6 +4884,7 @@ bool OSDMonitor::preprocess_pgtemp(MonOpRequestRef op)
     goto ignore;
   }
 
+  // 拒绝非当前在线实例发送的临时放置。
   if (!osdmap.is_up(from) ||
       !osdmap.get_addrs(from).legacy_equals(m->get_orig_source_addrs())) {
     dout(7) << "ignoring pgtemp message from down "
@@ -4332,6 +4893,7 @@ bool OSDMonitor::preprocess_pgtemp(MonOpRequestRef op)
     goto ignore;
   }
 
+  // 强制请求跳过后续逐 PG 的常规预筛选。
   if (m->forced) {
     return false;
   }
@@ -4342,6 +4904,7 @@ bool OSDMonitor::preprocess_pgtemp(MonOpRequestRef op)
              << " -> " << p->second << dendl;
 
     // does the pool exist?
+    // 已删除池的条目不参与变更判断。
     if (!osdmap.have_pg_pool(p->first.pool())) {
       /*
        * 1. If the osdmap does not have the pool, it means the pool has been
@@ -4361,6 +4924,7 @@ bool OSDMonitor::preprocess_pgtemp(MonOpRequestRef op)
     int acting_primary = -1;
     osdmap.pg_to_up_acting_osds(
       p->first, nullptr, nullptr, nullptr, &acting_primary);
+    // 非当前实际主副本的普通请求不计入有效变更。
     if (acting_primary != from) {
       /* If the source isn't the primary based on the current osdmap, we know
        * that the interval changed and that we can discard this message.
@@ -4374,6 +4938,7 @@ bool OSDMonitor::preprocess_pgtemp(MonOpRequestRef op)
     }
 
     // removal?
+    // 空向量只有在已有临时覆盖需要移除时才构成变更。
     if (p->second.empty() && (osdmap.pg_temp->count(p->first) ||
 			      osdmap.primary_temp->count(p->first)))
       return false;
@@ -4382,6 +4947,7 @@ bool OSDMonitor::preprocess_pgtemp(MonOpRequestRef op)
     //        an existing pg_primary field to imply a change
     std::vector<int> acting_set;
     osdmap.pg_to_acting_osds(p->first, acting_set);
+    // 即使副本集合相同，也可能需要清掉单独指定的主副本。
     if (p->second.size() &&
 	(osdmap.pg_temp->count(p->first) == 0 ||
 	 acting_set != p->second ||
@@ -4390,6 +4956,7 @@ bool OSDMonitor::preprocess_pgtemp(MonOpRequestRef op)
   }
 
   // should we ignore all the pgs?
+  // 全部无效则静默结束，有效但无变化则回送映射。
   if (ignore_cnt == m->pg_temp.size())
     goto ignore;
 
@@ -4402,6 +4969,7 @@ bool OSDMonitor::preprocess_pgtemp(MonOpRequestRef op)
   return true;
 }
 
+// 取稳定图和候选记录中的现有进度，只接受更高版本。
 void OSDMonitor::update_up_thru(int from, epoch_t up_thru)
 {
   epoch_t old_up_thru = osdmap.get_up_thru(from);
@@ -4415,6 +4983,7 @@ void OSDMonitor::update_up_thru(int from, epoch_t up_thru)
   }
 }
 
+// 合并临时副本列表并同步移除冲突的临时主副本。
 bool OSDMonitor::prepare_pgtemp(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -4423,6 +4992,7 @@ bool OSDMonitor::prepare_pgtemp(MonOpRequestRef op)
   dout(7) << "prepare_pgtemp e" << m->map_epoch << " from " << m->get_orig_source_inst() << dendl;
   for (map<pg_t,vector<int32_t> >::iterator p = m->pg_temp.begin(); p != m->pg_temp.end(); ++p) {
     uint64_t pool = p->first.pool();
+    // 同轮正在删除的池不能再新增放置覆盖。
     if (pending_inc.old_pools.count(pool)) {
       dout(10) << __func__ << " ignore " << p->first << " -> " << p->second
                << ": pool pending removal" << dendl;
@@ -4437,12 +5007,14 @@ bool OSDMonitor::prepare_pgtemp(MonOpRequestRef op)
     // order to change the primary selection algorithm without breaking
     // old clients. If necessary re-order the new pg_temp now
     pg_pool_t pg_pool;
+    // 以候选池的最新大小校验分片数。
     if (pending_inc.new_pools.count(pool))
       pg_pool = pending_inc.new_pools[pool];
     else
       pg_pool = *osdmap.get_pg_pool(pool);
 
     // asked for before num_zones changed the size of an erasure coded pool
+    // 纠删码的非空向量必须符合分片布局，空向量仍可表示删除。
     if (pg_pool.is_erasure() && !p->second.empty() &&
         p->second.size() != pg_pool.size) {
       dout(10) << __func__ << " ignore " << p->first << " -> " << p->second
@@ -4450,6 +5022,7 @@ bool OSDMonitor::prepare_pgtemp(MonOpRequestRef op)
       continue;
     }
 
+    // 先按池的主副本顺序要求整理列表，再保存临时映射。
     std::vector<int> pg_temp = osdmap.pgtemp_primaryfirst(pg_pool, p->second);
     pending_inc.new_pg_temp[p->first] =
       mempool::osdmap::vector<int>(pg_temp.begin(), pg_temp.end());
@@ -4457,14 +5030,17 @@ bool OSDMonitor::prepare_pgtemp(MonOpRequestRef op)
     // unconditionally clear pg_primary (until this message can encode
     // a change for that, too.. at which point we need to also fix
     // preprocess_pg_temp)
+    // 稳定图或本轮已有的主副本覆盖都用负值撤销。
     if (osdmap.primary_temp->count(p->first) ||
 	pending_inc.new_primary_temp.count(p->first))
       pending_inc.new_primary_temp[p->first] = -1;
   }
 
   // set up_thru too, so the osd doesn't have to ask again
+  // 临时放置请求也证明发送方持有该版本，可顺带推进存活进度。
   update_up_thru(from, m->map_epoch);
 
+  // 等待本轮完成再按发送方所持版本答图。
   wait_for_finished_proposal(op, new C_ReplyMap(this, op, m->map_epoch));
   return true;
 }
@@ -4472,6 +5048,7 @@ bool OSDMonitor::prepare_pgtemp(MonOpRequestRef op)
 // -------------
 // pg_migrated_pool
 
+// 排除池已消失、编号越界或不再迁移的完成报告。
 bool OSDMonitor::preprocess_pg_migrated_pool(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -4501,6 +5078,7 @@ bool OSDMonitor::preprocess_pg_migrated_pool(MonOpRequestRef op)
     dout(20) << __func__ << " pg_num " << pi.get_pg_num() << " already < " << m->pgid << dendl;
     goto ignore;
   }
+  // 只接收当前在途且对应本次迁移的确认。
   if (!pi.migrating_pgs.contains(m->pgid) ||
       (pi.migration_target != m->migration_target)) {
     // Duplicated message
@@ -4514,6 +5092,7 @@ bool OSDMonitor::preprocess_pg_migrated_pool(MonOpRequestRef op)
   return true;
 }
 
+// 消费源 PG 的迁移确认，并按剩余并发额度补入后续 PG。
 bool OSDMonitor::prepare_pg_migrated_pool(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -4526,6 +5105,7 @@ bool OSDMonitor::prepare_pg_migrated_pool(MonOpRequestRef op)
   }
   pg_pool_t source_p = std::as_const(*this).get_pg_pool(m->pgid.pool());
 
+  // 重新检查候选池，避免同轮重复完成同一 PG。
   if (!source_p.migrating_pgs.contains(m->pgid) ||
       source_p.migration_target != m->migration_target) {
     dout(10) << __func__ << " " << m->pgid << " already finished in this update" << dendl;
@@ -4534,6 +5114,7 @@ bool OSDMonitor::prepare_pg_migrated_pool(MonOpRequestRef op)
   }
 
   pg_t pgid = m->pgid;
+  // 从局部副本中消去已完成的 PG，再决定是否扩大调度窗口。
   source_p.migrating_pgs.erase(pgid);
 
   if (!have_pg_pool(source_p.migration_target.value())) {
@@ -4543,29 +5124,36 @@ bool OSDMonitor::prepare_pg_migrated_pool(MonOpRequestRef op)
   }
 
   dout(0) << "finished migration of PG " << pg_t(pgid.ps(), pgid.pool()) << dendl;
+  // 编号已经耗尽且在途集合为空才算整个池迁移结束。
   if (source_p.lowest_migrated_pg == 0 && source_p.migrating_pgs.empty()) {
     dout(0) << "finished migration of pool " << pgid.pool() << dendl;
     pg_pool_t& target_p = get_pg_pool(source_p.migration_target.value());
+    // 清除目标对源池的反向关联，标志目标不再等待源端迁移。
     target_p.migration_src.reset();
     // Migration completed: routing changed, so force clients to re-resolve on
     // the new map instead of completing stale-map ops with -ENOENT.
+    // 两侧路由都发生变化，要求客户端按新图重新解析请求。
     source_p.set_last_force_op_resend(pending_inc.epoch);
     target_p.set_last_force_op_resend(pending_inc.epoch);
     target_p.last_change = pending_inc.epoch;
+  // 无新编号但仍有在途任务时只等最后的确认。
   } else if (source_p.lowest_migrated_pg == 0) {
     dout(0) << "No more PGs to schedule for pool " << pgid.pool() << dendl;
   } else {
     pg_pool_t& target_p = get_pg_pool(source_p.migration_target.value());
     auto migration_ratio = g_conf().get_val<double>("mon_pool_migration_max_pg_ratio");
     uint64_t migrating_pgs_target_total = calculate_migrating_pg_count(source_p.get_pg_num(), target_p.get_pg_num(), migration_ratio);
+    // 以允许的在途总量减去剩余任务数，已有任务过多时不再补充。
     uint64_t num_pgs_to_add = migrating_pgs_target_total > source_p.migrating_pgs.size()
         ? migrating_pgs_target_total - source_p.migrating_pgs.size()
         : 0;
+    // 补入数量不能超过尚未调度的源 PG 数。
     if (num_pgs_to_add > source_p.lowest_migrated_pg) {
       num_pgs_to_add = source_p.lowest_migrated_pg;
     }
     for (unsigned i = 0; i < num_pgs_to_add; i++) {
       pg_t source_pg(pg_t(source_p.lowest_migrated_pg - 1, pgid.pool()));
+      // 多个源 PG 可能落到同一目标，避免并发迁移冲突。
       if (source_p.get_pg_num() > target_p.get_pg_num()) {
         if (target_pg_migrating(source_p.migrating_pgs, source_pg, source_p.get_pg_num(), target_p.get_pg_num())) {
           break;
@@ -4583,6 +5171,7 @@ bool OSDMonitor::prepare_pg_migrated_pool(MonOpRequestRef op)
 
   source_p.last_change = pending_inc.epoch;
 
+  // 将收缩或补充后的在途集合连同源池进度写回。
   pending_inc.new_pools[m->pgid.pool()] = source_p;
 
   // the OSD expects no reply, but a peon that forwarded this keeps the routed
@@ -4591,6 +5180,7 @@ bool OSDMonitor::prepare_pg_migrated_pool(MonOpRequestRef op)
   return true;
 }
 
+// 反查同一目标对应的源 PG 中是否已有迁移任务。
 bool OSDMonitor::target_pg_migrating(const std::set<pg_t> &migrating_pgs,
                                      const pg_t &source_pg,
                                      int source_pgnum,
@@ -4608,10 +5198,12 @@ bool OSDMonitor::target_pg_migrating(const std::set<pg_t> &migrating_pgs,
 
     // Find all other source PGs that would migrate to the same target PG
     target_pg.is_split(target_pgnum, source_pgnum, &children);
+    // 分裂结果不含父编号，需要将父编号一并纳入冲突检查。
     children.insert(target_pg); // is_split doesn't include the parent
 
     // Is another source PG already migrating to the target PG?
     for (const auto& child : children) {
+      // 跳过候选自身，再在在途编号范围内查找其他映射到同一目标的 PG。
       if (child == source_pg) continue;
       if ((child.m_seed >= min) && (child.m_seed <= max)) {
         if (migrating_pgs.count(child)) {
@@ -4624,6 +5216,7 @@ bool OSDMonitor::target_pg_migrating(const std::set<pg_t> &migrating_pgs,
   return target_pg_migrating;
 }
 
+// 以两池较小的 PG 数乘比例向上取整，至少调度一个以保证推进。
 uint64_t OSDMonitor::calculate_migrating_pg_count(int source_pgnum,
                                                   int target_pgnum,
                                                   double migration_ratio)
@@ -4636,6 +5229,7 @@ uint64_t OSDMonitor::calculate_migrating_pg_count(int source_pgnum,
 
 // ---
 
+// 按迁移关系登记快照移除，使仍可能接收访问的两侧都看到删除。
 void OSDMonitor::insert_new_removed_snap(int64_t pool, snapid_t s)
 {
   if (!have_pg_pool(pool)) {
@@ -4656,14 +5250,17 @@ void OSDMonitor::insert_new_removed_snap(int64_t pool, snapid_t s)
 
     // Pool is migrating or has finished migrating, need to
     // trim the snap on the target pool
+    // 目标池本轮已记录时避免重复插入区间。
     if (pending_inc.in_new_removed_snaps(target_pool, s)) {
       dout(10) << __func__ << " snap " << s << " already pending removal in target pool "
                << target_pool << dendl;
       return;
     }
+    // 迁移时优先记录在当前目标池，后续删除检查会沿迁移关系查找。
     pending_inc.new_removed_snaps[target_pool].insert(s);
 
     const pg_pool_t& target_pi = std::as_const(*this).get_pg_pool(target_pool);
+    // 目标仍关联源池时同步源端删除集合。
     if (target_pi.migration_src.has_value()) {
       int64_t source_pool = target_pi.migration_src.value();
       if (have_pg_pool(source_pool)) {
@@ -4678,6 +5275,7 @@ void OSDMonitor::insert_new_removed_snap(int64_t pool, snapid_t s)
   }
 }
 
+// 先检查批量删除快照权限，再确认是否还有未处理的编号。
 bool OSDMonitor::preprocess_remove_snaps(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -4702,6 +5300,7 @@ bool OSDMonitor::preprocess_remove_snaps(MonOpRequestRef op)
   for (map<int, vector<snapid_t> >::iterator q = m->snaps.begin();
        q != m->snaps.end();
        ++q) {
+    // 已删除的池无需再推进快照序列。
     if (!osdmap.have_pg_pool(q->first)) {
       dout(10) << " ignoring removed_snaps " << q->second
 	       << " on non-existent pool " << q->first << dendl;
@@ -4711,6 +5310,7 @@ bool OSDMonitor::preprocess_remove_snaps(MonOpRequestRef op)
     for (vector<snapid_t>::iterator p = q->second.begin();
 	 p != q->second.end();
 	 ++p) {
+      // 序列之外或尚未移除的快照需要走主监视器更新。
       if (*p > pi->get_snap_seq() ||
 	  !_is_removed_snap(q->first, *p)) {
 	return false;
@@ -4718,6 +5318,7 @@ bool OSDMonitor::preprocess_remove_snaps(MonOpRequestRef op)
     }
   }
 
+  // 无变更时仅向支持新协议的对端直接确认。
   if (HAVE_FEATURE(m->get_connection()->get_features(), SERVER_OCTOPUS)) {
     auto reply = make_message<MRemoveSnaps>();
     reply->snaps = m->snaps;
@@ -4728,6 +5329,7 @@ bool OSDMonitor::preprocess_remove_snaps(MonOpRequestRef op)
   return true;
 }
 
+// 按池合并快照删除，兼容旧池内记录和新版增量记录。
 bool OSDMonitor::prepare_remove_snaps(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -4735,6 +5337,7 @@ bool OSDMonitor::prepare_remove_snaps(MonOpRequestRef op)
   dout(7) << "prepare_remove_snaps " << *m << dendl;
 
   for (auto& [pool, snaps] : m->snaps) {
+    // 删除消息到达前池可能已被移除，不能因此重建空池。
     if (!osdmap.have_pg_pool(pool)) {
       dout(10) << " ignoring removed_snaps " << snaps
 	       << " on non-existent pool " << pool << dendl;
@@ -4743,23 +5346,28 @@ bool OSDMonitor::prepare_remove_snaps(MonOpRequestRef op)
 
     pg_pool_t& pi = osdmap.pools[pool];
     for (auto s : snaps) {
+      // 同时排除已生效及本轮已登记的删除，避免重复插入。
       if (!_is_removed_snap(pool, s) &&
 	  (!pending_inc.new_pools.count(pool) ||
 	   !pending_inc.new_pools[pool].removed_snaps.contains(s)) &&
 	  (!pending_inc.new_removed_snaps.count(pool) ||
 	   !pending_inc.new_removed_snaps[pool].contains(s))) {
+	// 只在确实存在新删除时建立池副本。
 	pg_pool_t *newpi = pending_inc.get_new_pool(pool, &pi);
+	// 旧版本仍依赖池内的已移除区间。
 	if (osdmap.require_osd_release < ceph_release_t::octopus) {
 	  newpi->removed_snaps.insert(s);
 	  dout(10) << " pool " << pool << " removed_snaps added " << s
 		   << " (now " << newpi->removed_snaps << ")" << dendl;
 	}
 	newpi->flags |= pg_pool_t::FLAG_SELFMANAGED_SNAPS;
+	// 收到超出当前序列的编号时一并推进序列上界。
 	if (s > newpi->get_snap_seq()) {
 	  dout(10) << " pool " << pool << " snap_seq "
 		   << newpi->get_snap_seq() << " -> " << s << dendl;
 	  newpi->set_snap_seq(s);
 	}
+	// 用本轮版本推进快照进度，使后续映射能标识这批变化。
 	newpi->set_snap_epoch(pending_inc.epoch);
 	dout(10) << " added pool " << pool << " snap " << s
 		 << " to removed_snaps queue" << dendl;
@@ -4771,12 +5379,14 @@ bool OSDMonitor::prepare_remove_snaps(MonOpRequestRef op)
   if (HAVE_FEATURE(m->get_connection()->get_features(), SERVER_OCTOPUS)) {
     auto reply = make_message<MRemoveSnaps>();
     reply->snaps = m->snaps;
+    // 新协议确认必须等待删除记录提交。
     wait_for_commit(op, new C_ReplyOp(this, op, reply));
   }
 
   return true;
 }
 
+// 按版本顺序读取快照清除区间，为落后的请求方分批补发。
 bool OSDMonitor::preprocess_get_purged_snaps(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -4789,7 +5399,9 @@ bool OSDMonitor::preprocess_get_purged_snaps(MonOpRequestRef op)
   auto it = mon.store->get_iterator(OSD_SNAP_PREFIX);
   it->upper_bound(k);
   unsigned long epoch = m->last;
+  // 按版本键逐条前进，越过请求上界或字节预算时结束。
   while (it->valid()) {
+    // 离开版本索引前缀后停止，避免误读按池索引。
     if (it->key().find("purged_epoch_") != 0) {
       break;
     }
@@ -4797,6 +5409,7 @@ bool OSDMonitor::preprocess_get_purged_snaps(MonOpRequestRef op)
     int n = sscanf(k.c_str(), "purged_epoch_%lx", &epoch);
     if (n != 1) {
       derr << __func__ << " unable to parse key '" << it->key() << "'" << dendl;
+    // 请求末版包含在范围内，读到更大版本才退出。
     } else if (epoch > m->last) {
       break;
     } else {
@@ -4805,6 +5418,7 @@ bool OSDMonitor::preprocess_get_purged_snaps(MonOpRequestRef op)
       auto &v = r[epoch];
       try {
 	ceph::decode(v, p);
+      // 解码异常会记录错误，循环仍可继续读取后面的键。
       } catch (ceph::buffer::error& e) {
 	derr << __func__ << " unable to parse value for key '" << it->key()
 	     << "': \n";
@@ -4813,6 +5427,7 @@ bool OSDMonitor::preprocess_get_purged_snaps(MonOpRequestRef op)
       }
       n += 4 + v.size() * 16;
     }
+    // 估算大小超过一兆字节时结束本批，并非严格的编码长度上限。
     if (n > 1048576) {
       // impose a semi-arbitrary limit to message size
       break;
@@ -4821,6 +5436,7 @@ bool OSDMonitor::preprocess_get_purged_snaps(MonOpRequestRef op)
   }
 
   auto reply = make_message<MMonGetPurgedSnapsReply>(m->start, epoch);
+  // 将已收集的数据移交应答消息，避免再复制每个池的区间集合。
   reply->purged_snaps.swap(r);
   mon.send_reply(op, reply.detach());
 
@@ -4828,6 +5444,7 @@ bool OSDMonitor::preprocess_get_purged_snaps(MonOpRequestRef op)
 }
 
 // osd beacon
+// 在转给主监视器之前校验信标发送权限。
 bool OSDMonitor::preprocess_beacon(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -4849,6 +5466,7 @@ bool OSDMonitor::preprocess_beacon(MonOpRequestRef op)
   return false;
 }
 
+// 更新本地超时和裁剪依据，只有持久化字段变化才要求提案。
 bool OSDMonitor::prepare_beacon(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -4858,6 +5476,7 @@ bool OSDMonitor::prepare_beacon(MonOpRequestRef op)
 	   << " from " << src << dendl;
   int from = src.num();
 
+  // 只采信当前在线实例，已离线发送方可通过补图发现状态变化。
   if (!src.is_osd() ||
       !osdmap.is_up(from) ||
       !osdmap.get_addrs(from).legacy_equals(beacon->get_orig_source_addrs())) {
@@ -4870,9 +5489,11 @@ bool OSDMonitor::prepare_beacon(MonOpRequestRef op)
     return false; /* nothing to propose */
   }
 
+  // 分别保存本地接收时间和设备声明的报告间隔，供超时判断。
   last_osd_report[from].first = ceph_clock_now();
   last_osd_report[from].second = beacon->osd_beacon_report_interval;
   ceph_assert(osdmap.is_up(from));
+  // 以设备所持版本限制裁剪，再按池记录所列 PG 的干净进度。
   osd_epochs[from] = beacon->version;
   for (const auto& pg : beacon->pgs) {
     if (auto* pool = osdmap.get_pg_pool(pg.pool()); pool != nullptr) {
@@ -4881,6 +5502,7 @@ bool OSDMonitor::prepare_beacon(MonOpRequestRef op)
     }
   }
 
+  // 清除快照的检查时间推进时才把扩展信息写入增量。
   if (osdmap.osd_xinfo[from].last_purged_snaps_scrub <
       beacon->last_purged_snaps_scrub) {
     if (pending_inc.new_xinfo.count(from) == 0) {
@@ -4890,6 +5512,7 @@ bool OSDMonitor::prepare_beacon(MonOpRequestRef op)
       beacon->last_purged_snaps_scrub;
     return true;
   } else {
+    // 普通信标只刷新内存记录，无需产生新的映射版本。
     return false; /* nothing to propose */
   }
 }
@@ -4897,11 +5520,13 @@ bool OSDMonitor::prepare_beacon(MonOpRequestRef op)
 // ---------------
 // map helpers
 
+// 按补图起点选择最新全图或从指定版本开始的差异序列。
 void OSDMonitor::send_latest(MonOpRequestRef op, epoch_t start)
 {
   op->mark_osdmon_event(__func__);
   dout(5) << "send_latest to " << op->get_req()->get_orig_source_inst()
 	  << " start " << start << dendl;
+  // 零表示没有可接续的基线，直接发送当前完整状态。
   if (start == 0)
     send_full(op);
   else
@@ -4909,26 +5534,33 @@ void OSDMonitor::send_latest(MonOpRequestRef op, epoch_t start)
 }
 
 
+// 构造单版全图消息，附带集群仍能提供的历史范围。
 MOSDMap *OSDMonitor::build_latest_full(uint64_t features)
 {
   MOSDMap *r = new MOSDMap(mon.monmap->fsid, features);
+  // 使用接收方特性取得对应编码，按实际版本放入全图表。
   get_version_full(osdmap.get_epoch(), features, r->maps[osdmap.get_epoch()]);
   r->cluster_osdmap_trim_lower_bound = get_first_committed();
   r->newest_map = osdmap.get_epoch();
   return r;
 }
 
+// 将闭区间内的映射打包，允许同一消息同时含增量和全图。
 MOSDMap *OSDMonitor::build_incremental(epoch_t from, epoch_t to, uint64_t features)
 {
   dout(10) << "build_incremental [" << from << ".." << to << "] with features "
 	   << std::hex << features << std::dec << dendl;
   MOSDMap *m = new MOSDMap(mon.monmap->fsid, features);
+  // 消息声明的是集群边界，本批末版可能早于集群最新版本。
   m->cluster_osdmap_trim_lower_bound = get_first_committed();
   m->newest_map = osdmap.get_epoch();
 
+  // 从高版本向前查找，显式排除零以免无符号递减回绕。
   for (epoch_t e = to; e >= from && e > 0; e--) {
     bufferlist bl;
+    // 每个版本独立选择编码，不能把某一版缺少增量当作整个区间失败。
     int err = get_version(e, features, bl);
+    // 有增量时优先使用它，减少传输量。
     if (err == 0) {
       ceph_assert(bl.length());
       // if (get_version(e, bl) > 0) {
@@ -4936,6 +5568,7 @@ MOSDMap *OSDMonitor::build_incremental(epoch_t from, epoch_t to, uint64_t featur
 	       << bl.length() << " bytes" << dendl;
       m->incremental_maps[e] = bl;
     } else {
+      // 只允许缺键时回退到同版本全图，其他读取错误不在此掩盖。
       ceph_assert(err == -ENOENT);
       ceph_assert(!bl.length());
       get_version_full(e, features, bl);
@@ -4945,6 +5578,7 @@ MOSDMap *OSDMonitor::build_incremental(epoch_t from, epoch_t to, uint64_t featur
 	       << bl.length() << " bytes" << dendl;
       m->maps[e] = bl;
       } else {
+	// 两种表示均不存在时无法交付连续历史。
 	ceph_abort();  // we should have all maps.
       }
     }
@@ -4952,6 +5586,7 @@ MOSDMap *OSDMonitor::build_incremental(epoch_t from, epoch_t to, uint64_t featur
   return m;
 }
 
+// 按目标发行版和分区特性返回拒绝加入的原因，空串表示通过。
 std::string OSDMonitor::why_osd_cannot_join(uint64_t features,
                                             ceph_release_t release,
                                             bool stretch_zones)
@@ -4961,24 +5596,29 @@ std::string OSDMonitor::why_osd_cannot_join(uint64_t features,
     return std::string("is of a release before ")
       .append(::to_string(release));
   }
+  // 支持目标发行版还不够，已启用分区的集群另查分区特性。
   if (stretch_zones && !HAVE_FEATURE(features, OSD_STRETCH_ZONES)) {
     return "lacks support for pools over zones";
   }
   return {};
 }
 
+// 根据调用阶段选择稳定要求或叠加待提交要求。
 std::string OSDMonitor::why_osd_cannot_join(uint64_t features,
                                             bool pending) const
 {
   ceph_release_t release = osdmap.require_osd_release;
   bool stretch_zones = num_zones_supported();
+  // 启动写入阶段取更高的版本门槛，避免和升级提案冲突。
   if (pending) {
     release = std::max(release, pending_inc.new_require_osd_release);
+    // 已安排启用分区时，即使稳定图尚未置位也须提前检查。
     stretch_zones = stretch_zones || num_zones_commit_pending();
   }
   return why_osd_cannot_join(features, release, stretch_zones);
 }
 
+// 升级时把不再满足准入条件的在线设备列入同版下线集合。
 void OSDMonitor::mark_down_osds_that_cannot_join(ceph_release_t release,
                                                  bool stretch_zones)
 {
@@ -4986,6 +5626,7 @@ void OSDMonitor::mark_down_osds_that_cannot_join(ceph_release_t release,
     if (!osdmap.is_up(osd)) {
       continue;
     }
+    // 已有在线位翻转时不可重复安排。
     if (auto s = pending_inc.new_state.find(osd);
         s != pending_inc.new_state.end() && (s->second & CEPH_OSD_UP)) {
       continue;
@@ -4995,12 +5636,14 @@ void OSDMonitor::mark_down_osds_that_cannot_join(ceph_release_t release,
         !why.empty()) {
       mon.clog->info() << "marking osd." << osd << " down because it " << why;
       // XORed onto previous state.
+      // 合并掩码以保留该设备其他待变更的状态位。
       pending_inc.new_state[osd] |= CEPH_OSD_UP;
       pending_inc.new_last_up_change = pending_inc.modified;
     }
   }
 }
 
+// 对 OSD 会话检查能否接收当前图，普通客户端不走设备准入检查。
 bool OSDMonitor::withhold_maps_from_downlevel_osd(const MonSession *session,
                                                   uint64_t features) const
 {
@@ -5016,10 +5659,12 @@ bool OSDMonitor::withhold_maps_from_downlevel_osd(const MonSession *session,
   return true;
 }
 
+// 按请求会话的协商特性回复最新全图。
 void OSDMonitor::send_full(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
   dout(5) << "send_full to " << op->get_req()->get_orig_source_inst() << dendl;
+  // 直接答复全图前先排除已无法解释当前映射的旧设备。
   if (withhold_maps_from_downlevel_osd(op->get_session(),
                                        op->get_session()->con_features)) {
     return;
@@ -5027,6 +5672,7 @@ void OSDMonitor::send_full(MonOpRequestRef op)
   mon.send_reply(op, build_latest_full(op->get_session()->con_features));
 }
 
+// 区分经其他监视器转发的请求与本机直接持有的会话。
 void OSDMonitor::send_incremental(MonOpRequestRef op, epoch_t first)
 {
   op->mark_osdmon_event(__func__);
@@ -5034,20 +5680,24 @@ void OSDMonitor::send_incremental(MonOpRequestRef op, epoch_t first)
   MonSession *s = op->get_session();
   ceph_assert(s);
 
+  // 代理连接需要把补图起点路由回持有原连接的监视器。
   if (s->proxy_con) {
     // oh, we can tell the other mon to do it
     dout(10) << __func__ << " asking proxying mon to send_incremental from "
 	     << first << dendl;
     MRoute *r = new MRoute(s->proxy_tid, NULL);
+    // 转发回复只携带起点，由最初接收请求的监视器负责组包。
     r->send_osdmap_first = first;
     s->proxy_con->send_message(r);
     op->mark_event("reply: send routed send_osdmap_first reply");
   } else {
     // do it ourselves
+    // 直接回复携带原请求，使下层只发送一条响应消息。
     send_incremental(first, s, false, op);
   }
 }
 
+// 从会话尚未发送的版本开始分批补图，按调用方式控制停止点。
 void OSDMonitor::send_incremental(epoch_t first,
 				  MonSession *session,
 				  bool onetime,
@@ -5058,25 +5708,32 @@ void OSDMonitor::send_incremental(epoch_t first,
 
   // get feature of the peer
   // use quorum_con_features, if it's an anonymous connection.
+  // 会话没有可用的协商特性时回退到仲裁组共同特性。
   uint64_t features = session->con_features ? session->con_features :
     mon.get_quorum_con_features();
+  // 对不再兼容的 OSD 提前返回，本次不推进会话发送记录。
   if (withhold_maps_from_downlevel_osd(session, features)) {
     return;
   }
 
+  // 会话记录的是已安排发送的上界，不能据此认定对端已经应用。
   if (first <= session->osd_epoch) {
     dout(10) << __func__ << " " << session->name << " should already have epoch "
 	     << session->osd_epoch << dendl;
+    // 已经发送过的版本不重复入队，订阅重置可由上游清除这个进度。
     first = session->osd_epoch + 1;
   }
 
+  // 起点早于保留范围时缺少中间增量，必须先补首个保留版本的全图。
   if (first < get_first_committed()) {
     MOSDMap *m = new MOSDMap(osdmap.get_fsid(), features);
     m->cluster_osdmap_trim_lower_bound = get_first_committed();
     m->newest_map = osdmap.get_epoch();
 
+    // 从保留首版重新开始，不能把原请求版本当成可用基线。
     first = get_first_committed();
     bufferlist bl;
+    // 即使历史全图已稀疏化，裁剪首版也应有可用基线。
     int err = get_version_full(first, features, bl);
     ceph_assert(err == 0);
     ceph_assert(bl.length());
@@ -5084,36 +5741,49 @@ void OSDMonitor::send_incremental(epoch_t first,
 	     << first << " " << bl.length() << " bytes" << dendl;
     m->maps[first] = bl;
 
+    // 请求应答只返回这一张基线图，后续版本由对端再取。
     if (req) {
+      // 直接应答通过原请求返回基线，后续批次不会复用这次请求。
       mon.send_reply(req, m);
+      // 只把发送记录推进到刚回复的基线版本。
       session->osd_epoch = first;
       return;
     } else {
+      // 订阅推送可在同次调用中继续发送基线之后的增量。
       session->con->send_message(m);
+      // 发送基线也更新会话记录，即使本次还会继续发送差异。
       session->osd_epoch = first;
     }
+    // 订阅已有完整基线，下一条差异应从其直接后继开始。
     first++;
   }
 
+  // 按每条消息允许的版本数分批，最后一批不能超过稳定图。
   while (first <= osdmap.get_epoch()) {
     epoch_t last = std::min<epoch_t>(first + g_conf()->osd_map_message_max - 1,
 				     osdmap.get_epoch());
+    // 分批上界只限制当前报文，报文仍会声明集群的最新版本。
     MOSDMap *m = build_incremental(first, last, features);
 
+    // 原请求只能答复一次，无请求上下文时直接使用会话连接。
     if (req) {
       // send some maps.  it may not be all of them, but it will get them
       // started.
       mon.send_reply(req, m);
     } else {
       session->con->send_message(m);
+      // 连续推送时下一批从本批末版的后继开始。
       first = last + 1;
     }
+    // 记录本批实际末版，区别于订阅关注的下一版本。
     session->osd_epoch = last;
+    // 单批增量模式和直接答复都会在首批增量后停止。
     if (onetime || req)
       break;
   }
 }
 
+// 按名称删除池快照，找到编号后同时登记待传播的删除记录。
 bool OSDMonitor::remove_pool_snap(std::string_view snapname,
                                   pg_pool_t &pp, int64_t pool) {
   snapid_t snapid = pp.snap_exists(snapname);
@@ -5125,28 +5795,34 @@ bool OSDMonitor::remove_pool_snap(std::string_view snapname,
   return false;
 };
 
+// 内部读取未指定接收者时采用仲裁组连接特性。
 int OSDMonitor::get_version(version_t ver, bufferlist& bl)
 {
   return get_version(ver, mon.get_quorum_con_features(), bl);
 }
 
+// 为不同特性的对端重新编码增量及其内嵌布局。
 void OSDMonitor::reencode_incremental_map(bufferlist& bl, uint64_t features)
 {
   OSDMap::Incremental inc;
   auto q = bl.cbegin();
   inc.decode(q);
   // always encode with subset of osdmap's canonical features
+  // 取对端和原编码的交集，不能凭空启用原图没有的特性。
   uint64_t f = features & inc.encode_features;
   dout(20) << __func__ << " " << inc.epoch << " with features " << f
 	   << dendl;
   bl.clear();
+  // 增量内的完整基线也必须能被同一个接收者解码。
   if (inc.fullmap.length()) {
     // embedded full map?
     OSDMap m;
     m.decode(inc.fullmap);
     inc.fullmap.clear();
+    // 以相同特性重新编码内嵌基线，防止外层可读而内部格式过新。
     m.encode(inc.fullmap, f | CEPH_FEATURE_RESERVED);
   }
+  // 内嵌 CRUSH 另有自己的编码，外层兼容并不足够。
   if (inc.crush.length()) {
     // embedded crush map
     CrushWrapper c;
@@ -5155,9 +5831,11 @@ void OSDMonitor::reencode_incremental_map(bufferlist& bl, uint64_t features)
     inc.crush.clear();
     c.encode(inc.crush, f);
   }
+  // 内部对象转换完成后再编码外层增量。
   inc.encode(bl, f | CEPH_FEATURE_RESERVED);
 }
 
+// 以全图自身支持的编码特性为上限生成接收方副本。
 void OSDMonitor::reencode_full_map(bufferlist& bl, uint64_t features)
 {
   OSDMap m;
@@ -5171,13 +5849,17 @@ void OSDMonitor::reencode_full_map(bufferlist& bl, uint64_t features)
   m.encode(bl, f | CEPH_FEATURE_RESERVED);
 }
 
+// 以版本和影响编码的特性位作为增量缓存的联合键。
 int OSDMonitor::get_version(version_t ver, uint64_t features, bufferlist& bl)
 {
   uint64_t significant_features = OSDMap::get_significant_features(features);
+  // 缓存命中即可复用编码，无需读取监视器库。
   if (inc_osd_cache.lookup({ver, significant_features}, &bl)) {
     return 0;
   }
+  // 未命中先读取持久化版本，缺键错误交给组包方决定能否回退。
   int ret = PaxosService::get_version(ver, bl);
+  // 原样传递读取错误，失败结果不能放进缓存。
   if (ret < 0) {
     return ret;
   }
@@ -5185,14 +5867,17 @@ int OSDMonitor::get_version(version_t ver, uint64_t features, bufferlist& bl)
   // be a subset of the latest mon quorum features, but worst case we
   // reencode once and then cache the (identical) result under both
   // feature masks.
+  // 与仲裁组编码要求不同才重编码，结果缓存到对应特性键下。
   if (significant_features !=
       OSDMap::get_significant_features(mon.get_quorum_con_features())) {
     reencode_incremental_map(bl, features);
   }
+  // 只有读取和必要的转换都完成后才将缓冲区加入缓存。
   inc_osd_cache.add_bytes({ver, significant_features}, bl);
   return 0;
 }
 
+// 取出并解码重建全图必需的一版增量，缺失会破坏重放链。
 int OSDMonitor::get_inc(version_t ver, OSDMap::Incremental& inc)
 {
   bufferlist inc_bl;
@@ -5210,11 +5895,13 @@ int OSDMonitor::get_inc(version_t ver, OSDMap::Incremental& inc)
   return 0;
 }
 
+// 从清单固定点或较近的缓存全图开始恢复被稀疏化的版本。
 int OSDMonitor::get_full_from_pinned_map(version_t ver, bufferlist& bl)
 {
   dout(10) << __func__ << " ver " << ver << dendl;
 
   version_t closest_pinned = osdmap_manifest.get_lower_closest_pinned(ver);
+  // 没有不晚于目标的固定点时无法重建，沿用缺键错误。
   if (closest_pinned == 0) {
     return -ENOENT;
   }
@@ -5228,18 +5915,22 @@ int OSDMonitor::get_full_from_pinned_map(version_t ver, bufferlist& bl)
   // get osdmap incremental maps and apply on top of this one.
   bufferlist osdm_bl;
   bool has_cached_osdmap = false;
+  // 从目标前一版逆向查找，最近命中的全图能省去最多增量应用。
   for (version_t v = ver-1; v >= closest_pinned; --v) {
     if (full_osd_cache.lookup({v, mon.get_quorum_con_features()},
                                 &osdm_bl)) {
       dout(10) << __func__ << " found map in cache ver " << v << dendl;
+      // 缓存命中的较新基线取代原固定点，后续循环从它的下一版开始。
       closest_pinned = v;
       has_cached_osdmap = true;
       break;
     }
   }
 
+  // 无缓存可用时直接读取固定点，避免再次进入缺图重建路径。
   if (!has_cached_osdmap) {
     int err = PaxosService::get_version_full(closest_pinned, osdm_bl);
+    // 清单指定的固定点理应存在，缺失意味着无法建立重放基线。
     if (err != 0) {
       derr << __func__ << " closest pinned map ver " << closest_pinned
            << " not available! error: " << cpp_strerror(err) << dendl;
@@ -5258,15 +5949,18 @@ int OSDMonitor::get_full_from_pinned_map(version_t ver, bufferlist& bl)
            << " -- applying incremental maps." << dendl;
 
   uint64_t encode_features = 0;
+  // 从基线后一版逐个应用到目标版本，最后一版决定输出编码。
   for (version_t v = closest_pinned + 1; v <= ver; ++v) {
     dout(20) << __func__ << "    applying inc epoch " << v << dendl;
 
     OSDMap::Incremental inc;
+    // 固定点之后的每个增量都必须能读取并解码。
     int err = get_inc(v, inc);
     ceph_assert(err == 0);
 
     encode_features = inc.encode_features;
 
+    // 重放顺序由版本号确定，不能按缓存命中顺序应用。
     err = osdm.apply_incremental(inc);
     ceph_assert(err == 0);
 
@@ -5298,6 +5992,7 @@ int OSDMonitor::get_full_from_pinned_map(version_t ver, bufferlist& bl)
     // because we have not encoded the map into a bl.
   }
 
+  // 旧增量未记录编码特性时回退到仲裁组特性或全部特性。
   if (!encode_features) {
     dout(10) << __func__
              << " last incremental map didn't have features;"
@@ -5310,19 +6005,24 @@ int OSDMonitor::get_full_from_pinned_map(version_t ver, bufferlist& bl)
   return 0;
 }
 
+// 本地取全图默认使用仲裁组兼容的表示。
 int OSDMonitor::get_version_full(version_t ver, bufferlist& bl)
 {
   return get_version_full(ver, mon.get_quorum_con_features(), bl);
 }
 
+// 按接收方特性查全图缓存，必要时从持久化历史恢复。
 int OSDMonitor::get_version_full(version_t ver, uint64_t features,
 				 bufferlist& bl)
 {
   uint64_t significant_features = OSDMap::get_significant_features(features);
+  // 命中指定编码的全图时跳过读库和增量重放。
   if (full_osd_cache.lookup({ver, significant_features}, &bl)) {
     return 0;
   }
+  // 全图缓存未命中先查直接存储的版本，正常命中无需读取清单。
   int ret = PaxosService::get_version_full(ver, bl);
+  // 仅在全图键不存在时尝试按固定点重建，其他错误原样返回。
   if (ret == -ENOENT) {
     // build map?
     ret = get_full_from_pinned_map(ver, bl);
@@ -5334,18 +6034,22 @@ int OSDMonitor::get_version_full(version_t ver, uint64_t features,
   // be a subset of the latest mon quorum features, but worst case we
   // reencode once and then cache the (identical) result under both
   // feature masks.
+  // 重建或读出的原图仍要按接收方能力转换，再缓存对应副本。
   if (significant_features !=
       OSDMap::get_significant_features(mon.get_quorum_con_features())) {
     reencode_full_map(bl, features);
   }
+  // 将实际返回的编码放入全图缓存，供相同能力的会话复用。
   full_osd_cache.add_bytes({ver, significant_features}, bl);
   return 0;
 }
 
+// 为一组地址写入相同的封禁截止时间，返回预期生效版本。
 epoch_t OSDMonitor::blocklist(const entity_addrvec_t& av, utime_t until)
 {
   dout(10) << "blocklist " << av << " until " << until << dendl;
   for (auto a : av.v) {
+    // 按集群版本统一协议类型，使后续地址匹配使用相同键。
     if (osdmap.require_osd_release >= ceph_release_t::nautilus) {
       a.set_type(entity_addr_t::TYPE_ANY);
     } else {
@@ -5356,6 +6060,7 @@ epoch_t OSDMonitor::blocklist(const entity_addrvec_t& av, utime_t until)
   return pending_inc.epoch;
 }
 
+// 单地址封禁也只修改候选增量，仍需调用方推动提案。
 epoch_t OSDMonitor::blocklist(entity_addr_t a, utime_t until)
 {
   if (osdmap.require_osd_release >= ceph_release_t::nautilus) {
@@ -5369,40 +6074,54 @@ epoch_t OSDMonitor::blocklist(entity_addr_t a, utime_t until)
 }
 
 
+// 稳定图推进后遍历映射订阅，唤醒已等到目标版本的会话。
 void OSDMonitor::check_osdmap_subs()
 {
   dout(10) << __func__ << dendl;
+  // 零版本尚无可发布的正式映射。
   if (!osdmap.get_epoch()) {
     return;
   }
+  // 仅查设备映射主题，其他服务的映射由各自订阅处理器负责。
   auto osdmap_subs = mon.session_map.subs.find("osdmap");
+  // 没有该主题的订阅时无需遍历所有连接。
   if (osdmap_subs == mon.session_map.subs.end()) {
     return;
   }
   auto p = osdmap_subs->second->begin();
   while (!p.end()) {
     auto sub = *p;
+    // 检查可能移除当前一次性订阅，必须先保存下一项的位置。
     ++p;
     check_osdmap_sub(sub);
   }
 }
 
+// 新登记订阅和提交后的补发共用这一判断，订阅本身不产生写提案。
 void OSDMonitor::check_osdmap_sub(Subscription *sub)
 {
   dout(10) << __func__ << " " << sub << " next " << sub->next
 	   << (sub->onetime ? " (onetime)":" (ongoing)") << dendl;
+  // 未来版本尚不可读时保留订阅和原起点。
   if (sub->next <= osdmap.get_epoch()) {
+    // 正起点请求从该版补齐，增量单批限制由连接能力决定。
     if (sub->next >= 1)
+      // 把增量单批选项传给发送器，正起点早于裁剪边界时仍可先收到全图。
       send_incremental(sub->next, sub->session, sub->incremental_onetime);
     else
+      // 零起点直接推送最新全图，跳过会话增量游标。
       sub->session->con->send_message(build_latest_full(sub->session->con_features));
+    // 无论发送器是否提前返回，这里都按订阅的一次性标志决定去留。
     if (sub->onetime)
+      // 从会话表摘除后当前订阅对象不再供本轮遍历使用。
       mon.session_map.remove_sub(sub);
     else
+      // 持续订阅等待当前图的下一版，这里没有等待接收方确认。
       sub->next = osdmap.get_epoch() + 1;
   }
 }
 
+// 按独立的创建主题分派任务，只有在线 OSD 才能接收。
 void OSDMonitor::check_pg_creates_subs()
 {
   if (!osdmap.get_num_up_osds()) {
@@ -5411,6 +6130,7 @@ void OSDMonitor::check_pg_creates_subs()
   ceph_assert(osdmap.get_up_osd_features() & CEPH_FEATURE_MON_STATEFUL_SUB);
   mon.with_session_map([this](const MonSessionMap& session_map) {
       auto pg_creates_subs = session_map.subs.find("osd_pg_creates");
+      // 没有创建订阅时不必扫描映射订阅表。
       if (pg_creates_subs == session_map.subs.end()) {
 	return;
       }
@@ -5420,6 +6140,7 @@ void OSDMonitor::check_pg_creates_subs()
     });
 }
 
+// 只向在线 OSD 发送它负责的创建任务，离线时保留原进度。
 void OSDMonitor::check_pg_creates_sub(Subscription *sub)
 {
   dout(20) << __func__ << " .. " << sub->session->name << dendl;
@@ -5428,12 +6149,14 @@ void OSDMonitor::check_pg_creates_sub(Subscription *sub)
   // come up so they will get the creates then.
   if (sub->session->name.is_osd() &&
       mon.osdmon()->osdmap.is_up(sub->session->name.num())) {
+    // 由实际发送结果决定下次起点，映射未就绪时保持不动。
     sub->next = send_pg_creates(sub->session->name.num(),
 				sub->session->con.get(),
 				sub->next);
   }
 }
 
+// 把应用声明或元数据合并到本轮池副本。
 void OSDMonitor::do_application_enable(int64_t pool_id,
                                        const std::string &app_name,
 				       const std::string &app_key,
@@ -5451,13 +6174,16 @@ void OSDMonitor::do_application_enable(int64_t pool_id,
   ceph_assert(pp != nullptr);
 
   pg_pool_t p = *pp;
+  // 优先继承同轮已有的池配置。
   if (pending_inc.new_pools.count(pool_id)) {
     p = pending_inc.new_pools[pool_id];
   }
 
+  // 空键只登记应用名称，无需创建键值。
   if (app_key.empty()) {
     p.application_metadata.insert({app_name, {}});
   } else {
+    // 强制模式允许赋值覆盖，普通插入保留已存在的应用记录。
     if (force) {
       p.application_metadata[app_name][app_key] = app_value;
     } else {
@@ -5468,6 +6194,7 @@ void OSDMonitor::do_application_enable(int64_t pool_id,
   pending_inc.new_pools[pool_id] = p;
 }
 
+// 首次修改池选项时复制稳定配置，后续修改复用候选副本。
 void OSDMonitor::do_set_pool_opt(int64_t pool_id,
 				 pool_opts_t::key_t opt,
 				 pool_opts_t::value_t val)
@@ -5479,6 +6206,7 @@ void OSDMonitor::do_set_pool_opt(int64_t pool_id,
   p.first->second.opts.set(opt, val);
 }
 
+// 从池清单识别尚未调度的 PG 创建区间。
 unsigned OSDMonitor::scan_for_creating_pgs(
   const mempool::osdmap::map<int64_t,pg_pool_t>& pools,
   const mempool::osdmap::set<int64_t>& removed_pools,
@@ -5489,22 +6217,26 @@ unsigned OSDMonitor::scan_for_creating_pgs(
   unsigned queued = 0;
   for (auto& p : pools) {
     int64_t poolid = p.first;
+    // 已确认创建过的池不再走首次创建流程。
     if (creating_pgs->created_pools.count(poolid)) {
       dout(10) << __func__ << " already created " << poolid << dendl;
       continue;
     }
     const pg_pool_t& pool = p.second;
     int ruleno = pool.get_crush_rule();
+    // 缺少可用放置规则时无法为新 PG 指定目标。
     if (ruleno < 0 || !crush.rule_exists(ruleno))
       continue;
 
     const auto last_scan_epoch = creating_pgs->last_scan_epoch;
     const auto created = pool.get_last_change();
+    // 有扫描基线时只关注之后发生过变更的池。
     if (last_scan_epoch && created <= last_scan_epoch) {
       dout(10) << __func__ << " no change in pool " << poolid
 	       << " " << pool << dendl;
       continue;
     }
+    // 同批删除的池不应进入创建队列。
     if (removed_pools.count(poolid)) {
       dout(10) << __func__ << " pool is being removed: " << poolid
 	       << " " << pool << dendl;
@@ -5512,6 +6244,7 @@ unsigned OSDMonitor::scan_for_creating_pgs(
     }
     dout(10) << __func__ << " queueing pool create for " << poolid
 	     << " " << pool << dendl;
+    // 以池的实际 PG 数排入创建范围，目标数量尚未全部实例化。
     creating_pgs->create_pool(poolid, pool.get_pg_num(),
 			      created, modified);
     queued++;
@@ -5519,15 +6252,18 @@ unsigned OSDMonitor::scan_for_creating_pgs(
   return queued;
 }
 
+// 放置计算完成后按实际主设备和映射版本重建创建索引。
 void OSDMonitor::update_creating_pgs()
 {
   dout(10) << __func__ << " " << creating_pgs.pgs.size() << " pgs creating, "
 	   << creating_pgs.queue.size() << " pools in queue" << dendl;
   decltype(creating_pgs_by_osd_epoch) new_pgs_by_osd_epoch;
+  // 与恢复和发送路径共用创建集合锁，使设备分组与对应版本一起更新。
   std::lock_guard<std::mutex> l(creating_pgs_lock);
   for (const auto& pg : creating_pgs.pgs) {
     int acting_primary = -1;
     auto pgid = pg.first;
+    // 忽略新图中已消失的 PG。
     if (!osdmap.pg_exists(pgid)) {
       dout(20) << __func__ << " ignoring " << pgid << " which should not exist"
 	       << dendl;
@@ -5536,6 +6272,7 @@ void OSDMonitor::update_creating_pgs()
     auto mapped = pg.second.create_epoch;
     dout(20) << __func__ << " looking up " << pgid << "@" << mapped << dendl;
     spg_t spgid(pgid);
+    // 同时求实际主副本和分片号，纠删码创建消息需要定位具体分片。
     mapping.get_primary_and_shard(pgid, &acting_primary, &spgid);
     // check the previous creating_pgs, look for the target to whom the pg was
     // previously mapped
@@ -5543,6 +6280,7 @@ void OSDMonitor::update_creating_pgs()
       const auto last_acting_primary = pgs_by_epoch.first;
       for (auto& pgs: pgs_by_epoch.second) {
 	if (pgs.second.count(spgid)) {
+	  // 目标未变时沿用原投递版本，换主时用新版本让新主收到任务。
 	  if (last_acting_primary == acting_primary) {
 	    mapped = pgs.first;
 	  } else {
@@ -5563,15 +6301,19 @@ void OSDMonitor::update_creating_pgs()
 	     << " to create " << pgid << "@" << mapped << dendl;
     new_pgs_by_osd_epoch[acting_primary][mapped].insert(spgid);
   }
+  // 在锁内一起替换索引和版本，供发送方检查新鲜度。
   creating_pgs_by_osd_epoch = std::move(new_pgs_by_osd_epoch);
   creating_pgs_epoch = mapping.get_epoch();
 }
 
+// 从订阅起点收集指定设备的创建任务，返回下次应检查的版本。
 epoch_t OSDMonitor::send_pg_creates(int osd, Connection *con, epoch_t next) const
 {
   dout(30) << __func__ << " osd." << osd << " next=" << next
 	   << " " << creating_pgs_by_osd_epoch << dendl;
+  // 持锁读取创建详情和按设备分组的索引，防止映射回调中途换表。
   std::lock_guard<std::mutex> l(creating_pgs_lock);
+  // 映射未超过上次扫描版本时等待下一次完成回调，不消耗订阅进度。
   if (creating_pgs_epoch <= creating_pgs.last_scan_epoch) {
     dout(20) << __func__
 	     << " not using stale creating_pgs@" << creating_pgs_epoch << dendl;
@@ -5579,19 +6321,23 @@ epoch_t OSDMonitor::send_pg_creates(int osd, Connection *con, epoch_t next) cons
     return next;
   }
   auto creating_pgs_by_epoch = creating_pgs_by_osd_epoch.find(osd);
+  // 该设备没有任务时保留游标。
   if (creating_pgs_by_epoch == creating_pgs_by_osd_epoch.end())
     return next;
   ceph_assert(!creating_pgs_by_epoch->second.empty());
 
+  // 用完成放置计算的版本标记整条创建消息。
   auto m = make_message<MOSDPGCreate2>(creating_pgs_epoch);
 
   epoch_t last = 0;
+  // 从不小于请求版本的首组开始，合并所有后续版本的任务。
   for (auto epoch_pgs = creating_pgs_by_epoch->second.lower_bound(next);
        epoch_pgs != creating_pgs_by_epoch->second.end(); ++epoch_pgs) {
     auto epoch = epoch_pgs->first;
     auto& pgs = epoch_pgs->second;
     dout(20) << __func__ << " osd." << osd << " from " << next
              << " : epoch " << epoch << " " << pgs.size() << " pgs" << dendl;
+    // 记住最后实际遍历的投递版本，用于计算后续订阅起点。
     last = epoch;
     for (auto& pg : pgs) {
       // Need the create time from the monitor using its clock to set
@@ -5600,6 +6346,7 @@ epoch_t OSDMonitor::send_pg_creates(int osd, Connection *con, epoch_t next) cons
       ceph_assert(create != creating_pgs.pgs.end());
       m->pgs.emplace(pg, make_pair(create->second.create_epoch,
                              create->second.create_stamp));
+      // 有有效创建历史时连同过去区间交给设备恢复对等协商上下文。
       if (create->second.history.epoch_created) {
         dout(20) << __func__ << "   " << pg << " " << create->second.history
       	   << " " << create->second.past_intervals << dendl;
@@ -5611,20 +6358,24 @@ epoch_t OSDMonitor::send_pg_creates(int osd, Connection *con, epoch_t next) cons
     }
   }
   if (!m->pgs.empty()) {
+    // 消息所有权转交连接，实际创建完成还需设备另行报告。
     con->send_message2(std::move(m));
   } else {
     dout(20) << __func__ << " osd." << osd << " from " << next
              << " has nothing to send" << dendl;
+    // 空消息没有交给连接，订阅进度不能跳到下一版。
     return next;
   }
 
   // sub is current through last + 1
+  // 只有发出非空任务后才跳过已发送的最后一组。
   return last + 1;
 }
 
 // TICK
 
 
+// 周期调额可在各活动监视器执行，映射变更只由主监视器提出。
 void OSDMonitor::tick()
 {
   if (!is_active()) return;
@@ -5636,8 +6387,10 @@ void OSDMonitor::tick()
 
   // always tune priority cache manager memory on leader and peons
   if (ceph_using_tcmalloc() && mon_memory_autotune) {
+    // 与配置回调共用分配器锁，防止调额期间管理器被撤下。
     std::lock_guard l(balancer_lock);
     if (pcm != nullptr) {
+      // 先按内存占用调整总预算，再按优先级分配并应用缓存上限。
       pcm->tune_memory();
       pcm->balance();
       _set_new_cache_sizes();
@@ -5656,11 +6409,13 @@ void OSDMonitor::tick()
     }
   }
 
+  // 非主监视器不能根据本地计时单独改变集群状态。
   if (!mon.is_leader()) return;
 
   bool do_propose = false;
   utime_t now = ceph_clock_now();
 
+  // 先检查信标超时，再复核来自其他设备的故障报告。
   if (handle_osd_timeouts(now, last_osd_report)) {
     do_propose = true;
   }
@@ -5673,6 +6428,7 @@ void OSDMonitor::tick()
   // Force a proposal if we need to prune; pruning is performed on
   // ``encode_pending()``, hence why we need to regularly trigger a proposal
   // even if there's nothing going on.
+  // 即使没有外部写请求，也可为清理历史全图触发提案。
   if (is_prune_enabled() && should_prune()) {
     do_propose = true;
   }
@@ -5684,6 +6440,7 @@ void OSDMonitor::tick()
    * and the function returns false if this ratio is lower that the minimum
    * ratio set by g_conf()->mon_osd_min_in_ratio. So it's not really up to us.
    */
+  // 先检查整体移出策略，再逐个核对离线设备。
   if (can_mark_out(-1)) {
     string down_out_subtree_limit = g_conf().get_val<string>(
       "mon_osd_down_out_subtree_limit");
@@ -5703,6 +6460,7 @@ void OSDMonitor::tick()
 	utime_t grace = orig_grace;
 	double my_grace = 0.0;
 
+	// 将历史迟滞折算为额外等待时间，避免短时波动导致频繁重放置。
 	if (g_conf()->mon_osd_adjust_down_out_interval) {
 	  // scale grace period the same way we do the heartbeat grace.
 	  const osd_xinfo_t& xi = osdmap.get_xinfo(o);
@@ -5719,6 +6477,7 @@ void OSDMonitor::tick()
 	if (down_out_subtree_limit.length()) {
 	  int type = osdmap.crush->get_type_id(down_out_subtree_limit);
 	  if (type > 0) {
+	    // 整个指定子树都离线时重置计时，避免一并移出整个故障域。
 	    if (osdmap.containing_subtree_is_down(cct, o, type, &down_cache)) {
 	      dout(10) << "tick entire containing " << down_out_subtree_limit
 		       << " subtree for osd." << o
@@ -5730,6 +6489,7 @@ void OSDMonitor::tick()
 	  }
 	}
 
+        // 普通离线与已销毁设备各有移出期限，非正值关闭对应路径。
         bool down_out = !osdmap.is_destroyed(o) &&
           g_conf()->mon_osd_down_out_interval > 0 && down.sec() >= grace;
         bool destroyed_out = osdmap.is_destroyed(o) &&
@@ -5741,6 +6501,7 @@ void OSDMonitor::tick()
         if (down_out || destroyed_out) {
 	  dout(10) << "tick marking osd." << o << " OUT after " << down
 		   << " sec (target " << grace << " = " << orig_grace << " + " << my_grace << ")" << dendl;
+	  // 将权重置零并记录自动移出原因，使后续启动可按策略恢复。
 	  pending_inc.new_weight[o] = CEPH_OSD_OUT;
 
 	  // set the AUTOOUT bit.
@@ -5751,6 +6512,7 @@ void OSDMonitor::tick()
 	  // remember previous weight
 	  if (pending_inc.new_xinfo.count(o) == 0)
 	    pending_inc.new_xinfo[o] = osdmap.osd_xinfo[o];
+	  // 保存原权重，重新加入时不必一律恢复为满权重。
 	  pending_inc.new_xinfo[o].old_weight = osdmap.osd_weight[o];
 
 	  do_propose = true;
@@ -5761,6 +6523,7 @@ void OSDMonitor::tick()
 	  continue;
       }
 
+      // 已处理或不再适用的计时项从待移出表中删除。
       down_pending_out.erase(o);
     }
   } else {
@@ -5768,6 +6531,7 @@ void OSDMonitor::tick()
   }
 
   // expire blocklisted items?
+  // 单地址和地址范围分别检查过期时间，删除操作随图提交。
   for (auto p = osdmap.blocklist.begin(); p != osdmap.blocklist.end(); ++p) {
     if (p->second < now) {
       dout(10) << "expiring blocklist item " << p->first << " expired " << p->second << " < now " << now << dendl;
@@ -5781,11 +6545,13 @@ void OSDMonitor::tick()
     if (p->second < now) {
       dout(10) << "expiring range_blocklist item " << p->first
 	       << " expired " << p->second << " < now " << now << dendl;
+      // 地址范围到期后写入专用撤销列表，不能混入单地址键。
       pending_inc.old_range_blocklist.push_back(p->first);
       do_propose = true;
     }
   }
 
+  // 过期快照记录和池配额变更也能触发本轮提案。
   if (try_prune_purged_snaps()) {
     do_propose = true;
   }
@@ -5793,11 +6559,14 @@ void OSDMonitor::tick()
   if (update_pools_status())
     do_propose = true;
 
+  // 即使其他检查均无变化，已有临时放置调整也要提交。
   if (do_propose ||
       !pending_inc.new_pg_temp.empty())  // also propose if we adjusted pg_temp
+    // 将本轮超时、容量与后台清理变更合在一次提案中。
     propose_pending();
 }
 
+// 将分配器已确定的字节额度应用到两种映射缓存。
 void OSDMonitor::_set_new_cache_sizes()
 {
   uint64_t cache_size = 0;
@@ -5805,6 +6574,7 @@ void OSDMonitor::_set_new_cache_sizes()
   int64_t full_alloc = 0;
   int64_t kv_alloc = 0;
 
+  // 管理器和数据库缓存均可用时才读取本轮分配结果。
   if (pcm != nullptr && rocksdb_binned_kv_cache != nullptr) {
     cache_size = pcm->get_tuned_mem();
     inc_alloc = inc_cache->get_committed_size();
@@ -5822,10 +6592,12 @@ void OSDMonitor::_set_new_cache_sizes()
            << dendl;
 }
 
+// 按主角色持续时间和每台设备的信标周期判断失联。
 bool OSDMonitor::handle_osd_timeouts(const utime_t &now,
 				     std::map<int, std::pair<utime_t, int>> &last_osd_report)
 {
   utime_t timeo(g_conf()->mon_osd_report_timeout, 0);
+  // 新主监视器先等待完整超时窗口，避免把尚未收集的报告当作失联。
   if (now - mon.get_leader_since() < timeo) {
     // We haven't been the leader for long enough to consider OSD timeouts
     return false;
@@ -5836,6 +6608,7 @@ bool OSDMonitor::handle_osd_timeouts(const utime_t &now,
 
   for (int i=0; i < max_osd; ++i) {
     dout(30) << __func__ << ": checking up on osd " << i << dendl;
+    // 已移除设备不再保留计时记录。
     if (!osdmap.exists(i)) {
       last_osd_report.erase(i); // if any
       continue;
@@ -5843,6 +6616,7 @@ bool OSDMonitor::handle_osd_timeouts(const utime_t &now,
     if (!osdmap.is_up(i))
       continue;
     const std::map<int, std::pair<utime_t, int>>::const_iterator t = last_osd_report.find(i);
+    // 首次观察到在线设备时只启动计时，不能立即判定超时。
     if (t == last_osd_report.end()) {
       // it wasn't in the map; start the timer.
       last_osd_report[i].first = now;
@@ -5852,12 +6626,14 @@ bool OSDMonitor::handle_osd_timeouts(const utime_t &now,
       // we use the max(mon_osd_report_timeout, 2*osd_beacon_report_interval) as timeout
       // to allow for the osd to miss a beacon.
       int mon_osd_report_timeout = g_conf()->mon_osd_report_timeout;
+      // 秒数取配置超时与两倍报告周期的较大值，允许漏发一次。
       utime_t max_timeout(std::max(mon_osd_report_timeout,  2 * t->second.second), 0);
       if (diff > max_timeout) {
         mon.clog->info() << "osd." << i << " marked down after no beacon for "
                           << diff << " seconds";
         derr << "no beacon from osd." << i << " since " << t->second.first
              << ", " << diff << " seconds ago.  marking down" << dendl;
+        // 仅在待提交掩码中安排翻转，实际离线要等映射提交。
         pending_inc.new_state[i] = CEPH_OSD_UP;
         new_down = true;
       }
@@ -5969,6 +6745,7 @@ namespace {
 }
 
 
+// 在可读映射上先消化查询和幂等命令，真正的写入交回服务分派。
 bool OSDMonitor::preprocess_command(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -5978,6 +6755,7 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
   stringstream ss, ds;
 
   cmdmap_t cmdmap;
+  // 命令结构错误时按当前已提交版本回复参数错误。
   if (!cmdmap_from_json(m->cmd, &cmdmap, ss)) {
     string rs = ss.str();
     mon.reply_command(op, -EINVAL, rs, get_last_committed());
@@ -5985,6 +6763,7 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
   }
 
   MonSession *session = op->get_session();
+  // 缺少会话不能继续执行命令。
   if (!session) {
     derr << __func__ << " no session" << dendl;
     mon.reply_command(op, -EACCES, "access denied", get_last_committed());
@@ -7749,12 +8528,14 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
              prefix == "osd pool application set" ||
              prefix == "osd pool application rm") {
     bool changed = false;
+    // 应用元数据命令先试算是否改变池，避免为重复请求生成新版本。
     r = preprocess_command_pool_application(prefix, cmdmap, ss, &changed);
     if (r != 0) {
       // Error, reply.
       goto reply;
     } else if (changed) {
       // Valid mutation, proceed to prepare phase
+      // 只有通过校验且确实有变化才转入写阶段。
       return false;
     } else {
       // Idempotent case, reply
@@ -7762,6 +8543,7 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
     }
   } else {
     // try prepare update
+    // 预处理未识别为只读命令时继续尝试主监视器写路径。
     return false;
   }
 
@@ -7772,6 +8554,7 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
   return true;
 }
 
+// 获取可写池副本后追加标志，保留同轮其他位。
 void OSDMonitor::set_pool_flags(int64_t pool_id, uint64_t flags)
 {
   pg_pool_t *pool = pending_inc.get_new_pool(pool_id,
@@ -7780,6 +8563,7 @@ void OSDMonitor::set_pool_flags(int64_t pool_id, uint64_t flags)
   pool->set_flag(flags);
 }
 
+// 在候选池上清除指定标志，不直接改稳定图。
 void OSDMonitor::clear_pool_flags(int64_t pool_id, uint64_t flags)
 {
   pg_pool_t *pool = pending_inc.get_new_pool(pool_id,
@@ -7788,8 +8572,10 @@ void OSDMonitor::clear_pool_flags(int64_t pool_id, uint64_t flags)
   pool->unset_flag(flags);
 }
 
+// 判断池在本轮变更后的视图中是否存在。
 bool OSDMonitor::have_pg_pool(int64_t pool)
 {
+  // 待删除记录优先于新增或稳定记录。
   if (pending_inc.old_pools.count(pool)) {
     return false;
   }
@@ -7799,6 +8585,7 @@ bool OSDMonitor::have_pg_pool(int64_t pool)
   return osdmap.have_pg_pool(pool);
 }
 
+// 只读访问优先返回候选配置，未修改时沿用稳定池。
 const pg_pool_t& OSDMonitor::get_pg_pool(int64_t pool) const
 {
   auto it = pending_inc.new_pools.find(pool);
@@ -7811,6 +8598,7 @@ const pg_pool_t& OSDMonitor::get_pg_pool(int64_t pool) const
   return *p;
 }
 
+// 可写访问会建立候选副本并撤销该池的待删除状态。
 pg_pool_t& OSDMonitor::get_pg_pool(int64_t pool)
 {
   auto it = pending_inc.new_pools.find(pool);
@@ -7820,6 +8608,7 @@ pg_pool_t& OSDMonitor::get_pg_pool(int64_t pool)
   }
 
   const pg_pool_t* existing = osdmap.get_pg_pool(pool);
+  // 原池存在时复制完整配置，否则以空池作为写入起点。
   if (existing) {
     pending_inc.new_pools[pool] = *existing;
   } else {
@@ -7830,6 +8619,7 @@ pg_pool_t& OSDMonitor::get_pg_pool(int64_t pool)
   return pending_inc.new_pools[pool];
 }
 
+// 用固定宽度的十六进制版本构造顺序补发键。
 string OSDMonitor::make_purged_snap_epoch_key(epoch_t epoch)
 {
   char k[80];
@@ -7837,6 +8627,7 @@ string OSDMonitor::make_purged_snap_epoch_key(epoch_t epoch)
   return k;
 }
 
+// 按池和区间最后一个快照编号构造可向前查找的键。
 string OSDMonitor::make_purged_snap_key(int64_t pool, snapid_t snap)
 {
   char k[80];
@@ -7845,6 +8636,7 @@ string OSDMonitor::make_purged_snap_key(int64_t pool, snapid_t snap)
   return k;
 }
 
+// 值保存左闭右开区间和版本，键保存包含在区间内的末号。
 string OSDMonitor::make_purged_snap_key_value(
   int64_t pool, snapid_t snap, snapid_t num,
   epoch_t epoch, bufferlist *v)
@@ -7858,6 +8650,7 @@ string OSDMonitor::make_purged_snap_key_value(
 }
 
 
+// 查找首个末号不小于目标的区间，再核实池和起点。
 int OSDMonitor::lookup_purged_snap(
   int64_t pool, snapid_t snap,
   snapid_t *begin, snapid_t *end)
@@ -7871,6 +8664,7 @@ int OSDMonitor::lookup_purged_snap(
 	     << " - key '" << k << "' not found" << dendl;
     return -ENOENT;
   }
+  // 迭代器可能已经越过快照索引的键空间。
   if (it->key().find("purged_snap_") != 0) {
     dout(20) << __func__
 	     << " pool " << pool << " snap " << snap
@@ -7886,6 +8680,7 @@ int OSDMonitor::lookup_purged_snap(
     derr << __func__ << " invalid k '" << gotk << "'" << dendl;
     return -ENOENT;
   }
+  // 排序查找可能落到下一个池，不能跨池复用区间。
   if (pool != keypool) {
     dout(20) << __func__
 	     << " pool " << pool << " snap " << snap
@@ -7898,6 +8693,7 @@ int OSDMonitor::lookup_purged_snap(
   auto p = v.cbegin();
   decode(*begin, p);
   decode(*end, p);
+  // 落在已知区间间隙内的编号也必须报告未找到。
   if (snap < *begin || snap >= *end) {
     dout(20) << __func__
 	     << " pool " << pool << " snap " << snap
@@ -7908,6 +8704,7 @@ int OSDMonitor::lookup_purged_snap(
   return 0;
 }
 
+// 将新清除区间与库中左右相邻的区间合并。
 void OSDMonitor::insert_purged_snap_update(
   int64_t pool,
   snapid_t start, snapid_t end,
@@ -7916,10 +8713,12 @@ void OSDMonitor::insert_purged_snap_update(
 {
   snapid_t before_begin, before_end;
   snapid_t after_begin, after_end;
+  // 分别查询左端前一个编号和右开端点，零返回值表示命中。
   int b = lookup_purged_snap(pool, start - 1,
 			     &before_begin, &before_end);
   int a = lookup_purged_snap(pool, end,
 			     &after_begin, &after_end);
+  // 两侧都命中时删除左键并覆盖右键，合成一个连续区间。
   if (!b && !a) {
     dout(10) << __func__
 	     << " [" << start << "," << end << ") - joins ["
@@ -7932,6 +8731,7 @@ void OSDMonitor::insert_purged_snap_update(
 					  before_begin, after_end - before_begin,
 					  pending_inc.epoch, &v);
     t->put(OSD_SNAP_PREFIX, k, v);
+  // 仅左侧相邻时末号已变，须先删除旧键。
   } else if (!b) {
     dout(10) << __func__
 	     << " [" << start << "," << end << ") - join with earlier ["
@@ -7942,6 +8742,7 @@ void OSDMonitor::insert_purged_snap_update(
 					  before_begin, end - before_begin,
 					  pending_inc.epoch, &v);
     t->put(OSD_SNAP_PREFIX, k, v);
+  // 仅右侧相邻时末号不变，可以在原键扩展起点。
   } else if (!a) {
     dout(10) << __func__
 	     << " [" << start << "," << end << ") - join with later ["
@@ -7964,17 +8765,21 @@ void OSDMonitor::insert_purged_snap_update(
   }
 }
 
+// 从管理器汇总的清除进度中挑出仍需从映射队列移除的快照。
 bool OSDMonitor::try_prune_purged_snaps()
 {
+  // 汇总服务不可读时等待下轮，不能把缺少数据视为清除完成。
   if (!mon.mgrstatmon()->is_readable()) {
     return false;
   }
+  // 本轮已有清除增量时先让它提交，避免重复计算。
   if (!pending_inc.new_purged_snaps.empty()) {
     return false;  // we already pruned for this epoch
   }
 
   unsigned max_prune = cct->_conf.get_val<uint64_t>(
     "mon_max_snap_prune_per_epoch");
+  // 零额度关闭本轮清理。
   if (!max_prune) {
     max_prune = 100000;
   }
@@ -8000,6 +8805,7 @@ bool OSDMonitor::try_prune_purged_snaps()
       auto end = i.get_start() + i.get_len();
       snapid_t pbegin = 0, pend = 0;
       int r = lookup_purged_snap(p.first, begin, &pbegin, &pend);
+      // 起点已清除说明汇总可能滞后，停止扫描这个池的剩余区间。
       if (r == 0) {
 	// already purged.
 	// be a bit aggressive about backing off here, because the mon may
@@ -8010,6 +8816,7 @@ bool OSDMonitor::try_prune_purged_snaps()
 		 << "~" << (pend - pbegin) << dendl;
 	break;  // next pool
       }
+      // 下一已知区间在候选内部开始时只取前面的缺口。
       if (pbegin && pbegin > begin && pbegin < end) {
 	// the tail of [begin,end) is purged; shorten the range
 	end = pbegin;
@@ -8026,6 +8833,7 @@ bool OSDMonitor::try_prune_purged_snaps()
       snap_interval_set_t actual;
       auto r = osdmap.removed_snaps_queue.find(p.first);
       if (r != osdmap.removed_snaps_queue.end()) {
+	// 与待删除队列取交集，排除设备仍在重复上报的历史编号。
 	actual.intersection_of(to_prune, r->second);
       }
       actually_pruned += actual.size();
@@ -8035,6 +8843,7 @@ bool OSDMonitor::try_prune_purged_snaps()
 	pending_inc.new_purged_snaps[p.first].swap(actual);
       }
     }
+    // 按实际新增的清除数量判断是否停止扫描后续池。
     if (actually_pruned >= max_prune) {
       break;
     }
@@ -8043,6 +8852,7 @@ bool OSDMonitor::try_prune_purged_snaps()
   return !!actually_pruned;
 }
 
+// 用可读的池统计更新配额限制，设备容量限制另在编码时合并。
 bool OSDMonitor::update_pools_status()
 {
   if (!mon.mgrstatmon()->is_readable())
@@ -8053,6 +8863,7 @@ bool OSDMonitor::update_pools_status()
   auto& pools = osdmap.get_pools();
   for (auto it = pools.begin(); it != pools.end(); ++it) {
     const pool_stat_t *pstat = mon.mgrstatmon()->get_pool_stat(it->first);
+    // 缺少某池统计时保留现有状态。
     if (!pstat)
       continue;
     const object_stat_sum_t& sum = pstat->stats.sum;
@@ -8063,6 +8874,7 @@ bool OSDMonitor::update_pools_status()
       (pool.quota_max_bytes > 0 && (uint64_t)sum.num_bytes >= pool.quota_max_bytes) ||
       (pool.quota_max_objects > 0 && (uint64_t)sum.num_objects >= pool.quota_max_objects);
 
+    // 已有配额写满标志时只处理恢复，避免每轮重复提案。
     if (pool.has_flag(pg_pool_t::FLAG_FULL_QUOTA)) {
       if (pool_is_full)
         continue;
@@ -8078,6 +8890,7 @@ bool OSDMonitor::update_pools_status()
       if (!pool_is_full)
 	continue;
 
+      // 字节和对象数是独立上限，零值表示该项未设限。
       if (pool.quota_max_bytes > 0 &&
           (uint64_t)sum.num_bytes >= pool.quota_max_bytes) {
         mon.clog->warn() << "pool '" << pool_name << "' is full"
@@ -8104,6 +8917,7 @@ bool OSDMonitor::update_pools_status()
   return ret;
 }
 
+// 将池操作消息的默认参数和跨区要求转换为通用建池调用。
 int OSDMonitor::prepare_new_pool(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -8122,6 +8936,7 @@ int OSDMonitor::prepare_new_pool(MonOpRequestRef op)
   // ceph osd pool create <pool> does
   PoolCreateParams params = load_pool_defaults(g_conf());
   params.pool_type = pg_pool_t::TYPE_REPLICATED;
+  // 未支持分区的集群沿用旧版布局语义。
   if (!num_zones_supported()) {
     params.num_zones = 1;
   }
@@ -8140,6 +8955,7 @@ int OSDMonitor::prepare_new_pool(MonOpRequestRef op)
     zone_failure_domain = effective_zone_failure_domain(params);
     // the default rule, when it suits the pool, instead of a generated one
     CrushWrapper crush = _get_pending_crush();
+    // 未指定规则时按跨区要求选择可用的放置规则。
     if (crush_rule < 0 &&
         crush_rule_suits_pool(crush, params.default_rule,
                               pg_pool_t::TYPE_REPLICATED, num_zones,
@@ -8167,6 +8983,7 @@ int OSDMonitor::prepare_new_pool(MonOpRequestRef op)
   return ret;
 }
 
+// 在候选 CRUSH 副本中改名，成功后重新编码整个布局。
 int OSDMonitor::crush_rename_bucket(const string& srcname,
 				    const string& dstname,
 				    ostream *ss)
@@ -8176,6 +8993,7 @@ int OSDMonitor::crush_rename_bucket(const string& srcname,
   // Avoid creating a pending crush if it does not already exists and
   // the rename would fail.
   //
+  // 尚无待提交布局时可以先用稳定图检查改名条件。
   if (!_have_pending_crush()) {
     ret = _get_stable_crush().can_rename_bucket(srcname,
 						dstname,
@@ -8198,6 +9016,7 @@ int OSDMonitor::crush_rename_bucket(const string& srcname,
   return 0;
 }
 
+// 识别旧纠删码插件名称，向管理员提示对应替代项。
 void OSDMonitor::check_legacy_ec_plugin(const string& plugin, const string& profile) const
 {
   string replacement = "";
@@ -8221,6 +9040,7 @@ void OSDMonitor::check_legacy_ec_plugin(const string& plugin, const string& prof
   }
 }
 
+// 加载插件规范化配置，再验证条带单元是否满足编码要求。
 int OSDMonitor::normalize_profile(const string& profilename,
 				  ErasureCodeProfile &profile,
 				  bool force,
@@ -8253,12 +9073,14 @@ int OSDMonitor::normalize_profile(const string& profilename,
     }
     uint32_t data_chunks = erasure_code->get_data_chunk_count();
     uint32_t chunk_size = erasure_code->get_chunk_size(stripe_unit * data_chunks);
+    // 插件计算出的分片大小与请求单元不符时拒绝该布局。
     if (chunk_size != stripe_unit) {
       *ss << "stripe_unit " << stripe_unit << " does not match ec profile "
 	  << "alignment. Would be padded to " << chunk_size
 	  << std::endl;
       return -EINVAL;
     }
+    // 未显式强制时要求条带单元按四千零九十六字节对齐。
     if ((stripe_unit % 4096) != 0 && !force) {
       *ss << "stripe_unit should be a multiple of 4096 bytes for best performance."
 	  << "use --force to override this check" << std::endl;
@@ -8268,6 +9090,7 @@ int OSDMonitor::normalize_profile(const string& profilename,
   return 0;
 }
 
+// 创建复制池放置规则，区分稳定图已有和本轮尚未提交两种结果。
 int OSDMonitor::crush_rule_create_replica(const string &name,
                                           const string &root,
                                           int64_t num_zones,
@@ -8283,6 +9106,7 @@ int OSDMonitor::crush_rule_create_replica(const string &name,
     // The name is uniquely associated to a ruleid and the rule it contains
       // From the user point of view, the rule is more meaningfull.
       *rule = osdmap.crush->get_rule_id(name);
+      // 稳定规则正在移除时先等提交，不能再把它分配给新池。
       if (crush_rule_removal_pending(name, *rule)) {
         return -EAGAIN;
       }
@@ -8290,6 +9114,7 @@ int OSDMonitor::crush_rule_create_replica(const string &name,
   }
   CrushWrapper newcrush = _get_pending_crush();
 
+  // 候选中同名规则尚未生效，通知调用方等下一版复查。
   if (newcrush.rule_exists(name)) {
     // The name is uniquely associated to a ruleid and the rule it contains
     // From the user point of view, the rule is more meaningfull.
@@ -8304,6 +9129,7 @@ int OSDMonitor::crush_rule_create_replica(const string &name,
     }
 
     *rule = ruleno;
+    // 只有构造成功才替换本轮 CRUSH 编码。
     pending_inc.crush.clear();
     newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
     note_created_crush_rule(name);
@@ -8312,6 +9138,7 @@ int OSDMonitor::crush_rule_create_replica(const string &name,
 }
 
 // Adds a replicated rule to crush; returns its id
+// 按分区数量选择普通复制或跨区复制规则。
 int OSDMonitor::add_replica_rule(CrushWrapper &crush,
                                  const string &name,
                                  const string &root,
@@ -8347,6 +9174,7 @@ int OSDMonitor::add_replica_rule(CrushWrapper &crush,
 }
 
 // Adds the rule of erasure code profile to crush; returns its id
+// 用纠删码插件生成规则，并检查集群能否解释生成的布局。
 int OSDMonitor::add_erasure_rule(CrushWrapper &crush,
                                  const string &name,
                                  int64_t num_zones,
@@ -8360,6 +9188,7 @@ int OSDMonitor::add_erasure_rule(CrushWrapper &crush,
   ErasureCodeInterfaceRef erasure_code;
   int err = get_erasure_code(profile, &erasure_code, ss);
   if (err) {
+    // 配置正在提交时向上保留可重试结果。
     if (err == -EAGAIN) {
       // Profile is pending, need to wait for it to be committed
       dout(20) << __func__ << ": erasure code profile " << profile
@@ -8382,6 +9211,7 @@ int OSDMonitor::add_erasure_rule(CrushWrapper &crush,
   return err;
 }
 
+// 先检查同名纠删码规则，再在候选布局中创建缺失规则。
 int OSDMonitor::crush_rule_create_erasure(const string &name,
                                           int64_t num_zones,
                                           const std::string &root,
@@ -8404,6 +9234,7 @@ int OSDMonitor::crush_rule_create_erasure(const string &name,
   CrushWrapper newcrush = _get_pending_crush();
 
   ruleid = newcrush.get_rule_id(name);
+  // 只在候选图中查到的规则需要等提案完成。
   if (ruleid != -ENOENT) {
     *rule = ruleid;
     return -EALREADY;
@@ -8422,6 +9253,7 @@ int OSDMonitor::crush_rule_create_erasure(const string &name,
   }
 }
 
+// 按已生效配置加载纠删码实例，配置尚在变更时要求重试。
 int OSDMonitor::get_erasure_code(const string &erasure_code_profile,
 				 ErasureCodeInterfaceRef *erasure_code,
 				 ostream *ss) const
@@ -8432,6 +9264,7 @@ int OSDMonitor::get_erasure_code(const string &erasure_code_profile,
     osdmap.get_erasure_code_profile(erasure_code_profile);
   ErasureCodeProfile::const_iterator plugin =
     profile.find("plugin");
+  // 缺少插件名时无法选择实现，不能继续推算分片参数。
   if (plugin == profile.end()) {
     *ss << "cannot determine the erasure code plugin"
 	<< " because there is no 'plugin' entry in the erasure_code_profile "
@@ -8445,6 +9278,7 @@ int OSDMonitor::get_erasure_code(const string &erasure_code_profile,
 			  profile, erasure_code, ss);
 }
 
+// 同时校验监视器仲裁组、在线设备和待提交设备特性。
 int OSDMonitor::check_cluster_features(uint64_t features,
 				       stringstream &ss)
 {
@@ -8457,6 +9291,7 @@ int OSDMonitor::check_cluster_features(uint64_t features,
 
   set<int32_t> up_osds;
   osdmap.get_up_osds(up_osds);
+  // 汇总所有缺少必要特性的在线设备，便于一次报告不兼容范围。
   for (set<int32_t>::iterator it = up_osds.begin();
        it != up_osds.end(); ++it) {
     const osd_xinfo_t &xi = osdmap.get_xinfo(*it);
@@ -8475,6 +9310,7 @@ int OSDMonitor::check_cluster_features(uint64_t features,
   }
 
   // check pending osd state, too!
+  // 候选扩展信息可能随提案改变，暂时不满足时返回可重试错误。
   for (map<int32_t,osd_xinfo_t>::const_iterator p =
 	 pending_inc.new_xinfo.begin();
        p != pending_inc.new_xinfo.end(); ++p) {
@@ -8489,10 +9325,12 @@ int OSDMonitor::check_cluster_features(uint64_t features,
   return 0;
 }
 
+// 汇总缺少指定特性的连接，供兼容性变更决定是否拒绝。
 string OSDMonitor::clients_lacking_features(uint64_t features) const
 {
   // every mon's sessions, as the peons report them with their lease acks
   FeatureMap m;
+  // 汇总各监视器上报的会话特性，不能只检查主监视器的本地连接。
   mon.get_combined_feature_map(&m);
   ostringstream ss;
   bool first = true;
@@ -8513,14 +9351,17 @@ string OSDMonitor::clients_lacking_features(uint64_t features) const
       }
     }
   }
+  // 所有受检连接均满足要求时返回空串，调用方据此允许继续。
   if (first) {
     return "";
   }
   // this mon's own, by name
   const size_t max = 10;
   size_t named = 0;
+  // 在会话表锁内读取本地连接身份和特性，避免遍历时会话被并发移除。
   std::lock_guard l(mon.session_map_lock);
   for (auto s : mon.session_map.sessions) {
+    // 只列举已知协商特性且缺少必要能力的客户端、元数据服务和管理器会话。
     if ((s->con_type != CEPH_ENTITY_TYPE_CLIENT &&
          s->con_type != CEPH_ENTITY_TYPE_MDS &&
          s->con_type != CEPH_ENTITY_TYPE_MGR) ||
@@ -8538,6 +9379,7 @@ string OSDMonitor::clients_lacking_features(uint64_t features) const
   return ss.str();
 }
 
+// 在映射副本中试用新布局，核对最低客户端版本和集群能力。
 bool OSDMonitor::validate_crush_against_features(const CrushWrapper *newcrush,
                                                  ostream &ss)
 {
@@ -8550,6 +9392,7 @@ bool OSDMonitor::validate_crush_against_features(const CrushWrapper *newcrush,
   // client compat
   if (newmap.require_min_compat_client != ceph_release_t::unknown) {
     auto mv = newmap.get_min_compat_client();
+    // 新规则不能悄悄突破已声明的最低兼容版本。
     if (mv > newmap.require_min_compat_client) {
       ss << "new crush map requires client version " << mv
 	 << " but require_min_compat_client is "
@@ -8572,6 +9415,7 @@ bool OSDMonitor::validate_crush_against_features(const CrushWrapper *newcrush,
   return true;
 }
 
+// 查找仍引用指定配置的纠删码池，供删除前检查。
 bool OSDMonitor::erasure_code_profile_in_use(
   const mempool::osdmap::map<int64_t, pg_pool_t> &pools,
   const string &profile,
@@ -8592,6 +9436,7 @@ bool OSDMonitor::erasure_code_profile_in_use(
   return found;
 }
 
+// 仅当其他池不再使用且不是默认配置时才允许连带删除。
 bool OSDMonitor::should_remove_ec_profile(
   const int64_t pool,
   const string &profile,
@@ -8615,6 +9460,7 @@ bool OSDMonitor::should_remove_ec_profile(
   return true;
 }
 
+// 合并默认值和用户提供的纠删码参数，兼容旧规则参数名。
 int OSDMonitor::parse_erasure_code_profile(const vector<string> &erasure_code_profile,
 					   map<string,string> *erasure_code_profile_map,
 					   ostream *ss)
@@ -8650,12 +9496,14 @@ int OSDMonitor::parse_erasure_code_profile(const vector<string> &erasure_code_pr
     }
   }
 
+  // 显式切换插件时不能继承另一插件的默认参数。
   if (user_map.count("plugin") && user_map["plugin"] != default_plugin)
     (*erasure_code_profile_map) = user_map;
 
   return 0;
 }
 
+// 按复制数或纠删码分片数推算总大小和最低可用数量。
 int OSDMonitor::prepare_pool_size(const unsigned pool_type,
                                   const string &erasure_code_profile,
                                   uint8_t repl_size,
@@ -8670,6 +9518,7 @@ int OSDMonitor::prepare_pool_size(const unsigned pool_type,
   switch (pool_type) {
   case pg_pool_t::TYPE_REPLICATED:
     // Use replica parameter if specified (works for both single-zone and multi-zone)
+    // 指定每区副本数时按分区布局计算，保留显式最低值。
     if (replica > 0) {
       *size = num_zones * replica;
       if (!set_min_size)
@@ -8691,6 +9540,7 @@ int OSDMonitor::prepare_pool_size(const unsigned pool_type,
     {
       ErasureCodeInterfaceRef erasure_code;
       err = get_erasure_code(erasure_code_profile, &erasure_code, ss);
+      // 插件成功加载后才能从数据与校验分片推算纠删码池大小。
       if (err == 0) {
         unsigned base_size = erasure_code->get_chunk_count();
 
@@ -8708,6 +9558,7 @@ int OSDMonitor::prepare_pool_size(const unsigned pool_type,
     err = -EINVAL;
     break;
   }
+  // 所有布局最终都受池大小上限约束。
   if (err == 0 && *size > MAX_POOL_SIZE) {
     *ss << "a PG can have at most " << MAX_POOL_SIZE << " OSDs, but this "
         << "pool's PGs need " << *size;
@@ -8716,6 +9567,7 @@ int OSDMonitor::prepare_pool_size(const unsigned pool_type,
   return err;
 }
 
+// 根据池类型、插件能力和条带单元确定条带宽度。
 int OSDMonitor::prepare_pool_stripe_width(const unsigned pool_type,
                                           const string &erasure_code_profile,
                                           bool ec_optimized,
@@ -8738,6 +9590,7 @@ int OSDMonitor::prepare_pool_stripe_width(const unsigned pool_type,
       uint32_t data_chunks = erasure_code->get_data_chunk_count();
       uint32_t stripe_unit = g_conf().get_val<Option::size_t>("osd_pool_erasure_code_stripe_unit");
 
+      // 请求未给单元时按优化能力和配置选择默认值。
       if (stripe_unit == 0) {
         if (((erasure_code->get_supported_optimizations() &
               ErasureCodeInterface::FLAG_EC_PLUGIN_OPTIMIZED_SUPPORTED) != 0) &&
@@ -8768,6 +9621,7 @@ int OSDMonitor::prepare_pool_stripe_width(const unsigned pool_type,
   return err;
 }
 
+// 从现有跨区复制池选出使用最多的规则作为建池候选。
 int OSDMonitor::get_replicated_stretch_crush_rule()
 {
   /* we don't write down the stretch rule anywhere, so
@@ -8788,6 +9642,7 @@ int OSDMonitor::get_replicated_stretch_crush_rule()
     }
   }
 
+  // 没有可参照的跨区复制池时无法推导规则。
   if (rule_counts.empty()) {
     return -ENOENT;
   }
@@ -8805,6 +9660,7 @@ int OSDMonitor::get_replicated_stretch_crush_rule()
   return most_used_rule;
 }
 
+// 将规则创建结果转换为建池流程的继续、等待或失败。
 int OSDMonitor::handle_crush_rule_creation_result(int err, const string& rule_name)
 {
   switch (err) {
@@ -8814,6 +9670,7 @@ int OSDMonitor::handle_crush_rule_creation_result(int err, const string& rule_na
     // fall through
   case 0:
     // need to wait for the crush rule to be proposed before proceeding
+    // 新建成功也必须先提交规则，只有稳定图已存在时才可直接继续。
     return -EAGAIN;
   case -EEXIST:
     return 0;
@@ -8827,6 +9684,7 @@ int OSDMonitor::handle_crush_rule_creation_result(int err, const string& rule_na
   }
 }
 
+// 解析指定规则，必要时为池生成满足放置参数的新规则。
 int OSDMonitor::prepare_pool_crush_rule(const unsigned pool_type,
                                         const string &pool_name,
                                         const string &erasure_code_profile,
@@ -8861,6 +9719,7 @@ int OSDMonitor::prepare_pool_crush_rule(const unsigned pool_type,
 	// inherit from), so an unset class is simply no class.
 	const std::string rep_class = device_class.value_or("");
 	if (rule_name == "") {
+          // 多区复制不能直接假定默认规则具有所需的跨区步骤。
           if (num_zones > 1) {
             int err = crush_rule_create_replica(pool_name, root, num_zones, num_replica_per_zone, zone_failure_domain, osd_failure_domain, rep_class, false, crush_rule, ss);
             return handle_crush_rule_creation_result(err, pool_name);
@@ -8888,6 +9747,7 @@ int OSDMonitor::prepare_pool_crush_rule(const unsigned pool_type,
                 p.osd_type == osdmap.crush->get_type_id(eff_osd_fd) &&
                 p.device_class == rep_class;
             };
+            // 自定义放置要求或非标准布局需先核实默认规则是否适用。
             if ((placement_given || !stock) && !default_rule_places()) {
               int err = crush_rule_create_replica(
                 pool_name + "-single-zone", root, num_zones,
@@ -8929,6 +9789,7 @@ int OSDMonitor::prepare_pool_crush_rule(const unsigned pool_type,
     }
   } else {
     // the rule may be pending, created with the pool
+    // 最后以候选图检查规则，排除同轮已经移除的编号。
     if (!_get_pending_crush().rule_exists(*crush_rule)) {
       *ss << "CRUSH rule " << *crush_rule << " not found";
       return -ENOENT;
@@ -8941,6 +9802,7 @@ int OSDMonitor::prepare_pool_crush_rule(const unsigned pool_type,
 // Adds to crush the rule, named name, that a migration's target gets: a copy
 // of rule copy_from unless it is -1, a copy of the default rule for a
 // replicated pool of one zone, else one built from params. Returns its id.
+// 为目标池复制现有规则步骤，或按池类型生成专用规则。
 int OSDMonitor::add_target_rule(CrushWrapper &crush,
                                 const string &name,
                                 int copy_from,
@@ -8968,6 +9830,7 @@ int OSDMonitor::add_target_rule(CrushWrapper &crush,
       *ss << "cannot copy rule '" << crush.get_rule_name(from) << "'";
       return id;
     }
+    // 复制时逐步保留操作码和参数，使换名不改变放置语义。
     for (int step = 0; step < len; ++step) {
       crush.set_rule_step(id, step, crush.get_rule_op(from, step),
                           crush.get_rule_arg1(from, step),
@@ -8991,6 +9854,7 @@ int OSDMonitor::add_target_rule(CrushWrapper &crush,
 
 // The erasure code profile of its own that a pool gets with params: the
 // default profile with k, m and the CRUSH parameters given, normalized.
+// 将显式指定的根、故障域和设备类别写入池专属纠删码配置。
 int OSDMonitor::pool_own_profile(const string &pool,
                                  const PoolCreateParams &params,
                                  const string &root,
@@ -9017,6 +9881,7 @@ int OSDMonitor::pool_own_profile(const string &pool,
   return normalize_profile(pool, *profile, true, ss);
 }
 
+// 对比规则类型及每一步参数，判断不同名称下的实际布局是否相同。
 static bool same_rule_steps(const CrushWrapper &crush, int a, int b)
 {
   const int len = crush.get_rule_len(a);
@@ -9038,6 +9903,7 @@ static bool same_rule_steps(const CrushWrapper &crush, int a, int b)
 // params gives its target: its type, zones, size, erasure code profile and
 // EC optimizations, and a rule with the same steps, with the value of each
 // other argument given. An argument it does not compare is a difference.
+// 核实重复建池或迁移请求所要求的布局是否已满足。
 bool OSDMonitor::pool_has_layout(const pg_pool_t &p,
                                  const string &pool,
                                  const PoolCreateParams &params,
@@ -9078,6 +9944,7 @@ bool OSDMonitor::pool_has_layout(const pg_pool_t &p,
   stringstream ss;
   string profile;
   if (p.is_erasure()) {
+    // 显式配置名按引用核对，未指定时还需推导池专属配置。
     if (params.is_given("erasure_code_profile")) {
       if (p.erasure_code_profile != params.erasure_code_profile) {
         return false;
@@ -9116,6 +9983,7 @@ bool OSDMonitor::pool_has_layout(const pg_pool_t &p,
         crush.get_type_id(zone_failure_domain)) {
     return false;
   }
+  // 当前规则不存在时无法证明两套布局相同。
   if (!crush.rule_exists(p.get_crush_rule())) {
     return false;
   }
@@ -9138,6 +10006,7 @@ bool OSDMonitor::pool_has_layout(const pg_pool_t &p,
 // profile; its rule is a copy of the source's with copy_rule. Sets
 // *crush_rule to the target's rule, or -1 for a named one. Changes nothing if
 // it fails.
+// 在建立迁移目标前为源池独占的规则和配置腾出名称。
 int OSDMonitor::prepare_pool_migration_names(int64_t source,
                                              const string &suffix,
                                              const string &target,
@@ -9152,12 +10021,14 @@ int OSDMonitor::prepare_pool_migration_names(int64_t source,
                                              ostream *ss)
 {
   auto used_by_other_pool = [this, source](auto &&uses) {
+    // 查共享关系时排除源池和正被删除的池。
     for (const auto &[id, p] : osdmap.get_pools()) {
       if (id != source && have_pg_pool(id) &&
           uses(std::as_const(*this).get_pg_pool(id))) {
         return true;
       }
     }
+    // 本轮新建但稳定图中尚无的池也可能已引用这些资源。
     for (const auto &[id, p] : pending_inc.new_pools) {
       if (id != source && !osdmap.have_pg_pool(id) && uses(p)) {
         return true;
@@ -9198,6 +10069,7 @@ int OSDMonitor::prepare_pool_migration_names(int64_t source,
     }
   }
   const string src_rule_new = src_rule_name + suffix;
+  // 在改写源规则之前检查备用名称冲突，避免只完成一半改名。
   if (own_rule && newcrush.rule_exists(src_rule_new)) {
     *ss << "rule '" << src_rule_new << "' already exists";
     return -EEXIST;
@@ -9226,6 +10098,7 @@ int OSDMonitor::prepare_pool_migration_names(int64_t source,
     }
     *crush_rule = id;
   }
+  // 源规则改名和目标规则创建一起写回候选布局。
   if (own_rule || !rule_named) {
     pending_inc.crush.clear();
     newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
@@ -9236,6 +10109,7 @@ int OSDMonitor::prepare_pool_migration_names(int64_t source,
     pending_inc.set_erasure_code_profile(
       src_profile_new, osdmap.get_erasure_code_profile(src_profile));
     p.erasure_code_profile = src_profile_new;
+    // 目标仍需原名配置时不能将它列入删除集合。
     if (!is_erasure || erasure_code_profile != src_profile) {
       pending_inc.old_erasure_code_profiles.push_back(src_profile);
     }
@@ -9247,6 +10121,7 @@ int OSDMonitor::prepare_pool_migration_names(int64_t source,
 // The source pool's own erasure code profile takes suffix, and its name gets
 // target_profile, the contents of the target's profile, in an update before
 // the target is created: creating a pool reads only committed profiles.
+// 保留源端配置副本并将原名称留给迁移目标。
 int OSDMonitor::prepare_pool_migration_profile_rename(
   int64_t source, const string &suffix,
   const map<string,string> &target_profile, ostream *ss)
@@ -9259,6 +10134,7 @@ int OSDMonitor::prepare_pool_migration_profile_rename(
     *ss << "erasure code profile '" << renamed << "' already exists";
     return -EEXIST;
   }
+  // 同名配置正在改变时等上一轮结束再复制。
   if (pending_inc.has_erasure_code_profile(name)) {
     return -EAGAIN;
   }
@@ -9268,6 +10144,7 @@ int OSDMonitor::prepare_pool_migration_profile_rename(
   pg_pool_t &p = get_pg_pool(source);
   p.erasure_code_profile = renamed;
   p.last_change = pending_inc.epoch;
+  // 在请求上记录改名，后续建池失败时据此恢复。
   if (preparing_op) {
     preparing_op->renamed_ec_profiles[renamed] = name;
   }
@@ -9276,6 +10153,7 @@ int OSDMonitor::prepare_pool_migration_profile_rename(
 
 // Whether the pending changes remove the erasure code profile name with the
 // last pool that used it.
+// 从本轮删除列表判断配置是否即将失效。
 bool OSDMonitor::erasure_code_profile_removal_pending(const string& name) const
 {
   return std::ranges::find(pending_inc.old_erasure_code_profiles, name) !=
@@ -9284,6 +10162,7 @@ bool OSDMonitor::erasure_code_profile_removal_pending(const string& name) const
 
 // Whether the pending changes remove the committed rule rule_id, named
 // rule_name, with the last pool that used it.
+// 对比稳定规则名和候选布局，识别即将移除或改名的规则。
 bool OSDMonitor::crush_rule_removal_pending(const string& rule_name,
                                             int rule_id)
 {
@@ -9291,6 +10170,7 @@ bool OSDMonitor::crush_rule_removal_pending(const string& rule_name,
     _get_pending_crush().get_rule_id(rule_name) != rule_id;
 }
 
+// 查询可立即使用的规则，区分永久缺失与尚待提交。
 int OSDMonitor::get_crush_rule(const string &rule_name,
 			       int *crush_rule,
 			       ostream *ss)
@@ -9311,6 +10191,7 @@ int OSDMonitor::get_crush_rule(const string &rule_name,
     CrushWrapper newcrush = _get_pending_crush();
 
     ret = newcrush.get_rule_id(rule_name);
+    // 候选中已经出现的规则应等待提交，不应再次创建。
     if (ret != -ENOENT) {
       // found it, wait for it to be proposed
       dout(20) << __func__ << ": rule " << rule_name
@@ -9328,6 +10209,7 @@ int OSDMonitor::get_crush_rule(const string &rule_name,
 /*
 * Get the number of 'in' osds according to the crush_rule,
 */
+// 遍历放置规则涉及的根节点估算可用设备规模。
 uint32_t OSDMonitor::get_osd_num_by_crush(int crush_rule)
 {
   set<int> out_osds;
@@ -9346,6 +10228,7 @@ uint32_t OSDMonitor::get_osd_num_by_crush(int crush_rule)
   return crush_in_osds.size();
 }
 
+// 按受同一规则影响的池估算每台设备的 PG 副本负担。
 int OSDMonitor::check_pg_num(int64_t pool,
                              int pg_num,
                              int size,
@@ -9356,6 +10239,7 @@ int OSDMonitor::check_pg_num(int64_t pool,
   uint64_t projected = 0;
   uint32_t osd_num_by_crush = 0;
   set<int64_t> crush_pool_ids;
+  // 新池尚不在稳定图中，先单独计入请求量。
   if (pool < 0) {
     // a new pool
     projected += pg_num * size;
@@ -9367,6 +10251,7 @@ int OSDMonitor::check_pg_num(int64_t pool,
   for (const auto& [pool_id, pool_info] : osdmap.get_pools()) {
     // Check only for pools affected by crush rule
     if (pool_id == pool || crush_pool_ids.contains(pool_id)) {
+      // 修改已有池时用新参数替换旧贡献，其他池按目标数量计算。
       if (pool_id == pool) {
         // Specified pool, use given pg_num and size values.
         projected += pg_num * size;
@@ -9377,9 +10262,11 @@ int OSDMonitor::check_pg_num(int64_t pool,
     }
   }
   // assume min cluster size 3
+  // 至少按三台设备计算容量上限，避免小集群分母过小。
   osd_num_by_crush = std::max(osd_num_by_crush, 3u);
   auto projected_pgs_per_osd = projected / osd_num_by_crush;
   uint64_t pg_limit = max_pgs_per_osd * osd_num_by_crush;
+  // 用总量比较保留整数除法会截掉的超额部分。
   if (projected > pg_limit) {
       *ss << " pg_num " << pg_num
       << " size " << size
@@ -9409,6 +10296,7 @@ int OSDMonitor::check_pg_num(int64_t pool,
 
 // the settings of a pool that 'osd pool create' does not take, for
 // 'osd pool migrate --inherit-params'
+// 将迁移源池可继承的设置复制给目标池。
 static void inherit_pool_settings(const pg_pool_t &src, pg_pool_t &p)
 {
   constexpr uint64_t state_flags = pg_pool_t::FLAG_FULL |
@@ -9453,6 +10341,7 @@ static void inherit_pool_settings(const pg_pool_t &src, pg_pool_t &p)
  *
  * @return 0 on success, negative errno on failure.
  */
+// 校验布局和容量后分配池号，组装新池及可选的迁移关系。
 int OSDMonitor::prepare_new_pool(string& name,
                                  int crush_rule,
                                  const string &crush_rule_name,
@@ -9496,6 +10385,7 @@ int OSDMonitor::prepare_new_pool(string& name,
   if (name.length() == 0)
     return -EINVAL;
 
+  // 未指定 PG 数时补默认值，放置数量另行确定。
   if (pg_num == 0) {
     pg_num = g_conf().get_val<uint64_t>("osd_pool_default_pg_num");
   }
@@ -9504,6 +10394,7 @@ int OSDMonitor::prepare_new_pool(string& name,
   if (!pgp_num)
     pgp_num = pg_num;
 
+  // 快速读取只适用于纠删码池。
   if (pool_type == pg_pool_t::TYPE_REPLICATED && fast_read == FAST_READ_ON) {
     *ss << "'fast_read' can only apply to erasure coding pool";
     return -EINVAL;
@@ -9515,6 +10406,7 @@ int OSDMonitor::prepare_new_pool(string& name,
       return r;
     }
   }
+  // 双区建池若需要同时改变监视器布局，必须等对应服务可写。
   if (num_zones == 2 && !mon.monmon()->pending_map.stretch_mode_enabled &&
       !mon.monmon()->is_writeable()) {
     dout(10) << __func__ << " " << name
@@ -9527,6 +10419,7 @@ int OSDMonitor::prepare_new_pool(string& name,
   // of them. The commit gives it its zones.
   const bool earlier_stretch_pool =
     !num_zones_supported() && osdmap.stretch_mode_enabled;
+  // 旧跨区模式沿用已有复制规则和大小约束。
   if (earlier_stretch_pool) {
     if (pool_type != pg_pool_t::TYPE_REPLICATED) {
       *ss << "we are in stretch mode; cannot create EC pools until "
@@ -9558,6 +10451,7 @@ int OSDMonitor::prepare_new_pool(string& name,
   }
 
   // a new stretch pool must divide the cluster as stretch mode does
+  // 已有或正在启用跨区模式时，新增池须能加入同一拓扑。
   if (stretch_mode_enabled_or_pending() && num_zones > 1) {
     CrushWrapper newcrush = _get_pending_crush();
     r = validate_joining_pool(newcrush, crush_rule,
@@ -9600,6 +10494,7 @@ int OSDMonitor::prepare_new_pool(string& name,
     }
     const unsigned data_chunks = erasure_code->get_data_chunk_count();
     const unsigned zone_size = size / num_zones;
+    // 纠删码最低值既要足以解码，也不能超过单区可提供的分片数。
     if (min_size < data_chunks || min_size > zone_size) {
       *ss << "pool min_size must be between " << data_chunks << " and "
           << zone_size;
@@ -9633,6 +10528,7 @@ int OSDMonitor::prepare_new_pool(string& name,
     return r;
   }
 
+  // 按候选规则验证池类型，不能引用同轮已失效的布局。
   if (!_get_pending_crush().rule_valid_for_pool_type(crush_rule, pool_type)) {
     *ss << "crush rule " << crush_rule << " type does not match pool";
     return -EINVAL;
@@ -9675,6 +10571,7 @@ int OSDMonitor::prepare_new_pool(string& name,
     }
   }
 
+  // 本轮已有同名池时不能重复分配编号。
   for (map<int64_t,string>::iterator p = pending_inc.new_pool_names.begin();
        p != pending_inc.new_pool_names.end();
        ++p) {
@@ -9682,6 +10579,7 @@ int OSDMonitor::prepare_new_pool(string& name,
       return 0;
   }
 
+  // 首次分配从稳定图最高池号继续，后续分配共享本轮计数。
   if (-1 == pending_inc.new_pool_max)
     pending_inc.new_pool_max = osdmap.pool_max;
   int64_t pool = ++pending_inc.new_pool_max;
@@ -9689,6 +10587,7 @@ int OSDMonitor::prepare_new_pool(string& name,
   // point; dismissed once new_pool_names is set on the success path.
   bool pool_committed = false;
   auto abort_guard = make_scope_guard([&] {
+    // 后续检查失败时撤销半成品并归还本次预留的池号。
     if (!pool_committed) {
       pending_inc.new_pools.erase(pool);
       --pending_inc.new_pool_max;
@@ -9700,6 +10599,7 @@ int OSDMonitor::prepare_new_pool(string& name,
   pi->type = pool_type;
   pi->fast_read = fread;
   pi->flags = g_conf()->osd_pool_default_flags;
+  // 显式批量池设置优先于集群默认标志。
   if (bulk) {
     pi->set_flag(pg_pool_t::FLAG_BULK);
   } else if (g_conf()->osd_pool_default_flag_bulk) {
@@ -9743,6 +10643,7 @@ int OSDMonitor::prepare_new_pool(string& name,
   bool stretch_mons = false;
   bool stretch_pool = false;
   // check_pool_params() has validated stretch mode for two zones
+  // 两区布局可能需要让监视器映射与池一起切换。
   if (num_zones == 2) {
     // the monitors may already be committing stretch mode
     stretch_mons = !mon.monmon()->pending_map.stretch_mode_enabled;
@@ -9756,9 +10657,11 @@ int OSDMonitor::prepare_new_pool(string& name,
     pi->pg_autoscale_mode = pg_pool_t::pg_autoscale_mode_t::OFF;
   }
   auto max = g_conf().get_val<int64_t>("mon_osd_max_initial_pgs");
+  // 限制首次创建的 PG 数量，完整请求值保存在目标字段中。
   pi->set_pg_num(
     max > 0 ? std::min<uint64_t>(pg_num, std::max<int64_t>(1, max))
     : pg_num);
+  // 待生效数量先等于实际数量，后续再逐步向目标收敛。
   pi->set_pg_num_pending(pi->get_pg_num());
   pi->set_pg_num_target(pg_num);
   pi->set_pgp_num(pi->get_pg_num());
@@ -9779,6 +10682,7 @@ int OSDMonitor::prepare_new_pool(string& name,
   pi->last_change = pending_inc.epoch;
   pi->auid = 0;
 
+  // 纠删码池还要从配置中提取分片信息。
   if (pool_type == pg_pool_t::TYPE_ERASURE) {
       ErasureCodeInterfaceRef erasure_code;
       stringstream tmp;
@@ -9834,6 +10738,7 @@ int OSDMonitor::prepare_new_pool(string& name,
         return r.error().error;
       }
     } else {
+      // 多区纠删码依赖优化布局，启用失败必须中止建池。
       if (pool_type == pg_pool_t::TYPE_ERASURE && num_zones > 1) {
         if (auto r = enable_pool_ec_optimizations(*pi, true, false); !r) {
       // FastEC validation failed, pool creation must fail
@@ -9863,6 +10768,7 @@ int OSDMonitor::prepare_new_pool(string& name,
     pi->set_flag(pg_pool_t::FLAG_OMAP);
   }
 
+  // 指定源池时进入迁移路径，先确认候选视图中仍有源池。
   if (source_pool_id) {
     if (!have_pg_pool(source_pool_id.value())) {
       dout(10) << "Source pool " << source_pool_id.value() << " does not exist or is being deleted" << dendl;
@@ -9880,6 +10786,7 @@ int OSDMonitor::prepare_new_pool(string& name,
       // Null if the source pool was created in this same proposal: a brand-new
       // pool has no in-flight split, so skip the committed-baseline comparison.
       const pg_pool_t *committed_sp = osdmap.get_pg_pool(source_pool_id.value());
+      // 同轮 PG 数变化可能使源目标对应关系失效。
       if ((committed_sp && spi->get_pg_num() != committed_sp->get_pg_num()) ||
           spi->get_pg_num() != spi->get_pg_num_target() ||
           spi->get_pg_num_pending() != spi->get_pg_num()) {
@@ -9896,6 +10803,7 @@ int OSDMonitor::prepare_new_pool(string& name,
     // All checks that can fail have passed. Now mutate other stubs in
     // pending_inc. Any previous migration source that pointed at this source is
     // re-pointed at the new target.
+    // 扫描其他池，防止把已有迁移链中的目标当作独立来源。
     for (auto& [pool_id, pool_ptr] : osdmap.get_pools()) {
       if (!have_pg_pool(pool_id)) {
         continue;  // Skip pools being deleted
@@ -9917,6 +10825,7 @@ int OSDMonitor::prepare_new_pool(string& name,
     spi->migration_root.reset();
     // Routing changed: force clients to re-resolve on the new map so a stale
     // client view of the migration state cannot synthesize a spurious -ENOENT.
+    // 路由切换要求两端客户端都按本次映射重新发送。
     spi->set_last_force_op_resend(pending_inc.epoch);
     pi->set_last_force_op_resend(pending_inc.epoch);
     if (inherit_params) {
@@ -9936,6 +10845,7 @@ int OSDMonitor::prepare_new_pool(string& name,
     // convergence toward pg_num_target or an in-flight merge (pg_num_pending <
     // pg_num). Pin both to the current pg_num so neither pool splits or merges
     // while migrating.
+    // 固定两池的实际、待生效和目标进度，防止迁移中继续分裂或合并。
     for (pg_pool_t *mp : {spi, pi}) {
       mp->set_pg_num_target(mp->get_pg_num());
       mp->set_pgp_num_target(mp->get_pgp_num());
@@ -9945,6 +10855,7 @@ int OSDMonitor::prepare_new_pool(string& name,
     auto migration_ratio = g_conf().get_val<double>("mon_pool_migration_max_pg_ratio");
     uint64_t migrating_pgs_size = calculate_migrating_pg_count(spi->get_pg_num(), pi->get_pg_num(), migration_ratio);
 
+    // 从最高源编号倒序填充首批迁移任务。
     for (unsigned int i = spi->get_pg_num() - 1; i >= (spi->get_pg_num() - migrating_pgs_size); i--) {
       pg_t source_pg(pg_t(i, source_pool_id.value()));
       if (spi->get_pg_num() > pi->get_pg_num()) {
@@ -9955,6 +10866,7 @@ int OSDMonitor::prepare_new_pool(string& name,
       dout(0) << "starting migration of PG " << source_pg << dendl;
       spi->migrating_pgs.emplace(source_pg);
       spi->lowest_migrated_pg = i;
+      // 无符号编号到零必须显式停止，避免回绕。
       if (i == 0) {
         break;
       }
@@ -9969,10 +10881,12 @@ int OSDMonitor::prepare_new_pool(string& name,
     int errcode = 0;
     if (stretch_mons) {
       // the MonMap and the pool commit together, in one Paxos round
+      // 暂缓 Paxos 发起提案，先把监视器映射变更纳入同一轮。
       paxos.plug();
       mon.monmon()->try_enable_stretch_mode(stretch_ss, &okay, &errcode, true, "",
                                             zone_failure_domain, crush);
       ceph_assert(okay);
+      // 通知监视器映射服务一起提案，再解除暂缓并要求立即提交。
       request_proposal(mon.monmon());
       paxos.unplug();
       force_immediate_propose();
@@ -9986,6 +10900,7 @@ int OSDMonitor::prepare_new_pool(string& name,
              << " zones" << dendl;
   }
 
+  // 所有检查通过后登记池名，取消局部回滚，仍需等待共识提交。
   pending_inc.new_pool_names[pool] = name;
   pool_committed = true;
   return 0;
@@ -9995,6 +10910,7 @@ namespace {
 // Map a flag name accepted by both "osd set" and "osd unset" to its
 // OSDMap flag bit(s). Returns 0 for names that need special handling
 // (e.g. pglog_hardlimit) or are not recognized.
+// 将通用开关名称转换为状态掩码，暂停同时覆盖读和写。
 int osdmap_flag_from_name(std::string_view name)
 {
   if (name == "pause")        return CEPH_OSDMAP_PAUSERD | CEPH_OSDMAP_PAUSEWR;
@@ -10030,6 +10946,7 @@ const char* flag_verb(int flags)
 // OSDSetRequest. cmd_getval() matches the variant's type exactly, so asking for
 // a vector<string> would fail all of those with "bad or missing field 'key'".
 // Accept either shape instead. An empty result is left for the caller to reject.
+// 兼容单个开关键和批量传入的名称列表。
 std::vector<std::string> osdmap_flag_keys(const cmdmap_t& cmdmap)
 {
   std::vector<std::string> keys;
@@ -10046,10 +10963,12 @@ std::vector<std::string> osdmap_flag_keys(const cmdmap_t& cmdmap)
 }
 } // anonymous namespace
 
+// 在候选标志集合中置位，成功应答延至提交后。
 bool OSDMonitor::prepare_set_flag(MonOpRequestRef op, int flag)
 {
   op->mark_osdmon_event(__func__);
   ostringstream ss;
+  // 负值表示本轮尚未改过标志，首次修改才从稳定图复制。
   if (pending_inc.new_flags < 0)
     pending_inc.new_flags = osdmap.get_flags();
   pending_inc.new_flags |= flag;
@@ -10059,6 +10978,7 @@ bool OSDMonitor::prepare_set_flag(MonOpRequestRef op, int flag)
   return true;
 }
 
+// 从同轮累积的标志中清位，不覆盖此前设置的其他开关。
 bool OSDMonitor::prepare_unset_flag(MonOpRequestRef op, int flag)
 {
   op->mark_osdmon_event(__func__);
@@ -10072,6 +10992,7 @@ bool OSDMonitor::prepare_unset_flag(MonOpRequestRef op, int flag)
   return true;
 }
 
+// 按插件能力、版本和分片对齐要求判断能否启用纠删码优化。
 tl::expected<void, ErrorNMessage>
 OSDMonitor::enable_pool_ec_optimizations(pg_pool_t &p, bool enable,
                                          bool yes_i_really_mean_it)
@@ -10100,6 +11021,7 @@ OSDMonitor::enable_pool_ec_optimizations(pg_pool_t &p, bool enable,
       return tl::unexpected(ErrorNMessage{
 	  -EINVAL, "get_erasure_code failed: " + tmp.str()});
     }
+    // 不支持的优化不能强制开启，需要确认的能力另行检查。
     if ((erasure_code->get_supported_optimizations() &
 	ErasureCodeInterface::FLAG_EC_PLUGIN_OPTIMIZED_SUPPORTED) == 0) {
       return tl::unexpected(ErrorNMessage{
@@ -10113,6 +11035,7 @@ OSDMonitor::enable_pool_ec_optimizations(pg_pool_t &p, bool enable,
                   "supported configuration."});
     }
 
+    // 优化布局要求分片大小按四千零九十六字节对齐。
     if ((chunk_size % 4096) != 0) {
       return tl::unexpected(ErrorNMessage{
 	  -EINVAL,
@@ -10133,6 +11056,7 @@ OSDMonitor::enable_pool_ec_optimizations(pg_pool_t &p, bool enable,
       p.flags |= pg_pool_t::FLAG_OMAP;
     }
   } else {
+    // 已启用的优化不能通过关闭开关回退磁盘布局。
     if ((p.flags & pg_pool_t::FLAG_EC_OPTIMIZATIONS) != 0) {
       return tl::unexpected(ErrorNMessage{
 	  -EINVAL,
@@ -10142,6 +11066,7 @@ OSDMonitor::enable_pool_ec_optimizations(pg_pool_t &p, bool enable,
   return {};
 }
 
+// 按池和插件能力决定客户端能否拆分读取。
 void OSDMonitor::maybe_enable_pool_split_ops(pg_pool_t& p,
                                              ceph_release_t require_osd_release)
 {
@@ -10149,6 +11074,7 @@ void OSDMonitor::maybe_enable_pool_split_ops(pg_pool_t& p,
     ErasureCodeInterfaceRef erasure_code;
     stringstream tmp;
     int err = get_erasure_code(p.erasure_code_profile, &erasure_code, &tmp);
+    // 纠删码池必须同时启用优化并由插件支持直接读取。
     if (err != 0 || !p.allows_ecoptimizations() ||
         ((erasure_code->get_supported_optimizations() &
          ErasureCodeInterface::FLAG_EC_PLUGIN_DIRECT_READS) == 0)) {
@@ -10162,6 +11088,7 @@ void OSDMonitor::maybe_enable_pool_split_ops(pg_pool_t& p,
     // Plugins are permitted to provide an incomplete mapping, which makes for
     // an inconvenient interface. Here make it either fully populated or not
     // populated at all.
+    // 插件提供部分映射时用同号分片补齐尾部。
     if (mapping.size() > 0) {
       int shard_count = erasure_code->get_chunk_count();
       int old_count = mapping.size();
@@ -10174,12 +11101,14 @@ void OSDMonitor::maybe_enable_pool_split_ops(pg_pool_t& p,
   }
 
   // crimson OSDs do not serve EC direct reads yet
+  // 版本达标后仍排除尚不支持直接读取的 Crimson 纠删码池。
   if (require_osd_release >= ceph_release_t::umbrella &&
       (p.is_replicated() || !p.has_flag(pg_pool_t::FLAG_CRIMSON))) {
     p.flags |= pg_pool_t::FLAG_CLIENT_SPLIT_READS;
   }
 }
 
+// 切换布局后仅回收不再被其他池引用的非默认规则。
 void OSDMonitor::maybe_remove_unused_crush_rule(int64_t skip_pool,
                                                 int old_rule_id)
 {
@@ -10198,6 +11127,7 @@ void OSDMonitor::maybe_remove_unused_crush_rule(int64_t skip_pool,
 
   // The rule is no longer referenced, remove it from the pending crush.
   CrushWrapper newcrush = _get_pending_crush();
+  // 候选图中已删除的规则无需再次移除。
   if (!newcrush.rule_exists(old_rule_id)) {
     return;
   }
@@ -10212,6 +11142,7 @@ void OSDMonitor::maybe_remove_unused_crush_rule(int64_t skip_pool,
   newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
 }
 
+// 把新建规则的归属附在当前命令上，跨提案重试仍可追溯。
 void OSDMonitor::note_created_crush_rule(const string& name)
 {
   if (preparing_op) {
@@ -10219,6 +11150,7 @@ void OSDMonitor::note_created_crush_rule(const string& name)
   }
 }
 
+// 记录本请求新建的配置，避免失败清理误删已有配置。
 void OSDMonitor::note_created_ec_profile(const string& name)
 {
   if (preparing_op) {
@@ -10229,6 +11161,7 @@ void OSDMonitor::note_created_ec_profile(const string& name)
 // A request that fails removes the rules and profiles it created in an
 // earlier update, unless a pool uses them. Returns whether a removal is
 // pending.
+// 回收失败命令在前序提案中创建且尚未被其他池采用的资源。
 bool OSDMonitor::remove_what_failed_op_created(MonOpRequestRef op)
 {
   bool removed = false;
@@ -10239,6 +11172,7 @@ bool OSDMonitor::remove_what_failed_op_created(MonOpRequestRef op)
     bool rule_removed = false;
     for (const auto& name : op->created_crush_rules) {
       const int id = newcrush.get_rule_id(name);
+      // 默认规则、已消失的规则和仍被引用的规则都不能删除。
       if (id < 0 || id == default_rule ||
           other_pool(-1, [id](const pg_pool_t& p) {
             return p.crush_rule == id;
@@ -10252,6 +11186,7 @@ bool OSDMonitor::remove_what_failed_op_created(MonOpRequestRef op)
       }
     }
     op->created_crush_rules.clear();
+    // 确实移除过规则才替换候选布局编码。
     if (rule_removed) {
       pending_inc.crush.clear();
       newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
@@ -10273,6 +11208,7 @@ bool OSDMonitor::remove_what_failed_op_created(MonOpRequestRef op)
     removed = true;
   }
   op->created_ec_profiles.clear();
+  // 恢复配置原名之前先确认名称没有被其他池占用。
   for (const auto& [renamed, name] : op->renamed_ec_profiles) {
     if (!osdmap.has_erasure_code_profile(renamed) ||
         pending_inc.has_erasure_code_profile(name) ||
@@ -10285,6 +11221,7 @@ bool OSDMonitor::remove_what_failed_op_created(MonOpRequestRef op)
              << " back to " << name << " for a failed command" << dendl;
     pending_inc.set_erasure_code_profile(
       name, osdmap.get_erasure_code_profile(renamed));
+    // 一并修正仍指向临时名称的池引用。
     for (const auto& [id, p] : osdmap.get_pools()) {
       if (have_pg_pool(id) &&
           std::as_const(*this).get_pg_pool(id).erasure_code_profile ==
@@ -10303,6 +11240,7 @@ bool OSDMonitor::remove_what_failed_op_created(MonOpRequestRef op)
 
 // A pool over zones needs a rule that places it in num_zones buckets of the
 // zone type, with its share of the size in each.
+// 校验规则能否覆盖目标区数并在各区放足副本或分片。
 int OSDMonitor::check_rule_places_pool(int rule, unsigned pool_type,
                                        int64_t num_zones,
                                        const string& zone_failure_domain,
@@ -10330,6 +11268,7 @@ int OSDMonitor::check_rule_places_pool(int rule, unsigned pool_type,
   return 0;
 }
 
+// 按纠删码分片顺序和区数重算不能担当主副本的分片。
 int OSDMonitor::update_nonprimary_shards(pg_pool_t& p, ostream *ss)
 {
   if (!p.is_erasure() || !p.has_flag(pg_pool_t::FLAG_EC_OPTIMIZATIONS)) {
@@ -10349,6 +11288,7 @@ int OSDMonitor::update_nonprimary_shards(pg_pool_t& p, ostream *ss)
 
 // The zone failure domain of a pool going to zones with CRUSH rule rule:
 // --zone_failure_domain, else the rule's, else dflt
+// 依次从命令、规则和默认值确定分区故障域。
 static string num_zones_zone_failure_domain(
     const cmdmap_t& cmdmap, const CrushWrapper& crush, int rule,
     const string& dflt)
@@ -10364,6 +11304,7 @@ static string num_zones_zone_failure_domain(
   return dflt;
 }
 
+// 从原放置规则继承未指定的参数，再叠加命令覆盖值。
 int OSDMonitor::num_zones_placement(
     const cmdmap_t& cmdmap, const CrushWrapper& crush, const pg_pool_t& p,
     const string& dflt_zone_failure_domain, NumZonesPlacement *placement,
@@ -10396,17 +11337,20 @@ int OSDMonitor::num_zones_placement(
   cmd_getval(cmdmap, "zone_failure_domain", placement->zone_failure_domain);
   cmd_getval(cmdmap, "osd_failure_domain", placement->osd_failure_domain);
   cmd_getval(cmdmap, "class", placement->device_class);
+  // 显式取消类别限制时不能继续沿用旧类别。
   if (no_class) {
     placement->device_class.clear();
   }
   return 0;
 }
 
+// 把副本数纳入规则名，区分同池不同副本布局。
 static string replica_rule_name(const string& poolstr, int64_t replica)
 {
   return poolstr + "-replica-" + stringify(replica);
 }
 
+// 调整跨区副本数时沿用原规则的放置约束生成新规则。
 int OSDMonitor::prepare_replica_crush_rule(
     const string& poolstr, const pg_pool_t& p, int64_t replica,
     int *crush_rule, ostream *ss)
@@ -10431,6 +11375,7 @@ int OSDMonitor::prepare_replica_crush_rule(
   return handle_crush_rule_creation_result(err, name);
 }
 
+// 为区数变更选择显式规则或从放置参数生成规则。
 int OSDMonitor::prepare_num_zones_crush_rule(
     const cmdmap_t& cmdmap, const string& poolstr, int64_t n,
     const pg_pool_t& p, int *crush_rule, ostream *ss)
@@ -10441,6 +11386,7 @@ int OSDMonitor::prepare_num_zones_crush_rule(
       !given.empty()) {
     return get_crush_rule(given, crush_rule, ss);
   }
+  // 取消类别和指定类别不能同时使用。
   if (cmd_getval_or<bool>(cmdmap, "no_class", false) &&
       cmdmap.contains("class")) {
     *ss << "cannot specify both --class and --no-class";
@@ -10475,6 +11421,7 @@ int OSDMonitor::prepare_num_zones_crush_rule(
 // match its size. Drop the pg_temp and primary_temp. A pg_upmap is dropped
 // when the size grows, and cut to the new size when it shrinks, so that the
 // positions that stay keep their OSDs.
+// 池大小变化时清理基于旧副本数量的临时映射和显式放置。
 void OSDMonitor::clear_pool_mappings_of_size(const OSDMap& osdmap,
                                              OSDMap::Incremental& inc,
                                              int64_t pool, unsigned old_size,
@@ -10485,6 +11432,7 @@ void OSDMonitor::clear_pool_mappings_of_size(const OSDMap& osdmap,
       inc.new_pg_temp[p->first].clear();
     }
   }
+  // 同轮新增的临时映射也必须清空，不能只处理稳定记录。
   for (auto& [pgid, osds] : inc.new_pg_temp) {
     if (pgid.pool() == pool) {
       osds.clear();
@@ -10496,11 +11444,13 @@ void OSDMonitor::clear_pool_mappings_of_size(const OSDMap& osdmap,
       inc.new_primary_temp[p->first] = -1;
     }
   }
+  // 负编号表示撤销临时主副本指定。
   for (auto& [pgid, osd] : inc.new_primary_temp) {
     if (pgid.pool() == pool) {
       osd = -1;
     }
   }
+  // 扩容时旧的完整覆盖无法描述新增副本，撤销稳定和候选两份覆盖。
   if (new_size > old_size) {
     for (const auto& [pgid, osds] : osdmap.pg_upmap) {
       if (pgid.pool() == pool) {
@@ -10512,12 +11462,14 @@ void OSDMonitor::clear_pool_mappings_of_size(const OSDMap& osdmap,
     });
     return;
   }
+  // 缩容时保留前缀，已有待修改或待删除记录优先。
   for (const auto& [pgid, osds] : osdmap.pg_upmap) {
     if (pgid.pool() == pool && osds.size() > new_size &&
         !inc.new_pg_upmap.contains(pgid) && !inc.old_pg_upmap.contains(pgid)) {
       inc.new_pg_upmap[pgid].assign(osds.begin(), osds.begin() + new_size);
     }
   }
+  // 同轮生成的显式覆盖也要限制在新大小内。
   for (auto& [pgid, osds] : inc.new_pg_upmap) {
     if (pgid.pool() == pool && osds.size() > new_size) {
       osds.resize(new_size);
@@ -10525,6 +11477,7 @@ void OSDMonitor::clear_pool_mappings_of_size(const OSDMap& osdmap,
   }
 }
 
+// 在单区与双区间切换池，必要时联动监视器跨站点状态。
 int OSDMonitor::prepare_command_pool_set_num_zones(
     const cmdmap_t& cmdmap, int64_t pool, const string& poolstr, int64_t n,
     const string& val, const string& interr, pg_pool_t& p, stringstream& ss)
@@ -10546,6 +11499,7 @@ int OSDMonitor::prepare_command_pool_set_num_zones(
   const unsigned old_size = p.size;
   // a pool that kept one zone at the commit is still stretched
   const bool kept_one_zone = keeps_one_zone(osdmap, p);
+  // 保留单区表示的旧池还可能需要转换，不能仅按区数判定重复。
   if (n == old_num_zones && !kept_one_zone) {
     return 0;
   }
@@ -10561,6 +11515,7 @@ int OSDMonitor::prepare_command_pool_set_num_zones(
     return r;
   }
 
+  // 退回单区时先校验新规则和退出跨区的条件。
   if ((old_num_zones > 1 || kept_one_zone) && n == 1) {
     if (p.is_stretch_pool()) {
       // an erasure coded PG keeps only the shards of its first zone
@@ -10578,6 +11533,7 @@ int OSDMonitor::prepare_command_pool_set_num_zones(
         !other_pool(pool, [](const pg_pool_t& p) {
           return p.is_stretch_pool();
         });
+      // 最后一个跨区池退出需同步修改监视器映射，不可写时稍后重试。
       if (last_stretch_pool && !mon.monmon()->is_writeable()) {
         dout(10) << __func__ << " " << poolstr
                  << " waiting for monmap to clear stretch mode" << dendl;
@@ -10609,6 +11565,7 @@ int OSDMonitor::prepare_command_pool_set_num_zones(
         if (int r = check_pool_replica_copies(size, "replica", &ss); r < 0) {
           return r;
         }
+        // 单副本会降低容错能力，需通过专门的安全检查。
         if (size == 1) {
           if (int r = check_size_one(
                 g_conf().get_val<bool>("mon_allow_pool_size_one"),
@@ -10647,10 +11604,12 @@ int OSDMonitor::prepare_command_pool_set_num_zones(
       }
       p.num_zones = 1;
       p.crush_rule = crush_rule;
+      // 分区数变化后同步重算不能选主的纠删码分片。
       if (int r = update_nonprimary_shards(p, &ss); r < 0) {
         return r;
       }
       ss << "pool unstretched (num_zones=1); ";
+      // 最后一个跨区池退出时一并清除集群降级和恢复状态。
       if (last_stretch_pool) {
         mon.monmon()->clear_stretch_mode_state();
         pending_inc.change_stretch_mode = true;
@@ -10670,6 +11629,7 @@ int OSDMonitor::prepare_command_pool_set_num_zones(
       ss << "Error: num_zones == 1 but pool is already stretched";
       return -EINVAL;
     }
+    // 启用多区前排除旧式独立跨区池，防止两种布局约束混用。
     if (int r = check_no_legacy_individual_stretch_pools(pool, &ss); r) {
       return r;
     }
@@ -10706,6 +11666,7 @@ int OSDMonitor::prepare_command_pool_set_num_zones(
         ss << "pool has no erasure_code_profile set";
         return -EINVAL;
       }
+      // 纠删码池跨区前必须具备优化布局。
       if (!p.has_flag(pg_pool_t::FLAG_EC_OPTIMIZATIONS)) {
         ss << "pool '" << poolstr << "' is a legacy EC pool, which cannot be "
            << "stretched; convert it to FastEC first with 'ceph osd pool set "
@@ -10733,6 +11694,7 @@ int OSDMonitor::prepare_command_pool_set_num_zones(
       return -EINVAL;
     }
     // a pool joining stretch mode must divide the cluster as stretch mode does
+    // 若已有跨站点拓扑则检查新规则能否加入。
     if (stretch_mode_enabled_or_pending()) {
       CrushWrapper newcrush = _get_pending_crush();
       int r = validate_joining_pool(newcrush, crush_rule, zone_failure_domain,
@@ -10753,6 +11715,7 @@ int OSDMonitor::prepare_command_pool_set_num_zones(
                                        zone_failure_domain, size, &ss); r) {
       return r;
     }
+    // 总副本数或规则变化时重新估算 PG 负担。
     if (size != p.size || crush_rule != old_crush_rule) {
       int r = check_pg_num(pool, p.get_pg_num(), size, crush_rule, &ss);
       if (r < 0) return r;
@@ -10791,6 +11754,7 @@ int OSDMonitor::prepare_command_pool_set_num_zones(
         return osd_errcode;
       }
       // the MonMap and the pool commit together, in one Paxos round
+      // 监视器尚未安排跨区转换时才需要一起发起。
       if (!pending_monmap_stretch_enabled) {
         monmap_ss.str("");
         mon.monmon()->try_enable_stretch_mode(
@@ -10823,6 +11787,7 @@ int OSDMonitor::prepare_command_pool_set_num_zones(
     }
     ss << "; ";
   }
+  // 切换规则后尝试回收旧规则，池大小变化另需清理旧映射。
   if (p.crush_rule != old_crush_rule) {
     maybe_remove_unused_crush_rule(pool, old_crush_rule);
   }
@@ -10832,6 +11797,7 @@ int OSDMonitor::prepare_command_pool_set_num_zones(
   return 0;
 }
 
+// 以每区副本数调整复制池总大小和放置规则。
 int OSDMonitor::prepare_command_pool_set_replica(
     int64_t pool, const string& poolstr, int64_t n, const string& val,
     const string& interr, pg_pool_t& p, stringstream& ss, bool force)
@@ -10873,6 +11839,7 @@ int OSDMonitor::prepare_command_pool_set_replica(
     return -ERANGE;
   }
   const auto max_pool_size = std::numeric_limits<decltype(p.size)>::max();
+  // 先用除法检验上限，避免计算区数乘副本数时溢出。
   if (num_zones > max_pool_size / n) {
     ss << "resulting pool size exceeds the maximum supported value";
     return -ERANGE;
@@ -10883,6 +11850,7 @@ int OSDMonitor::prepare_command_pool_set_replica(
   const int old_crush_rule = p.crush_rule;
   const bool replica_changed = n != p.replica;
 
+  // 多区布局的副本数写在规则步骤中，变化时需同步换规则。
   if (num_zones > 1 && replica_changed) {
     if (int r = prepare_replica_crush_rule(poolstr, p, n, &new_crush_rule,
                                            &ss); r) {
@@ -10895,6 +11863,7 @@ int OSDMonitor::prepare_command_pool_set_replica(
     if (r < 0) return r;
   }
 
+  // 校验通过后一起更新每区副本、总大小、规则和默认最小值。
   p.replica = n;
   p.size = new_size;
   p.crush_rule = new_crush_rule;
@@ -10908,6 +11877,7 @@ int OSDMonitor::prepare_command_pool_set_replica(
   return 0;
 }
 
+// 将单项池参数变更合并到候选池，校验失败时返回具体错误。
 int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
                                          stringstream& ss)
 {
@@ -10937,6 +11907,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
   } else if (var == "autoscale_mode") {
     var = "pg_autoscale_mode";
   }
+  // 专属放置参数只允许与区数变更配套传入。
   if (var != "num_zones") {
     for (const char *opt : {"replica", "crush_rule", "zone_failure_domain",
                             "osd_failure_domain", "root", "class",
@@ -10950,6 +11921,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
   }
 
   pg_pool_t p = *osdmap.get_pg_pool(pool);
+  // 同一提案中多次调整同一个池时继承先前的候选值。
   if (pending_inc.new_pools.count(pool))
     p = pending_inc.new_pools[pool];
 
@@ -10976,6 +11948,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     "csum_max_block",
     "csum_min_block",
   };
+  // 根据选项约定区分十进制和二进制单位。
   if (count(begin(si_options), end(si_options), var)) {
     n = strict_si_cast<int64_t>(val, &interr);
   } else if (count(begin(iec_options), end(iec_options), var)) {
@@ -11005,6 +11978,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
   }
 
   // the pools of a migration keep their PG counts until it is done
+  // 迁移期间禁止调整 PG 数，避免改变两池的路由对应关系。
   if ((var == "pg_num" || var == "pg_num_actual" ||
        var == "pgp_num" || var == "pgp_num_actual") &&
       p.is_migrating()) {
@@ -11016,10 +11990,12 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     if (int r = check_size_change(p, &ss); r < 0) {
       return r;
     }
+    // 纠删码池总大小由编码布局决定，不能当作普通复制数修改。
     if (p.type == pg_pool_t::TYPE_ERASURE) {
       ss << "can not change the size of an erasure-coded pool";
       return -ENOTSUP;
     }
+    // 多区池的总大小由每区副本数决定，重复设置同值可直接结束。
     if (p.get_num_zones() > 1) {
       // tools that apply a pool's settings again set the size it has
       if (!interr.length() && n == p.get_size()) {
@@ -11048,6 +12024,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       ss << "crush rule " << p.get_crush_rule() << " type does not match pool";
       return -EINVAL;
     }
+    // 增加副本前重新检查每台设备的 PG 负担。
     if (n > p.size) {
       // only when increasing pool size
       int r = check_pg_num(pool, p.get_pg_num(), n, p.get_crush_rule(), &ss);
@@ -11069,6 +12046,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       return -EINVAL;
     }
 
+    // 复制池以每区副本数限制最低值，纠删码池按可解码分片数检查。
     if (p.type != pg_pool_t::TYPE_ERASURE) {
       // min_size counts the copies in each zone
       const unsigned replica = p.replica ? p.replica : p.size;
@@ -11096,6 +12074,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
        }
     }
     p.min_size = n;
+  // 调整实际 PG 数时需排除创建、合并和后端能力冲突。
   } else if (var == "pg_num_actual") {
     if (p.has_flag(pg_pool_t::FLAG_NOPGCHANGE)) {
       ss << "pool pg_num change is disabled; you must unset nopgchange flag for the pool first";
@@ -11134,6 +12113,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       return -EBUSY;
     }
     if (n > (int)p.get_pg_num()) {
+      // 还有未完成的合并时不能开始分裂。
       if (p.get_pg_num() != p.get_pg_num_pending()) {
 	// force pre-nautilus clients to resend their ops, since they
 	// don't understand pg_num_pending changes form a new interval
@@ -11145,10 +12125,12 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
 	ss << "nautilus OSDs are required to adjust pg_num_pending";
 	return -EPERM;
       }
+      // 缩容不能使实际 PG 数低于放置数量。
       if (n < (int)p.get_pgp_num()) {
 	ss << "specified pg_num " << n << " < pgp_num " << p.get_pgp_num();
 	return -EINVAL;
       }
+      // 一次只能合并尾部一个 PG，完成确认后才能继续。
       if (n < (int)p.get_pg_num() - 1) {
 	ss << "specified pg_num " << n << " < pg_num (" << p.get_pg_num()
 	   << ") - 1; only single pg decrease is currently supported";
@@ -11162,6 +12144,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     // force pre-luminous clients to resend their ops, since they
     // don't understand that split PGs now form a new interval.
     p.last_force_op_resend_preluminous = pending_inc.epoch;
+  // 用户设置的是最终目标，实际数量的推进另有路径。
   } else if (var == "pg_num") {
     if (p.has_flag(pg_pool_t::FLAG_NOPGCHANGE)) {
       ss << "pool pg_num change is disabled; you must unset nopgchange flag for the pool first";
@@ -11196,6 +12179,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
          << " (you may adjust 'mon max pool pg num' for higher values)";
       return -ERANGE;
     }
+    // 目标扩容要按预期规模校验容量。
     if (n > (int)p.get_pg_num_target()) {
       int r = check_pg_num(pool, n, p.get_size(), p.get_crush_rule(), &ss);
       if (r) {
@@ -11216,6 +12200,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     int64_t pg_min = 0, pg_max = 0;
     p.opts.get(pool_opts_t::PG_NUM_MIN, &pg_min);
     p.opts.get(pool_opts_t::PG_NUM_MAX, &pg_max);
+    // 目标不能越过池级自动伸缩的上下限。
     if (pg_min && n < pg_min) {
       ss << "specified pg_num " << n
 	 << " < pg_num_min " << pg_min;
@@ -11241,6 +12226,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       // make pgp_num track pg_num if it already matches.  if it is set
       // differently, leave it different and let the user control it
       // manually.
+      // 原先两个目标同步时才让放置数量跟随新的 PG 目标。
       if (p.get_pg_num_target() == p.get_pgp_num_target()) {
 	p.set_pgp_num_target(n);
       }
@@ -11278,6 +12264,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       ss << "specified pgp_num " << n << " > pg_num " << p.get_pg_num();
       return -EINVAL;
     }
+    // 实际放置数量还不能超过合并后的待生效数量。
     if (n > (int)p.get_pg_num_pending()) {
       ss << "specified pgp_num " << n
 	 << " > pg_num_pending " << p.get_pg_num_pending();
@@ -11312,6 +12299,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       ss << "specified pgp_num must > 0, but you set to " << n;
       return -EINVAL;
     }
+    // 放置目标以 PG 目标为上限，允许实际进度暂时滞后。
     if (n > (int)p.get_pg_num_target()) {
       ss << "specified pgp_num " << n << " > pg_num " << p.get_pg_num_target();
       return -EINVAL;
@@ -11343,6 +12331,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       ss << cpp_strerror(id);
       return -ENOENT;
     }
+    // 规则正在删除时等下一版再按名称查找。
     if (crush_rule_removal_pending(val, id)) {
       return -EAGAIN;
     }
@@ -11359,6 +12348,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
          << pool_not_converted_doc;
       return -EINVAL;
     }
+    // 已跨区的池换规则时必须保持区数和各区放置约束。
     if (p.num_zones > 1 && p.peering_crush_bucket_barrier) {
       const char *zone_type =
         osdmap.crush->get_type_name(p.peering_crush_bucket_barrier);
@@ -11404,6 +12394,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     bool force = false;
     cmd_getval(cmdmap, "yes_i_really_mean_it", force);
 
+    // 改变池哈希策略可能重新分布数据，需要显式强制。
     if (!force) {
       ss << "are you SURE?  this will remap all placement groups in this pool,"
 	    " this triggers large data movement,"
@@ -11465,6 +12456,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       ss << "hit_set_fpp should be in the range 0..1";
       return -EINVAL;
     }
+    // 误判率只对布隆过滤器有意义。
     if (p.hit_set_params.get_type() != HitSet::TYPE_BLOOM) {
       ss << "hit set is not of type Bloom; invalid to set a false positive rate!";
       return -EINVAL;
@@ -11484,6 +12476,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       return -EINVAL;
     }
     stringstream err;
+    // 启用纠删码覆盖写前抽查当前放置设备的后端类型。
     if (!g_conf()->mon_debug_no_require_bluestore_for_ec_overwrites &&
 	!is_pool_currently_all_bluestore(pool, p, &err)) {
       ss << "pool must only be stored on bluestore for scrubbing to work: " << err.str();
@@ -11492,6 +12485,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     if (val == "true" || (interr.empty() && n == 1)) {
 	p.flags |= pg_pool_t::FLAG_EC_OVERWRITES;
     } else if (val == "false" || (interr.empty() && n == 0)) {
+      // 已开启覆盖写的池不能再通过该开关关闭。
       if ((p.flags & pg_pool_t::FLAG_EC_OVERWRITES) != 0) {
 	ss << "ec overwrites cannot be disabled once enabled";
 	return -EINVAL;
@@ -11518,6 +12512,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       return r.error().error;
     }
     maybe_enable_pool_split_ops(p, osdmap.require_osd_release);
+    // 首次开启优化改变分片处理方式，需要清理原临时映射。
     if (!was_enabled && p.allows_ecoptimizations()) {
       // Pools with allow_ec_optimizations set store pg_temp in a different
       // order to change the primary selection algorithm without breaking
@@ -11566,6 +12561,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       ss << "error parsing float '" << val << "': " << floaterr;
       return -EINVAL;
     }
+    // 脏数据阈值使用零到一的比例输入。
     if (f < 0 || f > 1.0) {
       ss << "value must be in the range 0..1";
       return -ERANGE;
@@ -11624,6 +12620,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       ss << "error parsing integer value '" << val << "': " << interr;
       return -EINVAL;
     }
+    // 搜索窗口不能超过保留的命中集合数。
     if (n > p.hit_set_count || n < 0) {
       ss << "value out of range,valid range is 0 - hit_set_count";
       return -EINVAL;
@@ -11636,6 +12633,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     }
     p.min_write_recency_for_promote = n;
   } else if (var == "fast_read") {
+    // 复制池不能启用纠删码快速读取。
     if (p.is_replicated()) {
         ss << "fast read is not supported in replication pool";
         return -EINVAL;
@@ -11648,6 +12646,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       ss << "expecting value 'true', 'false', '0', or '1'";
       return -EINVAL;
     }
+  // 区数和每区副本数分别交给专门的布局检查路径。
   } else if (var == "num_zones") {
     int r = prepare_command_pool_set_num_zones(
         cmdmap, pool, poolstr, n, val, interr, p, ss);
@@ -11663,6 +12662,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     }
   } else if (pool_opts_t::is_opt_name(var)) {
     bool unset = val == "unset";
+    // 压缩模式与算法分别解析，取消继承覆盖时无需指定新实现。
     if (var == "compression_mode") {
       if (!unset) {
         auto cmode = Compressor::get_comp_mode_type(val);
@@ -11684,11 +12684,13 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
         ss << "error parsing float value '" << val << "': " << floaterr;
         return -EINVAL;
       }
+      // 压缩所需比例按零到一检查，超出范围不能写入。
       if (f < 0 || f > 1) {
         ss << "compression_required_ratio is out of range (0-1): '" << val << "'";
 	return -EINVAL;
       }
     } else if (var == "csum_type") {
+      // 校验算法名先转换为内部编号，再交给整数选项写入路径。
       auto t = unset ? 0 : Checksummer::get_csum_string_type(val);
       if (t < 0 ) {
         ss << "unrecognized csum_type '" << val << "'";
@@ -11718,12 +12720,14 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
         ss << "error parsing unit value '" << val << "': " << interr;
         return -EINVAL;
       }
+      // 目标字节数要求设备版本已支持相应池选项。
       if (osdmap.require_osd_release < ceph_release_t::nautilus) {
         ss << "must set require_osd_release to nautilus or "
            << "later before setting target_size_bytes";
         return -EINVAL;
       }
     } else if (var == "target_size_ratio") {
+      // 目标容量比例允许为零以取消设置，负数无效。
       if (f < 0.0) {
 	ss << "target_size_ratio cannot be negative";
 	return -EINVAL;
@@ -11733,6 +12737,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
         ss << "error parsing int value '" << val << "': " << interr;
         return -EINVAL;
       }
+      // 新下限不能高于当前目标，否则目标立即越界。
       if (n > (int)p.get_pg_num_target()) {
 	ss << "specified pg_num_min " << n
 	   << " > pg_num " << p.get_pg_num_target();
@@ -11743,6 +12748,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
         ss << "error parsing int value '" << val << "': " << interr;
         return -EINVAL;
       }
+      // 上限为零表示取消限制，非零时必须覆盖当前目标。
       if (n && n < (int)p.get_pg_num_target()) {
 	ss << "specified pg_num_max " << n
 	   << " < pg_num " << p.get_pg_num_target();
@@ -11754,6 +12760,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
         return -EINVAL;
       }
       if (!g_conf()->debug_allow_any_pool_priority) {
+        // 正常配置下恢复优先级必须落在池调度器支持的范围内。
         if (n > OSD_POOL_PRIORITY_MAX || n < OSD_POOL_PRIORITY_MIN) {
           ss << "pool recovery_priority must be between " << OSD_POOL_PRIORITY_MIN
 	     << " and " << OSD_POOL_PRIORITY_MAX;
@@ -11771,12 +12778,14 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
 	return -EINVAL;
       }
       // Current base tier in dedup does not support ec pool 
+      // 纠删码池不能在此设置去重层。
       if (p.is_erasure()) {
 	ss << "pool '" << poolstr
 	   << "' is an ec pool, which cannot be a base tier";
 	return -ENOTSUP;
       }
       int64_t lowtierpool_id = osdmap.lookup_pg_pool_name(val);
+      // 用名称解析去重目标池，未找到时不能保存无效编号。
       if (lowtierpool_id < 0) {
 	ss << "unrecognized pool '" << val << "'";
 	return -ENOENT;
@@ -11805,6 +12814,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
         ss << "error parsing int value '" << val << "': " << interr;
         return -EINVAL;
       }
+      // 读取比例按百分数输入，取值范围与压缩比例不同。
       if (n < 0 || n > 100) {
         ss << "read_ratio must be between 0 and 100";
         return -ERANGE;
@@ -11812,8 +12822,10 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     }
 
     pool_opts_t::opt_desc_t desc = pool_opts_t::get_opt_desc(var);
+    // 按选项声明的存储类型解析，不能仅凭输入字符串推断类型。
     switch (desc.type) {
     case pool_opts_t::STR:
+      // 字符串选项通过显式取消恢复继承值。
       if (unset) {
 	p.opts.unset(desc.key);
       } else {
@@ -11825,6 +12837,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
 	ss << "error parsing integer value '" << val << "': " << interr;
 	return -EINVAL;
       }
+      // 这里整数选项的零值表示删除覆盖。
       if (n == 0) {
 	p.opts.unset(desc.key);
       } else {
@@ -11836,6 +12849,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
 	ss << "error parsing floating point value '" << val << "': " << floaterr;
 	return -EINVAL;
       }
+      // 浮点选项同样用零撤销池级设置。
       if (f == 0) {
 	p.opts.unset(desc.key);
       } else {
@@ -11854,8 +12868,10 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
   } else {
     ss << "unset pool " << pool << " " << var;
   }
+  // 校验成功后再以候选版本标记池变化。
   p.last_change = pending_inc.epoch;
   pending_inc.new_pools[pool] = p;
+  // 需要同时修改监视器映射时请求立即提案。
   if (pending_inc.change_stretch_mode) {
     // Commit the pool and MonMap transitions in the same Paxos proposal.
     need_immediate_propose = true;
@@ -11863,6 +12879,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
   return 0;
 }
 
+// 以写入模式调用应用元数据的共用校验和修改逻辑。
 int OSDMonitor::prepare_command_pool_application(const string &prefix,
                                                  const cmdmap_t& cmdmap,
                                                  stringstream& ss)
@@ -11870,6 +12887,7 @@ int OSDMonitor::prepare_command_pool_application(const string &prefix,
   return _command_pool_application(prefix, cmdmap, ss, nullptr, true);
 }
 
+// 集群统一跨站点模式下禁止单独切换某个池的旧式布局。
 static bool refuse_in_stretch_mode(bool stretch_mode_enabled,
                                    const string& command,
                                    stringstream& ss)
@@ -11882,6 +12900,7 @@ static bool refuse_in_stretch_mode(bool stretch_mode_enabled,
   return false;
 }
 
+// 为独立跨区复制池校验故障域、规则和对等协商门槛。
 int OSDMonitor::prepare_command_pool_stretch_set(const cmdmap_t& cmdmap,
                                                     stringstream& ss)
 {
@@ -11930,6 +12949,7 @@ int OSDMonitor::prepare_command_pool_stretch_set(const cmdmap_t& cmdmap,
     if (bucket_barrier < 0) {
       ss << "peering_crush_bucket_barrier " << bucket_barrier_str << " does not exist";
       return -EINVAL;
+    // 屏障必须能区分设备之上的桶层级。
     } else if (bucket_barrier == 0) {
       ss << "peering_crush_bucket_barrier " << bucket_barrier_str << " is not a bucket type";
       return -EINVAL;
@@ -11946,6 +12966,7 @@ int OSDMonitor::prepare_command_pool_stretch_set(const cmdmap_t& cmdmap,
     ss << "crush rule " << crush_rule_str << " does not exist";
     return -ENOENT;
   }
+  // 规则即将失效时等提交后再复核。
   if (crush_rule_removal_pending(crush_rule_str, crush_rule)) {
     return -EAGAIN;
   }
@@ -11976,6 +12997,7 @@ int OSDMonitor::prepare_command_pool_stretch_set(const cmdmap_t& cmdmap,
   }
 
   // Validate that peering_crush_bucket_count doesn't exceed the actual number of zones
+  // 对等协商要求的桶数不能超过规则实际覆盖的区数。
   if (bucket_count > num_zones) {
     ss << "peering_crush_bucket_count (" << bucket_count
        << ") cannot exceed the number of " << bucket_barrier_str
@@ -11996,6 +13018,7 @@ int OSDMonitor::prepare_command_pool_stretch_set(const cmdmap_t& cmdmap,
   // Reject simultaneous use of --size and --replica
   bool replica_provided = cmdmap.count("replica") > 0;
   bool size_provided = cmdmap.count("size") > 0;
+  // 每区副本数与总大小只能选择一种输入口径。
   if (replica_provided && size_provided) {
     ss << "cannot specify both 'size' and 'replica' parameters; "
        << "use 'replica' for stretch pools (size will be calculated as num_zones * replica)";
@@ -12045,6 +13068,7 @@ int OSDMonitor::prepare_command_pool_stretch_set(const cmdmap_t& cmdmap,
   return 0;
 }
 
+// 解除独立池的跨区设置，同时验证替代规则和单区大小。
 int OSDMonitor::prepare_command_pool_stretch_unset(const cmdmap_t& cmdmap,
                                                     stringstream& ss)
 {
@@ -12071,6 +13095,7 @@ int OSDMonitor::prepare_command_pool_stretch_unset(const cmdmap_t& cmdmap,
     p = pending_inc.new_pools[pool];
   
   // check if pool is a stretch pool
+  // 已是普通池时无需执行重复转换。
   if (!p.is_stretch_pool()) {
     ss << "pool " << pool_name << " is not a stretch pool";
     return -ENOENT;
@@ -12135,6 +13160,7 @@ int OSDMonitor::prepare_command_pool_stretch_unset(const cmdmap_t& cmdmap,
     return -EINVAL;
   }
 
+  // 纠删码退出跨区时还要验证单区能否容纳原编码布局。
   if (p.is_erasure()) {
     ErasureCodeInterfaceRef erasure_code;
     int r = get_erasure_code(p.erasure_code_profile, &erasure_code, &ss);
@@ -12170,6 +13196,7 @@ int OSDMonitor::prepare_command_pool_stretch_unset(const cmdmap_t& cmdmap,
   return 0;
 }
 
+// 预处理只判断应用命令是否会改变池，不向增量写入。
 int OSDMonitor::preprocess_command_pool_application(const string &prefix,
                                                     const cmdmap_t& cmdmap,
                                                     stringstream& ss,
@@ -12185,6 +13212,7 @@ int OSDMonitor::preprocess_command_pool_application(const string &prefix,
  * commands, and determining whether it was a modification or a no-op.
  * In prepare mode we're actually updating the pending state.
  */
+// 预检查和正式修改共用应用名称、授权确认及元数据上限检查。
 int OSDMonitor::_command_pool_application(const string &prefix,
                                           const cmdmap_t& cmdmap,
                                           stringstream& ss,
@@ -12200,6 +13228,7 @@ int OSDMonitor::_command_pool_application(const string &prefix,
   }
 
   pg_pool_t p = *osdmap.get_pg_pool(pool);
+  // 写阶段要合并已有候选值，读阶段只看稳定图。
   if (preparing) {
     if (pending_inc.new_pools.count(pool)) {
       p = pending_inc.new_pools[pool];
@@ -12238,12 +13267,14 @@ int OSDMonitor::_command_pool_application(const string &prefix,
     bool force = false;
     cmd_getval(cmdmap, "yes_i_really_mean_it", force);
 
+    // 给已关联应用的池新增另一应用需要明确确认。
     if (!app_exists && !p.application_metadata.empty() && !force) {
       ss << "Are you SURE? Pool '" << pool_name << "' already has an enabled "
          << "application; pass --yes-i-really-mean-it to proceed anyway";
       return -EPERM;
     }
 
+    // 已登记应用的重复启用不占用新名额。
     if (!app_exists && p.application_metadata.size() >= MAX_POOL_APPLICATIONS) {
       ss << "too many enabled applications on pool '" << pool_name << "'; "
          << "max " << MAX_POOL_APPLICATIONS;
@@ -12265,6 +13296,7 @@ int OSDMonitor::_command_pool_application(const string &prefix,
     bool force = false;
     cmd_getval(cmdmap, "yes_i_really_mean_it", force);
 
+    // 取消应用会移除其元数据，需显式确认。
     if (!force) {
       ss << "Are you SURE? Disabling an application within a pool might result "
          << "in loss of application functionality; pass "
@@ -12302,6 +13334,7 @@ int OSDMonitor::_command_pool_application(const string &prefix,
     }
 
     auto &app_keys = p.application_metadata[app];
+    // 只有新增键才受键数上限约束，已有键仍可更新。
     if (app_keys.count(key) == 0 &&
         app_keys.size() >= MAX_POOL_APPLICATION_KEYS) {
       ss << "too many keys set for application '" << app << "' on pool '"
@@ -12349,6 +13382,7 @@ int OSDMonitor::_command_pool_application(const string &prefix,
     ceph_abort();
   }
 
+  // 只有写阶段才把变更写回候选池。
   if (preparing) {
     p.last_change = pending_inc.epoch;
     pending_inc.new_pools[pool] = p;
@@ -12356,6 +13390,7 @@ int OSDMonitor::_command_pool_application(const string &prefix,
 
   // Because we fell through this far, we didn't hit no-op cases,
   // so pool was definitely modified
+  // 前面的无变化分支已返回，到这里才向预检查报告需要更新。
   if (modified != nullptr) {
     *modified = true;
   }
@@ -12363,6 +13398,7 @@ int OSDMonitor::_command_pool_application(const string &prefix,
   return 0;
 }
 
+// 根据是否指定祖先决定从局部子树还是整个布局移除条目。
 int OSDMonitor::_prepare_command_osd_crush_remove(
     CrushWrapper &newcrush,
     int32_t id,
@@ -12381,12 +13417,14 @@ int OSDMonitor::_prepare_command_osd_crush_remove(
   return err;
 }
 
+// 将验证通过的删除结果编码为本轮完整布局。
 void OSDMonitor::do_osd_crush_remove(CrushWrapper& newcrush)
 {
   pending_inc.crush.clear();
   newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
 }
 
+// 先在候选布局上试删，失败时不覆盖原有编码。
 int OSDMonitor::prepare_command_osd_crush_remove(
     CrushWrapper &newcrush,
     int32_t id,
@@ -12407,12 +13445,14 @@ int OSDMonitor::prepare_command_osd_crush_remove(
   return 0;
 }
 
+// 只允许移除离线设备，并同时清除标识和元数据。
 int OSDMonitor::prepare_command_osd_remove(int32_t id)
 {
   if (osdmap.is_up(id)) {
     return -EBUSY;
   }
 
+  // 以原状态作为异或掩码，应用后原有状态位全部清零。
   pending_inc.new_state[id] = osdmap.get_state(id);
   pending_inc.new_uuid[id] = uuid_d();
   pending_metadata_rm.insert(id);
@@ -12421,12 +13461,14 @@ int OSDMonitor::prepare_command_osd_remove(int32_t id)
   return 0;
 }
 
+// 优先复用空洞，通过输出参数返回复用编号，返回值另指新增槽位。
 int32_t OSDMonitor::_allocate_osd_id(int32_t* existing_id)
 {
   ceph_assert(existing_id);
   *existing_id = -1;
 
   for (int32_t i = 0; i < osdmap.get_max_osd(); ++i) {
+    // 稳定图中空闲的编号也可能已被本轮启动或创建预占。
     if (!osdmap.exists(i) &&
         pending_inc.new_up_client.count(i) == 0 &&
         (pending_inc.new_state.count(i) == 0 ||
@@ -12436,12 +13478,14 @@ int32_t OSDMonitor::_allocate_osd_id(int32_t* existing_id)
     }
   }
 
+  // 没有空洞时从候选编号上界继续扩展。
   if (pending_inc.new_max_osd < 0) {
     return osdmap.get_max_osd();
   }
   return pending_inc.new_max_osd;
 }
 
+// 为新设备确定编号，写入可选类别、状态位和持久标识。
 void OSDMonitor::do_osd_create(
     const int32_t id,
     const uuid_d& uuid,
@@ -12493,6 +13537,7 @@ void OSDMonitor::do_osd_create(
   }
 
 out:
+  // 指定设备类别时同步扩展 CRUSH 设备表。
   if (device_class.size()) {
     CrushWrapper newcrush = _get_pending_crush();
     if (newcrush.get_max_devices() < *new_id + 1) {
@@ -12520,6 +13565,7 @@ out:
   }
 
   dout(10) << __func__ << " using id " << *new_id << dendl;
+  // 编号上界是最大有效编号加一，不能因复用旧槽位而缩小。
   if (osdmap.get_max_osd() <= *new_id && pending_inc.new_max_osd <= *new_id) {
     pending_inc.new_max_osd = *new_id + 1;
   }
@@ -12532,6 +13578,7 @@ out:
     pending_inc.new_uuid[*new_id] = uuid;
 }
 
+// 区分创建请求的幂等重放、编号冲突和未提交的同标识操作。
 int OSDMonitor::validate_osd_create(
     const int32_t id,
     const uuid_d& uuid,
@@ -12568,6 +13615,7 @@ int OSDMonitor::validate_osd_create(
    */
 
   ceph_assert(!uuid.is_zero());
+  // 标识仅在候选图中出现时等该轮完成后重试。
   if (pending_inc.identify_osd(uuid) >= 0) {
     // osd is about to exist
     return -EAGAIN;
@@ -12576,6 +13624,7 @@ int OSDMonitor::validate_osd_create(
   int32_t i = osdmap.identify_osd(uuid);
   if (i >= 0) {
     // osd already exists
+    // 已绑定其他编号的标识不能用来创建指定编号。
     if (id >= 0 && i != id) {
       ss << "uuid " << uuid << " already in use for different id " << i;
       return -EEXIST;
@@ -12588,6 +13637,7 @@ int OSDMonitor::validate_osd_create(
   }
   // i < 0
   if (id >= 0) {
+    // 同一编号正在变更时不凭旧图判断它可用。
     if (pending_inc.new_state.count(id)) {
       // osd is about to exist
       return -EAGAIN;
@@ -12603,6 +13653,7 @@ int OSDMonitor::validate_osd_create(
   return 0;
 }
 
+// 旧创建接口校验设备身份后复用底层编号分配逻辑。
 int OSDMonitor::prepare_command_osd_create(
     const int32_t id,
     const uuid_d& uuid,
@@ -12624,6 +13675,7 @@ int OSDMonitor::prepare_command_osd_create(
   return validate_osd_create(id, uuid, true, existing_id, ss);
 }
 
+// 协调设备编号、认证实体和可选加密元数据的创建。
 int OSDMonitor::prepare_command_osd_new(
     MonOpRequestRef op,
     const cmdmap_t& cmdmap,
@@ -12687,6 +13739,7 @@ int OSDMonitor::prepare_command_osd_new(
                                 &existing_id, ss);
 
   bool may_be_idempotent = false;
+  // 已有设备先标记为可能幂等，仍要核对附带参数。
   if (err == EEXIST) {
     // this is idempotent from the osdmon's point-of-view
     may_be_idempotent = true;
@@ -12721,6 +13774,7 @@ int OSDMonitor::prepare_command_osd_new(
         id = existing_id;
       }
       dout(10) << __func__ << " found id " << id << " to use" << dendl;
+    // 已销毁编号允许重新绑定设备，后续需要翻转销毁位。
     } else if (id >= 0 && osdmap.is_destroyed(id)) {
       dout(10) << __func__ << " recreating osd." << id << dendl;
     } else {
@@ -12736,6 +13790,7 @@ int OSDMonitor::prepare_command_osd_new(
 
   dout(10) << __func__ << " id " << id << " uuid " << uuid << dendl;
 
+  // 无附加参数的同标识重放可以直接返回原编号。
   if (may_be_idempotent && params.empty()) {
     // nothing to do, really.
     dout(10) << __func__ << " idempotent and no params -- no op." << dendl;
@@ -12782,6 +13837,7 @@ int OSDMonitor::prepare_command_osd_new(
       has_lockbox = true;
       lockbox_secret = params.at("cephx_lockbox_secret");
       dmcrypt_key = params.at("dmcrypt_key");
+    // 锁箱和磁盘加密材料必须成对提供。
     } else if (!has_lockbox_secret != !has_dmcrypt_key) {
       ss << "requires both a cephx lockbox secret and a dm-crypt key.";
       return -EINVAL;
@@ -12820,6 +13876,7 @@ int OSDMonitor::prepare_command_osd_new(
   ceph_assert(!has_secrets || !cephx_secret.empty());
   ceph_assert(!has_lockbox || !lockbox_secret.empty());
 
+  // 相关服务都确认一致后，幂等请求才可跳过写入。
   if (may_be_idempotent) {
     // we have nothing to do for either the osdmon or the authmon,
     // and we have no lockbox - so the config key service will not be
@@ -12839,6 +13896,7 @@ int OSDMonitor::prepare_command_osd_new(
   ceph_assert(!may_be_idempotent);
 
   // perform updates.
+  // 完成所有前置校验后再向各服务加入变更。
   if (has_secrets) {
     ceph_assert(!cephx_secret.empty());
     ceph_assert((lockbox_secret.empty() && dmcrypt_key.empty()) ||
@@ -12855,6 +13913,7 @@ int OSDMonitor::prepare_command_osd_new(
     }
   }
 
+  // 复用已销毁设备的槽位时撤销销毁状态并绑定新标识。
   if (is_recreate_destroyed) {
     ceph_assert(id >= 0);
     ceph_assert(osdmap.is_destroyed(id));
@@ -12862,6 +13921,7 @@ int OSDMonitor::prepare_command_osd_new(
     if ((osdmap.get_state(id) & CEPH_OSD_NEW) == 0) {
       pending_inc.new_state[id] |= CEPH_OSD_NEW;
     }
+    // 旧图残留的在线位也要翻转掉，等待真实启动。
     if (osdmap.get_state(id) & CEPH_OSD_UP) {
       // due to http://tracker.ceph.com/issues/20751 some clusters may
       // have UP set for non-existent OSDs; make sure it is cleared
@@ -12888,6 +13948,7 @@ int OSDMonitor::prepare_command_osd_new(
   return 0;
 }
 
+// 解析写命令并取得有效会话，再进入具体变更分派。
 bool OSDMonitor::prepare_command(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -12910,6 +13971,7 @@ bool OSDMonitor::prepare_command(MonOpRequestRef op)
   return prepare_command_impl(op, cmdmap);
 }
 
+// 批量权重命令先解析并校验全部设备及数值类型。
 static int parse_reweights(CephContext *cct,
 			   const cmdmap_t& cmdmap,
 			   const OSDMap& osdmap,
@@ -12946,6 +14008,7 @@ static int parse_reweights(CephContext *cct,
   return 0;
 }
 
+// 销毁设备时保留编号，协调撤销认证数据并清空设备标识。
 int OSDMonitor::prepare_command_osd_destroy(
     MonOpRequestRef op,
     int32_t id,
@@ -13000,6 +14063,7 @@ int OSDMonitor::prepare_command_osd_destroy(
     idempotent_cks = true;
   }
 
+  // 需要改认证或键值数据时分别等对应服务可写，回调重新分派。
   if (!idempotent_auth && !authmon->is_writeable()) {
     authmon->wait_for_writeable(op, new C_RetryMessage(this, op));
     return -EAGAIN;
@@ -13009,6 +14073,7 @@ int OSDMonitor::prepare_command_osd_destroy(
     return -EAGAIN;
   }
 
+  // 已经完成清理的服务无需重复写入。
   if (!idempotent_auth) {
     authmon->do_osd_destroy(cephx_entity, lockbox_entity);
   }
@@ -13016,6 +14081,7 @@ int OSDMonitor::prepare_command_osd_destroy(
     kvmon->do_osd_destroy(id, uuid);
   }
 
+  // 这里只暂存销毁变化，合并提案由上层统一发起。
   pending_inc.new_state[id] = CEPH_OSD_DESTROYED;
   pending_inc.new_uuid[id] = uuid_d();
 
@@ -13027,6 +14093,7 @@ int OSDMonitor::prepare_command_osd_destroy(
   return 0;
 }
 
+// 彻底移除还需删除 CRUSH 条目和映射中的设备槽位。
 int OSDMonitor::prepare_command_osd_purge(
     MonOpRequestRef op,
     int32_t id,
@@ -13086,6 +14153,7 @@ int OSDMonitor::prepare_command_osd_purge(
   }
   ceph_assert(0 == err);
 
+  // 设备已不存在且没有其他清理工作时向上报告幂等缺失。
   if (may_be_idempotent && !osdmap.exists(id)) {
     dout(10) << __func__ << " osd." << id << " does not exist and "
              << "we are idempotent." << dendl;
@@ -13096,10 +14164,12 @@ int OSDMonitor::prepare_command_osd_purge(
   // we should not be busy, as we should have made sure this id is not up.
   ceph_assert(0 == err);
 
+  // 设备状态删除成功后才把布局删除结果合入增量。
   do_osd_crush_remove(newcrush);
   return 0;
 }
 
+// 从命令解析 PG 标识，拒绝格式错误或在当前图不存在的目标。
 int OSDMonitor::parse_pgid(const cmdmap_t& cmdmap, stringstream &ss,
                            /* out */ pg_t &pgid, std::optional<string> pgids) {
   string pgidstr;
@@ -13121,17 +14191,21 @@ int OSDMonitor::parse_pgid(const cmdmap_t& cmdmap, stringstream &ss,
   return 0;
 }
 
+// 将命令转换为候选映射变更，区分直接答复、提交后答复和提交后重试。
 bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 				      const cmdmap_t& cmdmap)
 {
   op->mark_osdmon_event(__func__);
+  // 记录正在准备的请求，使辅助函数能登记跨提案创建的资源。
   preparing_op = op;
+  // 任一提前返回都要解除当前请求引用，避免把后续资源记到旧命令。
   auto clear_preparing_op = make_scope_guard([this] { preparing_op.reset(); });
   auto m = op->get_req<MMonCommand>();
   stringstream ss;
   string rs;
   bufferlist rdata;
   int err = 0;
+  // 分别跟踪源池改名和更晚阶段的增量快照，供失败与重试回退。
   int64_t migrate_pool_id = -1;
   std::optional<OSDMap::Incremental> migrate_undo;
 
@@ -13144,6 +14218,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
   int64_t osdid = 0;
   string osd_name;
   bool osdid_present = false;
+  // 这些 PG 命令的编号参数不是单个设备号，需留给各自解析。
   if (prefix != "osd pg-temp" &&
       prefix != "osd pg-upmap" &&
       prefix != "osd pg-upmap-items") {  // avoid commands with non-int id arg
@@ -13187,6 +14262,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
  
   if (prefix == "osd setcrushmap" ||
       (prefix == "osd crush set" && !osdid_present)) {
+    // 整图替换会覆盖局部修改，先等待已有 CRUSH 更新提交。
     if (pending_inc.crush.length()) {
       dout(10) << __func__ << " waiting for pending crush update " << dendl;
       goto wait;
@@ -13196,6 +14272,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     CrushWrapper crush;
     try {
       auto bl = data.cbegin();
+      // 从命令载荷解码独立布局，解析失败时保留原图。
       crush.decode(bl);
     }
     catch (const std::exception &e) {
@@ -13206,6 +14283,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
   
     int64_t prior_version = 0;
     if (cmd_getval(cmdmap, "prior_version", prior_version)) {
+      // 允许前一版请求重发，但需比较相同特性下的编码内容。
       if (prior_version == osdmap.get_crush_version() - 1) {
 	// see if we are a resend of the last update.  this is imperfect
 	// (multiple racing updaters may not both get reliable success)
@@ -13222,6 +14300,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	  goto reply_no_propose;
 	}
       }
+      // 其他过期写入不能覆盖已经改变的布局。
       if (prior_version != osdmap.get_crush_version()) {
 	err = -EPERM;
 	ss << "prior_version " << prior_version << " != crush version "
@@ -13230,6 +14309,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       }
     }
 
+    // 检查新布局引入的特性是否突破集群兼容要求。
     if (!validate_crush_against_features(&crush, ss)) {
       err = -EINVAL;
       goto reply_no_propose;
@@ -13263,6 +14343,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
                << duration << ", result: " << ess.str() << dendl;
     }
 
+    // 全部检查通过后才接管本轮 CRUSH 内容。
     pending_inc.crush = data;
     ss << osdmap.get_crush_version() + 1;
     goto update;
@@ -13277,6 +14358,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	newcrush.bucket_set_alg(bid, CRUSH_BUCKET_STRAW2);
       }
     }
+    // 桶算法转换可能提高兼容门槛，编码前复核新图。
     if (!validate_crush_against_features(&newcrush, ss)) {
       err = -EINVAL;
       goto reply_no_propose;
@@ -13341,6 +14423,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         dout(5) << action << " crush item id " << osd << " name '" << name
                 << "' device_class '" << device_class << "'"
                 << dendl;
+        // 按设备更新类别，先在副本中累积成功项。
         err = newcrush.update_device_class(osd, device_class, name, &ss);
         if (err < 0) {
           goto reply_no_propose;
@@ -13361,6 +14444,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
     ss << "set osd(s) " << updated << " to class '" << device_class << "'";
     getline(ss, rs);
+    // 将类别变更的命令回执交给提交回调。
     wait_for_commit(
       op,
       new Monitor::C_Command(mon,op, 0, rs, get_last_committed() + 1));
@@ -13407,6 +14491,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         // in case the device is misclassified and user wants
         // to overridely reset...
 
+        // 解除设备的类别关联，保留其常规放置条目。
         err = newcrush.remove_device_class(cct, osd, &ss);
         if (err < 0) {
           // ss has reason for failure
@@ -13436,6 +14521,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       err = -EPERM;
       goto reply_no_propose;
     }
+    // 没有待提交布局时才能直接以稳定图判断类别创建是否重复。
     if (!_have_pending_crush() &&
         _get_stable_crush().class_exists(device_class)) {
       ss << "class '" << device_class << "' already exists";
@@ -13471,12 +14557,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
      }
 
      CrushWrapper newcrush = _get_pending_crush();
+     // 稳定图仍有而候选图已无的类别正在被删除。
      if (!newcrush.class_exists(device_class)) {
        err = 0; // make command idempotent
        goto wait;
      }
      int class_id = newcrush.get_class_id(device_class);
      stringstream ts;
+     // 删除类别前先检查是否仍有规则依赖它。
      if (newcrush.class_is_in_use(class_id, &ts)) {
        err = -EBUSY;
        ss << "class '" << device_class << "' " << ts.str();
@@ -13486,6 +14574,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
      // check if class is used by any erasure-code-profiles
      mempool::osdmap::map<string,map<string,string>> old_ec_profiles =
        osdmap.get_erasure_code_profiles();
+     // 把候选配置与稳定配置合并检查，防止删除仍被纠删码放置参数引用的类别。
      auto ec_profiles = pending_inc.get_erasure_code_profiles();
 #ifdef HAVE_STDLIB_MAP_SPLICING
      ec_profiles.merge(old_ec_profiles);
@@ -13494,6 +14583,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
                         make_move_iterator(end(old_ec_profiles)));
 #endif
      list<string> referenced_by;
+     // 遍历合并后的配置，查找仍限制到该设备类别的放置参数。
      for (auto &i: ec_profiles) {
        for (auto &j: i.second) {
          if ("crush-device-class" == j.first && device_class == j.second) {
@@ -13509,6 +14599,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
      }
 
      set<int> osds;
+     // 枚举仍属该类别的设备，逐一解除关联。
      newcrush.get_devices_by_class(device_class, &osds);
      for (auto& p: osds) {
        err = newcrush.remove_device_class(cct, p, &ss);
@@ -13518,6 +14609,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
        }
      }
 
+     // 空类别没有设备可逐一解绑，需要显式移除类别名称。
      if (osds.empty()) {
        // empty class, remove directly
        err = newcrush.remove_class_name(device_class);
@@ -13545,6 +14637,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
 
     CrushWrapper newcrush = _get_pending_crush();
+    // 旧名已消失且新名存在时按改名重放处理。
     if (!newcrush.class_exists(srcname) && newcrush.class_exists(dstname)) {
       // suppose this is a replay and return success
       // so command is idempotent
@@ -13553,6 +14646,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
 
+    // 在候选布局上执行类别改名，失败不替换增量。
     err = newcrush.rename_class(srcname, dstname);
     if (err < 0) {
       ss << "fail to rename '" << srcname << "' to '" << dstname << "' : "
@@ -13596,12 +14690,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       err = -EINVAL;
       goto reply_no_propose;
     }
+    // 零层级表示叶子设备，不能作为新桶类型。
     if (type == 0) {
       ss << "type '" << typestr << "' is for devices, not buckets";
       err = -EINVAL;
       goto reply_no_propose;
     }
     int bucketno;
+    // 创建桶时先取得编号，再登记用户指定的名称。
     err = newcrush.add_bucket(0, 0,
 			      CRUSH_HASH_DEFAULT, type, 0, NULL,
 			      NULL, &bucketno);
@@ -13616,6 +14712,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
 
     if (!loc.empty()) {
+      // 仅在尚未处于指定位置时移动桶。
       if (!newcrush.check_item_loc(cct, bucketno, loc,
           (int *)NULL)) {
         err = newcrush.move_bucket(cct, bucketno, loc);
@@ -13644,6 +14741,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     cmd_getval(cmdmap, "srcname", srcname);
     cmd_getval(cmdmap, "dstname", dstname);
 
+    // 根据改名结果区分已完成的重放和真正的名称冲突。
     err = crush_rename_bucket(srcname, dstname, &ss);
     if (err) {
       // equivalent to success for idempotency
@@ -13656,6 +14754,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
   } else if (prefix == "osd crush weight-set create" ||
 	     prefix == "osd crush weight-set create-compat") {
+    // 等待已有布局修改完成后再为当前层次结构建立权重集。
     if (_have_pending_crush()) {
       dout(10) << " first waiting for pending crush changes to commit" << dendl;
       goto wait;
@@ -13663,12 +14762,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     CrushWrapper newcrush = _get_pending_crush();
     int64_t pool;
     int positions;
+    // 位置权重依赖新版桶算法，混用旧桶时不能创建。
     if (newcrush.has_non_straw2_buckets()) {
       ss << "crush map contains one or more bucket(s) that are not straw2";
       err = -EPERM;
       goto reply_no_propose;
     }
     if (prefix == "osd crush weight-set create") {
+      // 池专用权重集还要求最低客户端版本能识别它。
       if (osdmap.require_min_compat_client != ceph_release_t::unknown &&
 	  osdmap.require_min_compat_client < ceph_release_t::luminous) {
 	ss << "require_min_compat_client "
@@ -13688,6 +14789,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	goto reply_no_propose;
       }
       cmd_getval(cmdmap, "mode", mode);
+      // 统一权重与按副本位置分配权重使用不同的向量长度。
       if (mode != "flat" && mode != "positional") {
 	ss << "unrecognized weight-set mode '" << mode << "'";
 	err = -EINVAL;
@@ -13698,6 +14800,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       pool = CrushWrapper::DEFAULT_CHOOSE_ARGS;
       positions = 1;
     }
+    // 为池的放置位置分配独立权重参数。
     if (!newcrush.create_choose_args(pool, positions)) {
       if (pool == CrushWrapper::DEFAULT_CHOOSE_ARGS) {
         ss << "compat weight-set already created";
@@ -13727,7 +14830,9 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     } else {
       pool = CrushWrapper::DEFAULT_CHOOSE_ARGS;
     }
+    // 删除对应池或兼容权重集的选择参数。
     newcrush.rm_choose_args(pool);
+    // 将删除权重集后的布局重新编码进增量。
     pending_inc.crush.clear();
     newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
     goto update;
@@ -13748,6 +14853,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	err = -ENOENT;
 	goto reply_no_propose;
       }
+      // 调权之前必须已经建好该池的权重集。
       if (!newcrush.have_choose_args(pool)) {
 	ss << "no weight-set for pool '" << poolname << "'";
 	err = -ENOENT;
@@ -13755,6 +14861,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       }
       auto arg_map = newcrush.choose_args_get(pool);
       int positions = newcrush.get_choose_args_positions(arg_map);
+      // 每个放置位置都需要一个权重值，数量不匹配时拒绝整次修改。
       if (weight.size() != (size_t)positions) {
          ss << "must specify exact " << positions << " weight values";
          err = -EINVAL;
@@ -13773,6 +14880,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       err = -ENOENT;
       goto reply_no_propose;
     }
+    // 只改选定权重集中的条目，保留普通 CRUSH 权重。
     err = newcrush.choose_args_adjust_item_weightf(
       cct,
       newcrush.choose_args_get(pool),
@@ -13792,6 +14900,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     // osd crush set <OsdName> <weight> <loc1> [<loc2> ...]
     // osd crush add <OsdName> <weight> <loc1> [<loc2> ...]
 
+    // 设备必须已在稳定图登记，不能仅凭布局命令创建编号。
     if (!osdmap.exists(osdid)) {
       err = -ENOENT;
       ss << osd_name
@@ -13828,6 +14937,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     CrushWrapper newcrush = _get_pending_crush();
 
     string action;
+    // 已在相应位置的条目走更新路径，缺少的条目再插入。
     if (prefix == "osd crush set" ||
         newcrush.check_item_loc(cct, osdid, loc, (int *)NULL)) {
       action = "set";
@@ -13853,6 +14963,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     ss << action << " item id " << osdid << " name '" << osd_name << "' weight "
        << weight << " at location " << loc << " to crush map";
     getline(ss, rs);
+    // 只有布局变更提交后才向命令方报告成功。
     wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 						      get_last_committed() + 1));
     return true;
@@ -13887,6 +14998,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 
       CrushWrapper newcrush = _get_pending_crush();
 
+      // 在候选图中同时处理首次加入和已有设备位置变更。
       err = newcrush.create_or_move_item(cct, osdid, weight, osd_name, loc,
 					 g_conf()->osd_crush_update_weight_set);
       if (err == 0) {
@@ -13928,6 +15040,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       }
       int id = newcrush.get_item_id(name);
 
+      // 已位于目标位置时避免重复移动和重编码。
       if (!newcrush.check_item_loc(cct, id, loc, (int *)NULL)) {
 	if (id >= 0) {
 	  err = newcrush.create_or_move_item(
@@ -13972,6 +15085,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     int sid = newcrush.get_item_id(source);
     int did = newcrush.get_item_id(dest);
     int sparent;
+    // 源桶已有父节点时要求显式确认交换。
     if (newcrush.get_immediate_parent_id(sid, &sparent) == 0 && !force) {
       ss << "source item " << source << " is not an orphan bucket; pass --yes-i-really-mean-it to proceed anyway";
       err = -EPERM;
@@ -14033,6 +15147,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     } else {
       int id = newcrush.get_item_id(name);
+      // 目标位置缺少关联才增加链接，避免重复挂接。
       if (!newcrush.check_item_loc(cct, id, loc, (int *)NULL)) {
 	err = newcrush.link_bucket(cct, id, loc);
 	if (err >= 0) {
@@ -14080,6 +15195,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       int id = newcrush.get_item_id(name);
       int ancestor = 0;
 
+      // 解除链接和删除条目对其他父节点下的引用影响不同。
       bool unlink_only = prefix == "osd crush unlink";
       string ancestor_str;
       if (cmd_getval(cmdmap, "ancestor", ancestor_str)) {
@@ -14104,6 +15220,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       }
       if (err == 0) {
         if (!unlink_only)
+          // 清掉被移除节点的局部策略，避免编号复用时继承旧限制。
           pending_inc.new_crush_node_flags[id] = 0;
 	ss << "removed item id " << id << " name '" << name << "' from crush map";
 	getline(ss, rs);
@@ -14150,6 +15267,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
 
+    // 设备权重调整写入 CRUSH 布局，与映射中加入或移出的权重分开记录。
     err = newcrush.adjust_item_weightf(cct, id, w,
 				       g_conf()->osd_crush_update_weight_set);
     if (err < 0)
@@ -14188,6 +15306,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
 
+    // 将权重调整作用到选定子树内的设备。
     err = newcrush.adjust_subtree_weightf(cct, id, w,
 					  g_conf()->osd_crush_update_weight_set);
     if (err < 0)
@@ -14226,6 +15345,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
 
+    // 选择整套调优参数后按更新后的布局核对兼容性。
     if (!validate_crush_against_features(&newcrush, ss)) {
       err = -EINVAL;
       goto reply_no_propose;
@@ -14266,6 +15386,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
 
+    // 单独修改可调参数也可能改变必需的客户端特性。
     if (!validate_crush_against_features(&newcrush, ss)) {
       err = -EINVAL;
       goto reply_no_propose;
@@ -14307,6 +15428,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       ss << "rule " << name << " already exists";
       err = 0;
     } else {
+      // 从指定根和故障域生成规则，成功后才把布局编码到增量。
       int ruleno = newcrush.add_simple_rule(name, root, type, "", mode,
 					       pg_pool_t::TYPE_REPLICATED, &ss);
       if (ruleno < 0) {
@@ -14359,6 +15481,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     string name;
     cmd_getval(cmdmap, "name", name);
 
+    // 移除配置前检查本轮新池是否已经引用它。
     if (erasure_code_profile_in_use(pending_inc.new_pools, name, &ss))
       goto wait;
 
@@ -14373,6 +15496,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	pending_inc.old_erasure_code_profiles.push_back(name);
       } else {
 	dout(20) << "erasure code profile rm " << name << ": creation canceled" << dendl;
+	// 撤销同轮新增的配置，防止删除后又被增量重新加入。
 	pending_inc.new_erasure_code_profiles.erase(name);
       }
 
@@ -14396,6 +15520,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     cmd_getval(cmdmap, "force", force);
 
     map<string,string> profile_map;
+    // 将命令参数与默认配置合成插件可解析的键值表。
     err = parse_erasure_code_profile(profile, &profile_map, &ss);
     if (err)
       goto reply_no_propose;
@@ -14403,6 +15528,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	found != profile_map.end()) {
       const auto& failure_domain = found->second;
       int failure_domain_type = osdmap.crush->get_type_id(failure_domain);
+      // 指定的故障域必须能在当前布局中解析为层级编号。
       if (failure_domain_type < 0) {
 	ss << "erasure-code-profile " << profile_map
 	  << " contains an invalid failure-domain " << std::quoted(failure_domain);
@@ -14411,6 +15537,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       }
     }
 
+    // 缺少插件名无法规范化分片参数。
     if (profile_map.find("plugin") == profile_map.end()) {
       ss << "erasure-code-profile " << profile_map
       << " must contain a plugin entry" << std::endl;
@@ -14460,11 +15587,13 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 
     // a profile being added, or removed with its last pool, is decided once
     // the pending changes are committed
+    // 同名配置尚未稳定时延后复查，避免并发覆盖。
     if (pending_inc.has_erasure_code_profile(name) ||
         erasure_code_profile_removal_pending(name)) {
       dout(20) << "erasure code profile " << name << " try again" << dendl;
       goto wait;
     } else {
+      // 先按插件规范化，再与已有配置进行语义比较。
       err = normalize_profile(name, profile_map, force, &ss);
       if (err)
 	goto reply_no_propose;
@@ -14479,6 +15608,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	if (err)
 	  goto reply_no_propose;
 
+	// 两份配置规范化后相同时按幂等请求直接回复。
 	if (existing_profile_map == profile_map) {
 	  err = 0;
 	  goto reply_no_propose;
@@ -14502,6 +15632,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 
       dout(20) << "erasure code profile set " << name << "="
 	       << profile_map << dendl;
+      // 将规范化后的参数写入候选配置表。
       pending_inc.set_erasure_code_profile(name, profile_map);
     }
 
@@ -14511,6 +15642,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     return true;
 
   } else if (prefix == "osd crush rule create-erasure") {
+    // 先检查集群对纠删码放置规则所需特性的支持。
     err = check_cluster_features(CEPH_FEATURE_CRUSH_V2, ss);
     if (err == -EAGAIN)
       goto wait;
@@ -14525,6 +15657,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       profile = "default";
     if (profile == "default") {
       if (!osdmap.has_erasure_code_profile(profile)) {
+	// 规则生成依赖已提交的插件配置，候选配置尚不可直接使用。
 	if (pending_inc.has_erasure_code_profile(profile)) {
 	  dout(20) << "erasure code profile " << profile << " already pending" << dendl;
 	  goto wait;
@@ -14544,6 +15677,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	}
 	dout(20) << "erasure code profile set " << profile << "="
 		 << profile_map << dendl;
+	// 先补建默认配置，下一轮再依据它创建规则。
 	pending_inc.set_erasure_code_profile(profile, profile_map);
 	goto wait;
       }
@@ -14552,6 +15686,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     // the zone type of a rule over zones, as for a pool created with the
     // profile
     string zone_failure_domain;
+    // 跨区规则从配置和当前建池默认值确定放置参数。
     if (num_zones > 1) {
       auto params = load_pool_defaults(g_conf());
       params.pool_type = pg_pool_t::TYPE_ERASURE;
@@ -14561,6 +15696,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
     int rule;
     // std::nullopt: this rule inherits the profile's crush-device-class.
+    // 创建规则时区分已有规则、尚待提交的依赖和最终错误。
     err = crush_rule_create_erasure(name, num_zones, "", zone_failure_domain, "",
                                     std::nullopt, profile, &rule, &ss);
     if (err < 0) {
@@ -14591,6 +15727,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     string name;
     cmd_getval(cmdmap, "name", name);
 
+    // 稳定图中规则已不存在时无需重复删除。
     if (!osdmap.crush->rule_exists(name)) {
       ss << "rule " << name << " does not exist";
       err = 0;
@@ -14599,6 +15736,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 
     CrushWrapper newcrush = _get_pending_crush();
 
+    // 规则还在稳定图但候选图中已消失时先等上次删除完成。
     if (!newcrush.rule_exists(name)) {
       ss << "rule " << name << " does not exist";
       err = 0;
@@ -14609,6 +15747,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       // make sure it is not in use.
       // FIXME: this is ok in some situations, but let's not bother with that
       // complexity now.
+      // 仍被池引用的规则不能直接移除。
       if (osdmap.crush_rule_in_use(ruleno)) {
 	ss << "crush rule " << name << " (" << ruleno << ") is in use";
 	err = -EBUSY;
@@ -14645,6 +15784,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
 
     CrushWrapper newcrush = _get_pending_crush();
+    // 旧名不存在而新名已经可查时按重复改名处理。
     if (!newcrush.rule_exists(srcname) && newcrush.rule_exists(dstname)) {
       // srcname does not exist and dstname already exists
       // suppose this is a replay and return success
@@ -14654,6 +15794,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
 
+    // 规则名在候选布局上变更，只有成功才替换整图编码。
     err = newcrush.rename_rule(srcname, dstname, &ss);
     if (err < 0) {
       // ss has reason for failure
@@ -14699,6 +15840,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       }
     }
 
+    // 编号空间上界改变后，设备分配和遍历都以新上界为准。
     pending_inc.new_max_osd = newmax;
     ss << "set new max_osd = " << pending_inc.new_max_osd;
     getline(ss, rs);
@@ -14716,6 +15858,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       err = -EINVAL;
       goto reply_no_propose;
     }
+    // 三种容量门槛分别写入独立字段，未指定的门槛保持原值。
     if (prefix == "osd set-full-ratio")
       pending_inc.new_full_ratio = n;
     else if (prefix == "osd set-backfillfull-ratio")
@@ -14737,10 +15880,12 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
     OSDMap newmap;
+    // 用候选图试算最低客户端版本，涵盖同轮已经启用的布局特性。
     newmap.deepish_copy_from(osdmap);
     newmap.apply_incremental(pending_inc);
     newmap.require_min_compat_client = vno;
     auto mvno = newmap.get_min_compat_client();
+    // 请求的兼容下界不能低于实际映射格式要求。
     if (vno < mvno) {
       ss << "osdmap current utilizes features that require " << mvno
 	 << "; cannot set require_min_compat_client below that to " << vno;
@@ -14761,6 +15906,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
     bool sure = false;
     cmd_getval(cmdmap, "yes_i_really_mean_it", sure);
+    // 未显式确认时核对现有连接，避免启用其无法理解的协议。
     if (!sure) {
       FeatureMap m;
       mon.get_combined_feature_map(&m);
@@ -14777,6 +15923,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	}
 	for (auto& q : p->second) {
 	  uint64_t missing = ~q.first & features;
+	  // 按对端特性组合收集缺失位，任一不兼容组合都可能阻止升级。
 	  if (missing) {
 	    if (first) {
 	      ss << "cannot set require_min_compat_client to " << v << ": ";
@@ -14798,15 +15945,18 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	goto reply_no_propose;
       }
     }
+    // 跨过池迁移协议门槛时一并设置集群级迁移要求。
     if (vno >= OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT &&
         !osdmap.test_flag(CEPH_OSDMAP_REQUIRE_POOL_MIGRATION)) {
       // the flag outlives a backport's release name across an upgrade
+      // 将新要求合入已有标志，避免覆盖同轮其他全局开关。
       if (pending_inc.new_flags < 0) {
         pending_inc.new_flags = osdmap.get_flags();
       }
       pending_inc.new_flags |= CEPH_OSDMAP_REQUIRE_POOL_MIGRATION;
     }
     ss << "set require_min_compat_client to " << vno;
+    // 客户端最低版本在前置兼容检查通过后才写入。
     pending_inc.new_require_min_compat_client = vno;
     getline(ss, rs);
     wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
@@ -14827,10 +15977,12 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     // accumulate all requested flags so several can be set in a single
     // command; validate every key before changing anything
     int flags = 0;
+    // 先把所有名称解析成同一掩码，整批校验通过后才置位。
     for (const auto& key : keys) {
       if (int flag = osdmap_flag_from_name(key); flag) {
         flags |= flag;
       } else if (key == "pglog_hardlimit") {
+        // 集群没有在线设备时无法凭设备能力确认日志上限支持。
         if (!osdmap.get_num_up_osds() && !sure) {
           ss << "Not advisable to continue since no OSDs are up. Pass "
              << "--yes-i-really-mean-it if you really wish to continue.";
@@ -14870,6 +16022,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     vector<string> keys = osdmap_flag_keys(cmdmap);
 
     int flags = 0;
+    // 清位也先合并所有输入，未知键不能被当成空操作忽略。
     for (const auto& key : keys) {
       if (int flag = osdmap_flag_from_name(key); flag) {
         flags |= flag;
@@ -14898,6 +16051,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       err = -EINVAL;
       goto reply_no_propose;
     }
+    // 请求版本已经生效时无需重复执行升级转换。
     if (rel == osdmap.require_osd_release) {
       // idempotent
       err = 0;
@@ -14910,12 +16064,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       err = -EPERM;
       goto reply_no_propose;
     }
+    // 没有在线设备可供验证时要求明确确认升级。
     if (!osdmap.get_num_up_osds() && !sure) {
       ss << "Not advisable to continue since no OSDs are up. Pass "
 	 << "--yes-i-really-mean-it if you really wish to continue.";
       err = -EPERM;
       goto reply_no_propose;
     }
+    // 各目标发行版分别核验监视器必需特性与在线设备共同特性。
     if (rel == ceph_release_t::squid) {
       if (!mon.monmap->get_required_features().contains_all(
 	    ceph::features::mon::FEATURE_SQUID)) {
@@ -14973,11 +16129,13 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       err = -EPERM;
       goto reply_no_propose;
     }
+    // 最低设备版本只能向前推进，降低它不会撤销已经完成的格式转换。
     if (rel < osdmap.require_osd_release) {
       ss << "require_osd_release cannot be lowered once it has been set";
       err = -EPERM;
       goto reply_no_propose;
     }
+    // 结合目标版本及即将启用的分区语义检验在线设备能否继续加入。
     if (auto why = why_osd_cannot_join(
           osdmap.get_up_osd_features(), rel,
           num_zones_supported() || rel >= NUM_ZONES_RELEASE);
@@ -14987,9 +16145,11 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
     // an OSD that boots in the pending update would escape this check
+    // 本轮有启动中的设备时先提交，下一轮才能检查它实际声明的能力。
     if (!pending_inc.new_up_client.empty()) {
       goto wait;
     }
+    // 跨过分区门槛时同步调整新池默认参数和默认纠删码配置。
     if (rel >= NUM_ZONES_RELEASE && !num_zones_supported()) {
       const auto defaults = stretch_mode_defaults_at_commit(
         osdmap.stretch_mode_enabled, *osdmap.crush, osdmap.stretch_mode_bucket,
@@ -14999,6 +16159,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
                {static_cast<PaxosService*>(mon.configmon()),
                 static_cast<PaxosService*>(mon.kvmon())}) {
           if (!service->is_writeable()) {
+            // 依赖服务不可写时挂起原命令，由可写回调重新分派。
             service->wait_for_writeable(op, new C_RetryMessage(this, op));
             return false;
           }
@@ -15006,6 +16167,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         mon.configmon()->propose_global_options(defaults,
                                                 "osd require-osd-release");
       }
+      // 修改默认模板前给仍引用它的旧池保留独立配置。
       copy_default_profile_to_pools();
       // the default profile, now no pool's, gets the placement of the
       // erasure coded pools it is the template of
@@ -15023,9 +16185,11 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         }
         auto profile = *dflt;
         fill_default_profile(&profile, d);
+        // 以新放置默认值补齐模板，避免影响已独立保存的池配置。
         pending_inc.set_erasure_code_profile("default", profile);
       }
     }
+    // 编码阶段将根据版本变化转换旧池并复查设备准入条件。
     pending_inc.new_require_osd_release = rel;
     goto update;
   } else if (prefix == "osd down" ||
@@ -15077,6 +16241,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
             if (verbose)
 	      ss << "osd." << osd << " is already down. ";
 	  } else {
+            // 对在线设备安排状态翻转，离线版本要等增量生效。
             pending_inc.pending_osd_state_set(osd, CEPH_OSD_UP);
 	    ss << "marked down osd." << osd << ". ";
 	    any = true;
@@ -15085,6 +16250,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	    if (!pending_inc.new_xinfo.count(osd)) {
 	      pending_inc.new_xinfo[osd] = osdmap.osd_xinfo[osd];
 	    }
+	    // 要求同时标死时只向前推进死亡版本。
 	    if (pending_inc.new_xinfo[osd].dead_epoch < pending_inc.epoch) {
 	      any = true;
 	    }
@@ -15095,6 +16261,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
             if (verbose)
 	      ss << "osd." << osd << " is already out. ";
 	  } else {
+	    // 移出改的是参与放置的权重，保留原值以便重新加入。
 	    pending_inc.new_weight[osd] = CEPH_OSD_OUT;
 	    if (osdmap.osd_weight[osd]) {
 	      if (pending_inc.new_xinfo.count(osd) == 0) {
@@ -15123,6 +16290,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	      ss << "osd." << osd << " is already in. ";
 	  } else {
 	    if (osdmap.osd_xinfo[osd].old_weight > 0) {
+	      // 恢复已保存的权重后清掉备份，避免下次错误复用。
 	      pending_inc.new_weight[osd] = osdmap.osd_xinfo[osd].old_weight;
 	      if (pending_inc.new_xinfo.count(osd) == 0) {
 	        pending_inc.new_xinfo[osd] = osdmap.osd_xinfo[osd];
@@ -15159,6 +16327,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
             ss << "stop down osd." << osd << ". ";
             any = true;
           } else {
+            // 停止在线设备需要同时改变在线位和停止位。
             pending_inc.pending_osd_state_set(osd, CEPH_OSD_UP | CEPH_OSD_STOP);
             ss << "stop osd." << osd << ". ";
             any = true;
@@ -15192,6 +16361,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       cmd_getval(cmdmap, "who", who);
       vector<string> raw_flags;
       boost::split(raw_flags, flag_str, boost::is_any_of(","));
+      // 组命令只接受适用于设备范围的限制位，逐个名称累积掩码。
       for (auto& f : raw_flags) {
         if (f == "noup")
           flags |= CEPH_OSD_NOUP;
@@ -15221,6 +16391,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       else
         ceph_assert(0 == "Unreachable!");
     }
+    // 没有可用限制位时拒绝命令，避免为无变化的请求提交映射。
     if (flags == 0) {
       ss << "must specify flag(s) {noup,nodwon,noin,noout} to set/unset";
       err = -EINVAL;
@@ -15235,11 +16406,13 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     set<int> crush_nodes;
     set<int> device_classes;
     for (auto& w : who) {
+      // 通配目标展开为当前设备集合。
       if (w == "any" || w == "all" || w == "*") {
         osdmap.get_all_osds(osds);
         break;
       }
       std::stringstream ts;
+      // 设备编号、桶名和类别名分开解析，后续各自写入不同的状态表。
       if (auto osd = parse_osd_id(w.c_str(), &ts); osd >= 0) {
         osds.insert(osd);
       } else if (osdmap.crush->name_exists(w)) {
@@ -15251,6 +16424,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
            << "\"" << w << "\". ";
       }
     }
+    // 所有目标都无法解析时没有可应用的范围。
     if (osds.empty() && crush_nodes.empty() && device_classes.empty()) {
       // ss has reason for failure
       err = -EINVAL;
@@ -15264,6 +16438,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       }
       if (do_set) {
         if (flags & CEPH_OSD_NOUP) {
+          // 按稳定图中已有的限制位决定是否需要保留本轮的翻转掩码。
           any |= osdmap.is_noup_by_osd(osd) ?
             pending_inc.pending_osd_state_clear(osd, CEPH_OSD_NOUP) :
             pending_inc.pending_osd_state_set(osd, CEPH_OSD_NOUP);
@@ -15308,6 +16483,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
     for (auto& id : crush_nodes) {
       auto old_flags = osdmap.get_crush_node_flags(id);
+      // 按 CRUSH 节点记录限制，覆盖该节点下的设备范围。
       auto& pending_flags = pending_inc.new_crush_node_flags[id];
       pending_flags |= old_flags; // adopt existing flags first!
       if (do_set) {
@@ -15319,6 +16495,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
     for (auto& id : device_classes) {
       auto old_flags = osdmap.get_device_class_flags(id);
+      // 设备类别策略使用独立索引，不能与桶编号共用。
       auto& pending_flags = pending_inc.new_device_class_flags[id];
       pending_flags |= old_flags;
       if (do_set) {
@@ -15339,6 +16516,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     err = parse_pgid(cmdmap, ss, pgid);
     if (err < 0)
       goto reply_no_propose;
+    // 同一 PG 已有临时放置变更时等待本轮结果。
     if (pending_inc.new_pg_temp.count(pgid)) {
       dout(10) << __func__ << " waiting for pending update on " << pgid << dendl;
       goto wait;
@@ -15348,6 +16526,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     vector<int32_t> new_pg_temp;
     cmd_getval(cmdmap, "id", id_vec);
     if (id_vec.empty())  {
+      // 清除临时放置以空列表表达，不能简单丢掉本轮键。
       pending_inc.new_pg_temp[pgid] = mempool::osdmap::vector<int>();
       ss << "done cleaning up pg_temp of " << pgid;
       goto update;
@@ -15362,6 +16541,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
 
     // the pool as this update leaves it: num_zones can change its size
+    // 优先用候选池大小验证请求，同版区数变化会改变所需副本数。
     const auto q = pending_inc.new_pools.find(pgid.pool());
     const pg_pool_t& pi = q != pending_inc.new_pools.end() ?
       q->second : *osdmap.get_pg_pool(pgid.pool());
@@ -15419,6 +16599,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
 
+    // 临时主副本以单独字段覆盖，移除时写入无效设备号。
     pending_inc.new_primary_temp[pgid] = osd;
     ss << "set " << pgid << " primary_temp mapping to " << osd;
     goto update;
@@ -15430,11 +16611,13 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     vector<int> acting;
     int primary;
     osdmap.pg_to_acting_osds(pgid, &acting, &primary);
+    // 无主副本时无法构造用于重新协商的临时集合。
     if (primary < 0) {
       err = -EAGAIN;
       ss << "pg currently has no primary";
       goto reply_no_propose;
     }
+    // 多副本时只留主副本，单副本时寻找另一在线设备以制造区间变化。
     if (acting.size() > 1) {
       // map to just primary; it will map back to what it wants
       pending_inc.new_pg_temp[pgid] = { primary };
@@ -15451,6 +16634,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	done = true;
 	break;
       }
+      // 找不到第二台设备时向调用方返回可重试错误。
       if (!done) {
 	err = -EAGAIN;
 	ss << "not enough up OSDs in the cluster to force repeer";
@@ -15459,6 +16643,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
     // Optimized EC does not cope with pg temp with a mismatched size, and
     // num_zones can change the pool's size in this update.
+    // 按同轮候选大小补齐空分片，避免纠删码布局长度不符。
     const auto q = pending_inc.new_pools.find(pgid.pool());
     auto& temp = pending_inc.new_pg_temp[pgid];
     temp.resize(
@@ -15468,6 +16653,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     // An erasure coded PG can still have this pg_temp from an earlier repeer,
     // which its primary may have asked to remove: remove it, so that the
     // acting set changes
+    // 若构造出的列表仍和现状一样，改为撤销覆盖来触发重新协商。
     if (std::equal(temp.begin(), temp.end(), acting.begin(), acting.end())) {
       temp.clear();
     }
@@ -15489,6 +16675,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       OP_RM_PG_UPMAP_PRIMARY_ALL,
     } upmap_option;
 
+    // 整组覆盖、逐项替换和指定主副本分别使用不同的增量字段。
     if (prefix == "osd pg-upmap") {
       upmap_option = OP_PG_UPMAP;
     } else if (prefix == "osd rm-pg-upmap") {
@@ -15510,6 +16697,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     ceph_release_t min_release = ceph_release_t::unknown;
     string feature_name = "unknown";
     uint64_t min_feature = CEPH_FEATURES_ALL; // paranoia
+    // 全组和逐项替换使用早期覆盖特性，单独换主需要更高版本支持。
     switch (upmap_option) {
     case OP_PG_UPMAP: 		// fall through
     case OP_RM_PG_UPMAP:	// fall through
@@ -15543,6 +16731,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
 
+    // 依据具体覆盖类型检查最低特性要求。
     err = check_cluster_features(min_feature, ss);
     if (err == -EAGAIN)
       goto wait;
@@ -15563,6 +16752,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       err = parse_pgid(cmdmap, ss, pgid);
       if (err < 0)
 	goto reply_no_propose;
+      // 待删除池不再接受新的放置覆盖。
       if (pending_inc.old_pools.count(pgid.pool())) {
 	ss << "pool of " << pgid << " is pending removal";
 	err = -ENOENT;
@@ -15581,6 +16771,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     switch (upmap_option) {
     case OP_PG_UPMAP: // fall through
     case OP_RM_PG_UPMAP:
+      // 已有增删操作未提交时等待，防止同一 PG 同时新增和撤销覆盖。
       if (pending_inc.new_pg_upmap.count(pgid) ||
           pending_inc.old_pg_upmap.count(pgid)) {
         dout(10) << __func__ << " waiting for pending update on "
@@ -15628,6 +16819,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         }
 
         int pool_min_size = osdmap.get_pg_pool_min_size(pgid);
+        // 完整放置列表先按原始输入长度检查池的最低可用数量。
         if ((int)id_vec.size() < pool_min_size) {
           ss << "num of osds (" << id_vec.size() <<") < pool min size ("
              << pool_min_size << ")";
@@ -15636,6 +16828,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         }
 
         int pool_size = osdmap.get_pg_pool_size(pgid);
+        // 输入位置数还不能超过池允许的总副本或分片数。
         if ((int)id_vec.size() > pool_size) {
           ss << "num of osds (" << id_vec.size() <<") > pool size ("
              << pool_size << ")";
@@ -15645,12 +16838,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 
         vector<int32_t> new_pg_upmap;
         for (auto osd : id_vec) {
+          // 空位置允许用专用哨兵表示，其他编号必须指向已存在的设备。
           if (osd != CRUSH_ITEM_NONE && !osdmap.exists(osd)) {
             ss << "osd." << osd << " does not exist";
             err = -ENOENT;
             goto reply_no_propose;
           }
           auto it = std::find(new_pg_upmap.begin(), new_pg_upmap.end(), osd);
+          // 重复设备被跳过，最终写入的数量可能小于最初检查的数量。
           if (it != new_pg_upmap.end()) {
             ss << "osd." << osd << " already exists, ";
             continue;
@@ -15664,6 +16859,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           goto reply_no_propose;
         }
 
+        // 完整覆盖直接指定目标设备列表，后续映射按此顺序解释分片。
         pending_inc.new_pg_upmap[pgid] = mempool::osdmap::vector<int32_t>(
           new_pg_upmap.begin(), new_pg_upmap.end());
         ss << "set " << pgid << " pg_upmap mapping to " << new_pg_upmap;
@@ -15687,6 +16883,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           goto reply_no_propose;
         }
 
+        // 逐项替换的输入按源和目标成对读取，奇数个编号无法配对。
         if (id_vec.size() % 2) {
           ss << "you must specify pairs of osd ids to be remapped";
           err = -EINVAL;
@@ -15694,6 +16891,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         }
 
         int pool_size = osdmap.get_pg_pool_size(pgid);
+        // 替换对数量不能超过该池的放置位置数。
         if ((int)(id_vec.size() / 2) > pool_size) {
           ss << "num of osd pairs (" << id_vec.size() / 2 <<") > pool size ("
              << pool_size << ")";
@@ -15707,6 +16905,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         for (auto p = id_vec.begin(); p != id_vec.end(); ++p) {
           int from = *p++;
           int to = *p;
+          // 源和目标相同的替换不产生放置变化。
           if (from == to) {
             ss << "from osd." << from << " == to osd." << to << ", ";
             continue;
@@ -15716,6 +16915,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
             err = -ENOENT;
             goto reply_no_propose;
           }
+          // 允许用空位置作为替换目标，普通目标必须存在。
           if (to != CRUSH_ITEM_NONE && !osdmap.exists(to)) {
             ss << "osd." << to << " does not exist";
             err = -ENOENT;
@@ -15724,6 +16924,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           pair<int32_t,int32_t> entry = make_pair(from, to);
           auto it = std::find(new_pg_upmap_items.begin(),
             new_pg_upmap_items.end(), entry);
+          // 相同的源目标对只保存一次。
           if (it != new_pg_upmap_items.end()) {
             ss << "osd." << from << " -> osd." << to << " already exists, ";
             continue;
@@ -15735,12 +16936,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         out.resize(out.size() - 1); // drop last ','
         out += "]";
 
+        // 过滤后没有有效替换对时不生成空覆盖。
         if (new_pg_upmap_items.empty()) {
           ss << "no valid upmap items(pairs) is specified";
           err = -EINVAL;
           goto reply_no_propose;
         }
 
+        // 逐项覆盖仅保存源设备到目标设备的替换关系。
         pending_inc.new_pg_upmap_items[pgid] =
           mempool::osdmap::vector<pair<int32_t,int32_t>>(
           new_pg_upmap_items.begin(), new_pg_upmap_items.end());
@@ -15771,6 +16974,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         }
     	vector<int> acting;
     	int primary;
+        // 先从当前实际集合确定主副本，排除把现有主副本再次指定为目标。
     	osdmap.pg_to_acting_osds(pgid, &acting, &primary);
 	if (id == primary) {
 	  ss << "osd." << id << " is already primary for pg " << pgid;
@@ -15778,6 +16982,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	  goto reply_no_propose;
 	}
 	int found_idx = 0;
+	// 只从后续位置寻找可交换的成员，不能引入集合外设备。
 	for (int i = 1 ; i < (int)acting.size(); i++) {  // skip 0 on purpose
 	  if (acting[i] == id) {
 	    found_idx = i;
@@ -15793,6 +16998,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	new_acting[found_idx] = new_acting[0];
 	new_acting[0] = id;
 	int pool_size = osdmap.get_pg_pool_size(pgid);
+	// 交换到首位后重新验证放置规则，不能只检查目标是否在线。
 	if (osdmap.crush->verify_upmap(cct, osdmap.get_pg_pool_crush_rule(pgid),
 	    pool_size, new_acting) >= 0) {
           ss << "change primary for pg " << pgid << " to osd." << id;
@@ -15803,6 +17009,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	  err = -EINVAL;
 	  goto reply_no_propose;
 	}
+	// 单独指定主副本不必重写完整目标集合。
 	pending_inc.new_pg_upmap_primary[pgid] = id;
 	//TO-REMOVE: 
 	ldout(cct, 20) << "pg " << pgid << ": set pg_upmap_primary to " << id << dendl;
@@ -15819,6 +17026,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     case OP_RM_PG_UPMAP_PRIMARY_ALL:
       {
         string pool_name;
+        // 指定池时只移除该池的主副本覆盖，省略池名时清理所有池。
         if (cmd_getval(cmdmap, "pool", pool_name)) {
           auto pool_id = osdmap.lookup_pg_pool_name(pool_name);
           if (pool_id < 0) {
@@ -15870,6 +17078,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
     if (osdmap.exists(id)) {
+      // 主副本亲和度与设备参与放置的权重是两套独立参数。
       pending_inc.new_primary_affinity[id] = ww;
       ss << "set osd." << id << " primary-affinity to " << w << " (" << std::ios::hex << ww << std::ios::dec << ")";
       getline(ss, rs);
@@ -15903,6 +17112,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
     if (osdmap.exists(id)) {
+      // 将转换后的设备权重写入增量，零权重意味着移出。
       pending_inc.new_weight[id] = ww;
       ss << "reweighted osd." << id << " to " << w << " (" << std::hex << ww << std::dec << ")";
       getline(ss, rs);
@@ -15922,6 +17132,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
          << cmd_vartype_stringify(cmdmap.at("weights")) << "'";
       goto reply_no_propose;
     }
+    // 批量插入不会替换本轮已经存在的同编号权重。
     pending_inc.new_weight.insert(weights.begin(), weights.end());
     wait_for_commit(
 	op,
@@ -15946,12 +17157,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       ss << "osd." << id << " does not exist";
       err = -ENOENT;
       goto reply_no_propose;
+    // 在线设备不能直接标记数据丢失。
     } else if (!osdmap.is_down(id)) {
       ss << "osd." << id << " is not down";
       err = -EBUSY;
       goto reply_no_propose;
     } else {
       epoch_t e = osdmap.get_info(id).down_at;
+      // 以设备实际离线版本作为丢失边界，供后续恢复判断使用。
       pending_inc.new_lost[id] = e;
       ss << "marked osd lost in epoch " << e;
       getline(ss, rs);
@@ -15979,6 +17192,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (!mon.authmon()->is_writeable()) {
       dout(10) << __func__ << " waiting for auth mon to be writeable for "
                << "osd destroy" << dendl;
+      // 认证服务不可写时先等待，避免只撤掉设备图中的记录。
       mon.authmon()->wait_for_writeable(op, new C_RetryMessage(this, op));
       return false;
     }
@@ -16034,6 +17248,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 
     bool goto_reply = false;
 
+    // 暂缓发起共识，让销毁或彻底移除涉及的多项服务变更共同准备。
     paxos.plug();
     if (is_destroy) {
       err = prepare_command_osd_destroy(op, id, ss);
@@ -16053,6 +17268,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         goto_reply = true;
       }
     }
+    // 解除暂缓后再按操作结果决定是否排队成功回执。
     paxos.unplug();
 
     if (err < 0 || goto_reply) {
@@ -16068,6 +17284,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     getline(ss, rs);
     wait_for_commit(op,
         new Monitor::C_Command(mon, op, 0, rs, get_last_committed() + 1));
+    // 请求立即提案，缩短设备映射与配套服务等待提交的时间。
     force_immediate_propose();
     return true;
 
@@ -16085,6 +17302,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (!mon.kvmon()->is_writeable()) {
       dout(10) << __func__ << " waiting for kv mon to be writeable for "
                << "osd new" << dendl;
+      // 创建还需键值服务可写，否则由该服务唤醒原请求。
       mon.kvmon()->wait_for_writeable(op, new C_RetryMessage(this, op));
       return false;
     }
@@ -16101,6 +17319,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 
     dout(20) << __func__ << " osd new params " << param_map << dendl;
 
+    // 在同一轮中准备新设备及其认证和可选加密记录。
     paxos.plug();
     err = prepare_command_osd_new(op, cmdmap, param_map, ss, f.get());
     paxos.unplug();
@@ -16115,6 +17334,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       rdata.append(ss);
     }
 
+    // 正的已存在结果表示幂等重放，直接返回原编号。
     if (err == EEXIST) {
       // idempotent operation
       err = 0;
@@ -16156,12 +17376,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     int32_t new_id = -1;
     err = prepare_command_osd_create(id, uuid, &new_id, ss);
     if (err < 0) {
+      // 编号仍在变化时先等待提交，随后重新判断是否已经创建。
       if (err == -EAGAIN) {
         goto wait;
       }
       // a check has failed; reply to the user.
       goto reply_no_propose;
 
+    // 稳定图已有同一标识时复用已有编号。
     } else if (err == EEXIST) {
       // this is an idempotent operation; we can go ahead and reply.
       if (f) {
@@ -16196,6 +17418,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 
   } else if (prefix == "osd blocklist clear" ||
 	     prefix == "osd blacklist clear") {
+    // 先取消待加入的单地址封禁，再枚举稳定图上的删除项。
     pending_inc.new_blocklist.clear();
     std::list<std::pair<entity_addr_t,utime_t > > blocklist;
     std::list<std::pair<entity_addr_t,utime_t > > range_b;
@@ -16240,6 +17463,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	  goto reply_no_propose;
 	}
 	addr.type = entity_addr_t::TYPE_CIDR;
+	// 范围封禁需要额外特性，不能按普通地址直接下发。
 	err = check_cluster_features(CEPH_FEATUREMASK_RANGE_BLOCKLIST, ss);
 	if (err) {
 	  goto reply_no_propose;
@@ -16282,6 +17506,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	  }
 	};
 	if (range) {
+	  // 范围和单地址分别维护待增加与待撤销的记录。
 	  add_to_pending_blocklists(pending_inc.new_range_blocklist,
 				    pending_inc.old_range_blocklist,
 				    addr, expires);
@@ -16301,6 +17526,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	auto rm_from_pending_blocklists = [](const auto& addr,
 					     auto& blocklist,
 					     auto& ob, auto& pb) {
+	  // 已生效的封禁通过删除列表撤销，只有候选记录时直接取消新增。
 	  if (blocklist.count(addr)) {
 	    ob.push_back(addr);
 	    return true;
@@ -16339,11 +17565,13 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     // Pool migration: snap_seq, snapid allocation and pool-snap metadata live on
     // the root source pool.
     int64_t root = osdmap.get_pool_migration_root(pool);
+    // 迁移链上的命名快照在根源池统一维护。
     if (root >= 0 && root != pool)
       pool = root;
     string snapname;
     cmd_getval(cmdmap, "snap", snapname);
     const pg_pool_t *p = osdmap.get_pg_pool(pool);
+    // 非托管模式不接受按名称创建的池快照。
     if (p->is_unmanaged_snaps_mode()) {
       ss << "pool " << poolstr << " is in unmanaged snaps mode";
       err = -EINVAL;
@@ -16358,6 +17586,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
     pg_pool_t *pp = 0;
+    // 同轮已有池副本时沿用其快照序列，防止重复分配编号。
     if (pending_inc.new_pools.count(pool))
       pp = &pending_inc.new_pools[pool];
     if (!pp) {
@@ -16374,6 +17603,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         goto reply_no_propose;
       }
       pp->add_snap(snapname.c_str(), ceph_clock_now());
+      // 用本轮版本标记快照集合变化，供依赖池更新。
       pp->set_snap_epoch(pending_inc.epoch);
       ss << "created pool " << poolstr << " snap " << snapname;
     }
@@ -16415,6 +17645,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       *pp = *p;
     }
     if (remove_pool_snap(snapname, *pp, pool)) {
+      // 删除快照也要推进快照版本。
       pp->set_snap_epoch(pending_inc.epoch);
       ss << "removed pool " << poolstr << " snap " << snapname;
     } else {
@@ -16447,6 +17678,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     // Pool migration: snap_seq, snapid allocation and pool-snap metadata live on
     // the root source pool.
     int64_t root = osdmap.get_pool_migration_root(pool);
+    // 强制移除也要沿迁移关系找到实际维护快照序列的池。
     if (root >= 0 && root != pool)
       pool = root;
 
@@ -16471,6 +17703,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       cmd_getval_or<int64_t>(cmdmap, "upper_snapid_bound",
                              (int64_t)p->get_snap_seq());
 
+    // 区间下界大于上界时无法执行顺序扫描。
     if (lower_snapid_bound > upper_snapid_bound) {
       ss << "error, lower bound can't be higher than higher bound";
       err = -ENOENT;
@@ -16481,6 +17714,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     cmd_getval(cmdmap, "dry_run", dry_run);
 
     // don't redelete past pool's snap_seq
+    // 右开上界截到池的快照序列，避免遍历更大的编号。
     auto snapid_limit = std::min(upper_snapid_bound, (int64_t)p->get_snap_seq());
 
     if (dry_run) {
@@ -16494,6 +17728,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     for (auto i = lower_snapid_bound; i < snapid_limit; i++) {
       snapid_t before_begin, before_end;
       int res = lookup_purged_snap(pool, i, &before_begin, &before_end);
+      // 已能在清除索引中查到的编号不再重复登记。
       if (res == 0) {
         ss << "snapids: " << i << " was already marked as purged. ";
       } else {
@@ -16504,6 +17739,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
 
     for (const auto i : force_removed_snapids) {
+      // 预览模式只列出候选编号，不把它们加入删除增量。
       if (!dry_run) {
         insert_new_removed_snap(pool, snapid_t(i));
       }
@@ -16521,10 +17757,12 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
     pp->set_snap_epoch(pending_inc.epoch);
     getline(ss, rs);
+    // 强制移除的答复等当前提案完成后再发送。
     wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
                                get_last_committed() + 1));
     return true;
   } else if (prefix == "osd pool create" || prefix == "osd pool migrate") {
+    // 建池和迁移共用目标池构造流程，迁移还需管理原池名称。
     bool is_migrate = (prefix == "osd pool migrate");
     int64_t pg_num_min = cmd_getval_or<int64_t>(cmdmap, "pg_num_min", 0);
     int64_t pg_num_max = cmd_getval_or<int64_t>(cmdmap, "pg_num_max", 0);
@@ -16563,6 +17801,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
     const bool inherit_params =
       is_migrate && cmd_getval_or<bool>(cmdmap, "inherit_params", false);
+    // 继承源池参数时不能同时要求另一套显式布局。
     if (inherit_params && !migrate_no_params) {
       ss << "--inherit-params cannot be combined with other pool parameters";
       err = -EINVAL;
@@ -16582,6 +17821,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         goto reply_no_propose;
       }
 
+      // 未启用集群迁移协议时不能只靠命令参数启动迁移。
       if (!osdmap.test_flag(CEPH_OSDMAP_REQUIRE_POOL_MIGRATION)) {
         ss << "clients that can't follow a pool migration are still admitted. "
            << "Run 'ceph osd set-require-min-compat-client "
@@ -16591,6 +17831,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         goto reply_no_propose;
       }
 
+      // 迁移要求全部设备理解新的跨池路由。
       if (osdmap.require_osd_release < ceph_release_t::vampire) {
         ss << "All OSDs must be upgraded to vampire or "
            << "later before using pool migration";
@@ -16604,6 +17845,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         goto reply_no_propose;
       }
 
+      // 已进入删除集合的池不能同时作为迁移来源。
       if (pending_inc.old_pools.count(pool_id)) {
         ss << "pool '" << poolstr << "' is pending removal";
         err = -ENOENT;
@@ -16612,6 +17854,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 
       // Wait for a pending migration of this pool, from a resent command
       // say: the rollback of a rename here would undo its pending rename.
+      // 等先前改名提交，避免当前命令的回退撤销另一请求的名称。
       if (pending_inc.new_pool_names.count(pool_id)) {
         goto wait;
       }
@@ -16631,6 +17874,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           continue;
         }
         bool pending_exists = false;
+        // 稳定名称尚未占用时仍要排查本轮其他池正在使用的名称。
         for (auto& [id, name] : pending_inc.new_pool_names) {
           if (name == old_pool_name) {
             pending_exists = true;
@@ -16647,16 +17891,19 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       const pg_pool_t *src = osdmap.get_pg_pool(pool_id);
       // the monitors run a command again, as after an election:
       // --inherit-params leaves a pool that is being migrated as it is
+      // 已处于目标角色且仅要求继承参数时按已有迁移答复。
       if (src->is_migration_target() && inherit_params) {
         ss << "pool '" << poolstr << "' is already being migrated";
         err = 0;
         goto reply_no_propose;
       }
+      // 活动迁移的来源不能再直接启动另一轮迁移。
       if (src->is_migration_src()) {
         ss << "Cannot migrate pool '" << poolstr << "': it is part of an ongoing migration.";
         err = -EINVAL;
         goto reply_no_propose;
       }
+      // 缓存层关系会引入额外路由，迁移前必须先解除。
       if (!src->tiers.empty() || src->is_tier()) {
         ss << "Cannot migrate pool '" << poolstr << "': it is part of a cache "
            << "tier relationship.";
@@ -16667,12 +17914,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       migrating_to = src->is_migration_target();
 
       if (!migrating_to) {
+        // 检查当前连接是否能理解池迁移，避免切换后仍按旧池访问。
         if (string lacking = clients_lacking_features(CEPH_FEATUREMASK_POOL_MIGRATION);
             !lacking.empty()) {
           ss << "pool migration is not supported by " << lacking;
           err = -EPERM;
           goto reply_no_propose;
         }
+        // 先给源池保留新名称，让迁移目标能接管原来的名称。
         int ret = _prepare_rename_pool(pool_id, old_pool_name);
         if (ret < 0) {
           ss << "failed to rename pool '" << poolstr << "' to '" << old_pool_name << "': " << cpp_strerror(ret);
@@ -16680,6 +17929,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           goto reply_no_propose;
         }
 
+        // 单独记下本次迁移涉及的池号，便于提前退出时撤销改名。
         migrate_pool_id = pool_id;
 
         // Resolve source_pool_name to the pending renamed pool name
@@ -16701,6 +17951,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         (!pending_inc.new_pool_names.count(pool_id) ||
          pending_inc.new_pool_names[pool_id] == poolstr)) {
       const pg_pool_t *p = osdmap.get_pg_pool(pool_id);
+      // 同名池只有类型一致时才可能作为重复创建处理。
       if (pool_type_str != p->get_type_name()) {
 	ss << "pool '" << poolstr << "' cannot change to type " << pool_type_str;
  	err = -EINVAL;
@@ -16722,6 +17973,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     std::optional<int64_t> source_pool_id;
     const pg_pool_t *source_pool = nullptr;
     if (is_migrate) {
+      // 已有迁移目标与首次发起迁移使用不同的源池编号来源。
       source_pool_id = migrating_to ? pool_id : migrate_pool_id;
       source_pool = &std::as_const(*this).get_pg_pool(*source_pool_id);
       if (inherit_params) {
@@ -16732,6 +17984,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
 
     // the commit converts only the pools before it in its update
+    // 分区升级正在提交时等它完成，避免按过时的默认语义建池。
     if (num_zones_commit_pending()) {
       goto wait;
     }
@@ -16754,6 +18007,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       bool target_is_legacy_ec = (pool_type_explicit &&
                                   pool_type == pg_pool_t::TYPE_ERASURE &&
                                   !enable_ec_optimizations);
+      // 迁往旧式纠删码布局可能失去已有能力，需要显式确认。
       if (source_not_legacy_ec && target_is_legacy_ec && !confirm) {
         ss << "You are attempting to migrate to a pool type with less features " <<
           "than the source pool which will result in functionality loss. Perhaps you want to enable " <<
@@ -16790,6 +18044,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       args["rule"] = positional_rule;
       args.erase("erasure_code_profile");
     }
+    // 将旧参数名统一到当前建池接口，再执行共用检查。
     err = rename_old_pool_params(args, &ss);
     if (err) {
       goto reply_no_propose;
@@ -16810,6 +18065,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         // the template of the pool's own profile
         profile = &osdmap.get_erasure_code_profile("default");
       }
+      // 解析选中的纠删码模板，区分默认继承和用户显式指定。
       err = use_profile(params, profile_name == "default" ? "" : profile_name,
                         profile, &ss);
       if (err) {
@@ -16830,6 +18086,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     // a pool cannot opt out of the crimson default
     params.crimson = params.crimson ||
       cct->_conf.get_val<bool>("osd_pool_default_crimson");
+    // 只给 PG 数时让放置目标默认与它相同。
     if (params.is_given("pg_num") && !params.is_given("pgp_num")) {
       params.pgp_num = params.pg_num;
     }
@@ -16837,6 +18094,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (err) {
       goto reply_no_propose;
     }
+    // 尚未支持多区的集群只允许创建单区布局。
     if (!num_zones_supported() && !create_in_one_zone(params)) {
       ss << "a pool with num_zones " << params.num_zones
          << " cannot be created until " << num_zones_upgrade_hint();
@@ -16846,6 +18104,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     size_over_default_zones_as_replica(params);
     {
       CrushWrapper crush = _get_pending_crush();
+      // 将集群规则和能力检查回调交给共用建池参数校验器。
       err = check_pool_params(params, pool_create_cluster(crush), &ss);
       if (err) {
         goto reply_no_propose;
@@ -16882,6 +18141,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     // A migration of a pool that is being migrated to the layout it asks for
     // changes nothing: the monitors run a command again after an election
     if (migrating_to) {
+      // 对照已存在的布局识别重复迁移，避免再次创建相同目标。
       if (pool_has_layout(*source_pool, poolstr, params, args,
                           enable_ec_optimizations, zone_failure_domain, root,
                           osd_failure_domain, device_class, repl_size,
@@ -16917,6 +18177,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         !params.ec_params_given() && !params.crush_params_given();
       if (erasure_code_profile.empty() &&
           !osdmap.has_erasure_code_profile("default")) {
+        // 默认配置尚在提案中时先等待其生效。
         if (pending_inc.has_erasure_code_profile("default")) {
           goto wait;
         }
@@ -16975,6 +18236,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           }
           dout(20) << "auto-creating EC Profile " << name << "=" << profile_map
                    << dendl;
+          // 新配置需要先进入候选表，后续建池重试再按稳定配置加载。
           pending_inc.set_erasure_code_profile(name, profile_map);
           note_created_ec_profile(name);
           goto wait;
@@ -17002,6 +18264,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 
     if (!implicit_rule_creation && rule_name != "") {
       int rule;
+      // 用户指定现有规则时按名称解析，依赖未提交则挂起重试。
       err = get_crush_rule(rule_name, &rule, &ss);
       if (err == -EAGAIN) {
         goto wait;
@@ -17010,6 +18273,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	goto reply_no_propose;
     }
 
+    // 预期对象数不能为负，避免传入无符号容量参数后变成巨量。
     if (expected_num_objects < 0) {
       ss << "'expected_num_objects' must be non-negative";
       err = -EINVAL;
@@ -17047,6 +18311,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       unsigned zone_size = num_replica_per_zone;
       if (pool_type == pg_pool_t::TYPE_ERASURE) {
         ErasureCodeInterfaceRef erasure_code;
+        // 判断默认规则是否可用前先取得纠删码布局的实际分片数。
         err = get_erasure_code(erasure_code_profile, &erasure_code, &ss);
         if (err == -EAGAIN) {
           goto wait;
@@ -17056,6 +18321,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         }
         zone_size = erasure_code->get_chunk_count();
       }
+      // 仅当默认规则满足目标池类型、区数及单区大小时才复用。
       if (crush_rule_suits_pool(crush, params.default_rule, pool_type,
                                 num_zones, zone_failure_domain,
                                 osdmap.pools, zone_size)) {
@@ -17066,6 +18332,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     int crush_rule = -1;
     if (is_migrate) {
       // a failure from here on also undoes the rules' and profiles' changes
+      // 保存改写规则及配置前的整个增量，失败时恢复本轮其他命令的修改。
       migrate_undo = pending_inc;
       err = prepare_pool_migration_names(
         migrate_pool_id, source_pool_name, poolstr, params,
@@ -17079,6 +18346,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       }
     }
 
+    // 在准备好的命名空间中创建目标池，迁移时额外传入源池编号。
     err = prepare_new_pool(poolstr,
                            crush_rule,
                            rule_name,
@@ -17096,6 +18364,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
                            &ss, rule_from_defaults(params), inherit_params);
     if (err < 0) {
       switch(err) {
+      // 同名已存在按幂等结果答复，依赖未提交则走等待重试。
       case -EEXIST:
 	ss << "pool '" << poolstr << "' already exists";
         err = 0;
@@ -17113,6 +18382,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       }
     }
     getline(ss, rs);
+    // 命令确认的是建池或启动迁移的版本，数据迁移完成还要等各 PG 报告。
     wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 					      get_last_committed() + 1));
     return true;
@@ -17176,6 +18446,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
 
     // Delete the target pool and every source pool in its cascade.
+    // 删除目标池时连同指向它的迁移源记录一起校验。
     err = _prepare_remove_pool_chain(pool, &ss, force_no_fake);
 
     if (err == -EAGAIN) {
@@ -17229,6 +18500,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         << cpp_strerror(ret);
     }
     getline(ss, rs);
+    // 改名提交后再返回结果，确保按新名称查询时已可见。
     wait_for_commit(op, new Monitor::C_Command(mon, op, ret, rs,
 					      get_last_committed() + 1));
     return true;
@@ -17245,6 +18517,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 						   get_last_committed() + 1));
     return true;
   } else if (prefix == "osd tier add") {
+    // 建立缓存层之前检查参与方能否识别分层池。
     err = check_cluster_features(CEPH_FEATURE_OSD_CACHEPOOL, ss);
     if (err == -EAGAIN)
       goto wait;
@@ -17299,12 +18572,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
     // go
+    // 同时更新基池的层集合和缓存池的反向引用。
     pg_pool_t *np = pending_inc.get_new_pool(pool_id, p);
     pg_pool_t *ntp = pending_inc.get_new_pool(tierpool_id, tp);
     if (np->tiers.count(tierpool_id) || ntp->is_tier()) {
       goto wait;
     }
     np->tiers.insert(tierpool_id);
+    // 推进基池快照版本，使新增缓存层继承其快照状态。
     np->set_snap_epoch(pending_inc.epoch); // tier will update to our snap info
     ntp->tier_of = pool_id;
     ss << "pool '" << tierpoolstr << "' is now (or already was) a tier of '" << poolstr << "'";
@@ -17357,6 +18632,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
     // go
+    // 解除分层要同时修改关系两端，避免只留下单向引用。
     pg_pool_t *np = pending_inc.get_new_pool(pool_id, p);
     pg_pool_t *ntp = pending_inc.get_new_pool(tierpool_id, tp);
     if (np->tiers.count(tierpool_id) == 0 ||
@@ -17418,6 +18694,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     pg_pool_t *np = pending_inc.get_new_pool(pool_id, p);
     np->read_tier = overlaypool_id;
     np->write_tier = overlaypool_id;
+    // 路由改到覆盖池后，基池和覆盖池上的旧请求都要重新解析。
     np->set_last_force_op_resend(pending_inc.epoch);
     pg_pool_t *noverlay_p = pending_inc.get_new_pool(overlaypool_id, overlay_p);
     noverlay_p->set_last_force_op_resend(pending_inc.epoch);
@@ -17450,6 +18727,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
 
     // go
+    // 撤销覆盖之前先找到原读写层，分别更新重发版本。
     pg_pool_t *np = pending_inc.get_new_pool(pool_id, p);
     if (np->has_read_tier()) {
       const pg_pool_t *op = osdmap.get_pg_pool(np->read_tier);
@@ -17484,6 +18762,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
     const pg_pool_t *p = osdmap.get_pg_pool(pool_id);
     ceph_assert(p);
+    // 只有已建立分层关系的池才能改变缓存工作模式。
     if (!p->is_tier()) {
       ss << "pool '" << poolstr << "' is not a tier";
       err = -EINVAL;
@@ -17519,6 +18798,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
 
     // pool already has this cache-mode set and there are no pending changes
+    // 稳定模式相同还要确认本轮没有相反的模式变化。
     if (p->cache_mode == mode &&
 	(pending_inc.new_pools.count(pool_id) == 0 ||
 	 pending_inc.new_pools[pool_id].cache_mode == p->cache_mode)) {
@@ -17553,6 +18833,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     // it is the only committed state thus far.  We will blantly squash
     // whatever mode is on the pending state.
 
+    // 写回模式只能先切到代理或读代理，不能直接丢弃脏数据管理职责。
     if (p->cache_mode == pg_pool_t::CACHEMODE_WRITEBACK &&
         (mode != pg_pool_t::CACHEMODE_PROXY &&
 	  mode != pg_pool_t::CACHEMODE_READPROXY)) {
@@ -17566,6 +18847,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       err = -EINVAL;
       goto reply_no_propose;
     }
+    // 离开特定代理或转发模式时还需确认没有未刷回对象。
     if ((p->cache_mode == pg_pool_t::CACHEMODE_READFORWARD &&
         (mode != pg_pool_t::CACHEMODE_WRITEBACK &&
 	  mode != pg_pool_t::CACHEMODE_PROXY &&
@@ -17587,6 +18869,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       const pool_stat_t* pstats =
         mon.mgrstatmon()->get_pool_stat(pool_id);
 
+      // 统计明确显示仍有脏对象时返回忙，要求先完成刷回。
       if (pstats && pstats->stats.sum.num_objects_dirty > 0) {
         ss << "unable to set cache-mode '"
            << pg_pool_t::get_cache_mode_name(mode) << "' on pool '" << poolstr
@@ -17640,6 +18923,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     const pg_pool_t *tp = osdmap.get_pg_pool(tierpool_id);
     ceph_assert(tp);
 
+    // 添加缓存前排除循环分层和不支持的基池类型。
     if (!_check_become_tier(tierpool_id, tp, pool_id, p, &err, &ss)) {
       goto reply_no_propose;
     }
@@ -17654,6 +18938,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     // make sure new tier is empty
     const pool_stat_t *pstats =
       mon.mgrstatmon()->get_pool_stat(tierpool_id);
+    // 已知目标非空时拒绝将它作为新缓存接入。
     if (pstats && pstats->stats.sum.num_objects != 0) {
       ss << "tier pool '" << tierpoolstr << "' is not empty";
       err = -ENOTEMPTY;
@@ -17669,6 +18954,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     HitSet::Params hsp;
     auto& cache_hit_set_type =
       g_conf().get_val<string>("osd_tier_default_cache_hit_set_type");
+    // 根据配置选择命中记录方式，供缓存层判断对象提升。
     if (cache_hit_set_type == "bloom") {
       BloomHitSet::Params *bsp = new BloomHitSet::Params;
       bsp->set_fpp(g_conf().get_val<double>("osd_pool_default_hit_set_bloom_fpp"));
@@ -17684,6 +18970,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
     // go
+    // 一次建立缓存关系和覆盖路由，两侧都要取得可写副本。
     pg_pool_t *np = pending_inc.get_new_pool(pool_id, p);
     pg_pool_t *ntp = pending_inc.get_new_pool(tierpool_id, tp);
     if (np->tiers.count(tierpool_id) || ntp->is_tier()) {
@@ -17744,6 +19031,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
 
+    // 在本轮池副本上调整配额，后续周期检查根据统计更新写满标志。
     pg_pool_t *pi = pending_inc.get_new_pool(pool_id, osdmap.get_pg_pool(pool_id));
     if (field == "max_objects") {
       pi->quota_max_objects = value;
@@ -17761,6 +19049,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
              prefix == "osd pool application disable" ||
              prefix == "osd pool application set" ||
              prefix == "osd pool application rm") {
+    // 应用元数据在写阶段重做校验并写入候选池。
     err = prepare_command_pool_application(prefix, cmdmap, ss);
     if (err == -EAGAIN) {
       goto wait;
@@ -17771,6 +19060,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
   } else if (prefix == "osd pool stretch set") {
     err = prepare_command_pool_stretch_set(cmdmap, ss);
+    // 跨区规则尚未就绪时先提交依赖，再重放原设置命令。
     if (err == -EAGAIN)
       goto wait;
     if (err < 0)
@@ -17782,6 +19072,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     return true;
   } else if (prefix == "osd pool stretch unset") {
     err = prepare_command_pool_stretch_unset(cmdmap, ss);
+    // 解除跨区布局同样可能等待替代规则生效。
     if (err == -EAGAIN)
       goto wait;
     if (err < 0)
@@ -17895,6 +19186,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
     bool creating_now;
     {
+      // 强制创建与后台重排使用同一把锁，通过插入结果识别重复请求。
       std::lock_guard<std::mutex> l(creating_pgs_lock);
       auto emplaced = creating_pgs.pgs.emplace(
 	pgid,
@@ -17907,9 +19199,11 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       // set the pool's CREATING flag so that (1) the osd won't ignore our
       // create message and (2) we won't propose any future pg_num changes
       // until after the PG has been instantiated.
+      // 新增创建任务时置池创建标志，创建完成前限制 PG 数变更。
       if (pending_inc.new_pools.count(pgid.pool()) == 0) {
 	pending_inc.new_pools[pgid.pool()] = *osdmap.get_pg_pool(pgid.pool());
       }
+      // 让设备能够接受这次重新创建，并限制创建期间的数量变更。
       pending_inc.new_pools[pgid.pool()].flags |= pg_pool_t::FLAG_CREATING;
       err = 0;
       goto update;
@@ -17919,6 +19213,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
   } else if (prefix == "osd force_healthy_stretch_mode") {
+    // 只有同时处在降级与恢复状态时才允许强制结束恢复。
     if (!mon.is_degraded_stretch_mode() || !mon.is_recovering_stretch_mode()) {
       ss << "the cluster is not in recovery stretch mode; "
          << "force_healthy_stretch_mode only ends recovery stretch mode";
@@ -17949,6 +19244,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       err = -EPERM;
       goto reply_no_propose;
     }
+    // 交给监视器协调进入恢复，后续状态由已生效映射确认。
     mon.go_recovery_stretch_mode();
     ss << "Triggering recovery stretch mode";
     err = 0;
@@ -17960,6 +19256,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 
     bool experimental_enabled =
       g_ceph_context->check_experimental_feature_enabled("crimson");
+    // 开放实验后端需要配置开关和命令确认同时成立。
     if (!sure || !experimental_enabled) {
       ss << "This command will allow usage of crimson-osd osd daemons.  "
 	 << "crimson-osd is not considered stable and will likely cause "
@@ -17981,10 +19278,12 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
   } else if (prefix == "mon enable_stretch_mode" ||
              prefix == "mon disable_stretch_mode") {
     // MonmapMonitor passes these on once the upgrade is committed
+    // 跨站点变更涉及多个服务，开始前逐一检查它们能否参与写入。
     for (PaxosService *service : {static_cast<PaxosService*>(mon.monmon()),
                                   static_cast<PaxosService*>(mon.configmon()),
                                   static_cast<PaxosService*>(mon.kvmon())}) {
       if (!service->is_writeable()) {
+        // 跨站点切换依赖其他服务可写，未就绪时保留请求重试。
         service->wait_for_writeable(op, new C_RetryMessage(this, op));
         return false;
       }
@@ -18004,6 +19303,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         goto reply_no_propose;
       }
       // the MonMap, configuration and OSDMap change in one paxos round
+      // 暂缓共识以便同时准备监视器拓扑和池布局变化。
       paxos.plug();
       err = enable_stretch_mode(ss, tiebreaker_mon, dividing_bucket,
                                 new_crush_rule);
@@ -18022,6 +19322,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         ss, cmd_getval_or<string>(cmdmap, "crush_rule", string{}));
       paxos.unplug();
     }
+    // 依赖未就绪时先提案再重试，已完成的重复请求直接答复。
     if (err == -EAGAIN) {
       goto wait;
     }
@@ -18038,30 +19339,36 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
   }
 
  reply_no_propose:
+  // 失败或无需提交时恢复迁移前保存的增量。
   if (migrate_undo) {
     pending_inc = std::move(*migrate_undo);
   }
+  // 源池改名早于增量备份，必须单独撤销。
   if (migrate_pool_id >= 0) {
     pending_inc.new_pool_names.erase(migrate_pool_id);
   }
   getline(ss, rs);
   if (err < 0 && rs.length() == 0)
     rs = cpp_strerror(err);
+  // 失败命令若需回收前一版已创建的资源，先提交清理再回复原错误。
   if (err < 0 && remove_what_failed_op_created(op)) {
     wait_for_commit(op, new Monitor::C_Command(mon, op, err, rs, rdata,
                                                get_last_committed() + 1));
     return true;
   }
+  // 没有需要提交的变化时直接用已提交版本作答。
   mon.reply_command(op, err, rs, rdata, get_last_committed());
   return false; /* nothing to propose */
 
  update:
   getline(ss, rs);
+  // 正常修改的成功回执绑定下一提交版本。
   wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 				    get_last_committed() + 1));
   return true;
 
  wait:
+  // 跨轮重试也要撤回当前迁移的半成品，保留前置依赖的提案。
   if (migrate_undo) {
     pending_inc = std::move(*migrate_undo);
   }
@@ -18074,10 +19381,12 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
   // to be this way but it's a bit of work to fix that. For now,
   // trigger a proposal by returning true and then retry the command
   // to complete the operation.
+  // 将原请求交给完成回调，下一轮从分派入口重新校验。
   wait_for_finished_proposal(op, new C_RetryMessage(this, op));
   return true;
 }
 
+// 池操作权限校验返回真表示已经拒绝并回复，调用方应停止分派。
 bool OSDMonitor::enforce_pool_op_caps(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -18095,10 +19404,12 @@ bool OSDMonitor::enforce_pool_op_caps(MonOpRequestRef op)
     {
       const std::string* pool_name = nullptr;
       const pg_pool_t *pg_pool = osdmap.get_pg_pool(m->pool);
+      // 仅在池存在时提供名称，不能以不存在的名称匹配受限授权。
       if (pg_pool != nullptr) {
         pool_name = &osdmap.get_pool_name(m->pool);
       }
 
+      // 非托管快照可由相应监视器命令权限或设备写权限授权。
       if (!is_unmanaged_snap_op_permitted(cct, mon,
                                           session->entity_name, session->caps,
 					  session->get_peer_socket_addr(),
@@ -18115,6 +19426,7 @@ bool OSDMonitor::enforce_pool_op_caps(MonOpRequestRef op)
     {
       // pool create can also be authorized by an 'osd pool create' command
       // grant; MPoolOp carries no command name, so supply one here
+      // 建池消息没有命令名，这里补上命令名以匹配细粒度授权。
       const char *cmd = (m->op == POOL_OP_CREATE) ? "osd pool create" : "";
       if (!session->caps.is_capable(
             cct, session->entity_name, "osd", cmd, {},
@@ -18132,6 +19444,7 @@ bool OSDMonitor::enforce_pool_op_caps(MonOpRequestRef op)
   return false;
 }
 
+// 用稳定图消化权限错误、重复建删和无效快照请求。
 bool OSDMonitor::preprocess_pool_op(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -18141,6 +19454,7 @@ bool OSDMonitor::preprocess_pool_op(MonOpRequestRef op)
     return true;
   }
 
+  // 请求中的集群标识必须与本监视器所属集群一致。
   if (m->fsid != mon.monmap->fsid) {
     dout(0) << __func__ << " drop message on fsid " << m->fsid
             << " != " << mon.monmap->fsid << " for " << *m << dendl;
@@ -18154,6 +19468,7 @@ bool OSDMonitor::preprocess_pool_op(MonOpRequestRef op)
   const pg_pool_t *p = osdmap.get_pg_pool(m->pool);
   if (p == nullptr) {
     dout(10) << "attempt to operate on non-existent pool id " << m->pool << dendl;
+    // 删除不存在的池按幂等结果处理，其他操作需要有效池。
     if (m->op == POOL_OP_DELETE) {
       _pool_op_reply(op, 0, osdmap.get_epoch());
     } else {
@@ -18173,6 +19488,7 @@ bool OSDMonitor::preprocess_pool_op(MonOpRequestRef op)
   case POOL_OP_DELETE_UNMANAGED_SNAP:
     {
       int64_t root = osdmap.get_pool_migration_root(m->pool);
+      // 迁移中的快照操作统一转到根源池，避免两端分别分配编号。
       if (root >= 0 && root != m->pool) {
 	dout(20) << __func__ << " redirecting snap op " << (int)m->op
 		 << " from migration pool " << m->pool << " to root source pool " << root
@@ -18187,6 +19503,7 @@ bool OSDMonitor::preprocess_pool_op(MonOpRequestRef op)
     }
     break;
   case POOL_OP_DELETE:
+    // 禁止单独删除迁移源，否则旧路由将失去对应记录。
     if (p->is_migration_src()) {
       dout(10) << __func__ << " rejecting direct delete of migration source pool "
 	       << m->pool << dendl;
@@ -18205,6 +19522,7 @@ bool OSDMonitor::preprocess_pool_op(MonOpRequestRef op)
 
   switch (m->op) {
   case POOL_OP_CREATE_SNAP:
+    // 池管理快照不能与非托管模式或缓存层混用。
     if (p->is_unmanaged_snaps_mode() || p->is_tier()) {
       _pool_op_reply(op, -EINVAL, osdmap.get_epoch());
       return true;
@@ -18225,6 +19543,7 @@ bool OSDMonitor::preprocess_pool_op(MonOpRequestRef op)
       _pool_op_reply(op, -EINVAL, osdmap.get_epoch());
       return true;
     }
+    // 删除已经不存在的命名快照无需新提案。
     if (!snap_exists) {
       _pool_op_reply(op, 0, osdmap.get_epoch());
       return true;
@@ -18235,6 +19554,7 @@ bool OSDMonitor::preprocess_pool_op(MonOpRequestRef op)
       _pool_op_reply(op, -EINVAL, osdmap.get_epoch());
       return true;
     }
+    // 先查已移除历史，避免重复处理非托管快照删除。
     if (_is_removed_snap(m->pool, m->snapid)) {
       _pool_op_reply(op, 0, osdmap.get_epoch());
       return true;
@@ -18256,8 +19576,10 @@ bool OSDMonitor::preprocess_pool_op(MonOpRequestRef op)
   return false;
 }
 
+// 从稳定队列、持久化清除索引及迁移链判断快照是否已经移除。
 bool OSDMonitor::_is_removed_snap(int64_t pool, snapid_t snap)
 {
+  // 池本身已不存在时无需再发起删除。
   if (!osdmap.have_pg_pool(pool)) {
     dout(10) << __func__ << " pool " << pool << " snap " << snap
 	     << " - pool dne" << dendl;
@@ -18269,6 +19591,7 @@ bool OSDMonitor::_is_removed_snap(int64_t pool, snapid_t snap)
     return true;
   }
   snapid_t begin, end;
+  // 已从内存队列清走的编号仍可能命中持久化区间。
   int r = lookup_purged_snap(pool, snap, &begin, &end);
   if (r == 0) {
     dout(10) << __func__ << " pool " << pool << " snap " << snap
@@ -18280,6 +19603,7 @@ bool OSDMonitor::_is_removed_snap(int64_t pool, snapid_t snap)
   const pg_pool_t *pi = osdmap.get_pg_pool(pool);
   if (pi && pi->migration_target.has_value()) {
     int64_t target_pool = pi->migration_target.value();
+    // 旧目标可能已变成迁移源，需查同一最终目标下的所有来源。
     for (const auto& [chain_pool, chain_pi] : osdmap.get_pools()) {
       if (chain_pool == pool ||
           (chain_pool != target_pool &&
@@ -18304,6 +19628,7 @@ bool OSDMonitor::_is_removed_snap(int64_t pool, snapid_t snap)
   return false;
 }
 
+// 检查本轮尚未提交的删除，补足稳定图查不到的同批变化。
 bool OSDMonitor::_is_pending_removed_snap(int64_t pool, snapid_t snap)
 {
   if (pending_inc.old_pools.count(pool)) {
@@ -18318,6 +19643,7 @@ bool OSDMonitor::_is_pending_removed_snap(int64_t pool, snapid_t snap)
   }
   // check the migration target pool
   const pg_pool_t *pi = osdmap.get_pg_pool(pool);
+  // 迁移目标的待删除记录也能证明该请求已被合并。
   if (pi && pi->migration_target.has_value()) {
     int64_t target_pool = pi->migration_target.value();
     if (pending_inc.in_new_removed_snaps(target_pool, snap)) {
@@ -18330,6 +19656,7 @@ bool OSDMonitor::_is_pending_removed_snap(int64_t pool, snapid_t snap)
   return false;
 }
 
+// 按名称识别已经存在的池，重复创建不分配新编号。
 bool OSDMonitor::preprocess_pool_op_create(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -18343,6 +19670,7 @@ bool OSDMonitor::preprocess_pool_op_create(MonOpRequestRef op)
   return false;
 }
 
+// 主监视器重新校验池和快照模式，在候选副本上合并快照操作。
 bool OSDMonitor::prepare_pool_op(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
@@ -18362,6 +19690,7 @@ bool OSDMonitor::prepare_pool_op(MonOpRequestRef op)
       m->op == POOL_OP_DELETE_SNAP ||
       m->op == POOL_OP_DELETE_UNMANAGED_SNAP) {
     int64_t root = osdmap.get_pool_migration_root(m->pool);
+    // 写阶段重新定位迁移根，防止预检查后路由发生变化。
     if (root >= 0 && root != m->pool) {
       dout(20) << __func__ << " redirecting snap op " << (int)m->op
 	       << " from migration pool " << m->pool << " to chain root " << root
@@ -18382,6 +19711,7 @@ bool OSDMonitor::prepare_pool_op(MonOpRequestRef op)
 
   if (m->op == POOL_OP_CREATE_SNAP ||
       m->op == POOL_OP_CREATE_UNMANAGED_SNAP) {
+    // 命名快照操作还需排除正在供文件系统使用的池。
     if (const auto& fsmap = mon.mdsmon()->get_fsmap(); fsmap.pool_in_use(m->pool)) {
       dout(20) << "monitor-managed snapshots have been disabled for pools "
 		  " attached to an fs - pool:" << m->pool << dendl;
@@ -18400,6 +19730,7 @@ bool OSDMonitor::prepare_pool_op(MonOpRequestRef op)
     case POOL_OP_DELETE_SNAP:
       if (!pool->is_unmanaged_snaps_mode()) {
         bool snap_exists = pool->snap_exists(m->name.c_str());
+        // 已达到目标状态的命名快照请求直接回复成功。
         if ((m->op == POOL_OP_CREATE_SNAP && snap_exists)
           || (m->op == POOL_OP_DELETE_SNAP && !snap_exists)) {
           ret = 0;
@@ -18415,6 +19746,7 @@ bool OSDMonitor::prepare_pool_op(MonOpRequestRef op)
     case POOL_OP_DELETE_UNMANAGED_SNAP:
       // we won't allow removal of an unmanaged snapshot from a pool
       // not in unmanaged snaps mode.
+      // 删除非托管快照要求该池已经进入非托管模式。
       if (!pool->is_unmanaged_snaps_mode()) {
         _pool_op_reply(op, -ENOTSUP, osdmap.get_epoch());
         return false;
@@ -18423,6 +19755,7 @@ bool OSDMonitor::prepare_pool_op(MonOpRequestRef op)
     case POOL_OP_CREATE_UNMANAGED_SNAP:
       // but we will allow creating an unmanaged snapshot on any pool
       // as long as it is not in 'pool' snaps mode.
+      // 首次创建非托管快照也不能与池管理模式共存。
       if (pool->is_pool_snaps_mode()) {
         _pool_op_reply(op, -EINVAL, osdmap.get_epoch());
         return false;
@@ -18431,6 +19764,7 @@ bool OSDMonitor::prepare_pool_op(MonOpRequestRef op)
 
   // projected pool info
   pg_pool_t pp;
+  // 优先复制本轮的最新快照序列，避免同批申请拿到相同编号。
   if (pending_inc.new_pools.count(m->pool))
     pp = pending_inc.new_pools[m->pool];
   else
@@ -18442,6 +19776,7 @@ bool OSDMonitor::prepare_pool_op(MonOpRequestRef op)
   switch (m->op) {
   case POOL_OP_CREATE_SNAP:
   case POOL_OP_DELETE_SNAP:
+    // 在候选副本上再次排除同一提案中刚切换的快照模式。
     if (pp.is_unmanaged_snaps_mode()) {
       ret = -EINVAL;
       goto out;
@@ -18476,6 +19811,7 @@ bool OSDMonitor::prepare_pool_op(MonOpRequestRef op)
 
   case POOL_OP_CREATE_UNMANAGED_SNAP:
     {
+      // 新分配的非托管快照编号随完成回执交还调用方。
       uint64_t snapid = pp.add_unmanaged_snap(
 	osdmap.require_osd_release < ceph_release_t::octopus);
       encode(snapid, reply_data);
@@ -18484,8 +19820,10 @@ bool OSDMonitor::prepare_pool_op(MonOpRequestRef op)
     break;
 
   case POOL_OP_DELETE_UNMANAGED_SNAP:
+    // 同时排除已提交和待提交的删除记录。
     if (!_is_removed_snap(m->pool, m->snapid) &&
 	!_is_pending_removed_snap(m->pool, m->snapid)) {
+      // 大于已分配序列的编号从未创建，立即回复未找到。
       if (m->snapid > pp.get_snap_seq()) {
         _pool_op_reply(op, -ENOENT, osdmap.get_epoch());
         return false;
@@ -18507,27 +19845,32 @@ bool OSDMonitor::prepare_pool_op(MonOpRequestRef op)
     break;
   }
 
+  // 只有实际改变了快照集合才推进池的快照版本。
   if (changed) {
     pp.set_snap_epoch(pending_inc.epoch);
     pending_inc.new_pools[m->pool] = pp;
   }
 
  out:
+  // 回调保存结果码、目标版本和返回数据，成功答复、取消放弃、可重试时重新分派。
   wait_for_finished_proposal(op, new OSDMonitor::C_PoolOp(this, op, ret, pending_inc.epoch, &reply_data));
   return true;
 }
 
+// 建池消息可能需要跨多轮提案准备放置规则。
 bool OSDMonitor::prepare_pool_op_create(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
   preparing_op = op;
   auto clear_preparing_op = make_scope_guard([this] { preparing_op.reset(); });
   int err = prepare_new_pool(op);
+  // 先提交本轮生成的依赖，完成回调再重放原始请求。
   if (err == -EAGAIN) {
     // the rule generated for the pool is committed first
     wait_for_finished_proposal(op, new C_RetryMessage(this, op));
     return true;
   }
+  // 最终失败时尝试回收本命令创建的资源，回执仍携带原错误。
   if (err < 0) {
     remove_what_failed_op_created(op);
   }
@@ -18535,18 +19878,21 @@ bool OSDMonitor::prepare_pool_op_create(MonOpRequestRef op)
   return true;
 }
 
+// 从文件系统引用、分层关系及删除策略检查池能否移除。
 int OSDMonitor::_check_remove_pool(int64_t pool_id, const pg_pool_t& pool,
 				   ostream *ss)
 {
   const string& poolstr = osdmap.get_pool_name(pool_id);
 
   // If the Pool is in use by CephFS, refuse to delete it
+  // 读取待提交的文件系统映射，防止同轮刚被引用的池遭删除。
   FSMap const &pending_fsmap = mon.mdsmon()->get_pending_fsmap();
   if (pending_fsmap.pool_in_use(pool_id)) {
     *ss << "pool '" << poolstr << "' is in use by CephFS";
     return -EBUSY;
   }
 
+  // 自身是缓存层或仍挂有缓存层时先要求解除关系。
   if (pool.tier_of >= 0) {
     *ss << "pool '" << poolstr << "' is a tier of '"
 	<< osdmap.get_pool_name(pool.tier_of) << "'";
@@ -18560,6 +19906,7 @@ int OSDMonitor::_check_remove_pool(int64_t pool_id, const pg_pool_t& pool,
     return -EBUSY;
   }
 
+  // 集群允许删除后仍须遵守单池的禁止删除标志。
   if (!g_conf()->mon_allow_pool_delete) {
     *ss << "pool deletion is disabled; you must first set the mon_allow_pool_delete config option to true before you can destroy a pool";
     return -EPERM;
@@ -18581,6 +19928,7 @@ int OSDMonitor::_check_remove_pool(int64_t pool_id, const pg_pool_t& pool,
  * True if the operation should proceed, false if we should abort here
  * (abort doesn't necessarily mean error, could be idempotency)
  */
+// 建立分层前检查两端后端、文件系统引用和现存分层关系。
 bool OSDMonitor::_check_become_tier(
     const int64_t tier_pool_id, const pg_pool_t *tier_pool,
     const int64_t base_pool_id, const pg_pool_t *base_pool,
@@ -18604,6 +19952,7 @@ bool OSDMonitor::_check_become_tier(
   }
 
   const FSMap &pending_fsmap = mon.mdsmon()->get_pending_fsmap();
+  // 正被文件系统使用的池不能直接改作缓存层。
   if (pending_fsmap.pool_in_use(tier_pool_id)) {
     *ss << "pool '" << tier_pool_name << "' is in use by CephFS";
     *err = -EBUSY;
@@ -18618,6 +19967,7 @@ bool OSDMonitor::_check_become_tier(
     return false;
   }
 
+  // 已是其他池缓存层的池不能再充当基池。
   if (base_pool->is_tier()) {
     *ss << "pool '" << base_pool_name << "' is already a tier of '"
       << osdmap.get_pool_name(base_pool->tier_of) << "', "
@@ -18655,6 +20005,7 @@ bool OSDMonitor::_check_become_tier(
  * True if the operation should proceed, false if we should abort here
  * (abort doesn't necessarily mean error, could be idempotency)
  */
+// 解除缓存层前核对文件系统是否仍需它提供写入能力。
 bool OSDMonitor::_check_remove_tier(
     const int64_t base_pool_id, const pg_pool_t *base_pool,
     const pg_pool_t *tier_pool,
@@ -18665,6 +20016,7 @@ bool OSDMonitor::_check_remove_tier(
   // Apply CephFS-specific checks
   const FSMap &pending_fsmap = mon.mdsmon()->get_pending_fsmap();
   if (pending_fsmap.pool_in_use(base_pool_id)) {
+    // 不支持覆盖写的纠删码基池可能依赖复制缓存层服务文件系统。
     if (base_pool->is_erasure() && !base_pool->allows_ecoverwrites()) {
       // If the underlying pool is erasure coded and does not allow EC
       // overwrites, we can't permit the removal of the replicated tier that
@@ -18676,6 +20028,7 @@ bool OSDMonitor::_check_remove_tier(
       return false;
     }
 
+    // 写回层仍可能持有未刷回数据，不能直接拆除。
     if (tier_pool && tier_pool->cache_mode == pg_pool_t::CACHEMODE_WRITEBACK) {
       *ss << "pool '" << base_pool_name << "' is in use by CephFS, and this "
              "tier is still in use as a writeback cache.  Change the cache "
@@ -18689,6 +20042,7 @@ bool OSDMonitor::_check_remove_tier(
   return true;
 }
 
+// 判断移除此池后是否还剩承担集群跨区布局的池。
 bool OSDMonitor::is_last_stretch_pool(int64_t pool)
 {
   // Before the upgrade is committed stretch mode stays enabled, as in
@@ -18703,20 +20057,24 @@ bool OSDMonitor::is_last_stretch_pool(int64_t pool)
   });
 }
 
+// 在合并稳定和候选变更后的池集合中查找另一个满足条件的池。
 std::optional<int64_t> OSDMonitor::other_pool(
   int64_t skip_pool,
   const std::function<bool(const pg_pool_t&)>& pred) const
 {
   for (const auto& [pid, committed_pool] : osdmap.pools) {
+    // 跳过调用方排除的池和同轮待删除的池。
     if (pid == skip_pool || pending_inc.old_pools.contains(pid)) {
       continue;
     }
     const auto it = pending_inc.new_pools.find(pid);
+    // 已有候选版本时只检查新值，避免误认为旧规则仍被引用。
     if (pred(it != pending_inc.new_pools.end() ? it->second : committed_pool)) {
       dout(10) << __func__ << " pool " << pid << dendl;
       return pid;
     }
   }
+  // 再检查只存在于待提交增量中的新池。
   for (const auto& [pid, p] : pending_inc.new_pools) {
     if (pid != skip_pool && !osdmap.pools.contains(pid) &&
         !pending_inc.old_pools.contains(pid) && pred(p)) {
@@ -18727,29 +20085,34 @@ std::optional<int64_t> OSDMonitor::other_pool(
   return std::nullopt;
 }
 
+// 本轮显式切换跨站点状态时优先采用目标值。
 bool OSDMonitor::stretch_mode_enabled_or_pending() const
 {
   return pending_inc.change_stretch_mode ? pending_inc.stretch_mode_enabled
                                          : osdmap.stretch_mode_enabled;
 }
 
+// 监视器映射和设备映射任一已安排跨站点模式都要计入检查。
 bool OSDMonitor::cluster_stretch_mode_or_pending() const
 {
   return stretch_mode_enabled_or_pending() ||
     mon.monmon()->pending_map.stretch_mode_enabled;
 }
 
+// 预演监视器拓扑切换，验证指定分区和仲裁监视器能否配合。
 int OSDMonitor::validate_monitor_stretch(const string& zone,
                                          const CrushWrapper& crush,
                                          ostream *ss)
 {
   const MonMap& monmap = mon.monmon()->pending_map;
+  // 两套映射均已启用时无需重复预演。
   if (monmap.stretch_mode_enabled && stretch_mode_enabled_or_pending()) {
     return 0;
   }
   stringstream mss;
   bool okay = false;
   int errcode = 0;
+  // 此处只校验，不将拓扑变化写入监视器映射。
   mon.monmon()->try_enable_stretch_mode(
     mss, &okay, &errcode, false,
     monmap.stretch_mode_enabled ? monmap.tiebreaker_mon : "", zone, crush);
@@ -18760,6 +20123,7 @@ int OSDMonitor::validate_monitor_stretch(const string& zone,
   return 0;
 }
 
+// 合成排除待加入池后的候选池视图，核对已有站点约束。
 int OSDMonitor::validate_joining_pool(CrushWrapper& crush, int crush_rule,
                                       const string& zone_failure_domain,
                                       int64_t pool, ostream *ss) const
@@ -18769,6 +20133,7 @@ int OSDMonitor::validate_joining_pool(CrushWrapper& crush, int crush_rule,
   for (const auto& [id, p] : pending_inc.new_pools) {
     pools[id] = p;
   }
+  // 删除本轮退出的池，避免已失效的布局参与站点比较。
   for (const auto id : pending_inc.old_pools) {
     pools.erase(id);
   }
@@ -18780,6 +20145,7 @@ int OSDMonitor::validate_joining_pool(CrushWrapper& crush, int crush_rule,
     pools, zone_failure_domain, ss);
 }
 
+// 向调用方指出与集群跨站点模式冲突的独立池。
 static int refuse_legacy_individual_stretch_pool(const string& name,
                                                  ostream& ss)
 {
@@ -18789,6 +20155,7 @@ static int refuse_legacy_individual_stretch_pool(const string& name,
   return -EINVAL;
 }
 
+// 启用全局跨站点模式前排查旧式独立池。
 int OSDMonitor::check_no_legacy_individual_stretch_pools(int64_t skip_pool,
                                                          ostream *ss) const
 {
@@ -18802,6 +20169,7 @@ int OSDMonitor::check_no_legacy_individual_stretch_pools(int64_t skip_pool,
     return 0;
   }
   string name = "pool " + stringify(*pool);
+  // 错误信息优先使用同轮改名后的池名。
   if (const auto it = pending_inc.new_pool_names.find(*pool);
       it != pending_inc.new_pool_names.end()) {
     name = it->second;
@@ -18811,6 +20179,7 @@ int OSDMonitor::check_no_legacy_individual_stretch_pools(int64_t skip_pool,
   return refuse_legacy_individual_stretch_pool(name, *ss);
 }
 
+// 准备单池删除，连带清理临时放置、显式覆盖和独占布局资源。
 int OSDMonitor::_prepare_remove_pool(
   int64_t pool, ostream *ss, bool no_fake)
 {
@@ -18821,6 +20190,7 @@ int OSDMonitor::_prepare_remove_pool(
     return r;
 
   auto new_pool = pending_inc.new_pools.find(pool);
+  // 稳定池通过检查后仍需确认本轮变更没有新增删除障碍。
   if (new_pool != pending_inc.new_pools.end()) {
     // if there is a problem with the pending info, wait and retry
     // this op.
@@ -18830,12 +20200,14 @@ int OSDMonitor::_prepare_remove_pool(
       return -EAGAIN;
   }
 
+  // 已经排入删除集合的请求不重复清理。
   if (pending_inc.old_pools.count(pool)) {
     dout(10) << __func__ << " " << pool << " already pending removal"
 	     << dendl;
     return 0;
   }
 
+  // 配置为模拟删除且调用方未禁用时只改名保留数据。
   if (g_conf()->mon_fake_pool_delete && !no_fake) {
     string old_name = osdmap.get_pool_name(pool);
     string new_name = old_name + "." + stringify(pool) + ".DELETED";
@@ -18846,6 +20218,7 @@ int OSDMonitor::_prepare_remove_pool(
   }
 
   bool clear_stretch_mode = is_last_stretch_pool(pool);
+  // 删除最后一个跨区池之前先确保监视器映射也能修改。
   if (clear_stretch_mode && !mon.monmon()->is_writeable()) {
     dout(10) << __func__ << " " << pool
              << " waiting for monmap to clear stretch mode" << dendl;
@@ -18853,6 +20226,7 @@ int OSDMonitor::_prepare_remove_pool(
   }
 
   // remove
+  // 将池号加入删除集合，随后按池过滤各类映射键。
   pending_inc.old_pools.insert(pool);
 
   // remove any pg_temp mappings for this pool
@@ -18862,6 +20236,7 @@ int OSDMonitor::_prepare_remove_pool(
     if (p->first.pool() == pool) {
       dout(10) << __func__ << " " << pool << " removing obsolete pg_temp "
 	       << p->first << dendl;
+      // 用空列表撤销临时副本集合。
       pending_inc.new_pg_temp[p->first].clear();
     }
   }
@@ -18872,10 +20247,12 @@ int OSDMonitor::_prepare_remove_pool(
     if (p->first.pool() == pool) {
       dout(10) << __func__ << " " << pool
                << " removing obsolete primary_temp" << p->first << dendl;
+      // 用无效设备号撤销临时主副本。
       pending_inc.new_primary_temp[p->first] = -1;
     }
   }
   // remove any pg_upmap mappings for this pool
+  // 为稳定图中的整组覆盖逐项登记删除。
   for (auto& p : osdmap.pg_upmap) {
     if (p.first.pool() == pool) {
       dout(10) << __func__ << " " << pool
@@ -18887,6 +20264,7 @@ int OSDMonitor::_prepare_remove_pool(
   // remove any pending pg_upmap mappings for this pool
   {
     auto it = pending_inc.new_pg_upmap.begin();
+    // 待新增的整组覆盖尚未生效，直接从本轮容器擦除。
     while (it != pending_inc.new_pg_upmap.end()) {
       if (it->first.pool() == pool) {
         dout(10) << __func__ << " " << pool
@@ -18899,6 +20277,7 @@ int OSDMonitor::_prepare_remove_pool(
     }
   }
   // remove any pg_upmap_items mappings for this pool
+  // 逐设备替换项独立存储，也要按池登记删除。
   for (auto& p : osdmap.pg_upmap_items) {
     if (p.first.pool() == pool) {
       dout(10) << __func__ << " " << pool
@@ -18910,6 +20289,7 @@ int OSDMonitor::_prepare_remove_pool(
   // remove any pending pg_upmap mappings for this pool
   {
     auto it = pending_inc.new_pg_upmap_items.begin();
+    // 擦除后沿返回的迭代器继续，避免跳过相邻条目。
     while (it != pending_inc.new_pg_upmap_items.end()) {
       if (it->first.pool() == pool) {
         dout(10) << __func__ << " " << pool
@@ -18922,6 +20302,7 @@ int OSDMonitor::_prepare_remove_pool(
     }
   }
   // remove any old pg_upmap_primary mapping for this pool
+  // 主副本覆盖使用单独的删除集合。
   for (auto& p : osdmap.pg_upmap_primaries) {
     if (p.first.pool() == pool) {
       dout(10) << __func__ << " " << pool
@@ -18932,6 +20313,7 @@ int OSDMonitor::_prepare_remove_pool(
   }
 
   // remove any pending pg_upmap_primary mapping for this pool
+  // 按稳定图中已有的主副本覆盖键撤销相应待写值。
   for (auto& p : osdmap.pg_upmap_primaries) {
     if (p.first.pool() == pool) {
       dout(10) << __func__ << " " << pool
@@ -18943,6 +20325,7 @@ int OSDMonitor::_prepare_remove_pool(
 
   // remove any choose_args for this pool
   CrushWrapper newcrush = _get_pending_crush();
+  // 池专用权重集存放在 CRUSH 中，删除后需重新编码布局。
   if (newcrush.have_choose_args(pool)) {
     dout(10) << __func__ << " removing choose_args for pool " << pool << dendl;
     newcrush.rm_choose_args(pool);
@@ -18953,6 +20336,7 @@ int OSDMonitor::_prepare_remove_pool(
   // remove the pool's rule, as the pending changes left it, if unused
   const pg_pool_t *pi = osdmap.get_pg_pool(pool);
   const auto pending_pool = pending_inc.new_pools.find(pool);
+  // 以池最终引用的规则为准检查是否还有其他使用者。
   maybe_remove_unused_crush_rule(
     pool, pending_pool != pending_inc.new_pools.end()
             ? pending_pool->second.get_crush_rule() : pi->get_crush_rule());
@@ -18961,6 +20345,7 @@ int OSDMonitor::_prepare_remove_pool(
              << "cleaning up per-pool stretch mode state" << dendl;
 
     // The monmap and OSDMap changes must commit in the same paxos round
+    // 暂缓共识并清除监视器跨站点状态，要求两套映射同轮切换。
     paxos.plug();
     mon.monmon()->clear_stretch_mode_state();
     paxos.unplug();
@@ -18976,6 +20361,7 @@ int OSDMonitor::_prepare_remove_pool(
   }
 
   // Check if EC profile can be removed
+  // 纠删码配置只有不再共享且允许删除时才随池回收。
   if (pi->is_erasure() && !pi->erasure_code_profile.empty()) {
     ostringstream profile_ss;
     if (should_remove_ec_profile(pool, pi->erasure_code_profile, &profile_ss)) {
@@ -18989,6 +20375,7 @@ int OSDMonitor::_prepare_remove_pool(
   return 0;
 }
 
+// 收集迁移目标及指向它的所有源池，先整链检查后逐池删除。
 int OSDMonitor::_prepare_remove_pool_chain(
   int64_t target_pool, ostream *ss, bool no_fake)
 {
@@ -19006,11 +20393,13 @@ int OSDMonitor::_prepare_remove_pool_chain(
       chain_pool_ids.push_back(pool_id);
     }
   }
+  // 把最终目标放在源池之后，确保源记录一并处理。
   chain_pool_ids.push_back(target_pool);
 
   // Validate the whole chain before changing any state: the removals share one
   // pending_inc / proposal, so a pool that fails _check_remove_pool() partway
   // through would leave the rest of the chain deleted.
+  // 先验证每个成员，避免因后续池受保护而提前写入部分删除。
   for (auto pool_id : chain_pool_ids) {
     const pg_pool_t *p = osdmap.get_pg_pool(pool_id);
     if (!p)
@@ -19024,6 +20413,7 @@ int OSDMonitor::_prepare_remove_pool_chain(
     }
   }
 
+  // 每个池仍要通过候选状态检查，错误交回上层。
   for (auto pool_id : chain_pool_ids) {
     int r = _prepare_remove_pool(pool_id, ss, no_fake);
     if (r < 0)
@@ -19032,9 +20422,11 @@ int OSDMonitor::_prepare_remove_pool_chain(
   return 0;
 }
 
+// 在本轮名称表中检查目标名冲突并登记改名。
 int OSDMonitor::_prepare_rename_pool(int64_t pool, string newname)
 {
   dout(10) << "_prepare_rename_pool " << pool << dendl;
+  // 待删除的池不能在同一轮继续改名。
   if (pending_inc.old_pools.count(pool)) {
     dout(10) << "_prepare_rename_pool " << pool << " pending removal" << dendl;
     return -ENOENT;
@@ -19051,12 +20443,14 @@ int OSDMonitor::_prepare_rename_pool(int64_t pool, string newname)
   return 0;
 }
 
+// 将删除消息转换为迁移链删除，并按结果选择重试或完成回执。
 bool OSDMonitor::prepare_pool_op_delete(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
   auto m = op->get_req<MPoolOp>();
   ostringstream ss;
   int ret = _prepare_remove_pool_chain(m->pool, &ss, false);
+  // 依赖尚未提交时保留原请求，下一轮重新判断。
   if (ret == -EAGAIN) {
     wait_for_finished_proposal(op, new C_RetryMessage(this, op));
     return true;
@@ -19068,6 +20462,7 @@ bool OSDMonitor::prepare_pool_op_delete(MonOpRequestRef op)
   return true;
 }
 
+// 以原事务号关联池操作回复，同时携带操作版本与服务已提交上界。
 void OSDMonitor::_pool_op_reply(MonOpRequestRef op,
                                 int ret, epoch_t epoch, bufferlist *blp)
 {
@@ -19079,6 +20474,7 @@ void OSDMonitor::_pool_op_reply(MonOpRequestRef op,
   mon.send_reply(op, reply);
 }
 
+// 将超出新范围的池恢复优先级按正负两侧分别缩放。
 void OSDMonitor::convert_pool_priorities(void)
 {
   pool_opts_t::key_t key = pool_opts_t::get_opt_desc("recovery_priority").key;
@@ -19096,6 +20492,7 @@ void OSDMonitor::convert_pool_priorities(void)
 	min_prio = prio;
     }
   }
+  // 全部值已在范围内时无需修改任何池。
   if (max_prio <= OSD_POOL_PRIORITY_MAX && min_prio >= OSD_POOL_PRIORITY_MIN) {
     dout(20) << __func__ << " nothing to fix" << dendl;
     return;
@@ -19109,6 +20506,7 @@ void OSDMonitor::convert_pool_priorities(void)
     pool.opts.get(key, &prio);
     int64_t n;
 
+    // 正值按正最大值缩放，负值按负最小值缩放，保留优先级方向。
     if (prio > 0 && max_prio > OSD_POOL_PRIORITY_MAX) { // Likely scenario
       // Scaled priority range 0 to OSD_POOL_PRIORITY_MAX
       n = (float)prio / max_prio * OSD_POOL_PRIORITY_MAX;
@@ -19118,6 +20516,7 @@ void OSDMonitor::convert_pool_priorities(void)
     } else {
       continue;
     }
+    // 取整后为零时移除覆盖值，恢复默认优先级。
     if (n == 0) {
       pool.opts.unset(key);
     } else {
@@ -19131,6 +20530,7 @@ void OSDMonitor::convert_pool_priorities(void)
   }
 }
 
+// 旧式退出流程将各池恢复为本地布局并清除集群跨站点字段。
 void OSDMonitor::try_disable_stretch_mode(stringstream& ss,
      bool *okay,
      int *errcode,
@@ -19143,6 +20543,7 @@ void OSDMonitor::try_disable_stretch_mode(stringstream& ss,
     *errcode = -EINVAL;
     return;
   }
+  // 恢复过程尚未结束时不能直接撤销跨站点约束。
   if (osdmap.recovering_stretch_mode) {
     ss << "stretch mode is currently recovering and cannot be disabled";
     *errcode = -EBUSY;
@@ -19159,6 +20560,7 @@ void OSDMonitor::try_disable_stretch_mode(stringstream& ss,
     pool->num_zones = 1;
     pool->replica = pool->size;
     // if crush rule is supplied, use it if it exists in crush map
+    // 显式提供替换规则时逐池验证规则存在且匹配池类型。
     if (!crush_rule.empty()) {
       int crush_rule_id = osdmap.crush->get_rule_id(crush_rule);
       if (crush_rule_id < 0) {
@@ -19192,6 +20594,7 @@ void OSDMonitor::try_disable_stretch_mode(stringstream& ss,
   return;
 }
 
+// 在改变旧式跨站点池之前检查规则类型及各池当前副本参数。
 void OSDMonitor::validate_stretch_mode_pools(
     const CrushWrapper& crush,
     const mempool::osdmap::map<int64_t, string>& pool_names,
@@ -19226,6 +20629,7 @@ void OSDMonitor::validate_stretch_mode_pools(
 
     // stretch mode is not engaged yet, so a stretched pool is an individual
     // stretch pool
+    // 已有独立跨区布局的池不能直接纳入统一转换。
     if (p.is_stretch_pool()) {
       *errcode = refuse_legacy_individual_stretch_pool(pool_names.at(poolid),
                                                        ss);
@@ -19261,6 +20665,7 @@ void OSDMonitor::validate_stretch_mode_pools(
   *errcode = 0;
 }
 
+// 验证整组池通过后收集待修改副本，交给拓扑切换逻辑。
 void OSDMonitor::try_enable_stretch_mode_pools(stringstream& ss, bool *okay,
                                                int *errcode,
                                                set<pg_pool_t*>* pools,
@@ -19281,6 +20686,7 @@ void OSDMonitor::try_enable_stretch_mode_pools(stringstream& ss, bool *okay,
   }
 
   // Populate the pools after validation passed
+  // 提供候选池指针，使后续修改落在本轮增量内。
   for (const auto& pooli : osdmap.pools) {
     int64_t poolid = pooli.first;
     const pg_pool_t *p = &pooli.second;
@@ -19294,6 +20700,7 @@ void OSDMonitor::try_enable_stretch_mode_pools(stringstream& ss, bool *okay,
   return;
 }
 
+// 从规则各根节点提取实际站点，消除设备类别影子桶的重复计数。
 void OSDMonitor::extract_sites_from_crush_rule(CrushWrapper& crush, set<int>& rule_sites, const set<int>& rule_roots, int dividing_id) {
   for (int root : rule_roots) {
     // Take root is above sites, walk down to find them (e.g., "take default")
@@ -19302,12 +20709,14 @@ void OSDMonitor::extract_sites_from_crush_rule(CrushWrapper& crush, set<int>& ru
     for (int child : children) {
       int base_id;
       int base_class;
+      // 将类别桶还原为基础桶编号后再去重。
       crush.split_id_class(child, &base_id, &base_class);
       rule_sites.insert(base_id);
     }
   }
 }
 
+// 新池必须与既有跨站点池使用相同层级、站点数及站点集合。
 int OSDMonitor::validate_stretch_mode_new_pool(CrushWrapper& crush, int new_crush_rule, int stretch_bucket_count, int stretch_mode_bucket,
   const mempool::osdmap::map<int64_t, pg_pool_t>& pools, const string& zone_failure_domain, ostream *ss)
 {
@@ -19326,6 +20735,7 @@ int OSDMonitor::validate_stretch_mode_new_pool(CrushWrapper& crush, int new_crus
     }
     return -EINVAL;
   }
+  // 分区层级不同即使桶数相同也不能共享故障判断。
   if (dividing_id != stretch_mode_bucket) {
     if (ss) {
       *ss << "CRUSH rule " << new_crush_rule << " is stretched across " << crush.get_type_name(dividing_id)
@@ -19353,6 +20763,7 @@ int OSDMonitor::validate_stretch_mode_new_pool(CrushWrapper& crush, int new_crus
       crush.find_takes_by_rule(crush_rule, &existing_rule_roots);
       set<int> existing_rule_sites;
       extract_sites_from_crush_rule(crush, existing_rule_sites, existing_rule_roots, existing_dividing_id);
+      // 站点数相同仍可能选中不同站点，需比较完整集合。
       if (existing_rule_sites != rule_sites) {
         if (ss) {
           *ss << "CRUSH rule " << new_crush_rule << " uses different "
@@ -19367,6 +20778,7 @@ int OSDMonitor::validate_stretch_mode_new_pool(CrushWrapper& crush, int new_crus
 
 // the surviving bucket that degraded stretch mode made mandatory for the
 // existing stretch pools, as the pending update leaves them
+// 从已有降级池找出必须参与协商的存活站点。
 static int degraded_stretch_mandatory_member(const OSDMap& osdmap,
                                              const OSDMap::Incremental& inc,
                                              uint32_t degraded)
@@ -19375,6 +20787,7 @@ static int degraded_stretch_mandatory_member(const OSDMap& osdmap,
     return p.peering_crush_bucket_count == degraded &&
            p.peering_crush_mandatory_member != CRUSH_ITEM_NONE;
   };
+  // 优先采用本轮修改的池，稳定图中同编号的旧值不再参与。
   for (const auto& [id, p] : inc.new_pools) {
     if (mandatory(p)) {
       return p.peering_crush_mandatory_member;
@@ -19388,6 +20801,7 @@ static int degraded_stretch_mandatory_member(const OSDMap& osdmap,
   return CRUSH_ITEM_NONE;
 }
 
+// 校验双站点拓扑和权重差，只有提交模式才修改候选池。
 void OSDMonitor::try_enable_stretch_mode(stringstream& ss, bool *okay,
 					 int *errcode, bool commit,
 					 const string& dividing_bucket,
@@ -19415,6 +20829,7 @@ void OSDMonitor::try_enable_stretch_mode(stringstream& ss, bool *okay,
   }
   vector<int> subtrees;
   crush.get_subtree_of_type(dividing_id, &subtrees);
+  // 指定故障域必须恰好划出两个站点子树。
   if (subtrees.size() != 2) {
     ss << "there are " << subtrees.size() << dividing_bucket
        << "'s in the cluster but stretch mode currently only works with 2!";
@@ -19445,6 +20860,7 @@ void OSDMonitor::try_enable_stretch_mode(stringstream& ss, bool *okay,
   double stretch_max_weight_delta = g_conf().get_val<double>("mon_stretch_max_bucket_weight_delta");
   int weight1 = crush.get_item_weight(subtrees[0]);
   int weight2 = crush.get_item_weight(subtrees[1]);
+  // 首次启用时以较小站点权重为基准计算允许的差值。
   bool exceeds_threshold = !already_enabled && abs(weight1 - weight2) >
       (stretch_max_weight_delta * std::min(weight1, weight2));
   if (exceeds_threshold) {
@@ -19459,6 +20875,7 @@ void OSDMonitor::try_enable_stretch_mode(stringstream& ss, bool *okay,
     return;
   }
   // TODO: check CRUSH rules for pools so that we are appropriately divided
+  // 预演调用在这里跳过所有实际布局写入。
   if (commit) {
     for (auto pool : pools) {
       if (!new_crush_rule.empty()) {
@@ -19472,6 +20889,7 @@ void OSDMonitor::try_enable_stretch_mode(stringstream& ss, bool *okay,
       const uint32_t degraded = pending_inc.change_stretch_mode
         ? pending_inc.new_degraded_stretch_mode
         : osdmap.degraded_stretch_mode;
+      // 降级期间新加入的池也必须指定幸存站点。
       if (already_enabled && degraded) {
         pool->peering_crush_bucket_count = degraded;
         pool->peering_crush_mandatory_member =
@@ -19479,6 +20897,7 @@ void OSDMonitor::try_enable_stretch_mode(stringstream& ss, bool *okay,
       }
       // before the upgrade commit, as earlier releases do: one zone and
       // min_size over all copies, which the commit converts
+      // 旧格式暂按单区记录总副本数，待版本升级时统一折算。
       if (legacy) {
         pool->size = g_conf().get_val<uint64_t>("mon_stretch_pool_size");
         pool->replica = pool->size;
@@ -19486,6 +20905,7 @@ void OSDMonitor::try_enable_stretch_mode(stringstream& ss, bool *okay,
           g_conf().get_val<uint64_t>("mon_stretch_pool_min_size");
       }
     }
+    // 已启用的集群不能因新池加入而重置当前降级状态。
     if (!already_enabled) {
       pending_inc.change_stretch_mode = true;
       pending_inc.stretch_mode_enabled = true;
@@ -19498,6 +20918,7 @@ void OSDMonitor::try_enable_stretch_mode(stringstream& ss, bool *okay,
   return;
 }
 
+// 为建池参数校验提供当前集群的规则、配置和跨站点能力。
 PoolCreateCluster OSDMonitor::pool_create_cluster(CrushWrapper& crush)
 {
   PoolCreateCluster cluster;
@@ -19518,6 +20939,7 @@ PoolCreateCluster OSDMonitor::pool_create_cluster(CrushWrapper& crush)
                                            int64_t num_zones,
                                            ostream *ss) {
     // stretch mode divides the cluster in two
+    // 双区创建除布局检查外还需验证监视器站点安排。
     if (num_zones != 2) {
       return 0;
     }
@@ -19538,6 +20960,7 @@ PoolCreateCluster OSDMonitor::pool_create_cluster(CrushWrapper& crush)
   return cluster;
 }
 
+// 判断规则是否适配指定池类型和分区布局。
 bool OSDMonitor::crush_rule_suits_pool(
     CrushWrapper& crush,
     int64_t rule,
@@ -19551,6 +20974,7 @@ bool OSDMonitor::crush_rule_suits_pool(
       !crush.rule_valid_for_pool_type(rule, pool_type)) {
     return false;
   }
+  // 单区布局无需证明规则能跨多个站点选择。
   if (num_zones == 1) {
     return true;
   }
@@ -19564,6 +20988,7 @@ bool OSDMonitor::crush_rule_suits_pool(
   for (int step = 0; step < crush.get_rule_len(rule); ++step) {
     const int op = crush.get_rule_op(rule, step);
     const int arg1 = crush.get_rule_arg1(rule, step);
+    // 同时识别逐个指定站点和按故障域选择站点的规则写法。
     if (op == CRUSH_RULE_TAKE) {
       if (arg1 < 0 && crush.get_bucket_type(arg1) == zone_type) {
         zones_taken.insert(arg1);
@@ -19580,6 +21005,7 @@ bool OSDMonitor::crush_rule_suits_pool(
   if (!chooses_zones && std::ssize(zones_taken) != num_zones) {
     return false;
   }
+  // 要求单区大小时再核对每区实际输出数量。
   if (zone_size > 0 &&
       rule_items_per_zone(crush, rule, zone_type, zone_size * num_zones) !=
         int(zone_size)) {
@@ -19590,6 +21016,7 @@ bool OSDMonitor::crush_rule_suits_pool(
                                         pools, zone_failure_domain, &ss) == 0;
 }
 
+// 沿规则步骤累积进入单个分区后产生的设备数量。
 int OSDMonitor::rule_items_per_zone(
     const CrushWrapper& crush,
     int rule,
@@ -19613,6 +21040,7 @@ int OSDMonitor::rule_items_per_zone(
     case CRUSH_RULE_CHOOSE_INDEP:
     case CRUSH_RULE_CHOOSELEAF_FIRSTN:
     case CRUSH_RULE_CHOOSELEAF_INDEP:
+      // 正参数直接给出选择数，非正值相对池大小计算。
       if (in_zone) {
         items *= arg1 > 0 ? arg1 : int(size) + arg1;
       } else if (crush.get_rule_arg2(rule, step) == zone_type) {
@@ -19622,6 +21050,7 @@ int OSDMonitor::rule_items_per_zone(
       break;
     case CRUSH_RULE_EMIT:
       if (in_zone) {
+        // 不同输出段的单区数量不一致时返回负值表示无法统一换算。
         if (per_zone >= 0 && per_zone != items) {
           return -1;
         }
@@ -19634,6 +21063,7 @@ int OSDMonitor::rule_items_per_zone(
   return per_zone;
 }
 
+// 为尚未支持分区参数的集群生成升级提示。
 string OSDMonitor::num_zones_upgrade_hint()
 {
   std::ostringstream out;
@@ -19642,6 +21072,7 @@ string OSDMonitor::num_zones_upgrade_hint()
   return out.str();
 }
 
+// 从升级时已有的跨站点布局推导今后建池的默认参数。
 map<string, string> OSDMonitor::stretch_mode_defaults_at_commit(
     bool stretch_mode_enabled,
     const CrushWrapper& crush,
@@ -19655,6 +21086,7 @@ map<string, string> OSDMonitor::stretch_mode_defaults_at_commit(
   return stretch_pool_defaults(2, stretch_pool_size / 2, type ? type : "");
 }
 
+// 在候选图中替换默认纠删码模板并发起提案。
 void OSDMonitor::propose_default_profile(const map<string, string>& profile)
 {
   ceph_assert(is_writeable());
@@ -19662,6 +21094,7 @@ void OSDMonitor::propose_default_profile(const map<string, string>& profile)
   propose_pending();
 }
 
+// 加载插件取得数据和校验分片数，供生成独立配置名。
 int OSDMonitor::profile_chunk_counts(const map<string, string>& profile,
                                      unsigned *k, unsigned *m,
                                      ostream *ss) const
@@ -19684,6 +21117,7 @@ int OSDMonitor::profile_chunk_counts(const map<string, string>& profile,
   return 0;
 }
 
+// 查找尚未占用或内容相同的配置名，避免覆盖异构配置。
 string OSDMonitor::profile_copy_name(
     const string& base,
     const map<string, string>& contents,
@@ -19699,9 +21133,11 @@ string OSDMonitor::profile_copy_name(
   }
 }
 
+// 修改默认模板前为现有引用池固定旧配置内容。
 void OSDMonitor::copy_default_profile_to_pools()
 {
   auto lookup = [this](const string& name) -> const map<string, string>* {
+    // 查询配置时优先使用本轮已准备的版本。
     if (auto p = pending_inc.new_erasure_code_profiles.find(name);
         p != pending_inc.new_erasure_code_profiles.end()) {
       return &p->second;
@@ -19716,6 +21152,7 @@ void OSDMonitor::copy_default_profile_to_pools()
   const map<string, string> profile = *default_profile;
   // the pools as the update of the commit leaves them
   auto pools = osdmap.get_pools();
+  // 将同轮池变更并入扫描视图，删除的池无需保存模板。
   for (const auto& [id, p] : pending_inc.new_pools) {
     pools[id] = p;
   }
@@ -19734,6 +21171,7 @@ void OSDMonitor::copy_default_profile_to_pools()
     unsigned k = 0, m = 0;
     std::ostringstream err;
     string base;
+    // 能解析分片数时纳入名称，无法解析时仍按池名保存配置。
     if (profile_chunk_counts(profile, &k, &m, &err) == 0) {
       base = pool_name(id) + "-k" + stringify(k) + "-m" + stringify(m);
     } else {
@@ -19741,6 +21179,7 @@ void OSDMonitor::copy_default_profile_to_pools()
       base = pool_name(id) + "-default";
     }
     const string name = profile_copy_name(base, profile, lookup);
+    // 在同一增量中创建副本并切换池的配置引用。
     pending_inc.set_erasure_code_profile(name, profile);
     pg_pool_t *p = pending_inc.get_new_pool(id, &pool);
     p->erasure_code_profile = name;
@@ -19751,6 +21190,7 @@ void OSDMonitor::copy_default_profile_to_pools()
   }
 }
 
+// 组装站点模式变化后新建池应继承的默认参数。
 map<string, string> OSDMonitor::stretch_pool_defaults(
     int num_zones, int replica, const string& zone_failure_domain)
 {
@@ -19764,6 +21204,7 @@ map<string, string> OSDMonitor::stretch_pool_defaults(
   return defaults;
 }
 
+// 逐池规划扩区、退回单区或仅调整每区副本数。
 map<int64_t, OSDMonitor::StretchModeChange>
 OSDMonitor::plan_stretch_mode_changes(
     const mempool::osdmap::map<int64_t, pg_pool_t>& pools, bool enable)
@@ -19772,11 +21213,13 @@ OSDMonitor::plan_stretch_mode_changes(
   for (const auto& [id, p] : pools) {
     const auto num_zones = p.get_num_zones();
     if (!enable) {
+      // 退出时只处理实际拥有多个区的池。
       if (num_zones > 1) {
         plan[id] = StretchModeChange::UNSTRETCH;
       }
     } else if (num_zones == 1) {
       plan[id] = StretchModeChange::STRETCH;
+    // 已是双区的复制池仍可能需要统一每区副本数。
     } else if (num_zones == 2 && p.is_replicated() &&
                p.replica != STRETCH_MODE_REPLICA) {
       plan[id] = StretchModeChange::REPLICA;
@@ -19785,6 +21228,7 @@ OSDMonitor::plan_stretch_mode_changes(
   return plan;
 }
 
+// 检查启用跨站点模式所需的分区层级、规则及纠删码优化能力。
 int OSDMonitor::validate_enable_stretch_mode(
     CrushWrapper& crush,
     const mempool::osdmap::map<int64_t, string>& pool_names,
@@ -19815,6 +21259,7 @@ int OSDMonitor::validate_enable_stretch_mode(
     }
   }
   for (const auto& [id, p] : pools) {
+    // 缺少优化布局的纠删码池无法直接转换到多区。
     if (p.is_erasure() && !p.has_flag(pg_pool_t::FLAG_EC_OPTIMIZATIONS)) {
       *ss << "pool '" << pool_names.at(id) << "' is a legacy EC pool, which "
           << "cannot be stretched; convert it to FastEC first with 'ceph osd "
@@ -19825,6 +21270,7 @@ int OSDMonitor::validate_enable_stretch_mode(
   return 0;
 }
 
+// 退出前排除恢复中状态及不适用的替换规则。
 int OSDMonitor::validate_disable_stretch_mode(
     const CrushWrapper& crush,
     const mempool::osdmap::map<int64_t, pg_pool_t>& pools,
@@ -19836,6 +21282,7 @@ int OSDMonitor::validate_disable_stretch_mode(
     *ss << "stretch mode is currently recovering and cannot be disabled";
     return -EBUSY;
   }
+  // 未显式指定替换规则时无需按名称验证。
   if (crush_rule.empty()) {
     return 0;
   }
@@ -19849,6 +21296,7 @@ int OSDMonitor::validate_disable_stretch_mode(
     return -EINVAL;
   }
   for (const auto& [id, p] : pools) {
+    // 指向原跨区规则无法完成单区转换。
     if (p.is_replicated() && p.get_num_zones() > 1 && p.crush_rule == rule) {
       *ss << "You can't disable stretch mode with the same crush rule you are using";
       return -EINVAL;
@@ -19857,6 +21305,7 @@ int OSDMonitor::validate_disable_stretch_mode(
   return 0;
 }
 
+// 最小副本数必须为正且不能超过池大小。
 int OSDMonitor::stretch_set_min_size(int64_t min_size, int64_t size,
                                      ostream *ss)
 {
@@ -19867,6 +21316,7 @@ int OSDMonitor::stretch_set_min_size(int64_t min_size, int64_t size,
   return 0;
 }
 
+// 验证纠删码池退回单区后的总分片数和可解码下界。
 int OSDMonitor::check_stretch_unset_ec(const string& pool_name,
                                        int num_zones, int k, int k_plus_m,
                                        int64_t size, int64_t min_size,
@@ -19879,6 +21329,7 @@ int OSDMonitor::check_stretch_unset_ec(const string& pool_name,
     return -EOPNOTSUPP;
   }
   // only an older release's stretch set could have stretched this pool
+  // 单区大小必须等于数据与校验分片总数，最少也要保留全部数据分片。
   if (size != k_plus_m || min_size < k || min_size > k_plus_m) {
     *ss << "'" << pool_name << "' is erasure-coded: size must be " << k_plus_m
         << " (k+m) and min_size between " << k << " (k) and " << k_plus_m;
@@ -19887,6 +21338,7 @@ int OSDMonitor::check_stretch_unset_ec(const string& pool_name,
   return 0;
 }
 
+// 分阶段准备规则、监视器拓扑和池布局，避免只转换部分池。
 int OSDMonitor::enable_stretch_mode(ostream& ss,
                                     const string& tiebreaker_mon,
                                     const string& dividing_bucket,
@@ -19928,6 +21380,7 @@ int OSDMonitor::enable_stretch_mode(ostream& ss,
   const auto plan = plan_stretch_mode_changes(osdmap.pools, true);
 
   // the monitors and the OSDMap must be able to enter stretch mode
+  // 先预演尚未完成的监视器切换，确认仲裁布局可用。
   if (!mon.monmon()->pending_map.stretch_mode_enabled) {
     stringstream mss;
     bool okay = false;
@@ -19958,6 +21411,7 @@ int OSDMonitor::enable_stretch_mode(ostream& ss,
   cmdmap_t replicated_cmdmap = ec_cmdmap;
   replicated_cmdmap["replica"] = int64_t(STRETCH_MODE_REPLICA);
   bool created = false;
+  // 第一遍为所有需要改变布局的池准备规则，不立即修改池。
   for (const auto& [id, change] : plan) {
     const pg_pool_t& p = osdmap.pools.at(id);
     if (p.is_replicated() && !new_crush_rule.empty()) {
@@ -19972,17 +21426,20 @@ int OSDMonitor::enable_stretch_mode(ostream& ss,
       r = prepare_replica_crush_rule(osdmap.pool_name.at(id), p,
                                      STRETCH_MODE_REPLICA, &rule, &ss);
     }
+    // 记录需要先提交的依赖，继续为其他池准备规则。
     if (r == -EAGAIN) {
       created = true;
     } else if (r < 0) {
       return r;
     }
   }
+  // 任一规则仍待提交时整批等待下一轮。
   if (created) {
     return -EAGAIN;
   }
 
   // all pools or none
+  // 保存设备和监视器两份候选映射，后续任一池失败都要同时恢复。
   const OSDMap::Incremental saved_inc = pending_inc;
   const MonMap saved_monmap = mon.monmon()->pending_map;
   auto fail = [&](int err) {
@@ -19990,6 +21447,7 @@ int OSDMonitor::enable_stretch_mode(ostream& ss,
     mon.monmon()->pending_map = saved_monmap;
     return err;
   };
+  // 监视器拓扑尚未切换时才把已校验的变更写入候选图。
   if (!mon.monmon()->pending_map.stretch_mode_enabled) {
     stringstream mss;
     bool okay = false;
@@ -19999,6 +21457,7 @@ int OSDMonitor::enable_stretch_mode(ostream& ss,
     ceph_assert(okay);
   }
   const int new_rule = crush.get_rule_id(new_crush_rule);
+  // 第二遍按计划逐池执行区数或副本数变更。
   for (const auto& [id, change] : plan) {
     const string& name = osdmap.pool_name.at(id);
     pg_pool_t p = *osdmap.get_pg_pool(id);
@@ -20037,6 +21496,7 @@ int OSDMonitor::enable_stretch_mode(ostream& ss,
         }
       }
     }
+    // 单池失败时调用回退逻辑，保留这次转换前的其他提案内容。
     if (r < 0) {
       ss << "pool '" << name << "': " << pss.str();
       return fail(r);
@@ -20044,10 +21504,12 @@ int OSDMonitor::enable_stretch_mode(ostream& ss,
     p.last_change = pending_inc.epoch;
     pending_inc.new_pools[id] = p;
   }
+  // 只有监视器模式确实改变才额外请求该服务提案。
   if (mon.monmon()->pending_map.stretch_mode_enabled !=
       saved_monmap.stretch_mode_enabled) {
     request_proposal(mon.monmon());
   }
+  // 更新建池默认值并要求立即提案，缩短跨服务切换窗口。
   mon.configmon()->propose_global_options(defaults, "mon enable_stretch_mode");
   need_immediate_propose = true;
   // the reply of a retry after the MonMap change, too
@@ -20058,12 +21520,14 @@ int OSDMonitor::enable_stretch_mode(ostream& ss,
   return 0;
 }
 
+// 将多区池退回单区，并将后续建池默认值恢复为本地副本布局。
 int OSDMonitor::disable_stretch_mode(ostream& ss, const string& crush_rule)
 {
   dout(10) << __func__ << " crush_rule '" << crush_rule << "'" << dendl;
   const auto plan = plan_stretch_mode_changes(osdmap.pools, false);
   const bool stretch_mode = osdmap.stretch_mode_enabled ||
     mon.monmon()->pending_map.stretch_mode_enabled;
+  // 即使没有待转换的池，也要检查建池默认值是否需要恢复。
   if (plan.empty() && !stretch_mode) {
     // stretch mode left with its last pool, but may have left its defaults
     const PoolCreateParams d = load_pool_defaults(g_conf());
@@ -20107,6 +21571,7 @@ int OSDMonitor::disable_stretch_mode(ostream& ss, const string& crush_rule)
   // placement is not the default, get single-zone rules of their own,
   // committed first
   bool created = false;
+  // 先为缺少单区规则的池准备依赖，等规则稳定后统一改池。
   for (const auto& [id, change] : plan) {
     const pg_pool_t& p = osdmap.pools.at(id);
     if (p.is_replicated() && !crush_rule.empty()) {
@@ -20125,6 +21590,7 @@ int OSDMonitor::disable_stretch_mode(ostream& ss, const string& crush_rule)
     return -EAGAIN;
   }
 
+  // 保存两套候选映射，防止一部分池转换后另一部分失败。
   const OSDMap::Incremental saved_inc = pending_inc;
   const MonMap saved_monmap = mon.monmon()->pending_map;
   for (const auto& [id, change] : plan) {
@@ -20144,6 +21610,7 @@ int OSDMonitor::disable_stretch_mode(ostream& ss, const string& crush_rule)
     stringstream pss;
     r = prepare_command_pool_set_num_zones(cmdmap, id, name, 1, "1", "", p,
                                            pss);
+    // 单池退区失败时同时恢复候选增量和监视器映射。
     if (r < 0) {
       ss << "pool '" << name << "': " << pss.str();
       pending_inc = saved_inc;
@@ -20153,6 +21620,7 @@ int OSDMonitor::disable_stretch_mode(ostream& ss, const string& crush_rule)
     p.last_change = pending_inc.epoch;
     pending_inc.new_pools[id] = p;
   }
+  // 已无多区池但集群模式仍开启时，需要单独清除模式标志。
   if (plan.empty() && stretch_mode) {
     // stretch mode without a stretched pool
     if (!mon.monmon()->is_writeable()) {
@@ -20168,6 +21636,7 @@ int OSDMonitor::disable_stretch_mode(ostream& ss, const string& crush_rule)
     pending_inc.new_stretch_mode_bucket = 0;
     pending_inc.new_recovering_stretch_mode = 0;
   }
+  // 退出模式还要调整全局默认值，避免新池继续按多区创建。
   mon.configmon()->propose_global_options(defaults, "mon disable_stretch_mode");
   need_immediate_propose = true;
   if (plan.empty() && !stretch_mode) {
@@ -20179,6 +21648,7 @@ int OSDMonitor::disable_stretch_mode(ostream& ss, const string& crush_rule)
   return 0;
 }
 
+// 将失联监视器所在站点与 CRUSH 子树离线状态交叉核实。
 bool OSDMonitor::check_for_dead_crush_zones(const map<string,set<string>>& dead_buckets,
 					    set<int> *really_down_buckets,
 					    set<string> *really_down_mons)
@@ -20190,6 +21660,7 @@ bool OSDMonitor::check_for_dead_crush_zones(const map<string,set<string>>& dead_
   bool really_down = false;
   for (auto dbi : dead_buckets) {
     const string& bucket_name = dbi.first;
+    // 不能在设备拓扑中定位的站点无法据此确认整体失联。
     if (!osdmap.crush->name_exists(bucket_name)) {
       dout(10) << "CRUSH bucket " << bucket_name << " does not exist" << dendl;
       continue;
@@ -20198,6 +21669,7 @@ bool OSDMonitor::check_for_dead_crush_zones(const map<string,set<string>>& dead_
     dout(20) << "Checking " << bucket_name << " id " << bucket_id
 	     << " to see if OSDs are also down" << dendl;
     bool subtree_down = osdmap.subtree_is_down(bucket_id, &down_cache);
+    // 只有子树确实离线才把站点及其监视器加入确认集合。
     if (subtree_down) {
       dout(20) << "subtree is down!" << dendl;
       really_down = true;
@@ -20210,6 +21682,7 @@ bool OSDMonitor::check_for_dead_crush_zones(const map<string,set<string>>& dead_
   return really_down;
 }
 
+// 将双站点集群降为单站点协商，并要求幸存站点参与。
 void OSDMonitor::trigger_degraded_stretch_mode(const set<int>& dead_buckets,
 					       const set<string>& live_zones)
 {
@@ -20219,6 +21692,7 @@ void OSDMonitor::trigger_degraded_stretch_mode(const set<int>& dead_buckets,
   pending_inc.change_stretch_mode = true;
   pending_inc.stretch_mode_enabled = osdmap.stretch_mode_enabled;
   pending_inc.new_stretch_bucket_count = osdmap.stretch_bucket_count;
+  // 当前仅支持双站点，因此扣掉故障站点后必须恰好剩一个。
   int new_site_count = osdmap.stretch_bucket_count - dead_buckets.size();
   ceph_assert(new_site_count == 1); // stretch count 2!
   pending_inc.new_degraded_stretch_mode = new_site_count;
@@ -20230,14 +21704,17 @@ void OSDMonitor::trigger_degraded_stretch_mode(const set<int>& dead_buckets,
   const string& remaining_site_name = *(live_zones.begin());
   ceph_assert(osdmap.crush->name_exists(remaining_site_name));
   int remaining_site = osdmap.crush->get_item_id(remaining_site_name);
+  // 同步修改各池协商要求和全局降级字段后再提案。
   apply_stretch_transition_to_pools(osdmap.get_pools(), pending_inc,
                                     new_site_count, remaining_site);
   propose_pending();
 }
 
+// 进入恢复阶段时保留降级计数，待数据恢复后再撤销限制。
 void OSDMonitor::trigger_recovery_stretch_mode()
 {
   dout(20) << __func__ << dendl;
+  // 提案前清除旧计时，待本次恢复状态真正生效再开始等待。
   stretch_recovery_triggered.set_from_double(0); // reset this so we don't go full-active prematurely
   pending_inc.change_stretch_mode = true;
   pending_inc.stretch_mode_enabled = osdmap.stretch_mode_enabled;
@@ -20246,15 +21723,18 @@ void OSDMonitor::trigger_recovery_stretch_mode()
   pending_inc.new_recovering_stretch_mode = 1;
   pending_inc.new_stretch_mode_bucket = osdmap.stretch_mode_bucket;
 
+  // 不改变降级站点数，仍需让各跨区池的旧请求按新版本重发。
   apply_stretch_transition_to_pools(osdmap.get_pools(), pending_inc);
   propose_pending();
 }
 
+// 再次降级时清除此前恢复计时，避免沿用过期起点。
 void OSDMonitor::set_degraded_stretch_mode()
 {
   stretch_recovery_triggered.set_from_double(0);
 }
 
+// 仅在首次进入恢复阶段时记时，重复应用映射不延长等待。
 void OSDMonitor::set_recovery_stretch_mode()
 {
   if (stretch_recovery_triggered.is_zero()) {
@@ -20262,11 +21742,13 @@ void OSDMonitor::set_recovery_stretch_mode()
   }
 }
 
+// 回到健康状态后停止恢复计时。
 void OSDMonitor::set_healthy_stretch_mode()
 {
   stretch_recovery_triggered.set_from_double(0);
 }
 
+// 新 PG 摘要到达时只在已开始恢复计时的情况下复核退出条件。
 void OSDMonitor::notify_new_pg_digest()
 {
   dout(20) << __func__ << dendl;
@@ -20275,18 +21757,25 @@ void OSDMonitor::notify_new_pg_digest()
   }
 }
 
+// 等待映射或统计服务可读后重新判断能否结束恢复。
 struct CMonExitRecovery : public Context {
+  // 保存负责重新检查的服务引用。
   OSDMonitor *m;
+  // 跨异步等待保留调用方是否要求强制结束的选择。
   bool force;
+  // 将当前服务和强制选项绑定到一次等待回调。
   CMonExitRecovery(OSDMonitor *mon, bool f) : m(mon), force(f) {}
+  // 唤醒后重新检查角色与状态，不能沿用排队前的判断。
   void finish(int r) {
     m->try_end_recovery_stretch_mode(force);
   }
 };
 
+// 主监视器结合恢复时长和 PG 汇总决定是否恢复正常协商。
 void OSDMonitor::try_end_recovery_stretch_mode(bool force)
 {
   dout(20) << __func__ << dendl;
+  // 角色或模式在等待期间可能已变，只有仍处于降级恢复中的主监视器继续。
   if (!mon.is_leader()) return;
   if (!mon.is_degraded_stretch_mode()) return;
   if (!mon.is_recovering_stretch_mode()) return;
@@ -20294,16 +21783,19 @@ void OSDMonitor::try_end_recovery_stretch_mode(bool force)
     dout(10) << __func__ << " aborting: stretch mode is pending disable" << dendl;
     return;
   }
+  // 设备图不可读时排队等待，恢复可读后从入口重新检查。
   if (!is_readable()) {
     wait_for_readable_ctx(new CMonExitRecovery(this, force));
     return;
   }
 
+  // 正常路径必须超过最短等待时间，强制请求可以绕过时长限制。
   if (osdmap.recovering_stretch_mode &&
       ((!stretch_recovery_triggered.is_zero() &&
 	ceph_clock_now() - g_conf().get_val<double>("mon_stretch_recovery_min_wait") >
 	stretch_recovery_triggered) ||
        force)) {
+    // 即使强制结束也先等统计服务可读。
     if (!mon.mgrstatmon()->is_readable()) {
       mon.mgrstatmon()->wait_for_readable_ctx(new CMonExitRecovery(this, force));
       return;
@@ -20311,6 +21803,7 @@ void OSDMonitor::try_end_recovery_stretch_mode(bool force)
     const PGMapDigest& pgd = mon.mgrstatmon()->get_digest();
     double misplaced, degraded, inactive, unknown;
     pgd.get_recovery_stats(&misplaced, &degraded, &inactive, &unknown);
+    // 普通退出要求降级、非活动和未知比例均为零，错放比例不在判定内。
     if (force || (degraded == 0.0 && inactive == 0.0 && unknown == 0.0)) {
       // we can exit degraded stretch mode!
       mon.trigger_healthy_stretch_mode();
@@ -20318,6 +21811,7 @@ void OSDMonitor::try_end_recovery_stretch_mode(bool force)
   }
 }
 
+// 在同一提案中解除降级及恢复状态，恢复池的正常协商要求。
 void OSDMonitor::trigger_healthy_stretch_mode()
 {
   ceph_assert(is_writeable());
@@ -20325,6 +21819,7 @@ void OSDMonitor::trigger_healthy_stretch_mode()
   pending_inc.change_stretch_mode = true;
   pending_inc.stretch_mode_enabled = osdmap.stretch_mode_enabled;
   pending_inc.new_stretch_bucket_count = osdmap.stretch_bucket_count;
+  // 降级和恢复标志必须同时清除才表示回到正常双站点状态。
   pending_inc.new_degraded_stretch_mode = 0; // turn off degraded mode...
   pending_inc.new_recovering_stretch_mode = 0; //...and recovering mode!
   pending_inc.new_stretch_mode_bucket = osdmap.stretch_mode_bucket;
@@ -20334,6 +21829,7 @@ void OSDMonitor::trigger_healthy_stretch_mode()
   propose_pending();
 }
 
+// 将站点切换应用到候选池和未修改的稳定池，每池最多处理一次。
 void OSDMonitor::apply_stretch_transition_to_pools(
   const mempool::osdmap::map<int64_t, pg_pool_t>& pools,
   OSDMap::Incremental& inc,
@@ -20341,9 +21837,11 @@ void OSDMonitor::apply_stretch_transition_to_pools(
   int mandatory_member)
 {
   auto apply = [&](pg_pool_t& p) {
+    // 桶数为零时只推进强制重发版本，保留原协商约束。
     if (bucket_count) {
       p.peering_crush_bucket_count = bucket_count;
       p.peering_crush_mandatory_member = mandatory_member;
+      // 旧式单区表示仍需在降级时减半最低值，恢复时取配置值。
       if (p.get_num_zones() == 1) {
         p.min_size = mandatory_member != CRUSH_ITEM_NONE
           ? p.min_size / 2
@@ -20352,11 +21850,13 @@ void OSDMonitor::apply_stretch_transition_to_pools(
     }
     p.set_last_force_op_resend(inc.epoch);
   };
+  // 优先修改已有候选副本，跳过待删除的池。
   for (auto& [id, p] : inc.new_pools) {
     if (p.is_stretch_pool() && !inc.old_pools.contains(id)) {
       apply(p);
     }
   }
+  // 对剩余稳定池按需创建副本，避免重复折算最低值。
   for (const auto& [id, p] : pools) {
     if (p.is_stretch_pool() && !inc.new_pools.contains(id) &&
         !inc.old_pools.contains(id)) {
@@ -20365,6 +21865,7 @@ void OSDMonitor::apply_stretch_transition_to_pools(
   }
 }
 
+// 在升级提案中将满足条件的旧跨区池转换为按区记录的副本布局。
 void OSDMonitor::convert_stretch_pools_at_commit(
   const OSDMap& tmp,
   OSDMap::Incremental& inc,
@@ -20372,6 +21873,7 @@ void OSDMonitor::convert_stretch_pools_at_commit(
 {
   const uint32_t degraded =
     tmp.stretch_mode_enabled ? tmp.degraded_stretch_mode : 0;
+  // 若升级发生在降级阶段，先找出仍须参加协商的站点。
   const int surviving_zone = degraded
     ? degraded_stretch_mandatory_member(tmp, inc, degraded)
     : CRUSH_ITEM_NONE;
@@ -20380,12 +21882,15 @@ void OSDMonitor::convert_stretch_pools_at_commit(
       continue;
     }
     // the pending pool can hold changes made after tmp was built
+    // 使用最新候选副本，避免覆盖临时图生成后的字段变更。
     pg_pool_t& p = *inc.get_new_pool(id, &committed);
+    // 通过双区均分检查后才把总副本数折算到每个区。
     if (converts_at_commit(tmp, p)) {
       p.num_zones = 2;
       p.replica = p.size / 2;
       // never fewer copies than before: a degraded pool's min_size was
       // halved, and becoming healthy no longer restores it
+      // 降级时旧最低值已经减半，改用正常配置后向上取整并限制到每区副本数。
       const unsigned total = degraded ? stretch_pool_min_size : p.min_size;
       p.min_size = std::clamp<unsigned>((total + 1) / 2, 1, p.replica);
       if (degraded &&
@@ -20393,10 +21898,12 @@ void OSDMonitor::convert_stretch_pools_at_commit(
         p.peering_crush_mandatory_member = surviving_zone;
       }
     }
+    // 即使保持旧表示，也要求客户端按升级后的版本重发请求。
     p.set_last_force_op_resend(inc.epoch);
   }
 }
 
+// 只有双区层级一致、总副本数为偶数且规则恰好均分的复制池才能自动转换。
 bool OSDMonitor::converts_at_commit(const OSDMap& osdmap, const pg_pool_t& p)
 {
   return osdmap.stretch_mode_enabled && p.is_stretch_pool() &&
@@ -20408,6 +21915,7 @@ bool OSDMonitor::converts_at_commit(const OSDMap& osdmap, const pg_pool_t& p)
                         p.size) == p.size / 2;
 }
 
+// 区分升级后仍为单区的池和升级前预计无法自动转换的池。
 bool OSDMonitor::keeps_one_zone(const OSDMap& osdmap, const pg_pool_t& p)
 {
   // individual stretch pools and global stretch mode cannot be combined
@@ -20416,6 +21924,7 @@ bool OSDMonitor::keeps_one_zone(const OSDMap& osdmap, const pg_pool_t& p)
     (osdmap.stretch_zones() || !converts_at_commit(osdmap, p));
 }
 
+// 拒绝会遗留旧式跨区池的停用请求，并列明需要先转换的池。
 int OSDMonitor::check_disable_leaves_no_stretch_pool(const OSDMap& osdmap,
                                                      ostream *ss)
 {
@@ -20428,6 +21937,7 @@ int OSDMonitor::check_disable_leaves_no_stretch_pool(const OSDMap& osdmap,
       names += (names.empty() ? "'" : ", '") + osdmap.get_pool_name(id) + "'";
     }
   }
+  // 未发现遗留池时允许继续退出流程。
   if (names.empty()) {
     return 0;
   }
@@ -20439,6 +21949,7 @@ int OSDMonitor::check_disable_leaves_no_stretch_pool(const OSDMap& osdmap,
   return -EBUSY;
 }
 
+// 将未能自动转换的池及其规则纳入候选图健康检查。
 void OSDMonitor::check_unconverted_stretch_pools(const OSDMap& osdmap,
                                                  health_check_map_t* checks)
 {
@@ -20451,6 +21962,7 @@ void OSDMonitor::check_unconverted_stretch_pools(const OSDMap& osdmap,
                        osdmap.crush->get_rule_name(p.crush_rule) + "'");
     }
   }
+  // 没有命中时无需生成告警，升级前后分别描述预期和实际结果。
   if (detail.empty()) {
     return;
   }
