@@ -102,7 +102,7 @@
 | 0034 | os · FuseStore、ObjectStore | 5 | [08 对象事务与 BlueStore](08-bluestore.md) | [FuseStore.cc](../../src/os/FuseStore.cc#L512) |
 | 0035 | auth/cephx · CephxAuthorizeHandler、CephxClientHandler | 10 | [15 认证、会话与授权](15-caps.md) | [CephxServiceHandler.cc](../../src/auth/cephx/CephxServiceHandler.cc#L183) |
 | 0036 | osd/scrubber · pg_scrubber | 2 | [11 回填、快照清理与巡检](11-backfill.md) | [pg_scrubber.cc](../../src/osd/scrubber/pg_scrubber.cc#L2289) |
-| 0037 | mon · 集群状态 · PGMap | 2 | [14 集群映射变更与订阅](14-epochs.md) | [PGMap.cc](../../src/mon/PGMap.cc#L3999) |
+| 0037 | mon · 集群状态 · PGMap | 2 | [14 集群映射变更与订阅](14-epochs.md) | [PGMap.cc](../../src/mon/PGMap.cc#L4000) |
 | 0038 | librbd · 镜像变更 · ExclusiveLock、ManagedLock | 8 | [18 RBD 锁、快照和克隆](18-exclusive.md) | [ManagedLock.cc](../../src/librbd/ManagedLock.cc#L654) |
 | 0039 | mds · 日志分段 · JournalPointer、LogEvent | 10 | [22 元数据日志与重放](22-journal.md) | [MDLog.cc](../../src/mds/MDLog.cc#L483) |
 | 0040 | osdc · 条带与文件 · Striper、StriperTypes | 3 | [20 CephFS 客户端和文件条带](20-striper.md) | [Striper.cc](../../src/osdc/Striper.cc#L267) |

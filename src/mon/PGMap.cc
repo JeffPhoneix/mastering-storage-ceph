@@ -101,14 +101,14 @@ void PGMapDigest::encode(bufferlist& bl, uint64_t features) const
   encode(osd_sum_by_class, bl, features);
   // 第五版在末尾追加逐池不可用 PG 列表，空列表也要编码。
   encode(pool_pg_unavailable_map, bl);
-  // 回填本段长度，使后续服务映射等数据能紧接摘要写入。
+  // 回填摘要长度，mgrstat 写入事务时会在这段之后追加服务映射。
   ENCODE_FINISH(bl);
 }
 
 // 从报告或已提交的 mgrstat 记录中按写入顺序恢复摘要。
 void PGMapDigest::decode(bufferlist::const_iterator& p)
 {
-  // 先检查结构兼容性并记住边界，避免把外层后续字段当成摘要。
+  // 先检查兼容版本和声明长度，后续解码异常向外传播，已写入的成员不会回滚。
   DECODE_START(5, p);
   // 本实现还要求实际格式至少为第四版，过旧输入会触发断言。
   ceph_assert(struct_v >= 4);
@@ -480,7 +480,7 @@ void PGMapDigest::get_recovery_stats(
   } else {
     *degraded_ratio = 0;
   }
-  // 错位副本可能仍有完整冗余，独立于降级比例计算。
+  // 错位副本可能仍有完整冗余，OSDMonitor 正常退出跨站点恢复时不要求错位比例归零。
   if (pg_sum.stats.sum.num_objects_misplaced &&
       pg_sum.stats.sum.num_object_copies > 0) {
     *misplaced_ratio = (double)pg_sum.stats.sum.num_objects_misplaced /
@@ -1321,7 +1321,7 @@ void PGMap::apply_incremental(CephContext *cct, const Incremental& inc)
     // 池可能已被删除，不能仅凭迟到的空间报告重新创建池汇总。
     if (pg_pool_sum.count(update_pool)) {
       pool_stat_t &pool_sum_ref = pg_pool_sum[update_pool];
-      // 首报只需保存基线，后续报告必须先冲销同一设备的旧值。
+      // 首报直接保存，后续报告先扣除同一设备的旧值，两条路径都要加回新值。
       if (pool_statfs_iter == pool_statfs.end()) {
         pool_statfs.emplace(std::make_pair(update_pool, update_osd), statfs_inc);
       } else {
@@ -1443,7 +1443,7 @@ void PGMap::apply_incremental(CephContext *cct, const Incremental& inc)
     deleted_pool(p);
   }
 
-  // 零表示本批未携带映射进度，不能用统计版本代替它。
+  // 只有非零值才更新映射进度，notify_osdmap 校正统计时没有填写此字段。
   if (inc.osdmap_epoch)
     last_osdmap_epoch = inc.osdmap_epoch;
   // 扫描进度单独更新，无需本批同时携带 OSDMap 版本。
@@ -1527,7 +1527,7 @@ void PGMap::calc_stats()
   num_pg_by_pool_state.clear();
   num_pg_by_osd.clear();
 
-  // 先按 PG 重建状态分布和每个池的对象统计。
+  // stat_pg_add 还会累加 blocked_by_sum 并登记创建中的 PG，这两类索引在上面没有清空。
   for (auto p = pg_stat.begin();
        p != pg_stat.end();
        ++p) {
@@ -1717,7 +1717,7 @@ bool PGMap::stat_pg_sub(const pg_t &pgid, const pg_stat_t &s,
   return pool_erased;
 }
 
-// 只向监视器报告同池所有 PG 共同确认已清除的快照。
+// 按现有 PG 明细求清除交集，OSDMonitor 裁剪前还要与待移除快照队列求交。
 void PGMap::calc_purged_snaps()
 {
   // 每次重新求交，避免把上一轮的结果当作本轮第一个样本。
@@ -1783,7 +1783,7 @@ void PGMap::stat_osd_sub(int osd, const osd_stat_t &s)
   osd_last_seq[osd] = 0;
 }
 
-// DaemonServer 在锁内生成报告数据，返回时只完成了本地编码。
+// send_report 先持有 ClusterState 锁合并本批统计，再持有 Objecter 读锁生成摘要。
 void PGMap::encode_digest(const OSDMap& osdmap,
 			  bufferlist& bl, uint64_t features)
 {
@@ -1795,7 +1795,8 @@ void PGMap::encode_digest(const OSDMap& osdmap,
   calc_purged_snaps();
   // 重新按当前时间判断持续不可用的 PG，即使状态未变也可能刚刚超时。
   get_unavailable_pg_in_pool_map(osdmap);
-  // 显式选用摘要格式写入 MMonMgrReport，锁外发送由调用方完成。
+  // 只把摘要写入报告的数据段，退出两层锁后由 send_report 将消息移交 MonClient。
+  // 监视器不逐份应答，重开会话可能丢弃排队的报告，下一轮会重新编码最新汇总。
   PGMapDigest::encode(bl, features);
 }
 
@@ -1832,7 +1833,7 @@ void PGMap::decode(bufferlist::const_iterator &bl)
   decode(pool_statfs, bl);
   DECODE_FINISH(bl);
 
-  // 全量格式未保存滚动样本，此处从明细重算计数和汇总。
+  // 全量格式未保存滚动样本，重算汇总也不会重置复用对象已有的速率窗口。
   calc_stats();
 }
 
@@ -2444,7 +2445,7 @@ void PGMap::update_delta(
   *last_ts = ts;        // @p ts becomes the last timestamp we saw
 
   // adjust delta_t, quick start if there is no update in a long period
-  // 长时间无更新时最多计入两倍重置间隔，无上下文时上限为二十秒。
+  // 新建逐池窗口的上次时刻为零，首次间隔也受两倍重置间隔限制，无上下文时上限为二十秒。
   delta_t = std::min(delta_t,
                     utime_t(2 * (cct ? cct->_conf->mon_delta_reset_interval : 10), 0));
 
@@ -4421,7 +4422,7 @@ static void _try_mark_pg_stale(
     // 先找本批更近的报告，避免旧主设备离线覆盖已经发生的切主。
     auto q = pending_inc->pg_stat_updates.find(pgid);
     if (q != pending_inc->pg_stat_updates.end()) {
-      // 主设备未变可直接标记，换主后则要求新主也已离线且报告尚未标记。
+      // 主设备未变时，即使待应用报告已标失联也刷新计时，换主后则要求新主离线且报告未标失联。
       if ((q->second.acting_primary == cur.acting_primary) ||
 	  ((q->second.state & PG_STATE_STALE) == 0 &&
 	   q->second.acting_primary != -1 &&
@@ -4744,6 +4745,6 @@ int reweight::by_utilization(
     *out_str += "\n";
     *out_str += oss.str();
   }
-  // 返回候选条数，调用方仅在有变化且非试算时异步发送批量调权命令。
+  // 有建议且非试算时，DaemonServer 才发送 osd reweightn，由 ReplyOnFinish 持有请求并回传命令结果。
   return num_changed;
 }

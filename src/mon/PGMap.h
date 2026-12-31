@@ -119,7 +119,7 @@ public:
   // 以 OSD 编号查各角色的计数，角色减到零后仍可能保留表项。
   mempool::pgmap::unordered_map<int32_t,pg_count> num_pg_by_osd;
 
-  // 各池所有 PG 都已清除的快照区间，存在未知 PG 的池不提供结论。
+  // 按池求已有 PG 报告的快照清除交集，任一 PG 状态未知就省略该池。
   mempool::pgmap::map<int64_t,interval_set<snapid_t>> purged_snaps;
 
   // 所有计入汇总的 OSD 都提供逐池统计时才采用该口径，空集合也满足等式。
@@ -295,7 +295,7 @@ public:
     return 0;
   }
 
-  // 按接收方支持的特性编码汇总，依赖完整映射的派生项须提前算好。
+  // mgr 上报时传全特性，监视器重编码待提交摘要时传仲裁组的连接特性。
   void encode(ceph::buffer::list& bl, uint64_t features) const;
   // 从当前游标读取摘要并越过其编码边界，后续字段由外层消息继续读取。
   void decode(ceph::buffer::list::const_iterator& p);
@@ -313,7 +313,7 @@ public:
   // the map
   // 本地每应用一批增量就前进一版，与监视器提交版本各自计数。
   version_t version;
-  // 仅在增量携带非零映射版本时随之更新。
+  // 增量只在携带非零版本时更新此标记，不能据此判断 Objecter 已装入哪版 OSDMap。
   epoch_t last_osdmap_epoch;   // last osdmap epoch i applied to the pgmap
   // 记录最近一次显式传入的 PG 扫描所对应的 OSDMap 版本。
   epoch_t last_pg_scan;  // osdmap epoch
@@ -337,7 +337,7 @@ public:
     MEMPOOL_CLASS_HELPERS();
     // 应用前必须设为当前 PGMap 版本加一。
     version_t version;
-    // 同一 PG 在本批只保留一项，接收报告时由 ClusterState 比较版本对。
+    // ClusterState 同时核对已应用和待应用的报告，版本对相等时仍可覆盖本批记录。
     mempool::pgmap::map<pg_t,pg_stat_t> pg_stat_updates;
     // 零表示本批不修改已记录的 OSDMap 版本。
     epoch_t osdmap_epoch;
@@ -370,7 +370,7 @@ public:
     void update_stat(int32_t osd, OsdStat&& stat) {
       osd_stat_updates[osd] = std::forward<OsdStat>(stat);
     }
-    // 标为 out 时保留设备条目，用空统计撤销原容量。
+    // 映射校正时清零容量和序号，接收 out 设备的新报告时则通过 update_stat 保留报告序号。
     void stat_osd_out(int32_t osd) {
       osd_stat_updates[osd] = osd_stat_t();
     }
@@ -565,7 +565,7 @@ public:
 
   // 调用方须串行应用紧邻的下一版，返回时本地汇总已随明细更新。
   void apply_incremental(CephContext *cct, const Incremental& inc);
-  // 全量解码后从明细重算计数与汇总，依赖 OSDMap 的派生值另算。
+  // 从明细重算计数与汇总，调用前应确保阻塞计数和创建索引为空。
   void calc_stats();
   // 根据持续异常时间和未找到的对象更新逐池不可用清单。
   void get_unavailable_pg_in_pool_map(const OSDMap& osdmap);
@@ -589,7 +589,7 @@ public:
   // 读回完整格式并据此重建派生统计。
   void decode(ceph::buffer::list::const_iterator &bl);
 
-  // 生成发往监视器的摘要前会刷新缓存，调用者需持有可写视图。
+  // 刷新派生统计并将摘要追加到调用方的缓冲区，不保留 OSDMap 引用。
   /// encode subset of our data to a PGMapDigest
   void encode_digest(const OSDMap& osdmap,
 		     ceph::buffer::list& bl, uint64_t features);
