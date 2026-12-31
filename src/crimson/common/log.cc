@@ -3,6 +3,7 @@
 
 #include "log.h"
 
+// 按 Ceph 子系统枚举的声明顺序展开名称，默认项使用 none，数组下标必须与枚举一致。
 static std::array<seastar::logger, ceph_subsys_get_num()> loggers{
 #define SUBSYS(name, log_level, gather_level) \
   seastar::logger(#name),
@@ -14,7 +15,9 @@ static std::array<seastar::logger, ceph_subsys_get_num()> loggers{
 };
 
 namespace crimson {
+// 所有调用点按子系统号复用已构造的 Seastar 日志器。
 seastar::logger& get_logger(int subsys) {
+  // 这里只断言上界，调用方仍须传入非负的有效编号。
   assert(subsys < ceph_subsys_max);
   return loggers[subsys];
 }

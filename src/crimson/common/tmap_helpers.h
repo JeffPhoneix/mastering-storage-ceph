@@ -22,7 +22,9 @@ namespace crimson::common {
  *   -EEXIST for CEPH_OSD_TMAP_CREATE on a key that exists
  *   -ENOENT for CEPH_OSD_TMAP_RM on a key that does not exist 
  */
+// 成功值是可供整对象写入的字节串，失败值是负错误码。
 using do_tmap_up_ret = tl::expected<bufferlist, int>;
+// 在传入的旧内容上顺序应用更新，调用方负责把成功结果加入事务。
 do_tmap_up_ret do_tmap_up(bufferlist::const_iterator in, bufferlist contents);
 
 /**
@@ -34,7 +36,9 @@ do_tmap_up_ret do_tmap_up(bufferlist::const_iterator in, bufferlist contents);
  * @return buffer containing validated tmap encoded by in
  *   -EINVAL for decoding errors,
  */
+// 整体替换也用同一结果类型，解码失败不返回部分内容。
 using do_tmap_up_ret = tl::expected<bufferlist, int>;
+// 从完整输入重新生成按键排列的对象内容，不读取旧对象。
 do_tmap_up_ret do_tmap_put(bufferlist::const_iterator in);
 
 }

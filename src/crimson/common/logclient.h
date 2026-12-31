@@ -1,3 +1,8 @@
+// LogChannel 按通道分流集群日志，LogClient 为同一客户端的各通道分配序号并保留待确认项。
+// health 将正常、警告和错误分别交给 info、warn 和 error，未知状态会中止进程。
+// 各级别的流式入口返回 OstreamTemp，已有字符串流的重载则直接交给 do_log 分行。
+// 通道只借用父客户端，destroy_channel 和 shutdown 移除通道引用时不会等待监视器确认。
+// last_log 记录所有通道已分配的序号，last_log_sent 记录组包位置，确认进度体现在队首。
 #ifndef CEPH_LOGCLIENT_H
 #define CEPH_LOGCLIENT_H
 
