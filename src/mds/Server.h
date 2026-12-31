@@ -203,7 +203,7 @@ public:
 				  bool dec_import=true);
   // 回滚时只关闭本次创建且未被客户端主动打开的会话。
   void close_forced_opened_sessions(const std::map<client_t,std::pair<Session*,uint64_t> >& smap);
-  // 为支持消息确认的客户端向调用方集合添加等待项。
+  // 只为已打开、有连接且支持确认的会话登记子回调，由调用方激活集合。
   void flush_client_sessions(std::set<client_t>& client_set, MDSGatherBuilder& gather);
   // 按已确认推送序号释放相应等待者。
   void finish_flush_session(Session *session, version_t seq);
@@ -216,7 +216,7 @@ public:
   void kill_session(Session *session, Context *on_safe);
   // 按 OSDMap 封禁地址筛选并终止客户端，返回命中数。
   size_t apply_blocklist();
-  // 记录普通关闭或强制终止，并取消会话内在途请求。
+  // 记录关闭并摘除会话中的请求，已进入提交阶段的操作仍可继续收尾。
   void journal_close_session(Session *session, int state, Context *on_safe);
 
   // 尚待接管或终止的客户端数量会影响重放完成判断。
@@ -265,13 +265,13 @@ public:
   // 固定应答对象、尝试提前应答并把最终应用移交日志回调。
   void journal_and_reply(const MDRequestRef& mdr, CInode *tracei, CDentry *tracedn,
 			 LogEvent *le, MDSLogContextBase *fin);
-  // 记录请求提交位置后将事件和完成回调交给日志。
+  // 有请求时记录提交调用点，事件与回调交由 MDLog 按日志位置安排完成。
   void submit_mdlog_entry(LogEvent *le, MDSLogContextBase *fin,
                           const MDRequestRef& mdr, std::string_view event);
-  // 首次执行与异步重入共用的客户端操作分派入口。
+  // 首次执行与等待后重入共用此入口，重入复用已登记的请求并复查取消状态。
   void dispatch_client_request(const MDRequestRef& mdr);
   void perf_gather_op_latency(const cref_t<MClientRequest> &req, utime_t lat);
-  // 条件允许时发送不安全结果，后续仍须最终确认。
+  // 允许提前应答时发送 unsafe 结果并置位 did_early_reply，最终确认仍由完成路径发送。
   void early_reply(const MDRequestRef& mdr, CInode *tracei, CDentry *tracedn);
   // 按批次、普通客户端或内部操作选择完成通道。
   void respond_to_request(const MDRequestRef& mdr, int r = 0);
@@ -499,9 +499,9 @@ public:
   void _snap_mutate_generic_finish(const MDRequestRef& mdr, CInode *diri, snapid_t snapid);
   // 定位两端快照对应的分片并构造分页差异。
   void handle_client_readdir_snapdiff(const MDRequestRef& mdr);
-  // 按对象扫描范围比较两个文件快照。
+  // 由第二个快照的权威端处理，旧端非权威时可按新文件全长报告差异。
   void handle_client_file_blockdiff(const MDRequestRef& mdr);
-  // 成功时附加块差异数据，错误时直接回传状态。
+  // 本批成功时返回差异和续扫进度，错误时只回传状态。
   void handle_file_blockdiff_finish(const MDRequestRef& mdr, CInode *in, const BlockDiff &block_diff,
 				    int r);
 
@@ -781,7 +781,7 @@ private:
     return xattr_name == "ceph.dir.bal.mask";
   }
 
-  // 最终回包负责登记成功事务并结束活动请求。
+  // 最终回包登记可去重的成功写入，已提前应答时跳过轨迹和租约，再结束请求。
   void reply_client_request(const MDRequestRef& mdr, const ref_t<MClientReply> &reply);
   // 先登记序号等待，再要求客户端确认先前推送。
   void flush_session(Session *session, MDSGatherBuilder& gather);

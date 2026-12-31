@@ -135,12 +135,11 @@ public:
   void add_request(const ceph::ref_t<MDRequestImpl>& r) override {
     batch_reqs.push_back(r);
   }
-  // MDCache 清理队首时从队尾选出仍可重新调度的请求。
+  // 仅在队首被取消并清理时选出接替者，由 MDCache 排队重试。
   ceph::ref_t<MDRequestImpl> find_new_head() override {
     while (!batch_reqs.empty()) {
-      // 移出尾部引用后再弹出槽位，候选在检查期间仍然存活。
+      // 先把尾部引用移到局部变量，弹出后仍可检查候选请求。
       auto r = std::move(batch_reqs.back());
-      // 先移出候选，避免新队首再次作为跟随请求收到应答。
       batch_reqs.pop_back();
       // 已取消的成员不能接管尚未完成的查找。
       if (r->killed)
@@ -155,19 +154,19 @@ public:
     // 已无可接手的请求，调用方可以移除批次记录。
     return nullptr;
   }
-  // 权威位置变化时整批改投同一 rank。
+  // 整批请求指向同一 rank，各客户端收到转发通知后自行重发。
   void _forward(mds_rank_t t) override {
     MDCache* mdcache = server->mdcache;
-    // 队首直接转交消息，避免再次进入批次转发。
+    // 外层 request_forward 会清理队首，这里只取走原消息并尝试通知客户端。
     mdcache->mds->forward_message_mds(mdr, t);
-    // 队首消息已转交，刷新本端时间戳后再清理跟随者。
+    // 更新队首的处理时间，队首本身留给外层清理。
     mdr->set_mds_stamp(ceph_clock_now());
     for (auto& m : batch_reqs) {
-      // 跟随请求逐个走缓存的转发清理路径，跳过已取消者。
+      // 对每个未取消的跟随者尝试通知重发，再清理本端请求。
       if (!m->killed)
 	mdcache->request_forward(m, t);
     }
-    // 放掉批次对已转发成员的引用。
+    // 释放批次对全部跟随者的引用，包括上面跳过的已取消请求。
     batch_reqs.clear();
   }
   // 复用查找结果，保留每个请求各自的会话和事务号。
@@ -176,7 +175,7 @@ public:
     mdr->set_mds_stamp(ceph_clock_now());
     for (auto& m : batch_reqs) {
       if (!m->killed) {
-	// 先复制目标和目录项，后续按各客户端分别编码能力与租约。
+	// 借用队首固定的轨迹指针，在队首收尾前按各自会话编码能力与租约。
 	m->tracei = mdr->tracei;
 	m->tracedn = mdr->tracedn;
 	server->respond_to_request(m, r);
@@ -205,7 +204,7 @@ protected:
 
   // 会话日志可以没有对应的元数据请求。
   MDRequestRef mdr;
-  // 在具体完成函数执行前给关联请求记录提交事件。
+  // 批量完成时在取得 mds_lock 前记录日志进度，具体收尾仍要等锁内回调。
   void pre_finish(int r) override {
     if (mdr)
       mdr->mark_event("journal_committed: ");
@@ -521,7 +520,7 @@ public:
   // 先应用日志对应的状态，再通知驱逐等外层操作。
   void finish(int r) override {
     ceph_assert(r == 0);
-    // 先按日志记录应用会话变更，完成后才可通知外层驱逐流程。
+    // 即使状态序号过期，仍要先完成号码和会话表记账。
     server->_session_logged(session, state_seq, open, cmapv, inos_to_free, inotablev, inos_to_purge, ls);
     if (fin) {
       fin->complete(r);
@@ -1780,9 +1779,10 @@ void Server::journal_close_session(Session *session, int state, Context *on_safe
   mdlog->flush();
 
   // clean up requests, too
-  // 每次取当前队首，取消会改变会话请求链表。
+  // 每次重新取队首，request_kill 会把当前项从会话链表摘下。
   while(!session->requests.empty()) {
     auto mdr = MDRequestRef(*session->requests.begin());
+    // 已提交到日志的请求仍由原回调收尾，等待对端的请求也可能延后中止。
     mdcache->request_kill(mdr);
   }
 
@@ -2201,7 +2201,7 @@ void Server::reconnect_tick()
   client_reconnect_gather.clear();
   client_reconnect_denied.clear();
 
-  // 无需等待封禁时可直接进入快照同步检查。
+  // 只有发起封禁驱逐才会登记子回调，直接 kill_session 的路径不在此等关闭日志。
   if (gather.has_subs()) {
     dout(1) << "reconnect will complete once clients are evicted" << dendl;
     gather.set_finisher(new MDSInternalContextWrapper(mds, new LambdaContext(
@@ -2281,7 +2281,7 @@ std::pair<bool, uint64_t> Server::recall_client_state(MDSGatherBuilder* gather, 
   };
   mds->sessionmap.get_client_sessions(std::move(f));
 
-  // 第一项供调用方识别限流，第二项累计会话报告的召回量。
+  // 第二项只累计会话召回上限变化时的请求量，实际归还要等客户端后续消息。
   std::pair<bool, uint64_t> result = {false, 0};
   auto& [throttled, caps_recalled] = result;
   last_recall_state = now;
@@ -2475,7 +2475,7 @@ void Server::submit_mdlog_entry(LogEvent *le, MDSLogContextBase *fin, const MDRe
     event_str += event;
     mdr->mark_event(event_str);
   } 
-  // 事件入队与完成回调分离，是否立即刷出由调用者决定。
+  // MDLog 接管事件和回调，提交线程追加事件后按结束位置登记安全等待。
   mdlog->submit_entry(le, fin);
 }
 
@@ -2633,7 +2633,7 @@ void Server::early_reply(const MDRequestRef& mdr, CInode *tracei, CDentry *trace
     return; 
   }
 
-  // 新分配的 inode 号尚待日志确认，不能提前交给客户端。
+  // 从 InoTable 直接分配的号码须等日志确认，仅消费会话预分配号不会触发此检查。
   if (mdr->alloc_ino) {
     dout(10) << "early_reply - allocated ino, not allowed" << dendl;
     return;
@@ -2683,7 +2683,7 @@ void Server::early_reply(const MDRequestRef& mdr, CInode *tracei, CDentry *trace
   reply->set_extra_bl(mdr->reply_extra_bl);
   mds->send_message_client(reply, mdr->session);
 
-  // 已发送标记控制最终回包跳过重复的租约发放。
+  // 记下已交给发送路径的早期应答，最终确认跳过轨迹编码，无需等客户端回执。
   mdr->did_early_reply = true;
 
   mds->logger->inc(l_mds_reply);
@@ -2726,7 +2726,7 @@ void Server::reply_client_request(const MDRequestRef& mdr, const ref_t<MClientRe
   // The states get lost when MDS fails. If Client re-send a completed
   // setfilelock request, it means that client did not receive corresponding
   // setfilelock reply.  So MDS should re-execute the setfilelock request.
-  // 成功写操作登记事务号以便重试去重，文件锁单独管理。
+  // 会话记录成功写入的事务号，内存中的文件锁在故障后需要重新执行。
   if (req->may_write() && req->get_op() != CEPH_MDS_OP_SETFILELOCK &&
       reply->get_result() == 0 && session) {
     // 同时记住直接分配或从会话预分配中消费的创建结果。
@@ -2773,13 +2773,13 @@ void Server::reply_client_request(const MDRequestRef& mdr, const ref_t<MClientRe
   }
 
   // drop non-rdlocks before replying, so that we can issue leases
-  // 先通知远端结束锁操作，再释放本地非读锁，使后续编码可以重新评估租约。
+  // 先通知远端结束操作再放本地非读锁，反序会漏发 FINISH，留下远端权威固定。
   mds->locker->request_drop_non_rdlocks(mdr);
 
   // reply at all?
   if (session && !client_inst.name.is_mds()) {
     // send reply.
-    // 已提前发过查询结果时不重复签发租约。
+    // 最终确认沿用新消息默认的 safe 标志，已提前应答时跳过轨迹和租约编码。
     if (!did_early_reply &&   // don't issue leases if we sent an earlier reply already
 	(tracei || tracedn)) {
       // 重放尝试重接已有能力，普通应答才编码新的路径信息。
@@ -2808,7 +2808,7 @@ void Server::reply_client_request(const MDRequestRef& mdr, const ref_t<MClientRe
   }
 
   if (req->is_queued_for_replay()) {
-    // 已排队重放失败时仍继续完成本请求的缓存清理。
+    // 排队重放失败只在此告警，随后仍结束请求，不会就地重试。
     if (int r = reply->get_result(); r < 0) {
       derr << "reply_client_request: failed to replay " << *req
            << " error " << r << " (" << cpp_strerror(r)  << ")" << dendl;
@@ -2960,7 +2960,7 @@ void Server::set_reply_extra_bl(const cref_t<MClientRequest> &req, inodeno_t ino
     dout(10) << "adding created_ino and delegated_inos" << dendl;
     ocresp.created_ino = ino;
 
-    // 重放不再次委托新号码。
+    // 进入重放队列的请求只返回创建结果，不再追加委托号码。
     if (delegate_inos_pct && !req->is_queued_for_replay()) {
       // Try to delegate some prealloc_inos to the client, if it's down to half the max
       unsigned frac = 100 / delegate_inos_pct;
@@ -3062,7 +3062,7 @@ void Server::handle_client_request(const cref_t<MClientRequest> &req)
 	  req->get_op() != CEPH_MDS_OP_CREATE) {
 	dout(10) << " completed request which created new inode " << created
 		 << ", convert it to lookup request" << dendl;
-	// 需要补回路径信息时将已完成变更改成只读查询。
+	// CLIENTREPLAY 阶段的普通重试已有创建号码，按是否需要名字补查轨迹。
 	req->head.op = req->get_dentry_wanted() ? CEPH_MDS_OP_LOOKUP : CEPH_MDS_OP_GETATTR;
 	req->head.args.getattr.mask = CEPH_STAT_CAP_INODE_ALL;
       }
@@ -3248,7 +3248,7 @@ void Server::dispatch_client_request(const MDRequestRef& mdr)
         // the request is already responded to
         return;
       }
-      // 额外检查满池写入权限，注意 check_access 自身也有错误应答路径。
+      // check_access 返回假前已按会话错误应答，下方仍会再次调用应答路径。
       if (check_access(mdr, cur, MAY_FULL)) {
         dout(20) << __func__ << ": full, has FULL caps, permitting op " << ceph_mds_op_name(req->get_op()) << dendl;
       } else {
@@ -4356,7 +4356,7 @@ void Server::apply_allocated_inos(const MDRequestRef& mdr, Session *session)
 	   << " / " << mdr->prealloc_inos
 	   << " / " << mdr->used_prealloc_ino << dendl;
 
-  // 直接分配的号码由全局号码表确认。
+  // 直接分配的号码由本 rank 的 InoTable 确认。
   if (mdr->alloc_ino) {
     mds->inotable->apply_alloc_id(mdr->alloc_ino);
   }
@@ -4399,7 +4399,7 @@ void Server::_try_open_ino(const MDRequestRef& mdr, int r, inodeno_t ino)
   // `r` is a rank if >=0, else an error code
   if (r >= 0) {
     mds_rank_t dest_rank(r);
-    // 本端找到就重入，否则把请求转交给定位出的权威端。
+    // 本端找到就重入，其他 rank 负责时通知客户端改投该处。
     if (dest_rank == mds->get_nodeid())
       dispatch_client_request(mdr);
     else
@@ -4408,7 +4408,7 @@ void Server::_try_open_ino(const MDRequestRef& mdr, int r, inodeno_t ino)
   }
 
   // give up
-  // 对已失效的号码统一返回陈旧句柄错误。
+  // 仅把对象或数据缺失映射为陈旧句柄，其他打开错误原样返回。
   if (r == -ENOENT || r == -ENODATA)
     r = -ESTALE;
   respond_to_request(mdr, r);
@@ -4425,7 +4425,7 @@ class C_MDS_TryFindInode : public ServerContext {
 public:
   C_MDS_TryFindInode(Server *s, const MDRequestRef& r, MDCache *m, inodeno_t i) :
     ServerContext(s), mdr(r), mdcache(m), ino(i) {}
-  // 对端也找不到时尝试按号码打开，其他结果触发重新分派。
+  // 仅对端查找返回 ESTALE 时兜底按号打开，其他结果触发重新分派。
   void finish(int r) override {
     if (r == -ESTALE) { // :( find_ino_peers failed
       /*
@@ -4874,7 +4874,7 @@ CDir* Server::try_open_auth_dirfrag(CInode *diri, frag_t fg, const MDRequestRef&
       mds_rank_t auth = dir->authority().first;
       dout(7) << "try_open_auth_dirfrag: not auth for " << *dir
 	<< ", fw to mds." << auth << dendl;
-      // 按已打开分片的权威端转交整个请求。
+      // 通知客户端向分片权威端重发，本端结束这次请求。
       mdcache->request_forward(mdr, auth);
       return nullptr;
     }
@@ -4930,7 +4930,7 @@ void Server::handle_client_getattr(const MDRequestRef& mdr, bool is_lookup)
 
   // 只有按号 GETATTR 和非快照单名字 LOOKUP 可合并，重入的队首不能再次入队。
   if (!mdr->is_batch_head() && allow_batched_ops && mdr->can_batch()) {
-    // 预查不申请正式路径读锁，仅供无锁、无固定且未用锁缓存的候选分组。
+    // 候选须没有已持锁、本地或远端权威固定及锁缓存，普通缓存引用不在此限。
     CF_MDS_RetryRequestFactory cf(mdcache, mdr, false);
     // 先定位批次宿主，正式路径读锁在下方重新取得。
     int r = mdcache->path_traverse(mdr, cf, mdr->get_filepath(),
@@ -5048,7 +5048,7 @@ void Server::handle_client_getattr(const MDRequestRef& mdr, bool is_lookup)
           mdr->is_rdlocked(&ref->xattrlock)) {
         /* start over */
         dout(20) << " dropping locks and restarting request because filelock state change" << dendl;
-	// 放锁并撤销本地权威固定，排队从头申请。
+	// 先释放已取得的属性锁，重入时按新顺序整组申请。
 	mds->locker->drop_locks(mdr.get());
 	// 在重新排队前撤掉本地固定，避免阻塞其他请求的冻结与迁移。
 	mdr->drop_local_auth_pins();
@@ -5061,7 +5061,7 @@ void Server::handle_client_getattr(const MDRequestRef& mdr, bool is_lookup)
     }
   }
 
-  // 未取齐时由 Locker 安排后续执行，此处不能发成功回复。
+  // 未取齐锁就退出本轮，重试时重新分派，批量查询只需唤醒队首。
   if (!mds->locker->acquire_locks(mdr, lov))
     return;
 
@@ -6072,7 +6072,7 @@ void Server::handle_client_readdir(const MDRequestRef& mdr)
 	// already issued caps and leases, reply immediately.
 	// 已发放部分能力和租约时先返回当前页，后台打开远端目标。
 	if (dnbl.length() > 0) {
-	  // 后台打开使用空完成回调，当前页不会由它再次应答。
+	  // 后台打开交给空操作回调，当前页不会由它再次应答。
 	  mdcache->open_remote_dentry(dn, dnp, new C_MDSInternalNoop);
 	  dout(10) << " open remote dentry after caps were issued, stopping at "
 		   << dnbl.length() << " < " << bytes_left << dendl;
@@ -6873,7 +6873,7 @@ CInode* Server::try_get_auth_inode(const MDRequestRef& mdr, inodeno_t ino)
     respond_to_request(mdr, -ESTALE);
     return nullptr;
   }
-  // 本端只有副本时交给当前权威端。
+  // 本端只有副本时通知客户端向当前权威端重发。
   if (!in->is_auth()) {
     mdcache->request_forward(mdr, in->authority().first);
     return nullptr;
@@ -6888,7 +6888,7 @@ void Server::handle_client_setdirlayout(const MDRequestRef& mdr)
   const cref_t<MClientRequest> &req = mdr->client_request;
 
   // can't use rdlock_path_pin_ref because we need to xlock snaplock/policylock
-  // 找不到本地权威对象时定位或转发已由辅助函数接管。
+  // 空返回可能已安排查找、通知重发或对正在清理的对象回复 ESTALE。
   CInode *cur = try_get_auth_inode(mdr, req->get_filepath().get_ino());
   if (!cur)
     return;
@@ -12255,10 +12255,10 @@ void Server::handle_peer_rename_prep(const MDRequestRef& mdr)
       mdcache->migrator->get_export_client_set(srcdnl->get_inode(), export_client_set);
 
       MDSGatherBuilder gather(g_ceph_context);
-      // 同步等待将导出能力的客户端确认此前推送。
+      // 为支持确认的打开会话登记异步等待，调用返回时推送仍可能未确认。
       flush_client_sessions(export_client_set, gather);
       if (gather.has_subs()) {
-	// 用无效 rank 作为会话屏障占位，与真正的对端确认共同计数。
+	// 先用一个占位代表全部会话，再激活集合，由汇总回调移除占位。
 	mdr->more()->waiting_on_peer.insert(MDS_RANK_NONE);
 	gather.set_finisher(new C_MDS_PeerRenameSessionsFlushed(this, mdr));
 	gather.activate();
@@ -13149,7 +13149,7 @@ void Server::handle_peer_rename_notify_ack(const MDRequestRef& mdr, const cref_t
   }
 }
 
-// 会话屏障完成时消除占位，仍需等待真正的副本确认。
+// 移除会话占位后，仅在副本确认也已收齐且准备消息仍在时恢复执行。
 void Server::_peer_rename_sessions_flushed(const MDRequestRef& mdr)
 {
   dout(10) << "_peer_rename_sessions_flushed " << *mdr << dendl;
@@ -14046,7 +14046,8 @@ void Server::handle_client_file_blockdiff(const MDRequestRef& mdr)
     return;
   }
 
-  // 异步路径由缓存填充回调持有的结果并触发完成。
+  // MDCache 接管 ctx，版本缺失可立即回报 ESTALE，实际扫描则等对象查询汇合。
+  // 新版本可读但旧端非权威，或两端布局不同，缓存会按新文件全长报告变化。
   mdcache->file_blockdiff(in1, snapid1, in2, snapid2,
                           &(ctx->block_diff), max_objects, ctx);
 }
@@ -14061,6 +14062,7 @@ void Server::handle_file_blockdiff_finish(const MDRequestRef& mdr, CInode *in, c
 
   ceph::bufferlist bl;
   if (r == 0) {
+    // 本批成功仍可能需要续扫，客户端按结果中的 rval 和 scan_idx 判断进度。
     encode(block_diff, bl);
     mdr->reply_extra_bl = bl;
   }
