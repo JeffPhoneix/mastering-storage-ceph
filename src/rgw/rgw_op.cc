@@ -5493,7 +5493,7 @@ void RGWPutObj::execute(optional_yield y)
   }
 
   // create the object processor
-  // 操作持有写入器，提前退出时由 RADOS 写入器析构等待在途请求并清理仍登记的对象。
+  // 请求独占写入器，RADOS 写入器析构时等数据写结束，再尝试删除仍在清单中的对象。
   std::unique_ptr<rgw::sal::Writer> processor;
 
   // 默认使用请求的目标放置规则，分段上传要改用初始化时的规则。
@@ -5530,7 +5530,7 @@ void RGWPutObj::execute(optional_yield y)
     s->dest_placement = *pdest_placement;
     pdest_placement = &s->dest_placement;
     ldpp_dout(this, 20) << "dest_placement for part=" << *pdest_placement << dendl;
-    // 按段号取得专用写入器，完成这一段不会合成最终对象。
+    // 单段写入器只提交这一段，RADOS 独占创建段头遇到重名时会换随机前缀再试一次。
     processor = upload->get_writer(this, s->yield, s->object.get(),
 				   s->owner, pdest_placement,
 				   multipart_part_num, multipart_part_str);
@@ -5540,7 +5540,7 @@ void RGWPutObj::execute(optional_yield y)
       op_ret = -ERR_INVALID_BUCKET_STATE;
       return;
     }
-    // 传入期望追加位置，并留出返回当前计费字节数的位置。
+    // RADOS 准备追加时按已有计费字节数核对位置，新对象只能从零开始。
     processor = driver->get_append_writer(this, s->yield, s->object.get(),
 					 s->owner,
 					 pdest_placement, s->req_id, position,
@@ -5563,7 +5563,7 @@ void RGWPutObj::execute(optional_yield y)
       // 清除先前读属性可能固定的实例，让本次写入指向空版本。
       s->object->clear_instance();
     }
-    // 普通覆盖由驱动创建原子写入器，请求标识供后端关联同一次修改。
+    // 普通 PUT 交给驱动创建原子写入器，RADOS 用请求标识标记本次写入，POSIX 则写临时文件。
     processor = driver->get_atomic_writer(this, s->yield, s->object.get(),
 					 s->owner,
 					 pdest_placement, olh_epoch, s->req_id);
@@ -5572,7 +5572,7 @@ void RGWPutObj::execute(optional_yield y)
   if (s->info.env->get_optional("HTTP_X_RGW_CACHE_REQUEST"))
     s->object->set_cache_request();
 
-  // 先准备写入布局，失败时还未进入正文循环。
+  // RADOS 原子写在这里确定条带布局，头尾分池或禁用内联时，正文全部写到尾部。
   op_ret = processor->prepare(s->yield);
   if (op_ret < 0) {
     ldpp_dout(this, 20) << "processor->prepare() returned ret=" << op_ret
@@ -5838,7 +5838,7 @@ void RGWPutObj::execute(optional_yield y)
         hash.Update((const unsigned char *)data.c_str(), data.length());
       }
 
-      // 接受当前块只代表处理链未报错，后端仍可能有在途写入。
+      // RADOS 原子写可暂存首块并异步写尾部，处理链返回成功时数据仍可能在途。
       op_ret = filter->process(std::move(data), ofs);
       // 处理链报错时不能继续推进偏移，也不能调用写入器完成接口。
       if (op_ret < 0) {
@@ -5853,7 +5853,7 @@ void RGWPutObj::execute(optional_yield y)
     tracepoint(rgw_op, after_data_transfer, s->req_id.c_str(), ofs);
 
     // flush any data in filters
-    // 以最终逻辑偏移发送结束标记，让各层排出暂存数据。
+    // 空块让各层排出暂存数据，随后才检查实际收到的字节数是否符合声明。
     op_ret = filter->process({}, ofs);
     if (op_ret < 0) {
       return;
@@ -6072,14 +6072,14 @@ void RGWPutObj::execute(optional_yield y)
 
   // don't track the individual parts of multipart uploads. they replicate in
   // full after CompleteMultipart
-  // 单段不记独立复制操作，整对象在合并时再进入复制日志。
+  // 单段不请求记录复制日志，合并完成时才按整对象复制。
   const uint32_t complete_flags = multipart ? 0 : rgw::sal::FLAG_LOG_OP;
 
   tracepoint(rgw_op, processor_complete_enter, s->req_id.c_str());
-  // 向完成阶段传递请求上下文，驱动还会收到条件头和修改时间的输出位置。
+  // 将请求的日志、协程和跟踪上下文传给完成阶段，索引回调所需的数据由 RADOS 另行保存。
   const req_context rctx{this, s->yield, s->trace.get()};
 
-  // 有索引的 RADOS 普通写在此等待在途数据完成，再准备索引、写对象头并异步提交索引更新。
+  // 有索引的 RADOS 原子写先等尾部写完，再准备索引、写对象头并异步提交索引更新。
   op_ret =
     processor->complete(s->obj_size, etag, &mtime, real_time(), attrs,
 			cksum, (delete_at ? *delete_at : real_time()),
@@ -6092,7 +6092,8 @@ void RGWPutObj::execute(optional_yield y)
   if (op_ret < 0) {
     return;
   }
-  // 以修改时间、实体标签和实例确认通知，单段虽跳过预留也会到达此调用。
+  // 此处未要求回传 canceled，RADOS 无条件写因并发替换而转为成功时也会走到通知确认。
+  // 分段请求虽跳过通知预留，仍会调用同一个确认接口。
   auto ret = res->publish_commit(this, s->obj_size, mtime, etag, s->object->get_instance());
   // 通知错误只记日志，不覆盖已经返回的写入结果。
   if (ret < 0) {
@@ -6395,7 +6396,7 @@ void RGWPostObj::execute(optional_yield y)
 
     const req_context rctx{this, s->yield, s->trace.get()};
     real_time mtime;
-    // 完成当前文件并记录复制操作，失败不会撤销此前已完成的文件。
+    // 每个文件独立请求记录操作日志，当前文件提交失败不会撤销此前已完成的文件。
     op_ret = processor->complete(s->obj_size, etag, &mtime, real_time(),
 				 attrs, cksum,
 				 (delete_at ? *delete_at : real_time()),
@@ -8854,7 +8855,7 @@ void RGWCompleteMultipart::execute(optional_yield y)
 
   /* take a cls lock on meta_obj to prevent racing completions (or retries)
      from deleting the parts*/
-  // 配置值以秒为单位，限定后端锁的持有时长。
+  // 配置值是单次租期的秒数，RADOS 取锁后每隔半个租期尝试续租。
   int max_lock_secs_mp =
     s->cct->_conf.get_val<int64_t>("rgw_mp_lock_max_time");
   const ceph::timespan dur = std::chrono::seconds(max_lock_secs_mp);
@@ -8879,7 +8880,7 @@ void RGWCompleteMultipart::execute(optional_yield y)
     op_ret = -ERR_NO_SUCH_UPLOAD;
     return;
   }
-  // 其他取锁错误按合并冲突返回，不进入对象写入阶段。
+  // 其余取锁错误统一返回内部错误，响应消息提示已有合并在进行。
   if (op_ret < 0) {
     ldpp_dout(this, 0) << "failed to acquire lock" << dendl;
     op_ret = -ERR_INTERNAL_ERROR;
@@ -9001,7 +9002,7 @@ void RGWCompleteMultipart::execute(optional_yield y)
     return;
   }
 
-  // 保留读到的元对象版本，删除时据此检测并发完成的单段。
+  // 引用元对象的版本跟踪器，删除冲突后重读属性会更新同一份版本记录。
   RGWObjVersionTracker& objv_tracker = meta_obj->get_version_tracker();
 
   using prefix_map_t = rgw::sal::MultipartUpload::prefix_map_t;
@@ -9014,7 +9015,7 @@ void RGWCompleteMultipart::execute(optional_yield y)
     return;
   }
 
-  // 前面的操作可能耗时，提交前再检查序列化器的持锁标志。
+  // RADOS 续租失败会清除持锁标志，提交前发现失锁就停止，避免与另一请求争写对象头。
   if (!serializer->is_locked()) {
     // lock renewal failed, it's not safe to commit the head object
     op_ret = -ERR_INTERNAL_ERROR;
@@ -9183,7 +9184,7 @@ bool RGWCompleteMultipart::check_previously_completed(const RGWMultiCompleteUplo
 void RGWCompleteMultipart::complete()
 {
   /* release exclusive lock iff not already */
-  // 只有仍标记为持锁才解锁，错误只记录而不替换合并结果。
+  // 仍标记持锁时才解锁，RADOS 会先等续租协程退出，解锁错误不替换合并结果。
   if (unlikely(serializer.get() && serializer->is_locked())) {
     int r = serializer->unlock(this, s->yield);
     if (r < 0) {
@@ -10334,7 +10335,7 @@ int RGWBulkUploadOp::handle_file(const std::string_view path,
 
   /* Complete the transaction. */
   const req_context rctx{this, s->yield, s->trace.get()};
-  // 每个文件单独完成并记录操作，返回值供归档循环汇总。
+  // 每个文件独立提交并请求记录操作日志，返回值供归档循环汇总。
   op_ret = processor->complete(size, etag_bl.c_str(), nullptr, ceph::real_time(),
 			       attrs, rgw::cksum::no_cksum,
 			       ceph::real_time() /* delete_at */,
