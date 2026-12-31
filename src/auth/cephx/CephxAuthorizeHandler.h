@@ -19,7 +19,9 @@
 #include "auth/AuthAuthorizeHandler.h"
 #include "include/common_fwd.h"
 
+// 服务端通过统一授权接口接收 CephX 票据，连接状态由调用方持有。
 struct CephxAuthorizeHandler : public AuthAuthorizeHandler {
+  // 返回真才可使用身份和权限，返回假时调用方还要区分首次挑战与拒绝。
   bool verify_authorizer(
     CephContext *cct,
     const KeyStore& keys,
@@ -32,6 +34,7 @@ struct CephxAuthorizeHandler : public AuthAuthorizeHandler {
     CryptoKey *session_key,
     std::string *connection_secret,
     std::unique_ptr<AuthAuthorizerChallenge> *challenge) override;
+  // 告知会话层使用对称密钥认证。
   int authorizer_session_crypto() override;
 };
 
