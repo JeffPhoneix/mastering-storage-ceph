@@ -119,7 +119,7 @@ static rocksdb::SliceParts prepare_sliceparts(const bufferlist &bl,
     (*slices)[n].size_ = buf.length();
     n++;
   }
-  // 返回对象借用数组和各段数据，两者都要保持到批操作取完数据。
+  // 切片数组和值只需保留到 Put 或 Merge 把字节复制进写批，提交时使用批内副本。
   return rocksdb::SliceParts(slices->data(), slices->size());
 }
 
@@ -135,7 +135,7 @@ class RocksDBStore::MergeOperatorRouter
   // 借用所属存储的注册表和名称缓冲区，数据库须先于存储销毁。
   RocksDBStore& store;
 public:
-  // 生成与注册顺序无关的组合名称，供 RocksDB 识别算子。
+  // 各前缀只注册一次时，组合名称与注册顺序无关。
   const char *Name() const override {
     // Construct a name that rocksDB will validate against. We want to
     // do this in a way that doesn't constrain the ordering of calls
@@ -244,7 +244,7 @@ int RocksDBStore::set_merge_operator(
   // If you fail here, it's because you can't do this on an open database
   // 打开后 RocksDB 已持有算子，禁止再改变注册表。
   ceph_assert(db == nullptr);
-  // 追加注册项而不去重，调用方应避免重复绑定同一前缀。
+  // 重复注册时默认路由取首项，组合名称和专用列族绑定却取末项。
   merge_ops.push_back(std::make_pair(prefix,mop));
   return 0;
 }
@@ -516,7 +516,7 @@ int RocksDBStore::create_db_dir()
 {
   if (env) {
     unique_ptr<rocksdb::Directory> dir;
-    // 向自定义环境请求目录句柄，此处未检查返回状态。
+    // BlueRocksEnv 只查找已有目录，建库时由 BlueStore 预先创建，这里忽略查找状态。
     env->NewDirectory(path, &dir);
   } else {
     // 本地目录已存在时保留其原有权限。
@@ -661,7 +661,7 @@ int RocksDBStore::load_rocksdb_options(bool create_if_missing, rocksdb::Options&
   // BlueStore 可传入 BlueRocksEnv，使后续文件操作经 BlueFS 执行。
   if (priv) {
     dout(10) << __func__ << " using custom Env " << priv << dendl;
-    // 使用 BlueRocksEnv 时，文件追加和同步分别调用 BlueFS 的 append_try_flush 和 fsync。
+    // BlueStore 可传入镜像环境，直接传入 BlueRocksEnv 时追加和同步分别走 BlueFS 的 append_try_flush 和 fsync。
     opt.env = static_cast<rocksdb::Env*>(priv);
   } else {
     // 未传自定义环境时借用选项中的环境，析构时不负责删除。
@@ -1583,7 +1583,7 @@ RocksDBStore::~RocksDBStore()
 void RocksDBStore::close()
 {
   // stop compaction thread
-  // 与入队和取队共用锁，避免检查线程状态时并发启动线程。
+  // 锁只保护线程状态和队列，释放锁等待退出前须由上层停止发起新的压实。
   compact_queue_lock.lock();
   // 未启动过后台线程时无需等待退出。
   if (compact_thread.is_started()) {
@@ -1918,7 +1918,7 @@ int RocksDBStore::submit_transaction(KeyValueDB::Transaction t)
   // BlueStore 可将多次普通提交留到后续同步批一并确认。
   woptions.sync = false;
 
-  // 直接在当前调用中执行批写，没有另行排队给压实线程。
+  // BlueStore 在这次写成功后标记 KV_SUBMITTED，后续由同步线程另交一批。
   int result = submit_common(woptions, t);
 
   utime_t lat = ceph_clock_now() - start;
@@ -1936,7 +1936,7 @@ int RocksDBStore::submit_transaction_sync(KeyValueDB::Transaction t)
   // 禁用 WAL 时同步位也为假，不能据函数名推断已持久化。
   woptions.sync = !disableWAL;
   
-  // 返回同一次批写的结果，此处没有额外的内存表刷写。
+  // BlueStore 同步线程检查返回值后才移交待收尾事务，写失败触发断言，不在此重试。
   int result = submit_common(woptions, t);
   
   utime_t lat = ceph_clock_now() - start;
@@ -2217,7 +2217,7 @@ void RocksDBStore::RocksDBTransactionImpl::merge(
   const bufferlist &to_set_bl)
 {
   auto cf = db->get_cf_handle(prefix, k);
-  // 专用列族已经绑定算子，键中不再携带前缀。
+  // 专用列族只写裸键，调用方须在打开前为该前缀注册算子。
   if (cf) {
     // bufferlist::c_str() is non-constant, so we can't call c_str()
     // 连续非空值可直接以首段地址描述操作数。
@@ -2351,7 +2351,7 @@ int RocksDBStore::get(
   return r;
 }
 
-// 用显式长度查询二进制键，哈希与读取使用相同字节范围。
+// 用显式长度查询二进制键，多分片只对配置区间求哈希，读取仍使用完整键。
 int RocksDBStore::get(
   const string& prefix,
   const char *key,
@@ -2826,7 +2826,7 @@ void RocksDBStore::compact()
   // 每个逻辑前缀可能有多个独立的表文件集合。
   for (auto cf : cf_handles) {
     for (auto shard_cf : cf.second.handles) {
-      // 逐片调用压实接口，使用 BlueFS 时旧文件区间还须经过元数据日志同步和待释放区间处理。
+      // BlueFS 在最后一个文件链接删除后等日志同步，再直接归还区间或交给异步 discard 回调。
       db->CompactRange(
 	options,
 	shard_cf,
@@ -2862,6 +2862,7 @@ void RocksDBStore::compact_thread_entry()
       }
       auto lat = ceph_clock_now() - start;
       logger->dec(l_rocksdb_compact_running);
+      // 两条压实路径都忽略底层状态，这里只统计调用已返回，失败也不会重新入队。
       logger->inc(l_rocksdb_compact_completed);
       logger->tset(l_rocksdb_compact_lasted, lat);
       // 完成本轮后重新加锁，先检查停止标志再取下一项。
@@ -2915,7 +2916,7 @@ void RocksDBStore::compact_range_async(const string& start, const string& end)
     }
     ++p;
   }
-  // 未合并时遍历至尾才需追加，合并路径中的迭代器已经被擦除。
+  // 未合并时遍历至尾才需追加，两条合并路径都已擦除 p，继续比较失效迭代器有风险。
   if (p == compact_queue.end()) {
     // no merge, new entry.
     compact_queue.push_back(make_pair(start, end));
@@ -3268,7 +3269,7 @@ public:
   std::pair<std::string, std::string> raw_key() override {
     return make_pair(prefix, key());
   }
-  // 键视图依赖当前游标，前缀转换还需留意临时键对的生命周期。
+  // 裸键视图借用游标，前缀视图却指向 make_pair 复制的临时字符串，返回后悬空。
   std::pair<std::string_view, std::string_view> raw_key_as_sv() override {
     return make_pair(prefix, dbiter->key().ToStringView());
   }
@@ -3974,7 +3975,7 @@ public:
 	return -1;
       }
     }
-    // 从第二片开始逐一挑战零号位置保存的最大值。
+    // 从第二片起逐个比较末键，把已见的最大键留在首位。
     for (size_t i = 1; i < iters.size(); i++) {
       if (iters[0]->Valid()) {
 	if (iters[i]->Valid()) {
@@ -4142,7 +4143,7 @@ public:
   std::pair<std::string, std::string> raw_key() override {
     return make_pair(prefix, key());
   }
-  // 返回键对视图时需留意临时键对中前缀副本的生命周期。
+  // 首位游标仍持有裸键，make_pair 中的前缀副本却会随临时键对销毁，留下悬空视图。
   std::pair<std::string_view, std::string_view> raw_key_as_sv() override {
     return make_pair(prefix, iters[0]->key().ToStringView());
   }
@@ -4278,7 +4279,7 @@ int RocksDBStore::prepare_for_reshard(const std::string& new_sharding,
 
   //0. lock db from opening
   std::string stored_sharding_text;
-  // 尝试保留旧定义，此处未检查读取状态。
+  // 此时尚未加载打开选项，须已有可用的 env，读取失败也会继续检查占位名称。
   rocksdb::ReadFileToString(env,
 			    sharding_def_file,
 			    &stored_sharding_text);
@@ -4668,7 +4669,7 @@ int RocksDBStore::reshard(const std::string& new_sharding, const RocksDBStore::r
     close();
   });
   columns_t to_process_columns;
-  // 准备阶段建立目标路由和待扫描集合，失败也会触发作用域清理。
+  // 失败返回也会执行清理，但登记进扫描集合前的裸句柄不受集合的删除器保护。
   int r = prepare_for_reshard(new_sharding, to_process_columns);
   if (r != 0) {
     dout(1) << "failed to prepare db for reshard" << dendl;

@@ -126,7 +126,7 @@
 | 0058 | mds · 集群状态 · MDSRank | 2 | [23 目录迁移、快照和隔离](23-migration.md) | [MDSRank.cc](../../src/mds/MDSRank.cc#L3293) |
 | 0059 | rgw/driver/rados · 存储服务 · rgw_bucket | 2 | [25 对象网关写入与索引](25-put.md) | [rgw_bucket.cc](../../src/rgw/driver/rados/rgw_bucket.cc#L1507) |
 | 0060 | tools/cephfs_mirror · PeerReplayer | 2 | [23 目录迁移、快照和隔离](23-migration.md) | [PeerReplayer.cc](../../src/tools/cephfs_mirror/PeerReplayer.cc#L3063) |
-| 0061 | kv · RocksDBStore | 2 | [09 BlueFS、键值存储和空间分配](09-bluefs.md) | [RocksDBStore.cc](../../src/kv/RocksDBStore.cc#L4252) |
+| 0061 | kv · RocksDBStore | 2 | [09 BlueFS、键值存储和空间分配](09-bluefs.md) | [RocksDBStore.cc](../../src/kv/RocksDBStore.cc#L4253) |
 | 0062 | rgw/driver/posix · rgw_sal_posix | 1 | [25 对象网关写入与索引](25-put.md) | [rgw_sal_posix.cc](../../src/rgw/driver/posix/rgw_sal_posix.cc#L5237) |
 | 0063 | crush · CrushWrapper | 1 | [03 CRUSH 放置与 OSDMap](03-placement.md) | [CrushWrapper.cc](../../src/crush/CrushWrapper.cc#L5072) |
 | 0064 | mds · 目录缓存 · CDir | 2 | [21 MDS 请求、缓存与锁](21-mds.md) | [CDir.cc](../../src/mds/CDir.cc#L2555) |

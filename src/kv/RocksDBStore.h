@@ -242,7 +242,7 @@ private:
 				   const std::string& more_options,
 				   rocksdb::ColumnFamilyOptions* cf_opt);
   // manage async compactions
-  // 同步队列合并、取队、工作线程启动和停止标志修改。
+  // 入队方持锁查重并启动线程，消费方持锁取队，关闭方用同一把锁置停止标志。
   ceph::mutex compact_queue_lock =
     ceph::make_mutex("RocksDBStore::compact_thread_lock");
   // 空队列时等待新任务或关闭通知，唤醒后须复查停止标志。
@@ -312,7 +312,7 @@ public:
   // 对所有物理列族执行不限边界的压实调用。
   void compact() override;
 
-  // 用两个空边界提交全库任务，调用返回仅表示已处理入队请求。
+  // 双空边界请求全库压实，队列已有相同请求就直接返回，不提供完成通知。
   void compact_async() override {
     compact_range_async({}, {});
   }
@@ -387,7 +387,7 @@ public:
     return do_open(out, false, true, cfs);
   }
 
-  // 等待后台压实退出并释放列族句柄和数据库。
+  // 调用方须先停止提交新请求，关闭等当前压实结束后释放句柄和数据库，不保证排空队列。
   void close() override;
 
   // 修复前保存分片定义，修复后通过重开尝试补建缺列。
@@ -467,7 +467,7 @@ public:
     void rmkeys_by_prefix(
       const std::string &prefix
       ) override;
-    // 范围从起点开始并排除终点，扫描策略取决于分片和阈值。
+    // 专用列族按非零阈值试做点删时，排他终点依赖底层迭代器启用边界。
     void rm_range_keys(
       const std::string &prefix,
       const std::string &start,
@@ -572,7 +572,7 @@ public:
     size_t value_size() override;
   };
 
-  // 按前缀和边界选择最少需要访问的分片，必要时归并。
+  // 仅专用列族在启用边界时使用上下界，无法确定唯一分片就归并各片。
   Iterator get_iterator(const std::string& prefix, IteratorOpts opts = 0, IteratorBounds = IteratorBounds()) override;
 private:
   /// this iterator spans single cf
@@ -750,7 +750,7 @@ private:
   // 只打开默认流，作为全库归并的一路输入。
   WholeSpaceIterator get_default_cf_iterator();
 
-  // 迁移时区分由扫描集合释放和由关闭路径释放的句柄。
+  // 迁移时扫描集合销毁非默认句柄，默认句柄留给 close 释放。
   using cf_deleter_t = std::function<void(rocksdb::ColumnFamilyHandle*)>;
   // 按物理列名持有所有待扫描句柄，包含迁移后会废弃的列族。
   using columns_t = std::map<std::string,
@@ -776,7 +776,7 @@ public:
     bool   unittest_fail_after_processing_column = false;
     bool   unittest_fail_after_successful_processing = false;
   };
-  // 重新计算各键归属，完成后同步发布新分片定义。
+  // 按目标布局重扫并跳过已归位的键，最终定义发布失败也不会撤销已提交的批次。
   int reshard(const std::string& new_sharding, const resharding_ctrl* ctrl = nullptr);
   // 读取持久化的原始定义文本，失败时输出为空。
   bool get_sharding(std::string& sharding);
