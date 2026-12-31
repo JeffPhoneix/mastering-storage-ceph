@@ -33,6 +33,7 @@
 
 using namespace std;
 
+// RADOS 分支先发状态和头部，仅成功时序列化区域服务的当前参数，独立构建则回报不支持。
 void RGWOp_ZoneConfig_Get::send_response() {
 #ifdef WITH_RADOSGW_RADOS
   const RGWZoneParams& zone_params = static_cast<rgw::sal::RadosStore*>(driver)->svc()->zone->get_zone_params();
@@ -54,12 +55,16 @@ void RGWOp_ZoneConfig_Get::send_response() {
 #endif
 }
 
+// 从已解析的管理查询参数选择配置读取操作。
 RGWOp* RGWHandler_Config::op_get() {
   bool exists;
+  // 这里只比较参数值，缺少 type 与传入空串走同一路径。
   string type = s->info.args.get("type", &exists);
 
+  // 仅小写 zone 命中，返回的操作还需经过认证和权限检查。
   if (type.compare("zone") == 0) {
     return new RGWOp_ZoneConfig_Get();
   }
+  // 空操作使请求主流程按方法不允许提前回包。
   return nullptr;
 }
