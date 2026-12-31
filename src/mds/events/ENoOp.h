@@ -18,17 +18,24 @@
 
 #include "../LogEvent.h"
 
+// 以定长填充占用日志空间，重放不产生元数据变更。
 class ENoOp : public LogEvent {
+  // 仅计算填充字节数，不含长度字段和版本头。
   uint32_t pad_size;
 
 public:
+  // 零长度记录仍有事件封装和长度字段。
   ENoOp() : LogEvent(EVENT_NOOP), pad_size(0) { }
+  // 按调用方指定的字节数保留填充区。
   explicit ENoOp(uint32_t size_) : LogEvent(EVENT_NOOP), pad_size(size_){ }
 
+  // 先写长度，再逐字节填入 0xff。
   void encode(bufferlist& bl, uint64_t features) const override;
+  // 剩余字节数必须恰好等于声明长度，否则抛出越界异常。
   void decode(bufferlist::const_iterator& bl) override;
   void dump(Formatter *f) const override {}
 
+  // 解码已跳过填充区，重放不再移动日志游标。
   void replay(MDSRank *mds) override;
 };
 WRITE_CLASS_ENCODER_FEATURES(ENoOp)
