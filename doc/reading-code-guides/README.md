@@ -70,7 +70,7 @@
 | 0002 | librados · 异步提交 · AioCompletionImpl、IoCtxImpl | 5 | [01 RADOS 客户端提交与异步完成](01-aio.md) | [IoCtxImpl.cc](../../src/librados/IoCtxImpl.cc#L1281) |
 | 0003 | osdc · 寻址和重发 · Objecter | 1 | [02 Objecter 路由、重发与响应](02-objecter.md) | [Objecter.cc](../../src/osdc/Objecter.cc#L4008) |
 | 0004 | osd · 操作上下文 · PrimaryLogPG | 1 | [06 主 PG 的读写、版本和去重](06-primary.md) | [PrimaryLogPG.cc](../../src/osd/PrimaryLogPG.cc#L2788) |
-| 0005 | os/bluestore · 对象写入 · BlueStore | 1 | [08 对象事务与 BlueStore](08-bluestore.md) | [BlueStore.cc](../../src/os/bluestore/BlueStore.cc#L13099) |
+| 0005 | os/bluestore · 对象写入 · BlueStore | 1 | [08 对象事务与 BlueStore](08-bluestore.md) | [BlueStore.cc](../../src/os/bluestore/BlueStore.cc#L13122) |
 | 0006 | osd · OSD | 1 | [05 OSD 接入与调度](05-dispatch.md) | [OSD.cc](../../src/osd/OSD.cc#L8753) |
 | 0007 | osd · 路由视图 · OSDMap | 1 | [03 CRUSH 放置与 OSDMap](03-placement.md) | [OSDMap.cc](../../src/osd/OSDMap.cc#L3400) |
 | 0008 | mon · 共识 · OSDMonitor | 1 | [14 集群映射变更与订阅](14-epochs.md) | [OSDMonitor.cc](../../src/mon/OSDMonitor.cc#L2474) |

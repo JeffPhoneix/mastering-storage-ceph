@@ -10,9 +10,9 @@
 
 ## 三组回调为什么从入口就分开？
 
-**[分离应用与提交处理 · BlueStore.cc L13099–13102](../../src/os/bluestore/BlueStore.cc#L13099)**
+**[分离应用与提交处理 · BlueStore.cc L13122–13125](../../src/os/bluestore/BlueStore.cc#L13122)**
 
-<a href="../../src/os/bluestore/BlueStore.cc#L13099">
+<a href="../../src/os/bluestore/BlueStore.cc#L13122">
 
 ```cpp
 list<Context *> on_applied, on_commit, on_applied_sync;
@@ -23,13 +23,13 @@ ObjectStore::Transaction::collect_contexts(
 
 </a>
 
-[建立事务上下文](../../src/os/bluestore/BlueStore.cc#L13113) 时传入 on_commit。另一边，入口在[驱动状态机后](../../src/os/bluestore/BlueStore.cc#L13190) 会直接调用同步应用处理，并把其他应用处理交给队列。第 7 章等待的是提交链路。把 applied 当作已完成副本提交，会过早移去等待集合中的 A。
+[建立事务上下文](../../src/os/bluestore/BlueStore.cc#L13136) 时传入 on_commit。另一边，入口在[驱动状态机后](../../src/os/bluestore/BlueStore.cc#L13214) 会直接调用同步应用处理，并把其他应用处理交给队列。第 7 章等待的是提交链路。把 applied 当作已完成副本提交，会过早移去等待集合中的 A。
 
 ## 后续还要写的数据，提交前靠什么保存？
 
-**[写入器的延迟写选择 · BlueStore.cc L14807–14815](../../src/os/bluestore/BlueStore.cc#L14807)**
+**[写入器的延迟写选择 · BlueStore.cc L14832–14840](../../src/os/bluestore/BlueStore.cc#L14832)**
 
-<a href="../../src/os/bluestore/BlueStore.cc#L14807">
+<a href="../../src/os/bluestore/BlueStore.cc#L14832">
 
 ```cpp
     if (!g_conf()->bluestore_debug_omit_block_device_write) {
@@ -45,11 +45,11 @@ ObjectStore::Transaction::collect_contexts(
 
 </a>
 
-先在[写入版本分派](../../src/os/bluestore/BlueStore.cc#L15445)核对 use_write_v2。本段只解释经典分配写入器。另一条实现会使用[第二版 Writer](../../src/os/bluestore/BlueStore.cc#L15406)，判断延迟写时需要另行追踪。在经典分支里，先排除调试选项，再将 data_size 与当时取到的阈值严格比较。即便比较值恰好为 4096，阈值若也是 4096，就不会从这个分支创建延迟操作。
+先在[写入版本分派](../../src/os/bluestore/BlueStore.cc#L15470)核对 use_write_v2。本段只解释经典分配写入器。另一条实现会使用[第二版 Writer](../../src/os/bluestore/BlueStore.cc#L15431)，判断延迟写时需要另行追踪。在经典分支里，先排除调试选项，再将 data_size 与当时取到的阈值严格比较。即便比较值恰好为 4096，阈值若也是 4096，就不会从这个分支创建延迟操作。
 
-**[给延迟事务编号并编码进键值事务 · BlueStore.cc L13132–13138](../../src/os/bluestore/BlueStore.cc#L13132)**
+**[给延迟事务编号并编码进键值事务 · BlueStore.cc L13156–13162](../../src/os/bluestore/BlueStore.cc#L13156)**
 
-<a href="../../src/os/bluestore/BlueStore.cc#L13132">
+<a href="../../src/os/bluestore/BlueStore.cc#L13156">
 
 ```cpp
 txc->deferred_txn->seq = ++deferred_seq;
@@ -63,11 +63,11 @@ txc->t->set(PREFIX_DEFERRED, key, bl);
 
 </a>
 
-假定本次选择了延迟写。新的序号构成记录键，内容跟随元数据事务一起保存。重新打开存储时还可从 [延迟记录迭代器](../../src/os/bluestore/BlueStore.cc#L12948) 追查需要重放的工作。没有这种记录，单凭已发布的对象地址无法重建尚未写完的内容。
+假定本次选择了延迟写。新的序号构成记录键，内容跟随元数据事务一起保存。重新打开存储时还可从 [延迟记录迭代器](../../src/os/bluestore/BlueStore.cc#L12971) 追查需要重放的工作。没有这种记录，单凭已发布的对象地址无法重建尚未写完的内容。
 
-**[有待提交的异步 I/O 时先进入等待 · BlueStore.cc L11524–11528](../../src/os/bluestore/BlueStore.cc#L11524)**
+**[有待提交的异步 I/O 时先进入等待 · BlueStore.cc L11547–11551](../../src/os/bluestore/BlueStore.cc#L11547)**
 
-<a href="../../src/os/bluestore/BlueStore.cc#L11524">
+<a href="../../src/os/bluestore/BlueStore.cc#L11547">
 
 ```cpp
     case TransContext::STATE_PREPARE:
@@ -79,13 +79,13 @@ txc->t->set(PREFIX_DEFERRED, key, bl);
 
 </a>
 
-接着看 [交给设备后返回](../../src/os/bluestore/BlueStore.cc#L11537)。不能从一次函数调用顺着文本一路读到结束。这里有异步边界，之后还要经过 KV 的提交与批次同步。对照 [普通提交](../../src/os/bluestore/BlueStore.cc#L11851) 和 [同步提交](../../src/os/bluestore/BlueStore.cc#L12492)，再追到完成批次。
+接着看 [交给设备后返回](../../src/os/bluestore/BlueStore.cc#L11560)。不能从一次函数调用顺着文本一路读到结束。这里有异步边界，之后还要经过 KV 的提交与批次同步。对照 [普通提交](../../src/os/bluestore/BlueStore.cc#L11874) 和 [同步提交](../../src/os/bluestore/BlueStore.cc#L12515)，再追到完成批次。
 
 ## 条件已经满足，回调就已经运行了吗？
 
-**[从本轮完成列表重新驱动状态机 · BlueStore.cc L12633–12638](../../src/os/bluestore/BlueStore.cc#L12633)**
+**[从本轮完成列表重新驱动状态机 · BlueStore.cc L12656–12661](../../src/os/bluestore/BlueStore.cc#L12656)**
 
-<a href="../../src/os/bluestore/BlueStore.cc#L12633">
+<a href="../../src/os/bluestore/BlueStore.cc#L12656">
 
 ```cpp
       while (!kv_committed.empty()) {
@@ -98,15 +98,15 @@ txc->t->set(PREFIX_DEFERRED, key, bl);
 
 </a>
 
-此时断言检查 STATE_KV_SUBMITTED。沿 [这个状态的分支](../../src/os/bluestore/BlueStore.cc#L11622) 进入 _txc_committed_kv，核对它怎样把控制权交还给上层。
+此时断言检查 STATE_KV_SUBMITTED。沿 [这个状态的分支](../../src/os/bluestore/BlueStore.cc#L11645) 进入 _txc_committed_kv，核对它怎样把控制权交还给上层。
 
-**[设置 KV_DONE 并选择回调队列 · BlueStore.cc L11904–11912](../../src/os/bluestore/BlueStore.cc#L11904)**
+**[设置 KV_DONE 并选择回调队列 · BlueStore.cc L11927–11935](../../src/os/bluestore/BlueStore.cc#L11927)**
 
-<a href="../../src/os/bluestore/BlueStore.cc#L11904">
+<a href="../../src/os/bluestore/BlueStore.cc#L11927">
 
 ```cpp
 std::lock_guard l(txc->osr->qlock);
-// 同一把锁下检查提交状态的后来者会直接看到已完成，无需再追加回调。
+// flush_commit 检查队尾，若已有后继，仅本事务达到 KV_DONE 还不够。
 txc->set_state(TransContext::STATE_KV_DONE);
 // 优先使用集合指定的回调队列，未配置时由存储实例的完成线程接管。
 if (txc->ch->commit_queue) {
@@ -118,7 +118,7 @@ if (txc->ch->commit_queue) {
 
 </a>
 
-若存在集合级队列就用它，否则进入 finisher。队列接走的是回调，执行时才能进入第 7 章的本地确认。另看 [延迟操作的后续分支](../../src/os/bluestore/BlueStore.cc#L11629)，KV_DONE 后仍可能向延迟写队列交付工作。不能从这些语句单独判断设备每个物理扇区在哪一刻完成写入。
+若存在集合级队列就用它，否则进入 finisher。队列接走的是回调，执行时才能进入第 7 章的本地确认。另看 [延迟操作的后续分支](../../src/os/bluestore/BlueStore.cc#L11652)，KV_DONE 后仍可能向延迟写队列交付工作。不能从这些语句单独判断设备每个物理扇区在哪一刻完成写入。
 
 ## 同一对象的 4096 字节怎样读回来？
 
@@ -199,7 +199,7 @@ if (csum_error) {
 
 ## 顺着源码复盘
 
-[分离应用与提交处理](../../src/os/bluestore/BlueStore.cc#L13099) → [写入器的延迟写选择](../../src/os/bluestore/BlueStore.cc#L14807) → [给延迟事务编号并编码进键值事务](../../src/os/bluestore/BlueStore.cc#L13132) → [有待提交的异步 I/O 时先进入等待](../../src/os/bluestore/BlueStore.cc#L11524) → [从本轮完成列表重新驱动状态机](../../src/os/bluestore/BlueStore.cc#L12633) → [设置 KV_DONE 并选择回调队列](../../src/os/bluestore/BlueStore.cc#L11904) → [区分对象缺失和正常读取](../../src/os/bluestore/BlueStore.cc#L9515) → [再按本地大小裁剪并调入范围映射](../../src/os/bluestore/BlueStore.cc#L9933) → [把就绪区间和待读数据分别收集](../../src/os/bluestore/BlueStore.cc#L9956) → [用两类来源合成返回缓冲](../../src/os/bluestore/BlueStore.cc#L10034)
+[分离应用与提交处理](../../src/os/bluestore/BlueStore.cc#L13122) → [写入器的延迟写选择](../../src/os/bluestore/BlueStore.cc#L14832) → [给延迟事务编号并编码进键值事务](../../src/os/bluestore/BlueStore.cc#L13156) → [有待提交的异步 I/O 时先进入等待](../../src/os/bluestore/BlueStore.cc#L11547) → [从本轮完成列表重新驱动状态机](../../src/os/bluestore/BlueStore.cc#L12656) → [设置 KV_DONE 并选择回调队列](../../src/os/bluestore/BlueStore.cc#L11927) → [区分对象缺失和正常读取](../../src/os/bluestore/BlueStore.cc#L9515) → [再按本地大小裁剪并调入范围映射](../../src/os/bluestore/BlueStore.cc#L9933) → [把就绪区间和待读数据分别收集](../../src/os/bluestore/BlueStore.cc#L9956) → [用两类来源合成返回缓冲](../../src/os/bluestore/BlueStore.cc#L10034)
 
 如果 A 上已经看到 STATE_KV_DONE，客户端仍在等待，下一步查什么？依次确认本地回调是否执行、同伴是否逐个确认、主 PG 有没有中止，以及应答是否到达客户端。
 

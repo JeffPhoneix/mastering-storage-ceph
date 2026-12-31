@@ -194,7 +194,7 @@ static void append_escaped(const string &in, S *out)
   char* ptr = &hexbyte[0];
   // 按字符串长度遍历，嵌入的零字节也必须参与编码。
   for (string::const_iterator i = in.begin(); i != in.end(); ++i) {
-    // 低端字节连同分隔符和井号一起转义，比较沿用本机 char 的符号规则。
+    // 按 char 比较，若它有符号，最高位为一的字节也会走井号分支，影响旧键排序。
     if (*i <= '#') { // bug: unexpected result for *i > 0x7f
       *ptr++ = '#';
       // 先写高四位再写低四位，解码端固定读取两位。
@@ -439,7 +439,7 @@ static int _get_key_object(const char *p, ghobject_t *oid)
   return 0;
 }
 
-// 先检查定长前缀，只有前缀的范围边界不能当成完整对象。
+// 这里只排除短于定长前缀的键，后续解码仍依赖完整的变长字段和后缀。
 template<typename S>
 int get_key_object(const S& key, ghobject_t *oid)
 {
@@ -1726,7 +1726,7 @@ void BlueStore::BufferSpace::_dup_writing(TransContext* txc, Collection* collect
         offset_to_copy = b->offset + front;
       }
     }
-    // 目标缓冲沿用源写入的事务指针，原事务完成时一并收尾。
+    // 副本沿用源事务，若其写入清单已被取走，_add_buffer 会就地转干净或丢弃副本。
     Buffer* to_b = new Buffer(&onode->bc, b->state, b->txc, offset_to_copy,
                               std::move(buffer_to_copy), b->flags);
     ldout(cache->cct, 20) << __func__ << " offset=" << std::hex << offset
@@ -4503,7 +4503,7 @@ int BlueStore::_open_db_and_around(
   }
   // This is the place where we can apply deferred writes
   // without risk of some interaction with RocksDB allocating.
-  // 在重新打开数据库前重放延迟写，此处没有接收重放返回的错误码。
+  // 可写挂载不检查重放返回的 -EIO，解码失败的键仍会随已收集的键进入清理步骤。
   if (replay_deferred) {
     _deferred_replay(&keys_to_remove);
   }
@@ -6169,7 +6169,7 @@ int BlueStore::_mount()
     return -EINVAL;
   }
 
-  // 最后一个参数开启延迟写重放，在集合对外可用前恢复已提交的数据。
+  // 最后一个参数要求在打开集合前尝试重放延迟写，并在数据库重开后清理记录。
   int r = _open_db_and_around(false, false, alloc_recovery_policy_t::strict, true);
   if (r < 0) {
     return r;
@@ -10050,7 +10050,7 @@ int BlueStore::_do_read(
     }
     return _do_read(c, o, offset, length, bl, op_flags, retry_count + 1);
   }
-  // 未标记校验失败时以结果长度覆盖拼装返回值。
+  // 解压失败也可能未置校验标志，此时拼装返回的负值会被缓冲长度覆盖。
   r = bl.length();
   if (retry_count) {
     logger->inc(l_bluestore_reads_with_retries);
@@ -10072,6 +10072,7 @@ void inline BlueStore::_do_read_and_pad(
   ceph::buffer::list& bl)
 {
   int r = _do_read(c, o, offset, length, bl, 0);
+  // 读改写只允许成功短读后补零，负值会触发断言。
   ceph_assert(r >= 0 && r <= (int)length);
   size_t zlen = length - r;
   if (zlen > 0) {
@@ -10181,6 +10182,7 @@ int BlueStore::_decompress(bufferlist& source, bufferlist* result)
 
 // this stores fiemap into interval_set, other variations
 // use it internally
+// 收集请求范围内有映射的对象逻辑区间，省略空洞，供稀疏读取使用。
 int BlueStore::_fiemap(
   CollectionHandle &c_,
   const ghobject_t& oid,
@@ -10206,13 +10208,16 @@ int BlueStore::_fiemap(
 	     << " size 0x" << o->onode.size << std::dec << dendl;
 
     boost::intrusive::set<Extent>::iterator ep, eend;
+    // 已到对象末尾时成功返回空结果，区别于上面找不到对象的情况。
     if (offset >= o->onode.size)
       goto out;
 
+    // 按当前对象大小裁剪，满足 readv 对区间上界的要求。
     if (offset + length > o->onode.size) {
       length = o->onode.size - offset;
     }
 
+    // 只调入相交的映射分片，枚举过程无需读取对象数据。
     o->extent_map.fault_range(db, offset, length);
     eend = o->extent_map.extent_map.end();
     ep = o->extent_map.seek_lextent(offset);
@@ -10229,6 +10234,7 @@ int BlueStore::_fiemap(
         x_len = std::min(x_len, ep->length - x_off);
         dout(30) << __func__ << " lextent 0x" << std::hex << offset << "~"
 	         << x_len << std::dec << " blob " << ep->blob << dendl;
+        // 只记录映射与剩余请求的交集，相邻区间由集合合并。
         destset.insert(offset, x_len);
         length -= x_len;
         offset += x_len;
@@ -10236,6 +10242,7 @@ int BlueStore::_fiemap(
 	  ++ep;
         continue;
       }
+      // 空洞只推进游标，下一条映射在请求之外时跳过全部余量。
       if (ep != eend &&
 	  ep->logical_offset > offset &&
 	  ep->logical_offset - offset < x_len) {
@@ -10253,6 +10260,7 @@ int BlueStore::_fiemap(
   return 0;
 }
 
+// 成功后编码逻辑区间集合，失败时不向输出追加内容。
 int BlueStore::fiemap(
   CollectionHandle &c_,
   const ghobject_t& oid,
@@ -10268,6 +10276,7 @@ int BlueStore::fiemap(
   return r;
 }
 
+// 将区间索引移交给需要按起点查找长度的调用方。
 int BlueStore::fiemap(
   CollectionHandle &c_,
   const ghobject_t& oid,
@@ -10283,6 +10292,7 @@ int BlueStore::fiemap(
   return r;
 }
 
+// 按区间顺序拼接对象数据，未请求的间隙不占输出字节。
 int BlueStore::readv(
   CollectionHandle &c_,
   const ghobject_t& oid,
@@ -10302,6 +10312,7 @@ int BlueStore::readv(
   bl.clear();
   int r;
   {
+    // 持集合读锁完成查找和整组读取，避免写入在不同区间之间替换映射。
     std::shared_lock l(c->lock);
     auto start1 = mono_clock::now();
     OnodeRef o = c->get_onode(oid, false);
@@ -10314,11 +10325,13 @@ int BlueStore::readv(
       goto out;
     }
 
+    // 即使没有区间也先检查对象是否存在，空集合不能再取首尾边界。
     if (m.empty()) {
       r = 0;
       goto out;
     }
 
+    // 所有区间共享一次读取的重试预算。
     r = _do_readv(c, o, m, bl, op_flags);
     if (r == -EIO) {
       logger->inc(l_bluestore_read_eio);
@@ -10353,6 +10366,7 @@ int BlueStore::readv(
   return r;
 }
 
+// 分区间保存缓存命中和设备读结果，合并提交后再逐段校验。
 int BlueStore::_do_readv(
   Collection *c,
   OnodeRef& o,
@@ -10383,9 +10397,11 @@ int BlueStore::_do_readv(
   }
   // this method must be idempotent since we may call it several times
   // before we finally read the expected result.
+  // 后段校验失败会重读整组，先清掉上一轮已拼接的前缀。
   bl.clear();
 
   // call fiemap first!
+  // 调用方须先限制区间边界，这里越过对象末尾会触发断言。
   ceph_assert(m.range_start() <= o->onode.size);
   ceph_assert(m.range_end() <= o->onode.size);
   auto start = mono_clock::now();
@@ -10399,10 +10415,12 @@ int BlueStore::_do_readv(
 
   IOContext ioc(cct, NULL, !cct->_conf->bluestore_fail_eio);
   vector<std::tuple<ready_regions_t, vector<bufferlist>, blobs2read_t>> raw_results;
+  // 每个区间保留独立的就绪片段、压缩数据和待读块，两次遍历按相同下标对应。
   raw_results.reserve(m.num_intervals());
   int i = 0;
   for (auto p = m.begin(); p != m.end(); p++, i++) {
     raw_results.push_back({});
+    // 先取本段缓存，再把缺口的设备请求加入整组共用的上下文。
     _read_cache(o, p.get_start(), p.get_len(), read_cache_policy,
                 std::get<0>(raw_results[i]), std::get<2>(raw_results[i]));
     r = _prepare_read_ioc(std::get<2>(raw_results[i]), &std::get<1>(raw_results[i]), &ioc);
@@ -10415,6 +10433,7 @@ int BlueStore::_do_readv(
   }
 
   auto num_ios = m.size();
+  // 有待发请求才提交并等待，设备报错直接返回，不消耗校验重试次数。
   if (ioc.has_pending_aios()) {
     num_ios = ioc.get_num_ios();
     ceph::mono_clock::time_point miss_start_time = ceph::mono_clock::now();
@@ -10471,6 +10490,7 @@ int BlueStore::_do_readv(
   for (auto p = m.begin(); p != m.end(); p++, i++) {
     bool csum_error = false;
     bufferlist t;
+    // 这里仅用校验标志决定重读，拼装函数返回的其他负值未被单独检查。
     r = _generate_read_result_bl(o, p.get_start(), p.get_len(),
                                  std::get<0>(raw_results[i]),
                                  std::get<1>(raw_results[i]),
@@ -10485,8 +10505,10 @@ int BlueStore::_do_readv(
       if (retry_count >= cct->_conf->bluestore_retry_disk_reads) {
         return -EIO;
       }
+      // 仍有预算就从第一个区间重来，已回填的缓存仍可命中。
       return _do_readv(c, o, m, bl, op_flags, retry_count + 1);
     }
+    // 只追加当前区间的结果，调用方用原区间表恢复各段的对象偏移。
     bl.claim_append(t);
   }
   if (retry_count) {
@@ -11432,6 +11454,7 @@ BlueStore::TransContext *BlueStore::_txc_create(
   list<Context*> *on_commits,
   TrackedOpRef osd_op)
 {
+  // 构造时交换提交回调列表，入口的局部列表销毁后回调仍由事务持有。
   TransContext *txc = new TransContext(cct, c, osr, on_commits);
   // 整批对象操作共用此数据库事务，后续还会追加空间变化和延迟日志。
   txc->t = db->get_transaction();
@@ -11446,21 +11469,21 @@ BlueStore::TransContext *BlueStore::_txc_create(
   }
 #endif
 
-  // 在解释具体操作前先占据集合队列中的位置，完成顺序以此为准。
+  // 先排定同一集合的 KV 提交顺序，设备请求可以乱序完成。
   osr->queue_new(txc);
   dout(20) << __func__ << " osr " << osr << " = " << txc
            << dendl;
   return txc;
 }
 
-// 按请求字节数和预计操作次数折算限流开销。
+// 按输入事务的编码字节数和预计操作次数折算限流开销。
 void BlueStore::_txc_calc_cost(TransContext *txc)
 {
   // one "io" for the kv commit
   // 除数据请求外再计一次数据库操作，无直接写入时仍有成本。
   auto ios = 1 + txc->ioc.get_num_ios();
   auto cost = throttle_cost_per_io.load();
-  // 将每次操作的固定成本折成字节后再加请求字节数。
+  // 固定成本以字节计，延迟批次稍后才组装，当前设备上下文不含其请求。
   txc->cost = ios * cost + txc->bytes;
   txc->ios = ios;
   dout(10) << __func__ << " " << txc << " cost " << txc->cost << " ("
@@ -11539,7 +11562,7 @@ void BlueStore::_txc_state_proc(TransContext *txc)
       }
       // ** fall-thru **
 
-    // 没有待发请求时从准备阶段直接落到这里，同样要等待队列前驱。
+    // 纯延迟写或后端已同步写完时也没有待发请求，仍须检查队列前驱。
     case TransContext::STATE_AIO_WAIT:
       {
 	mono_clock::duration lat = throttle.log_state_latency(
@@ -11581,7 +11604,7 @@ void BlueStore::_txc_state_proc(TransContext *txc)
 	  // sequencer that is committing serially it is possible to keep
 	  // submitting new transactions fast enough that we get stuck doing
 	  // so.  the alternative is to block here... fixme?
-	// 直接写完成回调尚不能证明数据已稳定，先交给同步线程刷盘。
+	// 计数包含本事务，哪怕它是队首，带异步直接写也要等同步线程刷盘。
 	} else if (txc->osr->txc_with_unstable_io) {
 	  dout(20) << __func__ << " prior txc(s) with unstable ios "
 		   << txc->osr->txc_with_unstable_io.load() << dendl;
@@ -11852,7 +11875,7 @@ void BlueStore::_txc_apply_kv(TransContext *txc, bool osr_lock_held)
     ceph_assert(r == 0);
     // 排序器等待者可据此判断数据库已接收变更，持久化通知还要等同步。
     txc->set_state(TransContext::STATE_KV_SUBMITTED);
-    // 等待者关注提交状态，批量同步和提交回调仍在后面。
+    // 这里唤醒的是等待 KV_SUBMITTED 的线程，flush_commit 另看队尾是否达到 KV_DONE。
     if (txc->osr->kv_submitted_waiters) {
       // 直接提交路径已持有队列锁，不能再次获取同一把锁。
       if (osr_lock_held) {
@@ -11884,7 +11907,7 @@ void BlueStore::_txc_apply_kv(TransContext *txc, bool osr_lock_held)
     for (auto& o : *ls) {
       dout(20) << __func__ << " onode " << o << " had " << o->flushing_count
 	       << dendl;
-      // 最后一笔提交才唤醒对象等待者，通知时与进入等待共用一把锁。
+      // 计数归零即可让对象等待者读取数据库中的新键值，无需等本批同步。
       if (--o->flushing_count == 0 && o->waiting_count.load()) {
         // 等待方在同一把锁内循环复查计数，防止在检查和休眠之间漏掉通知。
         std::lock_guard l(o->flush_lock);
@@ -11902,7 +11925,7 @@ void BlueStore::_txc_committed_kv(TransContext *txc)
   {
     // 与追加提交等待者共用队列锁，避免状态已变而回调遗漏。
     std::lock_guard l(txc->osr->qlock);
-    // 同一把锁下检查提交状态的后来者会直接看到已完成，无需再追加回调。
+    // flush_commit 检查队尾，若已有后继，仅本事务达到 KV_DONE 还不够。
     txc->set_state(TransContext::STATE_KV_DONE);
     // 优先使用集合指定的回调队列，未配置时由存储实例的完成线程接管。
     if (txc->ch->commit_queue) {
@@ -12001,7 +12024,7 @@ void BlueStore::_txc_finish(TransContext *txc)
     }
   }
 
-  // 在队列锁外逐个归还空间和额度，减少对新事务入队的阻塞。
+  // 在队列锁外归还空间并销毁上下文，事务占用的限流额度此前已归还。
   while (!releasing_txc.empty()) {
     // release to allocator only after all preceding txc's have also
     // finished any deferred writes that potentially land in these
@@ -12384,7 +12407,7 @@ void BlueStore::_kv_sync_thread()
 	  force_flush = true;
 	}
       } else {
-	// 设备分离时数据库同步无法替数据设备刷盘。
+	// 未用 BlueFS 或并非单设备共享布局时，不能依赖数据库同步刷稳数据设备。
       	if (aios || !deferred_done.empty()) {
 	  force_flush = true;
       	} else {
@@ -12638,7 +12661,7 @@ void BlueStore::_kv_finalize_thread()
 	kv_committed.pop_front();
       }
 
-      // 逐批处理日志已清理的事务，这些事务已经发过提交通知。
+      // 这些事务的提交回调先前已入队，清日志后只做收尾，无需等待回调执行。
       for (auto b : deferred_stable) {
 	auto p = b->txcs.begin();
 	while (p != b->txcs.end()) {
@@ -12846,7 +12869,7 @@ void BlueStore::_deferred_submit_unlock(OpSequencer *osr)
     ++i;
   }
 
-  // 此处仅提交异步请求，恢复日志仍然保留。
+  // 异步请求完成后由批次回调接手，恢复日志要等数据刷稳后才能删除。
   bdev->aio_submit(&b->ioc);
 }
 
@@ -13115,6 +13138,7 @@ int BlueStore::queue_transactions(
 
   // 每个输入事务有自己的操作索引，共享本批数据库事务和设备上下文。
   for (vector<Transaction>::iterator p = tls.begin(); p != tls.end(); ++p) {
+    // 编码大小还包括操作头和索引，不能拿用户写入长度代替限流字节数。
     txc->bytes += (*p).get_num_bytes();
     // 解释过程中即可修改内存节点并准备设备请求，此时还没有发出提交回调。
     _txc_add_transaction(txc, &(*p));
@@ -13416,7 +13440,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
         bufferlist bl;
         // 取出本条写负载后交给写路径选择布局和提交方式。
         i.decode_bl(bl);
-	// 此处准备数据和元数据，直接写的统一提交发生在整批编码完成之后。
+	// 后端若留下待发请求，整批编码完成后才由状态机统一提交。
 	r = _write(txc, c, o, off, len, bl, fadvise_flags);
       }
       break;
@@ -13945,11 +13969,11 @@ uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
               // 日志保存已经补齐的数据，长度须与前面展开的物理区间对应。
               op->data = bl;
             } else {
-              // 直接路径按物理边界切分数据，将请求挂到事务设备上下文。
+              // 按物理边界切分数据，每段沿用本次写入的缓冲策略。
               b->get_blob().map_bl(
                 b_off, bl,
                 [&](uint64_t offset, bufferlist& t) {
-                  // 此时只把设备写挂到当前事务，后续按整个事务提交。
+                  // KernelDevice 在缓冲写时走同步路径，此调用不一定增加待发请求。
                   bdev->aio_write(offset, t, &txc->ioc, wctx->buffered);
               });
             }
@@ -14739,6 +14763,7 @@ int BlueStore::_do_alloc_write(
 
     PExtentVector extents;
     int64_t left = final_length;
+    // 各项共用整份写计划的传输字节数，阈值却在每轮重新读取。
     auto prefer_deferred_size_snapshot = prefer_deferred_size.load();
     // 逐个消费物理区间直到满足当前块的最终分配长度。
     while (left > 0) {
@@ -14824,11 +14849,11 @@ int BlueStore::_do_alloc_write(
         // 保存与物理映射匹配的最终负载，压缩写不能用缓存里的原始数据替代。
         op->data = *l;
       } else {
-	// 直接路径按映射切片并准备异步写，稍后由状态机统一提交。
+	// 达到阈值就按物理映射切片，交给设备后端处理。
 	wi.b->get_blob().map_bl(
 	  b_off, *l,
 	  [&](uint64_t offset, bufferlist& t) {
-	    // 每个物理片段都关联同一个事务，设备完成后按事务恢复状态机。
+	    // 各片段共用事务的设备上下文，有待发请求时才经完成回调恢复状态机。
 	    bdev->aio_write(offset, t, &txc->ioc, false);
 	  });
 	logger->inc(l_bluestore_write_new);
@@ -15441,7 +15466,7 @@ int BlueStore::_write(TransContext *txc,
   } else {
     // 在数据路径检查空写之前建立对象身份，因此空写也可能创建对象。
     _assign_nid(txc, o);
-    // 两条路径共用事务上下文，具体分配和压缩策略各自实现。
+    // 第二版交给 Writer，经典路径才会对待分配的写入按 _do_alloc_write 的阈值分流。
     if (use_write_v2) {
       r = _do_write_v2(txc, c, o, offset, length, bl, fadvise_flags);
     } else {
