@@ -1,6 +1,13 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+// GetInfoRequest 可借用已打开的映像，也可仅按元数据上下文、工作队列和本地编号查询。
+// 调用方须将登记、角色和主站标识三个输出位置保留至 m_on_finish 完成。
+// send 先读镜像登记，m_out_bl 在每轮对象读取间复用，m_cct 来自所用上下文。
+// 日志路径经 m_op_work_queue 查询标签，m_mirror_uuid 暂存所有者以区分本地、孤立和远端。
+// m_image_ctx 为空时先将快照编号读入 m_snapc，再批量读取详情，编号失效时重新列举。
+// calc_promotion_state 按编号逆序检查快照表，仅用最新镜像快照决定角色。
+// finish 传递查询结果后释放请求，调用方应先检查返回码再解释各输出。
 #ifndef CEPH_LIBRBD_MIRROR_GET_INFO_REQUEST_H
 #define CEPH_LIBRBD_MIRROR_GET_INFO_REQUEST_H
 

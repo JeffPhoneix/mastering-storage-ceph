@@ -1,6 +1,11 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+// ImageStateUpdateRequest 借用元数据上下文，按本地编号更新镜像登记，最终禁用由删除请求完成。
+// m_mirror_image 保存登记副本，m_mirror_image_state 单独保存目标状态。
+// send 在全局标识为空时才补读登记，m_out_bl 保存响应，查无记录即成功结束。
+// set_mirror_image 比较副本和目标状态，仅实际写入成功后才通知监听者。
+// 通知错误只通过 m_cct 记录，finish 将登记操作的结果交给 m_on_finish 后释放请求。
 #ifndef CEPH_LIBRBD_MIRROR_IMAGE_STATE_UPDATE_REQUEST_H
 #define CEPH_LIBRBD_MIRROR_IMAGE_STATE_UPDATE_REQUEST_H
 

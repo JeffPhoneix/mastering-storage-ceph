@@ -1,6 +1,14 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+// EnableRequest 可借用打开的映像，也可由元数据上下文、本地编号和工作队列发起。
+// send 先把登记读入 m_out_bl 并解码到 m_mirror_image，已有模式必须与 m_mode 一致。
+// m_non_primary_global_image_id 为空表示准备启用主映像，否则沿用远端全局标识。
+// 日志主映像通过工作队列查询标签所有权，m_is_primary 为真才允许更新登记。
+// 快照主映像按需打开，m_close_image 标记关闭责任，m_ret_val 优先保留快照创建错误。
+// m_image_clean 为真时以零为未变更起点，m_snap_id 从无快照哨兵开始接收新快照编号。
+// 快照非主映像设置非主特性后即可完成，首次快照关联后的状态更新由回放器负责。
+// 其他启用路径等待状态更新回调，再由 finish 通知 m_on_finish 并释放请求。
 #ifndef CEPH_LIBRBD_MIRROR_ENABLE_REQUEST_H
 #define CEPH_LIBRBD_MIRROR_ENABLE_REQUEST_H
 

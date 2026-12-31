@@ -1,6 +1,12 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+// DemoteRequest 借用已打开的映像，调用者创建后通过 send 发起一次降级。
+// get_info 将登记、角色和主站标识写入请求成员，只有已启用的本地主映像才能继续。
+// acquire_lock 在所有权读锁下访问独占锁组件，取锁完成后还要复查持有者。
+// m_blocked_requests 记录是否阻塞过对端请求，供 finish 在成功或失败时配对解除。
+// demote 按模式选择后端，release_lock 在降级失败时也会执行。
+// m_ret_val 初始为零，保存的降级错误优先于释放错误，最终由 m_on_finish 接收结果。
 #ifndef CEPH_LIBRBD_MIRROR_DEMOTE_REQUEST_H
 #define CEPH_LIBRBD_MIRROR_DEMOTE_REQUEST_H
 

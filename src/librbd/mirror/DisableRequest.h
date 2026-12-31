@@ -1,6 +1,17 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+// DisableRequest 借用映像执行一次禁用，send 从查询登记和当前角色开始。
+// m_mirror_image 保存模式和全局标识，m_primary_mirror_uuid 接收主站标识。
+// m_is_primary 将主角色和未知角色归为无需提升的一组，其他角色要求 m_force 为真。
+// 切换至禁用中后按需提升并刷新映像，再由 clean_mirror_state 分派两种清理流程。
+// m_clients 保存本轮日志客户端列表，注销完成后重新列举以确认没有剩余镜像对端。
+// m_lock 保护分派和回调共享的计数及错误，m_current_ops 按客户端编号统计未完成的快照删除数。
+// 计数为零仍可等待注销，删除客户端键才表示这一组已经收尾。
+// m_ret 按客户端保存删除错误，快照模式用空编号归组，m_error_result 汇总日志路径错误。
+// m_remove 控制日志清理后是否删除登记，快照路径直接进入登记删除流程。
+// 状态回调返回空指针表示仍有后续操作，返回 m_on_finish 时由回调适配器通知并销毁请求。
+// 监听者通知由状态更新和登记删除子请求执行，本类的通知声明未出现在这条调用链中。
 #ifndef CEPH_LIBRBD_MIRROR_DISABLE_REQUEST_H
 #define CEPH_LIBRBD_MIRROR_DISABLE_REQUEST_H
 
