@@ -103,9 +103,9 @@ struct ObjectOperation {
   // 零表示未指定优先级，发包时可沿用默认值。
   int priority = 0;
 
-  // 非空槽指向调用方保留到回复时的子操作输出缓冲。
+  // 只借用输出缓冲，调用方或本项回调须让它存活到回复写入时。
   boost::container::small_vector<ceph::buffer::list*, osdc_opvec_len> out_bl;
-  // 每槽保存可移动的一次性回调，拆包时传入截至该项的首个错误和本项原始结果。
+  // 拆包时向本项回调传入截至该项的首个 OSD 错误、本项原始返回值和负载。
   boost::container::small_vector<
     fu2::unique_function<void(boost::system::error_code, int,
 			      const ceph::buffer::list& bl) &&>,
@@ -137,8 +137,9 @@ struct ObjectOperation {
     ops.clear();
     flags = 0;
     priority = 0;
-    // 丢弃未执行的回调及其捕获对象，不会模拟一次完成通知。
+    // 清除借用的地址，不清空调用方的缓冲。
     out_bl.clear();
+    // 只销毁仍在槽内的回调及其捕获对象，不触发完成，也不影响已移交给 Op 的回调。
     out_handler.clear();
     out_rval.clear();
     out_ec.clear();
@@ -152,7 +153,7 @@ struct ObjectOperation {
   }
 
 
-  // 给最近追加的子操作绑定一次性结果处理器。
+  // 非空处理器绑定到 add_op 建立的尾槽，调用前必须已有子操作。
   void set_handler(fu2::unique_function<void(boost::system::error_code, int,
 					     const ceph::buffer::list&) &&> f) {
     // 空处理器保留先前注册的解码逻辑。
@@ -167,7 +168,7 @@ struct ObjectOperation {
 	   g = std::move(std::move(out_handler.back()))]
 	  (boost::system::error_code ec, int r,
 	   const ceph::buffer::list& bl) mutable {
-	    // 先执行旧处理器，若它抛出异常，回复分发层接手，后一个不会执行。
+	    // 按注册顺序传递同一组参数，旧处理器抛出异常会跳过本项后续处理器。
 	    std::move(g)(ec, r, bl);
 	    std::move(f)(ec, r, bl);
 	  };
@@ -187,7 +188,7 @@ struct ObjectOperation {
       set_handler([c = std::unique_ptr<Context>(c)](boost::system::error_code,
 						    int r,
 						    const ceph::buffer::list&) mutable {
-		    // complete 负责后续生命周期，调用前先解除智能指针的所有权。
+		    // 交给 complete 接管生命周期，传本项原始整数结果，忽略前面子项的错误。
 		    c.release()->complete(r);
 		  });
 
@@ -500,7 +501,7 @@ struct ObjectOperation {
 	  if (pts)
 	    *pts = ceph::real_clock::to_timespec(mtime);
 	} catch (const ceph::buffer::error& e) {
-	  // 负载损坏时整数接口报告输入输出错误。
+	  // 这里自行捕获解码异常，只改子项输出，不会向整体完成路径抛出异常。
 	  if (prval)
 	    *prval = -EIO;
 	  // 结构化接口可区分具体解码失败原因。
@@ -2289,7 +2290,8 @@ private:
   // each epoch and updated by the OSD providing the current watermark when
   // redirecting a request to the target pool. Use rwlock for thread safety
   // when accessing.
-  // 全局锁保护各 PG 的迁移边界，迁移中的对象排在边界之前才按已迁移处理。
+  // 迁移中的 PG 只把边界之前的对象路由到目标池，乱序重定向在全局写锁下只能推进边界。
+  // 换图时仅清理池已消失或已不在迁移中的 PG，仍在迁移的 PG 可沿用边界。
   std::map<pg_t, hobject_t> pool_migration_watermarks;
 public:
   // 由外部触发映射订阅检查。
@@ -2374,7 +2376,7 @@ public:
     bool precalc_pgid = false;
 
     ///< true if we have ever mapped to a valid pool
-    // 曾成功找到池时，后续缺池可直接以当前版本判断删除。
+    // 置位后可用当前版本确认池被删除，迁移链缺少关联池时会清除此位以重新核实。
     bool pool_ever_existed = false;
 
     ///< explcit pg target, if any
@@ -2422,7 +2424,7 @@ public:
 
     // 若此前选择了非主副本，下次连实际成员列表也要比较。
     bool used_replica = false;
-    // 已登记但暂缓发送，解除暂停会触发重发判断。
+    // 目标计算时即可标记暂停，登记后暂不发送，解除暂停会触发重发判断。
     bool paused = false;
 
     // 最终选定的 OSD，负一会落入无目标会话。
@@ -2590,7 +2592,7 @@ public:
     ceph::buffer::list *outbl = nullptr;
     // 子操作原始输出按请求顺序与回复配对。
     boost::container::small_vector<ceph::buffer::list*, osdc_opvec_len> out_bl;
-    // 每项回调在输出槽写入后消费，异常交给整体完成路径处理。
+    // 仅对能配对的子回复写槽并调用回调，重试分支在拆包前就已返回。
     boost::container::small_vector<
       fu2::unique_function<void(boost::system::error_code, int,
 				const ceph::buffer::list& bl) &&>,
@@ -2634,11 +2636,12 @@ public:
     // 取得预算后才计算绝对截止时刻，换号重提不会重新获得完整超时时长。
     std::optional<ceph::coarse_mono_time> timeout_deadline;
 
-    // 普通请求在会话锁内分配非零事务号，避免并发提交先取号后乱序发送。
+    // 在会话锁内取号以保持发送顺序，普通换图重发沿用原号。
+    // 非迁移重定向或允许就地重试的 -EAGAIN 回复会先清零，重新提交时再取号。
     ceph_tid_t tid = 0;
     // 拆分父请求通过子事务号跟踪派生读。
     std::unique_ptr<std::vector<ceph_tid_t>> split_op_tids;
-    // 组包把 attempts 的旧值写入消息后递增，退避或切换等待不会消耗尝试号。
+    // 每次组包写入旧值再递增，换事务号也不清零，退避或等待切换连接时尚未组包。
     int attempts = 0;
 
     // 回复中的用户可见对象版本写到这里。
@@ -2799,7 +2802,7 @@ public:
       other.out_ec.resize(p + 1);
       other.out_handler.resize(p + 1);
 
-      // 使用本次指定的缓冲和返回值，不复制源回调。
+      // 子读只收数据和整数结果，拆分读汇总成功后才由父请求运行原回调。
       other.out_bl[p] = bl;
       other.out_rval[p] = rval;
       // We don't copy the out handler here - it must be run by the copied-from op.
@@ -3340,7 +3343,7 @@ public:
   // 将同一 OSD 的主连接、核心连接和三类在途请求归在一起。
   struct OSDSession : public RefCountedObject {
     // pending ops
-    // 回复以事务号在当前会话查找普通请求，摘除后无法再次完成。
+    // 回复只查所属会话的事务表，换图摘除后同一请求可用原号重新登记。
     std::map<ceph_tid_t,Op*> ops;
     // 按稳定注册号查找需随连接恢复的长期操作。
     std::map<uint64_t, LingerOp*> linger_ops;
@@ -3353,7 +3356,7 @@ public:
     // 以编号反查上表中的记录，解除时需要同步清理两份索引。
     std::map<uint64_t,OSDBackoff*> backoffs_by_id;
 
-    // 负一专用于暂时无法寻址的请求。
+    // 非负值对应真实 OSD，负一暂存无目标请求，负二登记拆分读的父请求。
     int osd;
     // NB locking two sessions at the same time is only safe because
     // it is only done in _recalc_linger_op_target with s and
@@ -3510,7 +3513,7 @@ public:
   // 最近请求映射的时刻供后续检查使用。
   ceph::coarse_mono_time last_osdmap_request_time;
 
-  // 按当前映射组装要求落盘回复的消息，将本轮尝试号写入后递增计数。
+  // 组包时保留兼容旧 OSD 的 ONDISK 标志，回复路径按单次应答收尾。
   MOSDOp *_prepare_osd_op(Op *op);
   // 先撤销旧路由记账，再检查退避和核心切换，只有取得连接才组包发送。
   void _send_op(Op *op);
@@ -3523,7 +3526,7 @@ public:
   void _send_op_account(Op *op);
   // 长期注册自行重建时结束不应单独重发的普通请求。
   void _cancel_linger_op(Op *op);
-  // 正常收尾归还独立预算、撤销未触发的超时并摘除会话索引，最后释放请求引用。
+  // 归还独立预算、摘除会话索引并释放请求引用，r 为 -ETIMEDOUT 时无需撤销超时事件。
   void _finish_op(Op *op, int r);
   // Retire an op that _op_submit() rejects before assigning it to a session
   // (pool EIO).  Releases what _finish_op() would have: the throttle budget,
@@ -3532,9 +3535,10 @@ public:
   // and the Objecter's reference.  The completion must already have been run.
   // 还未挂入会话就失败时只退还已经取得的资源。
   void _finish_unsent_op(Op *op);
-  // 先写本项数据和状态，再调用处理器，整体成功但捕获处理器异常时整数结果改为 -EIO。
+  // 先写本项数据和状态，再调用处理器，捕获标准异常后继续拆包，返回最后一次处理器异常对应的错误。
   boost::system::error_code process_op_reply_handlers(Op *op, const std::vector<OSDOp>& out_ops);
   // 先移出通知并选定完成锁，再释放请求，按需取得完成锁后放开会话锁并分发结果。
+  // 有处理器错误时优先交付该错误，只有 rc 为零才把传统 Context 收到的整数改为 -EIO。
   void complete_op_reply(Op *op, boost::system::error_code handler_error, OSDSession *s, std::unique_lock<std::shared_mutex> &sl, int rc);
   // 默认检查主节点变化，曾选副本或要求全面检查时也比较实际成员列表。
   static bool is_pg_changed(
@@ -3549,7 +3553,7 @@ public:
     RECALC_OP_TARGET_NO_ACTION = 0,
     // 主节点变化、解除暂停或强制重发可触发此结果，实际发送还要检查目标和暂停状态。
     RECALC_OP_TARGET_NEED_RESEND,
-    // 可能只是本地映射滞后，需结合版本界限确认。
+    // 缺池需核实映射版本，指定 OSD 且设置 FAIL_ON_EAGAIN 的子读在放置变化时也借此走重试路径。
     RECALC_OP_TARGET_POOL_DNE,
     // 固定目标命令找不到指定 OSD。
     RECALC_OP_TARGET_OSD_DNE,
@@ -3636,7 +3640,7 @@ public:
   }
 
 private:
-  // 缺池经版本核实后普通请求返回 -ENOENT，强制指定 OSD 的请求返回 -EAGAIN。
+  // 确认缺池后结构化错误为 pool_dne，整数结果通常为 -ENOENT，指定 FORCE_OSD 时为 -EAGAIN。
   void _check_op_pool_dne(Op *op, std::unique_lock<std::shared_mutex> *sl);
   // 池返回输入输出错误时终止在途请求并清理登记。
   void _check_op_pool_eio(Op *op, std::unique_lock<std::shared_mutex> *sl);
@@ -3937,6 +3941,7 @@ private:
   // 正常回复与迟到回复都可能排空旧核心路由，处理后需视情况释放等待队列。
   void handle_osd_op_reply(cref_t<MOSDOpReply> m);
   // 先核对连接归属和事务号，正常路径仅在回复尝试号非负时校验它是否等于 attempts 减一。
+  // 迁移重定向在全局写锁下按事务号重提受影响的请求，强制指定 OSD 的直读则转入 -EAGAIN 分支。
   void _handle_osd_op_reply(cref_t<MOSDOpReply> m);
   // 阻塞时登记范围并确认，解除时重试落在该范围内的请求。
   void handle_osd_backoff(cref_t<MOSDBackoff> m);
@@ -4011,7 +4016,8 @@ private:
                              const OSDMap &new_osd_map);
 
   // low-level
-  // 换独占锁后复查映射版本，在会话锁下登记事务并绑定超时，暂停或无目标时只请求新映射。
+  // 同版本的 EC 直读可复用预选目标，换独占锁期间若映射更新则重算并放弃旧会话引用。
+  // 暂停或无目标仍要登记事务并绑定超时，放开会话锁后回复线程就可能释放 Op。
   void _op_submit(Op *op, ceph::shunique_lock<ceph::shared_mutex>& lc,
 		  ceph_tid_t *ptid);
   // 允许重试的 -EAGAIN 会使回复路径清除直读策略并换号重提，此处重绑超时而不延长截止时间。
@@ -4025,9 +4031,9 @@ private:
 			      int *ctx_budget = NULL);
   // public interface
 public:
-  // 异步收尾拆分读，若返回 -EAGAIN 则撤下父事务并按普通请求重新提交。
+  // 投递前增持父请求引用，汇总为 -EAGAIN 时撤下父事务并沿用原号重提，跳过再次拆分。
   void op_post_split_op_complete(Op* op, boost::system::error_code ec, int rc);
-  // 接管已组装请求，可回填事务号并共享上下文预算，返回时可能仍在等映射。
+  // 提交后由 Objecter 管理请求，初次算出池 EIO 时可在回填事务号前就通知失败并释放请求。
   void op_submit(Op *op, ceph_tid_t *ptid = NULL, int *ctx_budget = NULL);
   // 按在途计数、长期注册以及两类统计请求判断是否仍有活动。
   bool is_active() {
@@ -4195,10 +4201,10 @@ public:
 
   /// cancel an in-progress request with the given return code
 private:
-  // 会话锁下按号查找，已摘除返回 -ENOENT，拆分父请求则放锁后逐个取消子事务。
+  // 会话内查不到事务返回 -ENOENT，拆分父请求则放锁后逐个取消子事务，由子读汇总触发父请求收尾。
   int op_cancel(OSDSession *s, ceph_tid_t tid, int r,
 		boost::system::error_code ec);
-  // 已持全局锁时查找事务所在会话并取消。
+  // 依次查活动、无目标和拆分会话，改取会话写锁后若事务已移走就从头查找。
   int _op_cancel(ceph_tid_t tid, int r);
 
   // 合并调用方、全局及读专用策略。
@@ -4218,7 +4224,7 @@ private:
   }
 
 public:
-  // 本地取消会结束调用方等待，已经发出的请求仍可能收到迟到回复。
+  // 取消普通请求时在会话锁内先分发完成再摘表，已发出的请求仍可能收到迟到回复。
   int op_cancel(ceph_tid_t tid, int r);
   // 按子系统编号批量取消所属请求。
   void subsystem_cancel(uint64_t subsystem, boost::system::error_code e);
@@ -4341,7 +4347,7 @@ public:
     Op *o = prepare_mutate_op(oid, oloc, op, snapc, mtime, flags,
 			      oncommit, objver, reqid);
     ceph_tid_t tid;
-    // 将请求生命周期交给 Objecter，写入结果稍后由回调报告。
+    // 由完成回调报告写入结果，提交期间就可能收到本地错误。
     op_submit(o, &tid);
     return tid;
   }
@@ -4922,7 +4928,7 @@ public:
     // 保存负载和单项写标志，不移空外部输入链。
     ops[i].indata = bl;
     ops[i].op.flags = op_flags;
-    // 写路由标志属于整条请求，提交回调接收最终状态。
+    // aio_write 在这里绑定整条请求的 C_aio_Complete，普通范围写无需注册子项解码器。
     Op *o = new Op(oid, oloc, std::move(ops), flags | global_op_flags |
 		   CEPH_OSD_FLAG_WRITE, std::move(oncommit), objver,
                    nullptr, parent_trace);

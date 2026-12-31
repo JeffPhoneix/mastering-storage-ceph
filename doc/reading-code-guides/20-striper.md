@@ -75,9 +75,9 @@ ex->buffer_extents.emplace_back(cur - offset + buffer_offset, x_len);
 
 ## 两个对象的错误会怎样交回？
 
-**[只有一段时直接交出原回调 · Objecter.h L5521–5526](../../src/osdc/Objecter.h#L5521)**
+**[只有一段时直接交出原回调 · Objecter.h L5527–5532](../../src/osdc/Objecter.h#L5527)**
 
-<a href="../../src/osdc/Objecter.h#L5521">
+<a href="../../src/osdc/Objecter.h#L5527">
 
 ```cpp
     if (extents.size() == 1) {
@@ -90,11 +90,11 @@ ex->buffer_extents.emplace_back(cur - offset + buffer_offset, x_len);
 
 </a>
 
-当前算例有两段对象区间，会为每一段分配一份结果，并由[汇聚回调](../../src/osdc/Objecter.h#L5539)统一收尾。对照下面这个参数 r 的去向。
+当前算例有两段对象区间，会为每一段分配一份结果，并由[汇聚回调](../../src/osdc/Objecter.h#L5545)统一收尾。对照下面这个参数 r 的去向。
 
-**[进入组装时没有传下汇总错误码 · Objecter.h L5511–5513](../../src/osdc/Objecter.h#L5511)**
+**[进入组装时没有传下汇总错误码 · Objecter.h L5517–5519](../../src/osdc/Objecter.h#L5517)**
 
-<a href="../../src/osdc/Objecter.h#L5511">
+<a href="../../src/osdc/Objecter.h#L5517">
 
 ```cpp
 void finish(int r) override {
@@ -165,7 +165,7 @@ if (checkeof) {
 
 ## 顺着源码复盘
 
-[用条带号和槽位计算对象号](../../src/osdc/Striper.cc#L267) → [不同对象或不连续范围新建一项](../../src/osdc/Striper.cc#L313) → [单独保存每段的缓冲区目标](../../src/osdc/Striper.cc#L334) → [只有一段时直接交出原回调](../../src/osdc/Objecter.h#L5521) → [进入组装时没有传下汇总错误码](../../src/osdc/Objecter.h#L5511) → [依据缓冲区间合并，末尾不主动补零](../../src/osdc/Objecter.cc#L7323) → [等待读取结果并单独处理不存在](../../src/client/Client.cc#L13375) → [保留已读前缀，重新取文件长度](../../src/client/Client.cc#L13035)
+[用条带号和槽位计算对象号](../../src/osdc/Striper.cc#L267) → [不同对象或不连续范围新建一项](../../src/osdc/Striper.cc#L313) → [单独保存每段的缓冲区目标](../../src/osdc/Striper.cc#L334) → [只有一段时直接交出原回调](../../src/osdc/Objecter.h#L5527) → [进入组装时没有传下汇总错误码](../../src/osdc/Objecter.h#L5517) → [依据缓冲区间合并，末尾不主动补零](../../src/osdc/Objecter.cc#L7323) → [等待读取结果并单独处理不存在](../../src/client/Client.cc#L13375) → [保留已读前缀，重新取文件长度](../../src/client/Client.cc#L13035)
 
 若只把条带数改为 1，还能按原表演算吗？先看 [单条带的特殊处理](../../src/osdc/Striper.cc#L249)，此时会把计算用的单元大小改成对象大小。
 
