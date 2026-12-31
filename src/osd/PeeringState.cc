@@ -226,7 +226,7 @@ void PeeringState::clear_blocked_outgoing() {
   messages_pending_flush = std::optional<BufferedRecoveryMessages>();
 }
 
-// 刷盘完成后把积压消息移交给当前事件的调用方。
+// 收到 IntervalFlush 后，按目标 OSD 把积压消息排在当前事件已有消息之前。
 void PeeringState::end_block_outgoing() {
   ceph_assert(messages_pending_flush);
   ceph_assert(orig_ctx);
@@ -752,12 +752,12 @@ void PeeringState::set_last_peering_reset()
   psdout(20) << "set_last_peering_reset " << get_osdmap_epoch() << dendl;
   // 同一代重复重置不再启动第二次刷盘。
   if (last_peering_reset != get_osdmap_epoch()) {
-    // 经典 PG 会同时比较回复和原查询的代次，任一早于该边界就丢弃。
+    // 经典 PG 在入队和分派时都核对发送与请求代次，任一早于重置边界就丢弃。
     last_peering_reset = get_osdmap_epoch();
     psdout(10) << "Clearing blocked outgoing recovery messages" << dendl;
     // 旧缓冲随旧轮次作废，不能交给新轮次的完成事件发送。
     clear_blocked_outgoing();
-    // 无法同步刷完时由异步完成事件解除发送阻塞。
+    // 经典 PG 仅在仍需等待提交时阻塞消息，Crimson 总是等空事务完成后投递 IntervalFlush。
     if (!pl->try_flush_or_schedule_async()) {
       psdout(10) << "Beginning to block outgoing recovery messages" << dendl;
       begin_block_outgoing();
@@ -767,13 +767,13 @@ void PeeringState::set_last_peering_reset()
   }
 }
 
-// 每次完成抵消一个在途刷盘，最后一个才唤醒监听器。
+// 每次完成抵消一次 start_flush，计数归零才通知监听器。
 void PeeringState::complete_flush()
 {
   // 经典 PG 的应用和提交回调都释放引用后，最后一方持 PG 锁复核区间才到这里。
   flushes_in_progress--;
   if (flushes_in_progress == 0) {
-    // 经典主端在此重新排队等刷盘的请求，消息缓冲另由 IntervalFlush 放行。
+    // 经典 PG 重新排队等刷盘的请求，Crimson 在提交回调中减计数，on_flushed 为空。
     pl->on_flushed();
   }
 }
@@ -1992,7 +1992,7 @@ void PeeringState::calculate_maxles_and_minlua( const map<pg_shard_t, pg_info_t>
       max_last_epoch_started = i->second.last_epoch_started;
     }
   }
-  // 第二遍扫描全部摘要，无满足者时保留最大版本哨兵。
+  // 求更新下界时只看启动代次，非主分片和未完成回填的分片也可贡献下界。
   min_last_update_acceptable = eversion_t::max();
   for (auto i = infos.begin(); i != infos.end(); ++i) {
     if (max_last_epoch_started <= i->second.last_epoch_started) {
@@ -2010,7 +2010,7 @@ void PeeringState::calculate_maxles_and_minlua( const map<pg_shard_t, pg_info_t>
  *  2) Prefer longer tail if it brings another info into contiguity
  *  3) Prefer current primary
  */
-// 在符合历史门槛的分片中选择权威日志来源。
+// 按本次分片资格重算历史门槛，再比较合格候选的日志。
 map<pg_shard_t, pg_info_t>::const_iterator PeeringState::find_best_info(
   const map<pg_shard_t, pg_info_t> &infos,
   bool restrict_to_up_acting,
@@ -2080,7 +2080,7 @@ map<pg_shard_t, pg_info_t>::const_iterator PeeringState::find_best_info(
     }
 
     // Prefer longer tail
-    // 更新版本相等时，日志尾越早，可衔接的旧副本越多。
+    // 更新版本相等时优先选日志尾更早者，无需证明恰有副本能用上这段历史。
     if (p->second.log_tail > best->second.log_tail) {
       continue;
     } else if (p->second.log_tail < best->second.log_tail) {
@@ -3280,7 +3280,7 @@ bool PeeringState::choose_acting(pg_shard_t &get_log_shard_id,
     return false;
   }
 
-  // 本地落后且拟取的日志可能稀疏时，先补完整日志再重选回滚点。
+  // GetLog 允许重选时，若本地落后于权威候选且拟取的 EC 日志可能稀疏，先向权威候选追齐。
   if ((repeat_getlog != nullptr) &&
       (info.last_update < auth_log_shard->second.last_update) &&
       pool.info.is_nonprimary_shard(get_log_shard->first.shard)) {
@@ -3300,7 +3300,7 @@ bool PeeringState::choose_acting(pg_shard_t &get_log_shard_id,
   }
 
   ceph_assert(!auth_log_shard->second.is_incomplete());
-  // 将本次真正要查询的来源返回给 GetLog。
+  // GetLog 的同名成员 auth_log_shard 接收实际来源，可能与这里的权威候选不同。
   get_log_shard_id = get_log_shard->first;
 
   set<pg_shard_t> want_backfill, want_acting_backfill;
@@ -3757,7 +3757,7 @@ void PeeringState::activate(
   dirty_info = true;
   dirty_big_info = true; // maybe
 
-  // 将本地激活确认挂在事务提交回调上，携带地图代次和激活代次。
+  // 监听器持有激活事件，等事务提交后再投递，届时仍需按事件代次检查是否过期。
   pl->schedule_event_on_commit(
     t,
     std::make_shared<PGPeeringEvent>(
@@ -4097,7 +4097,7 @@ void PeeringState::activate(
       state_set(PG_STATE_UNDERSIZED);
     }
 
-    // 主端先进入激活中，待提交确认收齐后再开放服务。
+    // 主端先进入激活中，收齐提交确认后还要检查预合并状态和可写性。
     state_set(PG_STATE_ACTIVATING);
     // 将待清理快照集合的所有权移交给监听器。
     pl->on_activate(std::move(to_trim));
@@ -4149,7 +4149,7 @@ void PeeringState::merge_log(
 {
   // 从监听器取得绑定该事务的日志处理器。
   PGLog::LogEntryHandlerRef rollbacker{pl->get_log_handler(t)};
-  // PGLog 要求两段历史有交集，扩展日志头时还会重算缺失和处理分歧。
+  // PGLog 要求日志范围相交，单独补齐旧历史不改本地缺失表，回退分歧或追加新记录则可能改变它。
   pg_log.merge_log(
     oinfo, std::move(olog), from, info, pool.info, pg_whoami,
     rollbacker.get(), dirty_info, dirty_big_info,
@@ -4490,7 +4490,7 @@ void PeeringState::proc_master_log(
   ceph_assert(cct->_conf->osd_find_best_info_ignore_history_les ||
 	 info.last_epoch_started >= info.history.last_epoch_started);
 
-  // 接管来源的缺失表，后续查询其余分片时可复用。
+  // 来源的缺失表按分片单独保存，本地缺失表已由 PGLog 按合并结果维护。
   peer_missing[from].claim(std::move(omissing));
 }
 
@@ -4509,7 +4509,7 @@ void PeeringState::proc_replica_log(
     apply_pwlc(info.partial_writes_last_complete[from.shard], from, oinfo,
 	       &olog);
   }
-  // PGLog 在可比较时回退对端分歧，激活阶段再按权威后缀向前推演。
+  // 对端日志头早于本地日志尾或与本地头相同时，PGLog 跳过分歧检查。
   pg_log.proc_replica_log(oinfo, olog, omissing, from, pg_whoami, pool.info.allows_ecoptimizations(), pool.info);
 
   // 缓存校正后的摘要，再汇合部分写证据。
@@ -6386,7 +6386,7 @@ void PeeringState::calc_trim_to_aggressive()
       return;
     }
     auto it = log.begin(); // oldest log entry
-    // 按可删除条数定位最后一条，至少留下目标数量的实体记录。
+    // 最多裁到仍能保留目标条数的位置，批量上限为零时也以最老一条为候选。
     std::advance(it, std::min<uint64_t>(std::max<uint64_t>(num_to_trim, 1),
                                         len - target) - 1);
 
@@ -7131,7 +7131,7 @@ void PeeringState::Backfilling::suspend_backfill()
 {
   DECLARE_LOCALS;
   backfill_release_reservations();
-  // 监听器负责暂停实际工作，释放预约本身不代表任务已经结束。
+  // 经典 PG 清空待答扫描集合，使暂停前发出的扫描结果失效。
   pl->on_backfill_suspended();
 }
 
@@ -7287,9 +7287,8 @@ PeeringState::WaitRemoteBackfillReserved::react(const RemoteBackfillReserved &ev
     // 发出后即推进游标，下次收到授权才继续。
     ++backfill_osd_it;
   } else {
-    // 全部答复后释放估算缓存并触发回填状态切换。
+    // 全部获准后才释放空间估算缓存并投递就绪事件。
     ps->peer_bytes.clear();
-    // 由后续事件进入 Backfilling，申请发出本身不能启动回填。
     post_event(AllBackfillsReserved());
   }
   return discard_event();
@@ -7332,7 +7331,7 @@ void PeeringState::WaitRemoteBackfillReserved::retry()
   ps->state_clear(PG_STATE_BACKFILL_WAIT);
   pl->publish_stats_to_osd();
 
-  // 等待配置间隔后从头申请，避免继续占用部分资源。
+  // 按配置的秒数退避后从本地预约重新开始，期间若发生重置，旧代次的重试会失效。
   pl->schedule_event_after(
     std::make_shared<PGPeeringEvent>(
       ps->get_osdmap_epoch(),
@@ -8029,6 +8028,7 @@ PeeringState::RepNotRecovering::react(const RequestBackfillPrio &evt)
 
   DECLARE_LOCALS;
 
+  // 经典 PG 用 stat_lock 保护容量检查和预留记账，Crimson 的这个接口直接返回成功。
   if (!pl->try_reserve_recovery_space(
 	evt.primary_num_bytes, evt.local_num_bytes)) {
     // 容量不足也先投递事件，由等待状态统一处理拒绝。
@@ -8561,7 +8561,7 @@ PeeringState::Recovering::Recovering(my_context ctx)
   ps->state_clear(PG_STATE_RECOVERY_WAIT);
   ps->state_clear(PG_STATE_RECOVERY_TOOFULL);
   ps->state_set(PG_STATE_RECOVERING);
-  // 清理等待状态后启动恢复，不能仍处于激活中。
+  // 经典 PG 将恢复工作排队，Crimson 由恢复处理器启动基于日志的恢复。
   pl->on_recovery_reserved();
   ceph_assert(!ps->state_test(PG_STATE_ACTIVATING));
   ps->arm_rebuild_span();
@@ -8672,11 +8672,11 @@ PeeringState::Recovering::react(const DeferRecovery &evt)
   psdout(10) << "defer recovery, retry delay " << evt.delay << dendl;
   ps->state_set(PG_STATE_RECOVERY_WAIT);
   pl->cancel_local_background_io_reservation();
-  // 允许仍有本地缺失，并通知监听器停止当前恢复。
+  // 取消时本地仍可有缺失，向各远端发出释放请求即可继续。
   release_reservations(true);
-  // 通知上层撤销对象恢复，防止原任务与后续重试重叠。
+  // Crimson 请求取消基于日志的恢复，经典 PG 的回调为空，此处不等待在途操作排空。
   pl->on_recovery_cancelled();
-  // 重试带上当前地图代次，重置后旧请求可被过滤。
+  // 经典 PG 由定时器持有事件，延迟指定秒数后持 PG 锁入队，重置前的事件会被过滤。
   pl->schedule_event_after(
     std::make_shared<PGPeeringEvent>(
       ps->get_osdmap_epoch(),
@@ -8808,7 +8808,7 @@ PeeringState::Clean::Clean(my_context ctx)
   // 仍需按池要求复核成员数，并同步历史与统计。
   ps->try_mark_clean();
 
-  // 监听器返回的完成动作挂在当前事务提交点。
+  // 此处立即调用 on_clean，经典 PG 在提交回调中持锁复核删除状态、clean 标志和回调身份后才清理多余副本。
   context< PeeringMachine >().get_cur_transaction().register_on_commit(
     pl->on_clean());
 }
@@ -8894,7 +8894,7 @@ PeeringState::Active::Active(my_context ctx)
   ceph_assert(!ps->backfill_reserved);
   ceph_assert(ps->is_primary());
   psdout(10) << "In Active, about to call activate" << dendl;
-  // 跟踪当前事务的应用与提交，再将激活工作编入该事务。
+  // 先登记本次刷盘，再把激活编入同一事务，激活确认由独立的提交事件驱动。
   ps->start_flush(context< PeeringMachine >().get_cur_transaction());
   ps->activate(context< PeeringMachine >().get_cur_transaction(),
 	       ps->get_osdmap_epoch(),
@@ -9282,7 +9282,7 @@ boost::statechart::result PeeringState::Active::react(const AllReplicasActivated
   ps->share_pg_info();
   pl->publish_stats_to_osd();
 
-  // 经典 OSD 在这里按刷盘进度转移等待请求，并检查恢复与回填需求。
+  // 经典 PG 依次检查恢复、回填和池迁移需求，Crimson 仅在已置 active 时唤醒等待激活的请求。
   pl->on_activate_complete(rctx.handle);
 
   return discard_event();
@@ -10179,9 +10179,8 @@ boost::statechart::result PeeringState::GetLog::react(const MLogRec& logevt)
   }
   psdout(10) << "GetLog: received master log from osd."
 		     << logevt.from << dendl;
-  // 持有消息引用直到 GotLog 消费日志和缺失表。
+  // GetLog 增持消息引用，当前事件销毁后仍能在 GotLog 中取出载荷。
   msg = logevt.msg;
-  // 先保存消息再投递完成事件，避免后继动作访问已释放的载荷。
   post_event(GotLog());
   return discard_event();
 }
@@ -10198,7 +10197,7 @@ boost::statechart::result PeeringState::GetLog::react(const GotLog&)
     ps->proc_master_log(context<PeeringMachine>().get_cur_transaction(),
 			msg->info, std::move(msg->log), std::move(msg->missing),
 			auth_log_shard);
-    // 首轮只为补全稀疏日志时仍要重选来源以确定最终回滚位置。
+    // 首轮从具备主端资格的分片追齐后，再用更新后的本地摘要判断是否需要回退。
     if (repeat_getlog) {
       // Only EC pools with ec_optimizations enabled:
       // Our log was behind that of the auth_log_shard which was a non-primary
@@ -10209,13 +10208,14 @@ boost::statechart::result PeeringState::GetLog::react(const GotLog&)
       // 首轮缺失表可能与最终历史不符，重选前丢弃。
       ps->peer_missing.erase(auth_log_shard);
       psdout(10) << "repeating auth_log_shard selection" << dendl;
+      // 重新进入 GetLog 时保留已合并的历史，新状态从空消息和未要求重选开始。
       post_event(RepeatGetLog());
       return discard_event();
     }
   }
-  // 登记事务应用与提交的完成跟踪后即可进入缺失查询阶段。
+  // 只登记当前事务的完成回调，经典 PG 等应用和提交两方释放引用，Crimson 只跟踪提交。
   ps->start_flush(context< PeeringMachine >().get_cur_transaction());
-  // 缺失查询与事务完成可分开推进，等待请求还受在途刷盘计数约束。
+  // 立即开始核对副本缺失，无需在此等待刷盘计数归零。
   return transit< GetMissing >();
 }
 
@@ -10585,9 +10585,9 @@ boost::statechart::result PeeringState::GetMissing::react(const MLogRec& logevt)
 {
   DECLARE_LOCALS;
 
-  // 从待答集合移除来源，日志层负责校正对端的分歧历史。
+  // 即使来源不在待答集合中也会处理其日志，只有命中待答项才会减少等待数。
   peer_missing_requested.erase(logevt.from);
-  // 对端日志只用于还原其缺失状态，此处不再选择本地主历史。
+  // 借用对端日志校正其摘要，移交缺失表供激活阶段继续推演。
   ps->proc_replica_log(logevt.msg->info,
 		       logevt.msg->log,
 		       std::move(logevt.msg->missing),
