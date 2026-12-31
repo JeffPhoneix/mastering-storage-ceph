@@ -37,27 +37,35 @@
 #include <type_traits>
 #include <utility>
 
+// 环形缓冲扩容时，移动构造保证不抛异常的元素可在第一轮直接迁走。
 template <typename T, typename Alloc>
 inline void transfer_pass1(Alloc& a, T* from, T* to,
                            typename std::enable_if<std::is_nothrow_move_constructible<T>::value>::type* = nullptr) {
+    // 目标是尚未构造的槽位，用分配器在新存储中接管源值。
     a.construct(to, std::move(*from));
+    // 移动成功即结束源对象寿命，旧存储仍由扩容方统一释放。
     a.destroy(from);
 }
 
+// 对已在第一轮销毁的源对象，第二轮必须跳过以免重复析构。
 template <typename T, typename Alloc>
 inline void transfer_pass2(Alloc& a, T* from, T* to,
                            typename std::enable_if<std::is_nothrow_move_constructible<T>::value>::type* = nullptr) {
 }
 
+// 移动可能抛异常时改用复制，让旧缓冲在整轮成功前保持可用。
 template <typename T, typename Alloc>
 inline void transfer_pass1(Alloc& a, T* from, T* to,
                typename std::enable_if<!std::is_nothrow_move_constructible<T>::value>::type* = nullptr) {
+    // 若构造抛出，扩容方只需逆序销毁此前已构造的副本并释放新存储。
     a.construct(to, *from);
 }
 
+// 全部复制成功才进入第二轮，此时每个源对象都有可用副本。
 template <typename T, typename Alloc>
 inline void transfer_pass2(Alloc& a, T* from, T* to,
                typename std::enable_if<!std::is_nothrow_move_constructible<T>::value>::type* = nullptr) {
+    // 这里只销毁旧槽内对象，扩容方稍后交换存储并释放旧空间。
     a.destroy(from);
 }
 

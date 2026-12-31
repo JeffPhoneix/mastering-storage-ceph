@@ -46,9 +46,11 @@
 
 #include <vector>
 
+// 设备按字节保存接收侧扩展密钥，软件选队列时借用同一序列。
 using rss_key_type = std::vector<uint8_t>;
 
 // Mellanox Linux's driver key
+// 多队列设备要求四十字节或未报告长度时使用这组默认值。
 static const rss_key_type default_rsskey_40bytes = {
     0xd1, 0x81, 0xc6, 0x2c, 0xf7, 0xf4, 0xdb, 0x5b,
     0x19, 0x83, 0xa2, 0xfc, 0x94, 0x3e, 0x1a, 0xdb,
@@ -58,6 +60,7 @@ static const rss_key_type default_rsskey_40bytes = {
 };
 
 // Intel's i40e PMD default RSS key
+// 设备报告五十二字节时选择这组密钥，长度单位为字节。
 static const rss_key_type default_rsskey_52bytes = {
     0x44, 0x39, 0x79, 0x6b, 0xb5, 0x4c, 0x50, 0x23,
     0xb6, 0x75, 0xea, 0x5b, 0x12, 0x4f, 0x9f, 0x30,
@@ -68,25 +71,34 @@ static const rss_key_type default_rsskey_52bytes = {
     0x81, 0x15, 0x03, 0x66
 };
 
+// 根据协议收集的有序字节计算三十二位流散列值，队列映射由设备另行完成。
 template<typename T>
 static inline uint32_t toeplitz_hash(const rss_key_type& key, const T& data)
 {
+	// 累积值从零开始，窗口保存当前输入位对应的三十二个密钥位。
 	uint32_t hash = 0, v;
 	u_int i, b;
 
 	/* XXXRW: Perhaps an assertion about key length vs. data length? */
 
+	// 调用者须保证密钥至少四字节，首字节放在窗口最高位。
 	v = (key[0]<<24) + (key[1]<<16) + (key[2] <<8) + key[3];
+	// 按字段写入顺序逐字节推进，窗口跨字节延续。
 	for (i = 0; i < data.size(); i++) {
+		// 每个输入字节从最高位扫到最低位。
 		for (b = 0; b < 8; b++) {
+			// 输入位为一才将当前窗口异或进结果。
 			if (data[i] & (1<<(7-b)))
 				hash ^= v;
+			// 无论输入位取值如何，下一位都对应左移一位后的窗口。
 			v <<= 1;
+			// 从初始窗口之后的密钥字节补入下一位，越过末尾则低位保持零。
 			if ((i + 4) < key.size() &&
 			    (key[i+4] & (1<<(7-b))))
 				v |= 1;
 		}
 	}
+	// 返回原始散列值，尚未按重定向表取队列下标。
 	return (hash);
 }
 #endif
