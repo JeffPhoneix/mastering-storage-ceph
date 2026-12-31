@@ -18,14 +18,19 @@
 /*
  * choose best implementation based on the CPU architecture.
  */
+// 为进程选择可接续已有 CRC 的实现，返回函数地址供后续缓冲段共用。
 ceph_crc32c_func_t ceph_choose_crc32(void)
 {
   // make sure we've probed cpu features; this might depend on the
   // link order of this file relative to arch/probe.cc.
+  // 显式探测以免跨编译单元的初始化顺序让本次选择读到尚未探测的标志。
   ceph_arch_probe();
 
   // if the CPU supports it, *and* the fast version is compiled in,
   // use that.
+// 在 x86 上先试 AVX512，再试同时需要 SSE4.2 和 PCLMUL 的实现，两者都要确认汇编已编入。
+// ARM 先按 CRC 指令能力进入专用函数，是否用 PMULL 合并长块还要在函数内判断。
+// PowerPC 和 s390 依据各自的探测标志选择入口，RISC-V 在已编入的实现中优先选向量版。
 #if defined(__i386__) || defined(__x86_64__)
   if (ceph_arch_intel_avx512_vpclmul && ceph_crc32c_intel_fast_avx512_vpclmul_exists()) {
     return ceph_crc32c_intel_fast_avx512_vpclmul;
@@ -61,6 +66,7 @@ ceph_crc32c_func_t ceph_choose_crc32(void)
   }
 #endif
   // default
+  // 没有匹配的硬件路径时使用 SCTP 软件实现，仍支持空指针表示的零数据。
   return ceph_crc32c_sctp;
 }
 
@@ -73,6 +79,7 @@ ceph_crc32c_func_t ceph_choose_crc32(void)
  *
  * We initialize it during program init using the magic of C++.
  */
+// 启动时保存分派结果，逐段计算时直接调用该指针。
 ceph_crc32c_func_t ceph_crc32c_func = ceph_choose_crc32();
 
 
@@ -104,6 +111,7 @@ void create_turbo_table(uint32_t table[32][32])
   }
 }
 
+// 第 r 行第 b 列表示仅初值的第 b 位为一时，追加二的 r 次方个零字节后的 CRC。
 static uint32_t crc_turbo_table[32][32] =
 {
     {0xf26b8303, 0xe13b70f7, 0xc79a971f, 0x8ad958cf, 0x105ec76f, 0x20bd8ede, 0x417b1dbc, 0x82f63b78,
@@ -236,28 +244,41 @@ static uint32_t crc_turbo_table[32][32] =
      0x00010000, 0x00020000, 0x00040000, 0x00080000, 0x00100000, 0x00200000, 0x00400000, 0x00800000}
 };
 
+// 按长度的二进制分解推进零串 CRC，缓冲段缓存命中但初值变化时可用它计算修正量。
 uint32_t ceph_crc32c_zeros(uint32_t crc, unsigned len)
 {
   int range = 0;
+  // 低四位留给普通实现，最多再处理十五个零字节。
   unsigned remainder = len & 15;
+  // 剩余计数以十六字节为单位，因此最低位对应表下标 4。
   len = len >> 4;
   range = 4;
+  // 逐位扫描长度，每轮考虑的零串长度都是上一轮的两倍。
   while (len != 0) {
+    // 只有置位的长度项才改变当前 CRC，未置位时直接考察下一项。
     if ((len & 1) == 1) {
       uint32_t crc1 = 0;
+      // 本行按初值位从低到高排列，每一列可独立贡献到新状态。
       uint32_t* ptr = crc_turbo_table/*.val*/[range];
+      // 逐位消耗旧状态，高位全为零后无需继续查表。
       while (crc != 0) {
+        // 最低位为一时生成全一掩码，为零时屏蔽当前列。
         uint32_t mask = ~((crc & 1) - 1);
+        // 按异或合并各置位的贡献，得到跨过这一段零字节后的状态。
         crc1 = crc1 ^ (mask & *ptr);
+        // 旧状态右移一位，表指针同步指向下一列。
         crc = crc >> 1;
         ptr++;
       }
+      // 下一段要从刚合成的状态继续，不能再用原始初值。
       crc = crc1;
     }
     len = len >> 1;
     range++;
   }
+  // 余数小于公共入口的零串分派阈值，空指针会直接交给已选实现。
   if (remainder > 0)
     crc = ceph_crc32c(crc, nullptr, remainder);
+  // 长度为零时两段都跳过，原样返回传入的 CRC。
   return crc;
 }

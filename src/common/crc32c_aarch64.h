@@ -1,3 +1,5 @@
+// 编入 ARMv8 CRC 支持后，ceph_crc32c_aarch64 可处理真实缓冲或指定长度的零串。
+// 缺少该支持时内联占位函数固定返回零，公共分派器会跳过这个入口。
 #ifndef CEPH_COMMON_CRC32C_AARCH64_H
 #define CEPH_COMMON_CRC32C_AARCH64_H
 

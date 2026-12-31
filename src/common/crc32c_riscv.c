@@ -11,6 +11,13 @@
 #include "common/sctp_crc32.h"
 #include "common/likely.h"
 
+// ceph_crc32c_riscv 遇到空指针或不足六十四字节的输入就交给 SCTP，避免无条件加载首组向量。
+// 每个向量容纳两个六十四位元素，首组六十四字节分给四路，初始 CRC 只异或到第一路。
+// 向下取整的字节数决定循环终点，首组之后不足六十四字节就直接合并四路。
+// 主循环用第一对折叠常量分别计算无进位积的高低半部，再与对应的新数据异或。
+// 第二对常量用于依次并入后三路，把五百一十二位状态折叠到一百二十八位。
+// 对齐的栈数组暂存两个双字，标量代码用常量继续折叠并经 Barrett 约减取回三十二位。
+// 尾长由原长度对六十四取余，非零时让 SCTP 从向量结果续算最后一段。
 #if defined(HAVE_RISCV_ZVBC)
 
 // CRC32C  polynomial constants
@@ -191,6 +198,9 @@ uint32_t ceph_crc32c_riscv(uint32_t crc, unsigned char const *buf, unsigned len)
 
 #endif
 
+// ceph_crc32c_riscv_zbc 将空指针交给 SCTP 模拟零串，真实缓冲长度为零时直接返回初值。
+// 不足十六字节无法启动单路折叠，沿用查表实现。
+// 其余输入按地址、字节数、初值的顺序传给 crc32c_zbc，汇编自行处理对齐前缀和尾部。
 #if defined(HAVE_RISCV_ZBC)
 
 /* External assembly function implementing CRC32C with carryless multiply */

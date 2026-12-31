@@ -6,9 +6,13 @@
  * as published by the Free Software Foundation; either version
  * 2 of the License, or (at your option) any later version.
  */
+// 这里给出省略最高次项的 CRC32C 多项式，零串乘数按此位序使用。
 #define CRC 0x1edc6f41
+// 反射模式使逐字节更新从低位开始，零串路径在乘法前后转换位序。
 #define REFLECT
 
+// 供 C 代码使用的 crc_table 按一个字节索引，crc_zero 则按零串字节数的置位位置索引。
+// 汇编先用 constants 合并长段，再用 short_constants 缩短结果，最后用 barrett_constants 约减。
 #ifndef __ASSEMBLY__
 #ifdef CRC_TABLE
 static const unsigned int crc_table[] = {

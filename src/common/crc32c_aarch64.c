@@ -3,6 +3,8 @@
 #include "common/crc32c_aarch64.h"
 #include "arch/arm.h"
 
+// 内联汇编与编译器内建函数提供相同的更新操作，分别消费八、四、二或一个字节。
+// 三路宏在相距四十二个双字的位置各取八字节，零串宏只推进携带初值的第一路。
 #ifndef HAVE_ARMV8_CRC_CRYPTO_INTRINSICS
 /* Request crc extension capabilities from the assembler */
 asm(".arch_extension crc");
@@ -45,6 +47,7 @@ asm(".arch_extension crypto");
 
 #endif /* HAVE_ARMV8_CRC_CRYPTO_INTRINSICS */
 
+// 每次展开更新三路各七个双字，六次展开正好覆盖中间的一千零八字节。
 #define CRC32C7X3X8(ITR) do {\
 	CRC32C3X8((ITR)*7+0) \
 	CRC32C3X8((ITR)*7+1) \
@@ -55,6 +58,7 @@ asm(".arch_extension crypto");
 	CRC32C3X8((ITR)*7+6) \
 	} while(0)
 
+// 零输入下从零起算的两路始终为零，每次只需为第一路追加七个零双字。
 #define CRC32C7X3X8_ZERO do {\
 	CRC32C3X8_ZERO \
 	CRC32C3X8_ZERO \
@@ -65,24 +69,28 @@ asm(".arch_extension crypto");
 	CRC32C3X8_ZERO \
 	} while(0)
 
+// 按六十四字节步长向一级缓存预取四处数据，预取不改变校验位置。
 #define PREF4X64L1(PREF_OFFSET, ITR) \
 	__asm__("PRFM PLDL1KEEP, [%x[v],%[c]]"::[v]"r"(buffer), [c]"I"((PREF_OFFSET) + ((ITR) + 0)*64));\
 	__asm__("PRFM PLDL1KEEP, [%x[v],%[c]]"::[v]"r"(buffer), [c]"I"((PREF_OFFSET) + ((ITR) + 1)*64));\
 	__asm__("PRFM PLDL1KEEP, [%x[v],%[c]]"::[v]"r"(buffer), [c]"I"((PREF_OFFSET) + ((ITR) + 2)*64));\
 	__asm__("PRFM PLDL1KEEP, [%x[v],%[c]]"::[v]"r"(buffer), [c]"I"((PREF_OFFSET) + ((ITR) + 3)*64));
 
+// 四组预取覆盖后续一千零二十四字节。
 #define PREF1KL1(PREF_OFFSET) \
 	PREF4X64L1((PREF_OFFSET), 0) \
 	PREF4X64L1((PREF_OFFSET), 4) \
 	PREF4X64L1((PREF_OFFSET), 8) \
 	PREF4X64L1((PREF_OFFSET), 12)
 
+// 给更远的数据发二级缓存预取提示，当前块的运算可以继续。
 #define PREF4X64L2(PREF_OFFSET, ITR) \
 	__asm__("PRFM PLDL2KEEP, [%x[v],%[c]]"::[v]"r"(buffer), [c]"I"((PREF_OFFSET) + ((ITR) + 0)*64));\
 	__asm__("PRFM PLDL2KEEP, [%x[v],%[c]]"::[v]"r"(buffer), [c]"I"((PREF_OFFSET) + ((ITR) + 1)*64));\
 	__asm__("PRFM PLDL2KEEP, [%x[v],%[c]]"::[v]"r"(buffer), [c]"I"((PREF_OFFSET) + ((ITR) + 2)*64));\
 	__asm__("PRFM PLDL2KEEP, [%x[v],%[c]]"::[v]"r"(buffer), [c]"I"((PREF_OFFSET) + ((ITR) + 3)*64));
 
+// 把二级缓存预取也按主循环的一整块展开。
 #define PREF1KL2(PREF_OFFSET) \
 	PREF4X64L2((PREF_OFFSET), 0) \
 	PREF4X64L2((PREF_OFFSET), 4) \
@@ -90,12 +98,19 @@ asm(".arch_extension crypto");
 	PREF4X64L2((PREF_OFFSET), 12)
 
 
+// 按输入是否有实际地址选择数据或零串路径，两者都从传入的状态续算。
 uint32_t ceph_crc32c_aarch64(uint32_t crc, unsigned char const *buffer, unsigned len)
 {
+	// 循环先扣除本轮宽度再判断，有符号计数可表示最后一次试扣的负值。
 	int64_t length = len;
 	uint32_t crc0, crc1, crc2;
 
+	// 真实数据路径会移动缓冲指针，零串路径完全不解引用。
 	if (buffer) {
+// 编入加密扩展且探测到 PMULL 才按每轮一千零二十四字节并行计算。
+// 首八字节接续原初值，中间三段各三百三十六字节，最后八字节接在第三段上。
+// 前两段乘以各自的折叠常量再与第三段结果异或，使三路贡献对应同一块末端。
+// 循环退出时加回试扣的一整块，余量恰为零即可直接返回。
 #ifdef HAVE_ARMV8_CRYPTO
 	        if (ceph_arch_aarch64_pmull) {
 #ifdef HAVE_ARMV8_CRC_CRYPTO_INTRINSICS
@@ -188,23 +203,29 @@ uint32_t ceph_crc32c_aarch64(uint32_t crc, unsigned char const *buffer, unsigned
 			return crc;
 	        }
 #endif /* HAVE_ARMV8_CRYPTO */
+		// 未启用并行路径或尚有余量时，每轮顺序消费一个八字节双字。
 		while ((length -= sizeof(uint64_t)) >= 0) {
 			CRC32CX(crc, *(uint64_t *)buffer);
 			buffer += sizeof(uint64_t);
 		}
 
 		/* The following is more efficient than the straight loop */
+		// 最后一次试扣八字节不改变低三位，仍可按四、二、一分解尾长。
 		if (length & sizeof(uint32_t)) {
 			CRC32CW(crc, *(uint32_t *)buffer);
 			buffer += sizeof(uint32_t);
 		}
+		// 处理完四字节部分后，指针已经指向下一段未校验数据。
 		if (length & sizeof(uint16_t)) {
 			CRC32CH(crc, *(uint16_t *)buffer);
 			buffer += sizeof(uint16_t);
 		}
+		// 仅在原始长度为奇数时还需读取最后一个字节。
 		if (length & sizeof(uint8_t))
 			CRC32CB(crc, *buffer);
 	} else {
+// 零串的两路零初值无需合并，PMULL 只把第一路结果推进到整块末端。
+// 两种指令写法都先试扣整块，恢复余量后若为零便结束。
 #ifdef HAVE_ARMV8_CRYPTO
 	        if (ceph_arch_aarch64_pmull) {
 #ifdef HAVE_ARMV8_CRC_CRYPTO_INTRINSICS
@@ -257,10 +278,12 @@ uint32_t ceph_crc32c_aarch64(uint32_t crc, unsigned char const *buffer, unsigned
 			return crc;
 	        }
 #endif /* HAVE_ARMV8_CRYPTO */
+		// 对剩余的每个完整双字直接送入常量零。
 		while ((length -= sizeof(uint64_t)) >= 0)
 			CRC32CX(crc, 0);
 
 		/* The following is more efficient than the straight loop */
+		// 按余量低三位分别追加四、二、一个零字节，不需要临时缓冲。
 		if (length & sizeof(uint32_t))
 			CRC32CW(crc, 0);
 
@@ -270,5 +293,6 @@ uint32_t ceph_crc32c_aarch64(uint32_t crc, unsigned char const *buffer, unsigned
 		if (length & sizeof(uint8_t))
 			CRC32CB(crc, 0);
 	}
+	// 返回可供下一缓冲段继续使用的状态。
 	return crc;
 }

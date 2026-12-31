@@ -1,3 +1,5 @@
+// 两个 exists 接口分别报告普通与 AVX512 汇编是否编入，调用前还需匹配处理器能力。
+// 两个快速入口都按字节数续算 CRC，非 x86_64 环境的内联占位函数只返回零。
 #ifndef CEPH_COMMON_CRC32C_INTEL_FAST_H
 #define CEPH_COMMON_CRC32C_INTEL_FAST_H
 

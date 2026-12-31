@@ -7,11 +7,14 @@
  * 2 of the License, or (at your option) any later version.
  */
 
+// 入口汇编重排参数后，前三个寄存器依次保存零扩展的初值、当前地址和剩余字节数。
 #define SEED a0
 #define BUF  a1
 #define LEN  a2
+// POLY 与 MU 分别保存反射多项式和 Barrett 约减乘数，首尾短段都要使用。
 #define POLY a3
 #define MU   a4
+// 不同折叠阶段复用同一对寄存器，切换步长时重新加载对应常量。
 #define K1   t5
 #define K2   t6
 #define K3   t5
@@ -19,11 +22,13 @@
 #define K5   t5
 #define K6   t6
 
+// 四路合并后复用 X3 的寄存器对，把一百二十八位中间值交给约减宏。
 #define X3HIGH t0
 #define HIGH   t0
 #define X3LOW  t1
 #define LOW    t1
 
+// 另外三对寄存器保存同一组六十四字节中其余各路的累积值。
 #define X2HIGH t2
 #define X2LOW  a5
 #define X1HIGH a6
@@ -31,6 +36,7 @@
 #define X0HIGH t3
 #define X0LOW  t4
 
+// 预先加载下一组四对双字，与当前组的无进位乘法交错执行。
 #define BUF3HIGH s4
 #define BUF3LOW  s5
 #define BUF2HIGH s6
@@ -40,6 +46,7 @@
 #define BUF0HIGH s10
 #define BUF0LOW  s11
 
+// 乘积暂存会借用返回地址和参数寄存器，四路路径先保存后续仍需的值。
 #define X3K1LOW  ra
 #define X3K2HIGH a4
 #define X2K1LOW  a2
@@ -49,6 +56,14 @@
 #define X0K1LOW  s2
 #define X0K2HIGH s3
 
+// 对齐后至少有一百二十八字节才启动四路折叠，首组初始化后还需一整组驱动循环。
+// 四路路径分配一百二十八字节栈帧，保存返回地址、被调用方保存寄存器和多项式。
+// 首组六十四字节只在第一个双字混入初值，其余各路从输入本身开始。
+// 完整组的尾后地址控制循环，低六位余量先存到栈上，腾出长度寄存器暂存乘积。
+// 每轮按 K1、K2 推进四路状态并与新读入的六十四字节异或，到达尾后地址时停止。
+// 改用 K3、K4 按输入顺序合并四路，恢复寄存器和余量并释放栈帧后再看是否还有整组十六字节。
+// 单路直接进入时先检查长度，不足十六字节便跨过后续约减，保留当前初值给尾部。
+// 单路循环每次消费十六字节，离开时由 BUF 和 LEN 指明尚未折叠的尾部。
 /* repeated fold-by-four followed by fold-by-one */
 /* expects SEED (a0), BUF (a1) and LEN (a2) to hold those values */
 /* expects BUF is doubleword-aligned */
@@ -260,6 +275,8 @@
 .Lfold_1_cleanup:
 .endm
 
+// 用 K4 和 K5 分两次把中间值缩至六十四位，再用 MU 和 POLY 约减并取高半部作为新初值。
+// 末尾标签也接收没有完整十六字节输入的跳转，此时不能读取未初始化的折叠结果。
 /* folding reflected final reduction */
 /* expects 128-bit value in HIGH:LOW (t0:t1), puts return value in SEED (a0) */
 /* trashes t2, t3, a5, a6 and t5, t6 */
@@ -295,6 +312,8 @@
 .Lfold_1_done:
 .endm
 
+// 短段先将输入与初值异或，再按实际位宽移到乘法所需位置。
+// 八位和十六位输入只消耗部分初值，须把尚未移出的高位异或回结果。
 /* barrett's reduction on a \bits bit-length value, returning result in seed */
 /* bits must be 64, 32, 16 or 8 */
 /* value and seed must be zero-extended */
@@ -319,6 +338,8 @@
 
 .endm
 
+// 按地址低三位依次决定是否消费一、二、四字节，使后续双字加载落在八字节边界。
+// 每次约减都同步更新初值、地址和余量，长度不足时跳到能处理更窄输入的尾部标签。
 /* align buffer to 64-bits updating seed */
 /* expects SEED (a0), BUF (a1), LEN (a2), MU (a3), POLY (a4) to hold values */
 /* expects crc32_refl_excess to be called later */
@@ -370,6 +391,8 @@
 .Lalign_done:
 .endm
 
+// 没有余量时直接结束，否则按长度低四位依次选择八、四、二、一字节的加载。
+// 各段共用上一段留下的初值，仅移动地址，仍用原余量的下一位判断是否继续。
 /* barrett's reduce excess buffer left following fold */
 /* expects SEED (a0), BUF (a1), LEN (a2), MU (a3), POLY (a4) to hold values */
 /* expects less than 127 bits to be left in doubleword-aligned buffer */

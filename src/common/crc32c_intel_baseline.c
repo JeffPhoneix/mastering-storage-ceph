@@ -38,6 +38,7 @@
 
 #define MAX_ITER	8
 
+// 表中每项给出一个低字节经八次移位和多项式约减后的贡献。
 unsigned long crc32_table_iscsi_base[256] = {
 	0x00000000, 0xF26B8303, 0xE13B70F7, 0x1350F3F4, 
 	0xC79A971F, 0x35F1141C, 0x26A1E7E8, 0xD4CA64EB, 
@@ -107,27 +108,33 @@ unsigned long crc32_table_iscsi_base[256] = {
 
 
 // iSCSI CRC baseline function
+// 用逐字节查表计算 iSCSI CRC32C，公共分派器的软件后备另用 SCTP 实现。
 uint32_t ceph_crc32c_intel_baseline(uint32_t crc_init2, unsigned char const *buffer, unsigned len)
 {
 	unsigned int crc_init = crc_init2;
 	unsigned int crc;
 	unsigned char* p_buf;
 
+	// 只有真实缓冲才能计算尾后地址，空指针表示同长度的全零输入。
 	if (buffer) {
 		p_buf = (unsigned char*)buffer;
 		unsigned char const * p_end = buffer + len;
 
+		// 从调用方传入的状态续算，允许将多个不连续缓冲段依次串接。
 		crc = crc_init;
 
+		// 到达尾后地址即停止，每轮把输入字节与当前低八位异或后查表。
 		while (p_buf < (unsigned char *) p_end ){
 			crc = (crc >> 8) ^ crc32_table_iscsi_base[(crc & 0x000000FF) ^ *p_buf++];
 		}
 	} else {
 		crc = crc_init;
+		// 输入恒为零时直接以状态低字节索引，无需读取或分配缓冲。
 		while (len--) {
 			crc = (crc >> 8) ^ crc32_table_iscsi_base[(crc & 0x000000FF)];
 		}
 
 	}
+	// 返回未做末尾取反的状态，零长度时等于初值。
 	return crc;	 
 }

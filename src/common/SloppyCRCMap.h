@@ -1,6 +1,15 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
 // vim: ts=8 sw=2 sts=2 expandtab
 
+// SloppyCRCMap 按块首字节偏移保存整块 CRC，缺项表示内容未知，共享实例的读写互斥由调用方负责。
+// 构造时允许 block_size 为零以便随后解码，调用任何按块取模的接口前须设为正数。
+// set_block_size 用全一初值 crc_iv 重算整块零数据的 zero_crc，块长为零时直接保留初值。
+// 改变块长不会重建 crc_map，原有条目不能直接按新粒度解释。
+// write 和 zero 只为完整覆盖的块建立记录，truncate 从包含截断点的块起删除记录。
+// clone_range 从 srcoff 向目标 offset 转移可复用的校验值，调用方另行复制数据。
+// write 和 clone_range 的 out 仅用于报告表项变化，传空指针仍会更新映射。
+// read 返回有记录且校验不符的整块数，传空 err 只省略明细。
+// encode 只保存块长和映射，decode 从块长恢复零块校验值。
 #ifndef CEPH_COMMON_SLOPPYCRCMAP_H
 #define CEPH_COMMON_SLOPPYCRCMAP_H
 

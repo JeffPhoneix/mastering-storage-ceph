@@ -6,6 +6,7 @@
  * as published by the Free Software Foundation; either version
  * 2 of the License, or (at your option) any later version.
  */
+// ceph_crc32c_ppc 用传入的 CRC 续算 len 字节，空指针走零串乘法，调用前须确认处理器支持。
 #ifndef CEPH_COMMON_CRC32C_PPC_H
 #define CEPH_COMMON_CRC32C_PPC_H
 
