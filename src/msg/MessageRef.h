@@ -19,20 +19,28 @@
 #include <boost/intrusive_ptr.hpp>
 #include "common/RefCountedObj.h"
 
+// 派生消息可保留具体类型，复制句柄时增加对象内部的引用计数。
 template<typename T>
 using MRef = boost::intrusive_ptr<T>;
+// 只读句柄限制通过该引用修改消息，其他持有者仍可持有可写引用。
 template<typename T>
 using MConstRef = boost::intrusive_ptr<T const>;
+// 独占句柄移交时不复制引用，销毁时删除器调用对象的 put。
 template<typename T>
 using MURef = std::unique_ptr<T, TOPNSPC::common::UniquePtrDeleter>;
 
 class Message;
 
+// 让侵入式指针在复制时进入消息自身的计数路径。
 void intrusive_ptr_add_ref(Message* m);
+// 句柄释放时归还一份引用，最后一份触发消息析构。
 void intrusive_ptr_release(Message* m);
 
+// 异步发送和分发队列用基类句柄承载不同消息类型。
 using MessageRef = MRef<Message>;
+// 只读消费者可共享消息寿命而无需复制三段缓冲。
 using MessageConstRef = MConstRef<Message>;
+// 以基类独占句柄接管一份已有引用。
 using MessageURef = MURef<Message>;
 
 /* cd src/messages/ && for f in *; do printf 'class '; basename "$f" .h | tr -d '\n'; printf ';\n'; done >> ../msg/MessageRef.h */
