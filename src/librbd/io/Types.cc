@@ -7,6 +7,7 @@
 namespace librbd {
 namespace io {
 
+// 父镜像差异映射回子对象时用这对零值归入初始区间，不沿用父快照编号。
 const WriteReadSnapIds INITIAL_WRITE_READ_SNAP_IDS{0, 0};
 
 std::ostream& operator<<(std::ostream& os, SparseExtentState state) {

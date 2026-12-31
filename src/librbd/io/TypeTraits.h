@@ -9,8 +9,10 @@
 namespace librbd {
 namespace io {
 
+// 按上下文类型集中选择对象调度器依赖的定时器类型。
 template <typename IoCtxT>
 struct TypeTraits {
+  // 默认沿用全局 SafeTimer，实例和配套锁由镜像上下文提供。
   typedef ::SafeTimer SafeTimer;
 };
 
