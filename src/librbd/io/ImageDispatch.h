@@ -21,18 +21,23 @@ namespace io {
 
 struct AioCompletion;
 
+// 镜像核心层终止逐层查找，将已接收的操作交给镜像请求实现。
 template <typename ImageCtxT>
 class ImageDispatch : public ImageDispatchInterface {
 public:
+  // 借用所属镜像以便获取布局和对象调度器。
   ImageDispatch(ImageCtxT* image_ctx) : m_image_ctx(image_ctx) {
   }
 
+  // 注册在核心层，位于常规镜像拦截层之后。
   ImageDispatchLayer get_dispatch_layer() const override {
     return IMAGE_DISPATCH_LAYER_CORE;
   }
 
+  // 本层没有额外关闭任务，直接完成。
   void shut_down(Context* on_finish) override;
 
+  // 将结果目标和读视图交给镜像读请求拆分。
   bool read(
       AioCompletion* aio_comp, Extents &&image_extents,
       ReadResult &&read_result, IOContext io_context, int op_flags,
@@ -40,24 +45,28 @@ public:
       std::atomic<uint32_t>* image_dispatch_flags,
       DispatchResult* dispatch_result, Context** on_finish,
       Context* on_dispatched) override;
+  // 按区域传下整份写缓冲链，分段由写请求决定。
   bool write(
       AioCompletion* aio_comp, Extents &&image_extents, bufferlist &&bl,
       int op_flags, const ZTracer::Trace &parent_trace,
       uint64_t tid, std::atomic<uint32_t>* image_dispatch_flags,
       DispatchResult* dispatch_result, Context** on_finish,
       Context* on_dispatched) override;
+  // 将丢弃粒度交给对象范围修剪路径。
   bool discard(
       AioCompletion* aio_comp, Extents &&image_extents,
       uint32_t discard_granularity_bytes, const ZTracer::Trace &parent_trace,
       uint64_t tid, std::atomic<uint32_t>* image_dispatch_flags,
       DispatchResult* dispatch_result, Context** on_finish,
       Context* on_dispatched) override;
+  // 保留重复模式供下层选择重复写或普通写。
   bool write_same(
       AioCompletion* aio_comp, Extents &&image_extents, bufferlist &&bl,
       int op_flags, const ZTracer::Trace &parent_trace,
       uint64_t tid, std::atomic<uint32_t>* image_dispatch_flags,
       DispatchResult* dispatch_result, Context** on_finish,
       Context* on_dispatched) override;
+  // 将比较和替换作为同一笔请求移交并保留失配输出。
   bool compare_and_write(
       AioCompletion* aio_comp, Extents &&image_extents,
       bufferlist &&cmp_bl, bufferlist &&bl, uint64_t *mismatch_offset,
@@ -65,6 +74,7 @@ public:
       uint64_t tid, std::atomic<uint32_t>* image_dispatch_flags,
       DispatchResult* dispatch_result, Context** on_finish,
       Context* on_dispatched) override;
+  // 让刷新请求按来源决定是否等待前序操作。
   bool flush(
       AioCompletion* aio_comp, FlushSource flush_source,
       const ZTracer::Trace &parent_trace, uint64_t tid,
@@ -72,6 +82,7 @@ public:
       DispatchResult* dispatch_result, Context** on_finish,
       Context* on_dispatched) override;
 
+  // 启动对象级快照查询并把差异汇入外部容器。
   bool list_snaps(
       AioCompletion* aio_comp, Extents&& image_extents, SnapIds&& snap_ids,
       int list_snaps_flags, SnapshotDelta* snapshot_delta,
@@ -80,9 +91,11 @@ public:
       DispatchResult* dispatch_result, Context** on_finish,
       Context* on_dispatched) override;
 
+  // 把镜像失效遍历接到对象调度器的失效遍历。
   bool invalidate_cache(Context* on_finish) override;
 
 private:
+  // 各类镜像请求共享的所属镜像上下文。
   ImageCtxT* m_image_ctx;
 
 };
