@@ -21,8 +21,10 @@
 
 #include "erasure-code/ErasureCodePlugin.h"
 
+// 注册表持有可复用的工厂，每次请求按配置构造独立的算法实例。
 class ErasureCodePluginJerasure : public ceph::ErasureCodePlugin {
 public:
+  // 成功时交出编码器引用并补全配置，失败时通过返回码和输出流说明原因。
   int factory(const std::string& directory,
 	      ceph::ErasureCodeProfile &profile,
 	      ceph::ErasureCodeInterfaceRef *erasure_code,

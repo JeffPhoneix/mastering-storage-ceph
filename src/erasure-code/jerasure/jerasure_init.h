@@ -19,7 +19,9 @@
 #ifndef CEPH_JERASURE_INIT_H
 #define CEPH_JERASURE_INIT_H
 
+// 以 C 链接导出初始化入口，按数组元素个数读取以位为单位的字宽。
 extern "C" int jerasure_init(int count, int *words);
+// 由析构属性安排卸载时清理库级缓存，单个编码器析构时不调用。
 void jerasure_finish() __attribute__((destructor));
 
 #endif
