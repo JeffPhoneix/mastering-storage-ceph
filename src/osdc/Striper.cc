@@ -163,7 +163,7 @@ void Striper::file_to_extents(CephContext *cct, const char *object_format,
                   &lightweight_object_extents);
 
   // convert lightweight object extents to heavyweight version
-  // 预留本次映射所需的槽位，已有输出不会被清空。
+  // 只按本次区间数预留容量，若向量已有记录，追加时仍可能扩容。
   extents.reserve(lightweight_object_extents.size());
   // 每个连续对象区间生成一条带完整定位信息的记录。
   for (auto& lightweight_object_extent : lightweight_object_extents) {
@@ -179,7 +179,7 @@ void Striper::file_to_extents(CephContext *cct, const char *object_format,
     // 按此对象实际对应的缓冲区片段数预留空间。
     object_extent.buffer_extents.reserve(
       lightweight_object_extent.buffer_extents.size());
-    // 保持对象内的消费顺序，读回时据此把连续数据分送到各个缓冲区位置。
+    // 保持对象内顺序，读时按这些位置分发数据，写时从这些位置拼出连续的对象数据。
     object_extent.buffer_extents.insert(
       object_extent.buffer_extents.end(),
       lightweight_object_extent.buffer_extents.begin(),
@@ -281,7 +281,7 @@ void Striper::file_to_extents(
     // map range into object
     // 对象只存本列的数据，用组内行号求出单元在对象中的起点。
     uint64_t block_start = (stripeno % stripes_per_object) * su;
-    // 文件起点可能落在单元中间，这段偏移在对象内保持不变。
+    // 请求起点可能落在单元中间，单元内偏移在文件和对象中相同。
     uint64_t block_off = cur % su;
     // 越过本单元后可能切换对象，当前段只能取到边界为止。
     uint64_t max = su - block_off;
@@ -502,7 +502,7 @@ uint64_t Striper::get_file_offset(CephContext *cct,
 
 // StripedReadResult
 
-// 将一段普通对象读结果按缓冲区映射拆开，供 Objecter 汇齐后恢复文件顺序。
+// Objecter 等各段读完后，按 C_SGRead 接管的区间和结果向量逐项配对拆分。
 void Striper::StripedReadResult::add_partial_result(
   CephContext *cct, bufferlist& bl,
   const std::vector<pair<uint64_t,uint64_t> >& buffer_extents)
@@ -511,7 +511,7 @@ void Striper::StripedReadResult::add_partial_result(
 		 << " to " << buffer_extents << dendl;
   // 按对象内字节顺序取数，目标偏移可能跳过其他对象负责的片段。
   for (auto p = buffer_extents.cbegin(); p != buffer_extents.cend(); ++p) {
-    // 用目标偏移作键，组装顺序由缓冲区位置决定。
+    // 每段只登记一次，重复使用同一偏移会复用表项却再次累计预期长度。
     pair<bufferlist, uint64_t>& r = partial[p->first];
     // 短读时只取链表中剩下的字节，后续片段仍需登记。
     size_t actual = std::min<uint64_t>(bl.length(), p->second);
@@ -576,7 +576,7 @@ void Striper::StripedReadResult::add_partial_sparse_result(
   }
 }
 
-// 按轻量目标映射拆分向量描述的稀疏数据，调用方负责串行更新同一结果。
+// librbd 的对象读回调持有 AioCompletion 的锁登记各段，解锁后才报告该子请求完成。
 void Striper::StripedReadResult::add_partial_sparse_result(
     CephContext *cct, ceph::buffer::list&& bl,
     const std::vector<std::pair<uint64_t, uint64_t>>& bl_map, uint64_t bl_off,
@@ -609,6 +609,7 @@ void Striper::StripedReadResult::assemble_result(CephContext *cct,
 {
   ldout(cct, 10) << "assemble_result(" << this << ") zero_tail=" << zero_tail
 		 << dendl;
+  // Objecter 多段读的 C_SGRead 忽略汇总错误码，最终以组装后的链表长度通知调用方。
   // 累计尚未输出的缺口，连续空段可以合并为一次补零。
   size_t zeros = 0;  // zeros preceding current position
   // 键只决定顺序，逻辑缺口须由已登记片段的预期长度体现。
@@ -630,7 +631,7 @@ void Striper::StripedReadResult::assemble_result(CephContext *cct,
     // 本段短缺发生在实收数据之后，等看到下一段数据再补。
     zeros += expect - got;
   }
-  // Objecter 多对象读传入 false，保留尾部短读供上层结合文件大小判断。
+  // Objecter 多段读传 false，留下尾部短读供 Client 判断，librbd 普通链表读传 true 补齐。
   if (zero_tail && zeros) {
     // 要求固定逻辑长度时连最后的空洞也补齐。
     bl.append_zero(zeros);

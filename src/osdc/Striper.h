@@ -35,7 +35,7 @@ struct file_layout_t;
   // 在文件、对象和请求缓冲区三种字节坐标之间换算，实际读写由调用方发起。
   class Striper {
   public:
-    // 把非空文件区间并入按对象号排序的结果，buffer_offset 指定本次数据在缓冲区的起点。
+    // 从 buffer_offset 起映射非空文件区间，按对象号并入有序结果，合并时沿用原段的截断边界。
     static void file_to_extents(
         CephContext *cct, const file_layout_t *layout, uint64_t offset,
         uint64_t len, uint64_t trunc_size, uint64_t buffer_offset,
@@ -99,7 +99,7 @@ struct file_layout_t;
     /*
      * helper to assemble a striped result
      */
-    // 收集一次读请求的各对象结果，由调用方串行更新并在收齐后选择一种方式组装。
+    // 每次读请求独用一个结果，由调用方串行登记互不重叠的目标片段，收齐后组装一次。
     class StripedReadResult {
       // offset -> (data, intended length)
       // 以目标缓冲区偏移排序，每项分别保存实收数据和应占字节数，空洞也要占位。
@@ -131,7 +131,7 @@ struct file_layout_t;
 	CephContext *cct, ceph::buffer::list& bl,
 	const std::map<uint64_t, uint64_t>& bl_map, uint64_t bl_off,
 	const std::vector<std::pair<uint64_t,uint64_t> >& buffer_extents);
-      // 向量形式的源区间也须按偏移排列，空表按普通读分配输入数据。
+      // 源区间须按偏移排列且不重叠，输入链表只含各数据段的字节，空表按普通读拆分。
       void add_partial_sparse_result(
 	  CephContext *cct, ceph::buffer::list&& bl,
 	  const std::vector<std::pair<uint64_t, uint64_t>>& bl_map,

@@ -12,7 +12,7 @@
 namespace striper {
 
 // off -> len extents in (striped) buffer being mapped
-// 两项依次为目标缓冲区中的字节偏移和长度，偏移已计入调用方指定的起点。
+// 两项依次为请求缓冲区中的字节偏移和长度，读时指向填入位置，写时指向取数位置。
 typedef std::pair<uint64_t,uint64_t> BufferExtent;
 // 同一对象可对应多个不相邻的缓冲区片段，前四段可直接存放在容器内。
 typedef boost::container::small_vector<
@@ -29,7 +29,7 @@ struct LightweightObjectExtent {
       truncate_size(truncate_size) {
   }
 
-  // 从零开始的全局对象序号，跨对象组递增。
+  // 在同一文件内从零编号，除以条带数得到对象组号，余数为组内列号。
   uint64_t object_no;
   // 首字节相对该对象起点的偏移。
   uint64_t offset;        // in-object
@@ -37,7 +37,7 @@ struct LightweightObjectExtent {
   uint64_t length;        // in-object
   // 文件截断位置折算到本对象后的字节数，传入的全一值原样保留。
   uint64_t truncate_size; // in-object
-  // 按对象内数据顺序记录各段去向，长度之和应等于本段的 length。
+  // 各片段按对象内字节顺序排列，缓冲区偏移可以跳跃，长度之和应等于本段的 length。
   LightweightBufferExtents buffer_extents;
 };
 
