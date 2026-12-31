@@ -556,7 +556,7 @@ cdef class Completion(object):
         object oncomplete
         # 原生句柄供查询、等待和释放使用，创建成功后才写入。
         rbd_completion_t rbd_comp
-        # 异步读持有新字节串的引用，其他操作可保持空指针。
+        # 持有异步读或复制查询分配的字节串对象，读数据地址另由 PyBytes_AsString 取得。
         PyObject* buf
         # 记录是否为在途回调额外持有一次自身引用。
         bint persisted
@@ -569,7 +569,7 @@ cdef class Completion(object):
         self.image = image
         self.persisted = False
 
-    # 无阻塞查询完成标志，普通外部回调返回后底层才发布该标志。
+    # 只查询原生完成标志，不等待，也不检查回调异常。
     def is_complete(self):
         """
         Has an asynchronous operation completed?
@@ -579,7 +579,7 @@ cdef class Completion(object):
         :returns: True if the operation is completed
         """
         with nogil:
-            # 原生完成标志在回调之后才置位，不能在本次回调中等待自身完成。
+            # 本版 librbd 在桥接回调返回后才置位，回调内已有结果时这里仍可为假。
             ret = rbd_aio_is_complete(self.rbd_comp)
         # 返回布尔完成状态，操作是否成功还需另查结果。
         return ret == 1
@@ -597,10 +597,10 @@ cdef class Completion(object):
         """
         # 等待时释放解释器锁，否则回调线程可能无法进入 Python。
         with nogil:
-            # 等待的是回调退出后的通知，负操作结果仍需通过 get_return_value 取得。
+            # 原生通知要等桥接回调退出，在回调内等待同一笔请求会卡住。
             rbd_aio_wait_for_complete(self.rbd_comp)
 
-        # 回调失败与原生请求失败分别传递，这里只重抛前者。
+        # 这里只重抛回调异常，原生读写失败仍需通过 get_return_value 查看负值。
         if self.exc_info:
             raise self.exc_info[0], self.exc_info[1], self.exc_info[2]
 
@@ -657,7 +657,7 @@ cdef class Completion(object):
 
     # 在释放解释器锁提交前，为携带回调的对象补一份引用。
     cdef __persist(self):
-        # 同一次在途操作只加一次引用，未提供回调时跳过。
+        # 以登记的函数是否为 None 判断是否保活，异步读登记的是内部闭包。
         if self.oncomplete is not None and not self.persisted:
             # Increment our own reference count to make sure the completion
             # is not freed until the callback is called. The completion is
@@ -2589,7 +2589,7 @@ class RBD(object):
         :returns: :class:`Completion` - the completion object
         """
 
-        # 将回调传入构造函数，让打开操作走异步分支。
+        # 构造函数按回调真值分流，传入 None 会同步打开且没有暂存的完成对象。
         image = Image(ioctx, name, snapshot, read_only, image_id, oncomplete)
         # 取走暂存的完成对象并解除镜像对它的反向引用。
         comp, image._open_completion = image._open_completion, None
@@ -3542,7 +3542,9 @@ cdef class Image(object):
             char *_snapshot = opt_str(snapshot)
             cdef Completion completion
 
-        # 提供有效回调时由完成通知发布打开结果。
+        # 同步和异步打开都由 librbd 初始化缓存，关闭缓存、作为父层打开或数据池无效时跳过。
+        # 直写与回写使用 ObjectCacher，writearound 使用独立的对象分发层并关闭镜像预读。
+        # 传入真值回调时由完成通知发布打开结果。
         if _oncomplete:
             # 在交给用户之前先把原生打开结果同步到包装对象。
             def oncomplete(completion_v):
@@ -3606,7 +3608,6 @@ cdef class Image(object):
             with nogil:
                 # 按名称只读打开，或在未提供名称时按编号只读打开。
                 if name is not None:
-                    # 打开阶段由 librbd 按缓存开关、数据池可用性和镜像层级决定是否安装缓存。
                     ret = rbd_open_read_only(_ioctx, _name, &self.image, _snapshot)
                 else:
                     ret = rbd_open_by_id_read_only(_ioctx, _image_id, &self.image, _snapshot)
@@ -3614,7 +3615,6 @@ cdef class Image(object):
             with nogil:
                 # 普通同步入口同样区分两种标识，快照指针可为空。
                 if name is not None:
-                    # 启用缓存时，直写与回写使用 ObjectCacher，writearound 使用独立的对象分发层。
                     ret = rbd_open(_ioctx, _name, &self.image, _snapshot)
                 else:
                     ret = rbd_open_by_id(_ioctx, _image_id, &self.image, _snapshot)
@@ -3658,7 +3658,7 @@ cdef class Image(object):
             PyObject* p_completion_obj= <PyObject*>completion_obj
 
         with nogil:
-            # 原生完成函数固定为桥接入口，具体用户函数由参数对象携带。
+            # 即使 oncomplete 为 None 也登记桥接入口，此时没有额外保活引用，调用方需持有完成对象至回调结束。
             ret = rbd_aio_create_completion(p_completion_obj, __aio_complete_cb,
                                             &completion)
         # 创建失败尚未提交请求，不能使用未初始化的句柄。
@@ -3716,7 +3716,7 @@ cdef class Image(object):
         # 在提交前标记已关闭，后续异常路径也不重置。
         self.closed = True
         try:
-            # 使完成对象能跨过提交函数的返回点存活。
+            # 提供非 None 回调时，额外引用使完成对象跨过提交函数的返回点存活。
             completion.__persist()
             with nogil:
                 # 原生关闭完成后由登记的桥接入口通知调用者。
@@ -4769,7 +4769,8 @@ cdef class Image(object):
             ret_buf = PyBytes_AsString(ret_s)
             # 同步接口内部提交异步读并等待汇总，等待时让出解释器锁。
             with nogil:
-                # ImageReadRequest 按条带映射区间，对象请求经 ObjectDispatcher 分发，结果按缓冲偏移归位。
+                # 非零读从镜像末尾或更远处开始会报 EINVAL，只有起点在范围内才可能裁短。
+                # 单个镜像区间也能跨对象，条带映射给每个片段记下它在 ret_buf 中的目标偏移。
                 ret = rbd_read2(self.image, _offset, _length, ret_buf,
                                 _fadvise_flags)
             # 对象读最终缺失可按稀疏区间补零，传到这里的负值才作为整次读失败。
@@ -4926,7 +4927,7 @@ cdef class Image(object):
             # 底层先裁剪区间，再按对象拆分写入，回写模式下成功返回时仍可能有脏数据。
             ret = rbd_write2(self.image, _offset, length, _data, _fadvise_flags)
 
-        # 只有汇总成功且未裁掉尾部时才返回完整输入长度。
+        # 同步入口成功时返回初次裁剪后的长度，绑定只把完整长度当作成功。
         if ret == <ssize_t>length:
             return ret
         # 底层失败沿错误码抛出，绑定不会自动回滚已完成的对象写。
@@ -4969,7 +4970,7 @@ written." % (self.name, ret, length))
         """
         cdef:
             uint64_t _offset = offset, _length = length
-            # 厚置备走写零路径，未指定时底层可使用丢弃请求。
+            # 默认走丢弃路径，厚置备改用写入，去掉厚置备位后仍有其他标志则报 EINVAL。
             int _zero_flags = zero_flags
         with nogil:
             # 最后一项是普通操作标志，此处传零，独立于写零标志。
@@ -4988,7 +4989,7 @@ written." % (self.name, ret, length))
         """
         # 等待期间让出解释器锁，允许其他线程完成回调。
         with nogil:
-            # 若配置为首次用户刷新后允许回写，缓存层会先恢复非零脏数据上限再发起刷新。
+            # 首次用户刷新可解除临时直写限制，writethrough 策略的脏数据上限始终为零。
             ret = rbd_flush(self.image)
         # 刷新失败不能据此前写入的成功返回值推断数据已持久化。
         if ret < 0:
@@ -5002,9 +5003,9 @@ written." % (self.name, ret, length))
         Drop any cached data for the image.
         """
         with nogil:
-            # 底层先按需刷新镜像状态，对象缓存会尝试释放条目并刷新剩余脏数据。
+            # 镜像状态刷新失败会提前返回，进入 ObjectCacher 时才在缓存锁内先释放条目再发起刷新。
             ret = rbd_invalidate_cache(self.image)
-        # 对象缓存再次释放后若仍有未清理字节且刷新未报错，底层会返回忙错误。
+        # ObjectCacher 再次释放后若无残留便清零状态，有残留则保留刷新错误或在刷新成功时改报 EBUSY。
         if ret < 0:
             raise make_ex(ret, 'error invalidating cache')
 
@@ -5846,9 +5847,9 @@ written." % (self.name, ret, length))
 
         # 在汇总结果可读后，先调整字节串再进入用户回调。
         def oncomplete_(completion_v):
-            # 先登记对象请求数，最后一项完成时触发汇总，没有对象片段时直接排队完成。
+            # 桥接入口已取回提交时的完成对象，其 buf 仍持有供原生读填充的字节串。
             cdef Completion _completion_v = completion_v
-            # 各对象可乱序完成，底层加锁归并稀疏片段并在成功时按原位置组装。
+            # 成功段和缺失段在完成对象锁内归并，解锁后才扣减计数，其他错误也须等所有段返回。
             return_value = _completion_v.get_return_value()
             # 仅正数短读触发缩容，返回零时仍沿用原先分配的字节串。
             if return_value > 0 and return_value != length:
@@ -5866,12 +5867,13 @@ written." % (self.name, ret, length))
         try:
             # 提交前增加在途引用，即使调用者不保存返回值，完成对象也能存活到回调。
             completion.__persist()
-            # 若对象缓存接管读取，底层在缓存锁内查找数据，并异步转交通知以免持锁回调。
+            # ImageDispatcher 裁剪后，ImageReadRequest 先登记映射出的对象段数，再逐段交给 ObjectDispatcher。
+            # ObjectCacher 在缓存锁内查找并异步转交通知，writearound 则让重叠读等在途写结束后再下发。
             with nogil:
-                # 从单个镜像区间创建读请求，ImageDispatcher 裁剪后由对象分发层按配置访问缓存。
+                # 通过校验的零长度读没有对象段，底层仍会排队完成并进入同一回调。
                 ret = rbd_aio_read2(self.image, _offset, _length, ret_buf,
                                     completion.rbd_comp, _fadvise_flags)
-            # 提交入口即使返回零，数据池无效也会使完成值为负，回调收到空数据。
+            # 本版 rbd_aio_read2 返回零，数据池无效时由完成对象报告 -ENODEV，用户回调收到 None。
             if ret < 0:
                 raise make_ex(ret, 'error reading %s %ld~%ld' %
                               (self.name, offset, length))
@@ -5920,11 +5922,11 @@ written." % (self.name, ret, length))
         # 写回调只接收完成对象，不分配异步读使用的输出缓冲。
         completion = self.__get_completion(oncomplete)
         try:
-            # 提交前保护回调对象，这份引用不负责持有输入字节串。
+            # 非 None 回调使完成对象保活，这份引用不负责持有输入字节串。
             completion.__persist()
-            # 原生写入口按零拷贝开关选择复制数据或借用地址，借用时完成通知需等底层放弃引用。
+            # 零拷贝时 UserBufferDeleter 额外占一份待完成计数，最后一次释放借用缓冲才归还。
             with nogil:
-                # 底层按布局映射对象区间，取得写快照上下文后逐段交给 ObjectDispatcher。
+                # 底层按布局映射对象区间，等到下发对象写时才取得最新的写快照上下文。
                 ret = rbd_aio_write2(self.image, _offset, _length, _data,
                                      completion.rbd_comp, _fadvise_flags)
             # 提交入口返回零时，针对快照的写请求仍可能以只读错误完成。
@@ -5936,7 +5938,7 @@ written." % (self.name, ret, length))
             completion.__unpersist()
             raise
 
-        # 异步写成功通常返回零状态，不能按同步写的完整字节数比较。
+        # 异步写成功通常只报告零，跨镜像末尾被裁短时也不会触发同步写的 IncompleteWriteError。
         return completion
 
     # 提交异步丢弃，镜像区间由底层划分到相应对象。
@@ -5995,10 +5997,10 @@ written." % (self.name, ret, length))
             # 保留回调对象直到清零完成或提交失败。
             completion.__persist()
             with nogil:
-                # 厚置备可把对齐中段交给重复写，两端另写零，普通操作标志固定为零。
+                # 厚置备按 512 字节对齐，中段至多一块时整段普通写，否则重复写中段并单独写未对齐的两端。
                 ret = rbd_aio_write_zeroes(self.image, _offset, _length,
                                            completion.rbd_comp, _zero_flags, 0)
-            # 提交失败才由当前调用直接抛出区间错误。
+            # 未知清零标志由完成对象报告 -EINVAL，提交入口仍返回零。
             if ret < 0:
                 raise make_ex(ret, 'error zeroing %s %ld~%ld' %
                               (self.name, offset, length))
@@ -6025,7 +6027,7 @@ written." % (self.name, ret, length))
             with nogil:
                 # 底层等待相关在途操作后向对象分发层发送刷新请求。
                 ret = rbd_aio_flush(self.image, completion.rbd_comp)
-            # 这里只捕获提交失败，后续刷新错误仍需检查完成值。
+            # writearound 可提前应答写入，之后发现的写错误会留给刷新完成值报告。
             if ret < 0:
                 raise make_ex(ret, 'error flushing')
         except:
