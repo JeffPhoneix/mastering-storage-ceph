@@ -18,13 +18,17 @@
 
 #include <cstdio>
 
+// 对象标识只编码名称，池和命名空间由外层定位信息携带。
 void object_t::encode(ceph::buffer::list &bl) const {
   using ceph::encode;
+  // 字符串编码先写长度再追加原始字节，不依赖结尾的零字符。
   encode(name, bl);
 }
 
+// 从当前迭代位置恢复名称，输入不足时由底层复制操作向上传递异常。
 void object_t::decode(ceph::buffer::list::const_iterator &bl) {
   using ceph::decode;
+  // 读出长度后会先清空旧名称，失败时不能假定原值仍在。
   decode(name, bl);
 }
 
@@ -43,9 +47,13 @@ std::ostream& operator<<(std::ostream& out, const object_t& o) {
   return out << o.name;
 }
 
+// 为文件对象延迟生成名称，返回的指针随当前实例失效。
 const char *file_object_t::c_str() const {
+  // 首字节非零时直接复用上次结果，修改编号不会自动刷新缓存。
   if (!buf[0])
+    // 两个编号都用十六进制，点后的对象号至少八位，超过八位不会截断。
     snprintf(buf, sizeof(buf), "%llx.%08llx", (long long unsigned)ino, (long long unsigned)bno);
+  // 需要跨越临时实例生命周期时应复制为拥有名称的对象。
   return buf;
 }
 

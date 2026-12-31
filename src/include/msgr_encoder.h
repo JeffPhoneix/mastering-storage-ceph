@@ -18,8 +18,11 @@
 
 #include "encoding.h"
 
+// 按打包头的实际大小复制，特性参数不会在此切换为二代帧头。
 WRITE_RAW_ENCODER(ceph_msg_header)
+// 协商消息认证后连同签名槽一起读写尾部。
 WRITE_RAW_ENCODER(ceph_msg_footer)
+// 旧尾部没有签名槽，误用新长度会越过消息边界。
 WRITE_RAW_ENCODER(ceph_msg_footer_old)
 
 #endif

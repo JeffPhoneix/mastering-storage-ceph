@@ -20,6 +20,7 @@
  * library version is. Note that this must be defined before
  * fuse.h is included.
  */
+// 调用方未指定时选择三点十二接口，必须在包含库头文件前确定。
 #ifndef FUSE_USE_VERSION
 #define FUSE_USE_VERSION	312
 #endif
@@ -33,16 +34,19 @@
  * update since libfuse 3.2 to 3.8. We need to fetch the MINOR
  * number from pkgconfig file.
  */
+// 用构建时探测的库版本判断实际可用的回调签名。
 #ifdef FUSE_VERSION
 #undef FUSE_VERSION
 #define FUSE_VERSION FUSE_MAKE_VERSION(CEPH_FUSE_MAJOR_VERSION, CEPH_FUSE_MINOR_VERSION)
 #endif
 
+// 将目录项交给调用方的填充函数，原样返回缓冲区已满等停止信号。
 static inline int filler_compat(fuse_fill_dir_t filler,
                                 void *buf, const char *name,
                                 const struct stat *stbuf,
                                 off_t off)
 {
+  // 透传名称、可空属性和续读位置，三代接口额外传零表示不设置填充标志。
   return filler(buf, name, stbuf, off
 #if FUSE_VERSION >= FUSE_MAKE_VERSION(3, 0)
                 , static_cast<enum fuse_fill_dir_flags>(0)
