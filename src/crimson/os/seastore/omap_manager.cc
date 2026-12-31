@@ -10,7 +10,9 @@
 
 namespace crimson::os::seastore::omap_manager {
 
+// 工厂固定返回普通树实现，分片对日志类型的分派另在调用点完成。
 OMapManagerRef create_omap_manager(TransactionManager &trans_manager) {
+  // 调用者独占管理器，各次操作仍须传入所属事务和对象的根。
   return OMapManagerRef(new BtreeOMapManager(trans_manager));
 }
 
