@@ -473,7 +473,7 @@ void PG::queue_recovery()
     // Let cost per object be the average object size
     // 用每对象平均字节数估算调度成本，空 PG 也有正成本。
     uint64_t cost_per_object = get_average_object_size();
-    // 将执行时机交给 OSD，具体恢复对象由出队后的实现选择。
+    // OSD 出队时先排除已删除或重置的 PG，再由 start_recovery_ops 选择对象。
     osd->queue_for_recovery(
       this, cost_per_object, recovery_state.get_recovery_op_priority()
     );
@@ -516,7 +516,7 @@ void PG::_finish_recovery(Context* c)
 
   // 等待提交期间可能已开始删除或重新降级。
   std::scoped_lock locker{*this};
-  // 删除进行中或已失去清洁状态时直接放弃本次收尾。
+  // 即使进入过 Clean，acting 成员数不足时也可能从未置位 CLEAN。
   if (recovery_state.is_deleting() || !is_clean()) {
     dout(10) << __func__ << " raced with delete or repair" << dendl;
     return;
@@ -1139,7 +1139,7 @@ void PG::prepare_write(
   }
   // PGLog 自行检查日志和缺失集合的脏范围，即使信息键未变也可能需要写入。
   pglog.write_log_and_missing(
-    // 池是否要求回滚决定写日志时如何处理回滚边界。
+    // 纠删码池还要保存可回滚到的版本及回滚信息已裁剪到的版本。
     t, &km, coll, pgmeta_oid, pool.info.require_rollback());
   // 合并写入同一元数据对象，实际提交由外层负责。
   if (!km.empty())
@@ -1774,7 +1774,7 @@ Context* PG::on_clean()
   if (is_active()) {
     kick_snap_trim();
   }
-  // 通知巡检器主 PG 已满足清洁条件。
+  // 进入 Clean 就通知巡检器，提交后能否清理多余副本还要复查 CLEAN 位。
   m_scrubber->on_primary_active_clean();
   // 让等待主分片修复条件的操作重新检查当前状态。
   requeue_ops(waiting_for_clean_to_primary_repair,
@@ -1914,14 +1914,14 @@ void PG::on_backfill_reserved()
   queue_recovery();
 }
 
-// 暂停回填时让先前发出的扫描请求失去等待者。
+// 暂停回填时撤销本批等待，迟到的摘要仍可更新缓存。
 void PG::on_backfill_suspended()
 {
   // Scan replies asked before suspending this backfill should be ignored.
   // See PrimaryLogPG::do_scan -  case MOSDPGScan::OP_SCAN_DIGEST.
   // `waiting_on_backfill` will be re-refilled after the suspended backfill
   // is resumed/restarted.
-  // 多个对端共用一次扫描占用，仅在仍有待答时归还一次。
+  // 多个对端共用一次扫描占用，等待集合为空时收到摘要不会再次归还占用。
   if (!waiting_on_backfill.empty()) {
     waiting_on_backfill.clear();
     // 最大对象标识代表这批扫描，恢复调度可继续检查其他工作。
@@ -2019,7 +2019,7 @@ void PG::rebuild_missing_set_with_deletes(PGLog &pglog)
   pglog.rebuild_missing_set_with_deletes(
     osd->store,
     ch,
-    // 本地完整版本限定回查下界，回填游标以外的对象不在这次重建范围内。
+    // 只回查 last_complete 之后且未越过 last_backfill 的对象，日志外的缺失项另行保留。
     recovery_state.get_info());
 }
 
@@ -2297,7 +2297,7 @@ struct FlushState {
 // 两个独立的上下文通过共享所有权汇合。
 typedef std::shared_ptr<FlushState> FlushStateRef;
 
-// 将本次事务的应用和提交都纳入激活前的冲刷条件。
+// GetLog 等阶段登记事务后可继续推进状态机，需等待冲刷的请求留在 waiting_for_flush。
 void PG::start_flush_on_transaction(ObjectStore::Transaction &t)
 {
   // flush in progress ops
@@ -2306,7 +2306,7 @@ void PG::start_flush_on_transaction(ObjectStore::Transaction &t)
                                this, get_osdmap_epoch()));
   // 应用完成只释放其中一份引用。
   t.register_on_applied(new ContainerContext<FlushStateRef>(flush_trigger));
-  // 提交也释放一份，最后执行的路径触发共享状态析构。
+  // 提交回调也持一份，两个回调无论谁先结束都不能单独结算。
   t.register_on_commit(new ContainerContext<FlushStateRef>(flush_trigger));
 }
 
@@ -2316,11 +2316,12 @@ bool PG::try_flush_or_schedule_async()
   // 预先绑定当前版本，异步返回时仍走对等事件过期检查。
   Context *c = new QueuePeeringEvt(
     this, get_osdmap_epoch(), PeeringState::IntervalFlush());
-  // 返回假表示存储层接管回调，状态机会暂缓发出恢复消息。
+  // BlueStore 队尾未到 KV_DONE 时接管回调，状态机暂存外发恢复消息。
   if (!ch->flush_commit(c)) {
+    // 本轮 IntervalFlush 解除暂存，若先发生重置则丢弃旧消息。
     return false;
   } else {
-    // 同步完成时不会再回调，由这里释放预建的上下文。
+    // 集合空闲或先前事务已满足屏障时，存储层未接管回调，由这里释放。
     delete c;
     return true;
   }
@@ -2596,7 +2597,7 @@ bool PG::can_discard_request(OpRequestRef& op)
   return true;
 }
 
-// OSD 推进地图后在 PG 锁内分派事件，把状态修改归入本轮上下文。
+// OSD 推进本 PG 的地图后在锁内分发事件，沿用推进地图时的事务。
 void PG::do_peering_event(PGPeeringEventRef evt, PeeringCtx &rctx)
 {
   dout(10) << __func__ << ": " << evt->get_desc() << dendl;
@@ -2606,18 +2607,19 @@ void PG::do_peering_event(PGPeeringEventRef evt, PeeringCtx &rctx)
   if (old_peering_evt(evt)) {
     dout(10) << "discard old " << evt->get_desc() << dendl;
   } else {
-    // 保存外层标志，使嵌套调用返回时恢复原有事务归属。
+    // 嵌套分发时记住外层是否仍在处理事件。
     bool saved_dispatching = recovery_state.is_dispatching_peering_event();
     // 分发期间统计发布产生的新脏项也应复用当前事务。
     recovery_state.set_dispatching_peering_event(true);
-    // 由当前状态消费事件，例如 GetLog 收到所选来源的日志后会经 proc_master_log 对齐历史。
+    // GetLog 只接收所选来源的回包，随后由 GotLog 调用 proc_master_log 合并日志。
+    // PGLog 按合并结果调整本地缺失项，对端报告另存于 peer_missing，优化 EC 重选前会撤下该报告。
     recovery_state.handle_event(evt, &rctx);
-    // 日志合并可能已更新本地缺失集合，恢复外层分发标志后再统一写出。
+    // 恢复外层标志，让后续统计发布能判断是否仍可复用事件事务。
     recovery_state.set_dispatching_peering_event(saved_dispatching);
   }
   // write_if_dirty regardless of path above to ensure we capture any work
   // done by OSD::advance_pg().
-  // 即使事件被忽略也收集已有脏项，事务仍须交给 OSD 的上下文分派路径。
+  // 即使事件过期也收集地图推进留下的脏项，PG 未被删除时由 OSD 分派上下文。
   write_if_dirty(rctx.transaction);
 }
 
@@ -2649,7 +2651,7 @@ void PG::find_unfound(epoch_t queued, PeeringCtx &rctx)
     * It may be that our initial locations were bad and we errored
     * out while trying to pull.
     */
-  // 返回假表示本轮未发起新查询，不能据此断定对象永久丢失。
+  // 已有查询在途的分片会被跳过，返回假只表示本轮没有新增查询。
   if (!recovery_state.discover_all_missing(rctx)) {
     string action;
     // 回填受阻时按原排队版本生成回填专用的未找到事件。
@@ -2679,7 +2681,7 @@ void PG::find_unfound(epoch_t queued, PeeringCtx &rctx)
     dout(10) << __func__ << ": no luck, giving up on this pg for now (" << action << ")" << dendl;
   } else {
     dout(10) << __func__ << ": no luck, giving up on this pg for now (queue_recovery)" << dendl;
-    // 已启动新查询就重新调度恢复，位置仍需等待对端回复确认。
+    // FULLLOG 查询已写入上下文，先申请恢复调度，返回 OSD 后才分派查询。
     queue_recovery();
   }
 }
@@ -2911,7 +2913,7 @@ std::pair<ghobject_t, bool> PG::do_delete_work(
       // 最终事务在本函数内移交，随后才能处理删除与合并的竞争。
       osd->store->queue_transaction(ch, std::move(t));
     }
-    // 冲刷集合使相关完成路径释放引用。
+    // flush 只要求先前操作已应用可见，不能据此断定提交回调已释放 PG。
     ch->flush();
 
     // 合并抢先需要此 PG 时，不能按彻底删除结束。

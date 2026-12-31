@@ -255,7 +255,7 @@ public:
   const pg_history_t& get_history() const {
     return info.history;
   }
-  // OSD 据此决定是否需向监视器推进本机存活声明。
+  // 本机 up_thru 落后于当前区间起点时，OSD 据此向监视器请求推进。
   bool get_need_up_thru() const {
     return recovery_state.get_need_up_thru();
   }
@@ -270,13 +270,13 @@ public:
     return !waiting_for_unreadable_object.empty();
   }
 
-  // 按后端的纠删码分片布局判断非主分片属性，与本机当前角色分开。
+  // 只有优化 EC 按布局区分这类分片，不能用本机是否担任 PG 主端来判断。
   bool get_is_nonprimary_shard(const pg_shard_t &shard) const final
   {
     return get_pgbackend()->get_is_nonprimary_shard(shard.shard);
   }
 
-  // 让后端决定巡检是否需要对象的哈希信息。
+  // 旧式 EC 后端需要对象哈希信息，复制和优化 EC 后端均返回假。
   bool get_is_hinfo_required() const final
   {
     return get_pgbackend()->get_is_hinfo_required();
@@ -723,7 +723,7 @@ public:
   // 退出活跃状态时停止本轮代理工作。
   void on_active_exit() override;
 
-  // 返回应由进入清洁状态的事务在提交时执行的回调。
+  // 进入 Clean 时交回提交回调，实际能否清理多余副本由回调复查。
   Context *on_clean() override;
 
   // 激活时接收待裁剪集合并重建投影版本基线。
@@ -826,7 +826,7 @@ public:
    * @param ops_begun returns how many recovery ops the function started
    * @returns true if any useful work was accomplished; false otherwise
    */
-  // 实际启动数由输出参数返回，OSD 用布尔结果决定是否调用 find_unfound。
+  // ops_begun 返回启动数，返回真要求 OSD 调用 find_unfound，即使本轮未启动任何操作。
   virtual bool start_recovery_ops(
     uint64_t max,
     ThreadPool::TPHandle &handle,
@@ -948,7 +948,7 @@ public:
 #endif
   // 为跨线程或异步持有增加引用，标签与释放端配对。
   void get(const char* tag);
-  // 释放最后一份引用会立即析构 PG。
+  // 普通 put 仅在原子减计数得到零时销毁 PG。
   void put(const char* tag);
   // 当前计数只是瞬时读数，不能替代取得强引用。
   int get_num_ref() {
@@ -1064,7 +1064,7 @@ protected:
 
   // 已开始而未结算的恢复工作数，整批扫描也可占用一次。
   int recovery_ops_active;
-  // 等待扫描摘要的分片集合，暂停时清空以拒绝迟到结果。
+  // 等待扫描摘要的分片集合，最后一项移除时归还整批扫描占用，暂停时也只归还一次。
   std::set<pg_shard_t> waiting_on_backfill;
 #ifdef DEBUG_RECOVERY_OIDS
   multiset<hobject_t> recovering_oids;
@@ -1429,7 +1429,7 @@ protected:
   // 按对象保存降级解除后待执行的回调，回调只能假定持有 PG 锁。
   std::map<hobject_t, std::list<Context*>> callbacks_for_degraded_object;
 
-  // 按日志版本聚合重复请求，保留用户版本、返回码和各子操作结果直到提交应答。
+  // 按日志版本暂存重复请求及原结果，提交后应答，原写被重排时这些请求也跟着重排。
   std::map<eversion_t,
       std::list<
 	std::tuple<OpRequestRef, version_t, int,
@@ -1515,11 +1515,11 @@ protected:
     void trim_after_remove(const pg_log_entry_t &entry) override {
       pg->get_pgbackend()->trim_after_remove(entry, t);
     }
-    // 部分写依据前一版本和实际写入分片更新各分片的完整进度。
+    // 部分写可能跳过某些分片，后端用前一版本和本次版本记录跳过的范围。
     void partial_write(pg_info_t *info, eversion_t previous_version,
                        const pg_log_entry_t &entry
       ) override {
-      // 这里修改传入的 PG 信息，接口没有单独提交对象事务。
+      // 非主分片只看到涉及自身的写入，后端在这类分片上跳过进度维护。
       pg->get_pgbackend()->partial_write(info, previous_version, entry);
     }
   };
@@ -1902,7 +1902,7 @@ public:
    recovery_state.force_object_missing(peer, oid, version);
  }
 
- // 结合目标分片和旧式纠删码布局换算对象的磁盘字节数。
+ // 复制后端直接返回逻辑长度，旧式 EC 对齐到块边界，优化 EC 还要区分旧对象和目标分片。
  uint64_t logical_to_ondisk_size(uint64_t logical_size,
                                  shard_id_t shard_id,
                                  bool object_is_legacy_ec) const final {

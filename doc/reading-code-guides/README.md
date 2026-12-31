@@ -91,7 +91,7 @@
 | 0023 | os/bluestore · 文件系统 · BlueFS | 1 | [09 BlueFS、键值存储和空间分配](09-bluefs.md) | [BlueFS.cc](../../src/os/bluestore/BlueFS.cc#L5163) |
 | 0024 | mon · 共识 · Monitor | 1 | [13 Monitor 选举与 Paxos](13-quorum.md) | [Monitor.cc](../../src/mon/Monitor.cc#L5292) |
 | 0025 | rgw · S3 接口 · rgw_rest_s3 | 1 | [24 RGW 协议入口与鉴权](24-gateway.md) | [rgw_rest_s3.cc](../../src/rgw/rgw_rest_s3.cc#L8032) |
-| 0026 | osd · PG | 2 | [10 Peering、日志与恢复](10-peering.md) | [PG.cc](../../src/osd/PG.cc#L2779) |
+| 0026 | osd · PG | 2 | [10 Peering、日志与恢复](10-peering.md) | [PG.cc](../../src/osd/PG.cc#L2781) |
 | 0027 | mds · 锁与能力 · Locker | 2 | [21 MDS 请求、缓存与锁](21-mds.md) | [Locker.cc](../../src/mds/Locker.cc#L289) |
 | 0028 | mds · 迁移与均衡 · Migrator | 2 | [23 目录迁移、快照和隔离](23-migration.md) | [Migrator.cc](../../src/mds/Migrator.cc#L1106) |
 | 0029 | mgr · 服务与会话 · DaemonState、Mgr | 8 | [16 Manager 与集群调节](16-manager.md) | [Mgr.cc](../../src/mgr/Mgr.cc#L370) |
