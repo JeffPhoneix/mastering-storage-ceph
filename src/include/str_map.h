@@ -18,31 +18,44 @@
 #ifndef CEPH_STRMAP_H
 #define CEPH_STRMAP_H
 
+// 默认按逗号、分号和三种空白分隔，保留等号供字段内拆分。
 #define CONST_DELIMS ",;\t\n "
 
 #include <iosfwd>
 #include <map>
 #include <string>
 
+// 将输入分成键值视图，回调若要跨越原串寿命需复制字符。
 template <typename Func>
 void for_each_pair(std::string_view s, const char* delims, Func&& f)
 {
+  // 定位首个非分隔字符，空输入不产生键。
   auto pos = s.find_first_not_of(delims);
+  // 每轮只消费一个非空字段。
   while (pos != s.npos) {
+    // 缩短视图而不修改原始字符串。
     s.remove_prefix(pos); // trim delims from the front
+    // 找到字段边界，末项可以没有尾部分隔符。
     auto end = s.find_first_of(delims);
+    // 将等号搜索限制在当前字段内。
     auto kv = s.substr(0, end);
+    // 只用第一个等号切分，后续等号属于值。
     if (auto equal = kv.find('='); equal != kv.npos) {
+      // 等号位于首尾时允许键或值为空。
       f(kv.substr(0, equal), kv.substr(equal + 1));
     } else {
+      // 没有等号时将整个字段视作键，并提供空值。
       f(kv.substr(0, equal), std::string_view());
     }
+    // 跳过字段间连续的分隔字符，找不到下一项就结束。
     pos = s.find_first_not_of(delims, end);
   }
 }
 
+// 解析结果拥有键和值的字符串，同一键只保留一个条目。
 using str_map_t = std::map<std::string,std::string>;
 
+// 仅在 JSON 语法解析失败且允许回退时按空白拆分，合法的非对象返回负的无效参数错误。
 /**
  * Parse **str** and set **str_map** with the key/value pairs read
  * from it. The format of **str** is either a well formed JSON object
@@ -71,6 +84,7 @@ int get_json_str_map(
     str_map_t* str_map,
     bool fallback_to_plain = true);
 
+// 普通文本用插入方式合并到已有表，重复键保留先前的值。
 /**
  * Parse **str** and set **str_map** with the key/value pairs read from
  * it.  The format of **str** is a number of custom key[=value] pairs in
@@ -115,10 +129,12 @@ int get_str_map(
     const char *delims = CONST_DELIMS);
 
 // an alternate form (as we never fail):
+// 从空表开始按指定分隔集解析，返回拥有字符串的结果。
 str_map_t get_str_map(
     const std::string& str,
     const char* delim = CONST_DELIMS);
 
+// 命中空值时返回键名，只有缺键时才使用可选默认值。
 /**
  * Returns the value of **key** in **str_map** if available.
  *
@@ -136,6 +152,7 @@ std::string get_str_map_value(
     const std::string &key,
     const std::string *def_val = nullptr);
 
+// 主键存在即返回其值，即便为空也不再查备用键。
 /**
  * Returns the value of **key** in **str_map** if available.
  *
@@ -157,6 +174,7 @@ std::string get_str_map_key(
     const std::string &key,
     const std::string *fallback_key = nullptr);
 
+// 仅当解析后全表只有一个空值条目，才把原键名改作默认键的值。
 // This function's only purpose is to check whether a given map has only
 // ONE key with an empty value (which would mean that 'get_str_map()' read
 // a map in the form of 'VALUE', without any KEY/VALUE pairs) and, in such
@@ -169,10 +187,12 @@ int get_conf_str_map_helper(
     str_map_t* str_map,
     const std::string &default_key);
 
+// 仅接受单条配置，值为空取键名，否则取值，此重载不检查默认键名。
 std::string get_value_via_strmap(
   const std::string& conf_string,
   std::string_view default_key);
 
+// 单条配置为空值或命中指定键时返回键名，非空值仅在随后命中默认键时返回。
 std::string get_value_via_strmap(
   const std::string& conf_string,
   const std::string& key,
