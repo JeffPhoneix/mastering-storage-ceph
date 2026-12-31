@@ -21,6 +21,7 @@
 
 // -----------------------------------------------------------------------------
 
+// 加载器在初始化前比对 Ceph 构建版本，版本不一致时以 -EXDEV 拒绝加载。
 const char *__ceph_plugin_version()
 {
   return CEPH_GIT_NICE_VER;
@@ -28,11 +29,14 @@ const char *__ceph_plugin_version()
 
 // -----------------------------------------------------------------------------
 
+// 动态加载入口只注册工厂，压缩器留到首次调用 factory 时创建。
 int __ceph_plugin_init(CephContext *cct,
                        const std::string& type,
                        const std::string& name)
 {
+  // 加载器已持有当前上下文的注册表锁，add 要求调用方持锁。
   auto instance = cct->get_plugin_registry();
 
+  // 加载器会按同一类型和名称回查插件，键已存在时原样返回 -EEXIST。
   return instance->add(type, name, new CompressionPluginSnappy(cct));
 }
