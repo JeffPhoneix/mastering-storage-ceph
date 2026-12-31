@@ -82,7 +82,7 @@ public:
   void on_change() override;
   // 清空推送与拉取两侧进度，并释放它们持有的对象锁。
   void clear_recovery_state() override;
-  // 按对象撤销恢复，其他对象的批次进度不受影响。
+  // 撤销该对象的拉取和各目标推送记录，已交给消息层的块仍可能到达。
   void cancel_recovery_op(const hobject_t &soid) override;
 
   // 副本的可恢复性只要求候选集合中还存在一份数据。
@@ -267,7 +267,7 @@ public:
   // push
   // 同一对象发往不同目标时，各自持有独立的推送状态。
   struct push_info_t {
-    // 已构造块的结束位置，等目标确认后才从这里继续。
+    // 保存已构造块的结束位置，剩余目标中按键排序的首项还替整组记录续读错误。
     ObjectRecoveryProgress recovery_progress;
     // 保存目标版本、传输范围及可由目标本地克隆的范围。
     ObjectRecoveryInfo recovery_info;
@@ -317,7 +317,7 @@ public:
     bool cache_dont_need;
     // 保护本地复用的克隆源，重算区间前释放旧锁。
     ObcLockManager lock_manager;
-    // 跨区拉取发出时计时，零值表示没有待统计的起点。
+    // send_pulls 发出跨区请求时记时，收到非空可用数据后清零，续拉不重置起点。
     utime_t cross_zone_pull_dispatch_time;
 
     void dump(ceph::Formatter *f) const {
@@ -333,7 +333,7 @@ public:
       }
     }
 
-    // 数据游标到达所需区间末尾且 OMAP 已齐才返回真。
+    // 按当前复制范围的末端和 OMAP 进度判定，不直接采用发送方的 data_complete。
     bool is_complete() const {
       return recovery_progress.is_complete(recovery_info);
     }
@@ -495,7 +495,7 @@ public:
     ceph_tid_t tid;
     // 每个待提交分片占一项，包含主端本机和参与恢复、回填的目标。
     std::set<pg_shard_t> waiting_for_commit;
-    // 最后一项移除时完成一次，PG 变化时直接销毁并置空。
+    // 持有上层总回调，集齐时由 complete 消费，取消时直接删除，两条路径都要置空。
     Context *on_commit;
     // 保留原请求用于存储排队和跟踪，内部写入可没有客户端请求。
     OpRequestRef op;
@@ -515,7 +515,7 @@ public:
 	tid(tid), on_commit(on_commit),
 	op(op), v(v) {}
   };
-  // 按复制事务号持有在途记录，本地提交回调也独立保留引用。
+  // 在 PG 锁下按事务号归集确认，本地提交回调另持引用，移除表项不会使其悬空。
   std::map<ceph_tid_t, ceph::ref_t<InProgressOp>> in_progress_ops;
 
   // 空闲计时到期时把最新提交位置发给其他服务分片。
@@ -574,7 +574,7 @@ public:
     cb();
   }
 
-  // 接管事务和日志，只有本机及所有参与分片都提交后才完成总回调。
+  // 接管事务、日志和总回调，返回时本地已排队，集齐各分片的提交后才通知上层。
   void submit_transaction(
     const hobject_t &hoid,
     const object_stat_sum_t &delta_stats,
@@ -639,7 +639,7 @@ private:
     int ackerosd;
     // 处理本次日志前保存的完整版本，用作提交回包中的落盘进度。
     eversion_t last_complete;
-    // 接收处理开始时的本地映射版本，零表示尚未填入。
+    // 记录接收时的本地映射版本，提交回调是否过期由 bless_context 自己保存的版本判定。
     epoch_t epoch_started;
 
     // opt 承接主端对象事务，localt 保存本地日志及额外清理操作。
@@ -653,7 +653,7 @@ private:
         localt(features) {
     }
   };
-  // 接收路径与存储提交回调共享修改状态。
+  // 接收路径退出后，提交回调仍通过共享引用保留原请求和处理日志前的完整版本。
   typedef std::shared_ptr<RepModify> RepModifyRef;
 
   // 将副本存储层的提交通知转入回包流程。

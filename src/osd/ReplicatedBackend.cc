@@ -86,7 +86,7 @@ class PG_RecoveryQueueAsync : public Context {
   PGBackend::Listener *pg;
   // 入队前独占续作，若包装对象提前销毁也能回收它。
   unique_ptr<GenContext<ThreadPool::TPHandle&>> c;
-  // 调度代价按已恢复字节估算，调用处至少取一。
+  // 调用方按已恢复字节估算代价，最少记一，mClock 直接使用此值。
   uint64_t cost;
   public:
   // 接收已包装的续作和本批估算值。
@@ -111,7 +111,7 @@ struct ReplicatedBackend::C_OSD_RepModifyCommit : public Context {
   // 与接收路径共享本次副本修改的状态。
   C_OSD_RepModifyCommit(ReplicatedBackend *pg, RepModifyRef r)
     : pg(pg), rm(r) {}
-  // 这里不按回调参数分支，直接进入副本提交收尾。
+  // 外层在 PG 锁下检查重置记录，过期时连同 rm 引用一起销毁此回调。
   void finish(int r) override {
     // 只有走到此处才构造普通复制写的 ONDISK 回复。
     pg->repop_commit(rm);
@@ -368,7 +368,7 @@ void ReplicatedBackend::cancel_recovery_op(const hobject_t &soid)
 void ReplicatedBackend::on_change()
 {
   dout(10) << __func__ << dendl;
-  // 遍历尚未集齐提交的事务，销毁回调而不通知成功。
+  // 上层已中止旧 RepGather 并按主端身份决定是否重新排队，这里只销毁总回调。
   for (auto& op : in_progress_ops) {
     delete op.second->on_commit;
     // 存储回调仍可能持有操作引用，空指针标记这笔操作已取消。
@@ -534,12 +534,12 @@ void generate_transaction(
 	}
       }
 
-      // 重建同名对象时先移除旧内容，再执行初始化。
+      // 纯删除和删后重建都先移除旧对象，只有后者还会执行初始化。
       if (op.delete_first) {
 	t->remove(coll, goid);
       }
 
-      // 按初始化类型选择创建、克隆或改名，无初始化时保留原对象。
+      // 无初始化操作时跳过创建，刚刚删除的对象也不会被重新创建。
       match(
 	op.init_type,
 	[&](const PGTransaction::ObjectOperation::Init::None &) {
@@ -793,7 +793,7 @@ void ReplicatedBackend::submit_transaction(
       deleted.insert(hoid);
     }
   }
-  // 用本次版本关联可能发生的迁移水位变化。
+  // 若删掉水位对象，PG 按本次版本保留旧水位，等全部提交后再唤醒等待者。
   std::optional<hobject_t> migration_watermark =
     parent->consider_updating_migration_watermark(deleted, at_version);
   // 生成可重复编码的对象事务，并补齐待复制的日志条目。
@@ -823,7 +823,7 @@ void ReplicatedBackend::submit_transaction(
   InProgressOp &op = *insert_res.first->second;
 
 
-  // 等待集合包含主端自身及本轮参与恢复或回填的分片。
+  // 主端和各参与分片各占一项，即使某个回填目标只收到空对象事务也要等它确认。
   op.waiting_for_commit.insert(
     parent->get_acting_recovery_backfill_shards().begin(),
     parent->get_acting_recovery_backfill_shards().end());
@@ -874,7 +874,7 @@ void ReplicatedBackend::submit_transaction(
 
   // 交给本地存储队列，远端确认和本地提交没有固定的到达顺序。
   parent->queue_transactions(tls, op.op);
-  // 非零版本入队后就通知 PG 已应用，此处尚未集齐落盘确认。
+  // 非零版本入队后推进本地已应用位置，返回上层的首次 eval_repop 仍须检查 all_committed。
   if (at_version != eversion_t()) {
     parent->op_applied(at_version);
   }
@@ -952,7 +952,7 @@ void ReplicatedBackend::do_repop_reply(OpRequestRef op)
     if (r->ack_type & CEPH_OSD_FLAG_ONDISK) {
       // 事务仍在表中时重复的落盘确认会触发断言。
       ceph_assert(ip_op.waiting_for_commit.count(from));
-      // 移除本次确认的来源，保留本机和其他未提交分片。
+      // 只移除回包分片，本机若已先提交，此时可能直接清空集合。
       ip_op.waiting_for_commit.erase(from);
       if (ip_op.op) {
 	ip_op.op->mark_event("sub_op_commit_rec");
@@ -1378,7 +1378,7 @@ void ReplicatedBackend::_do_pull_response(OpRequestRef op)
 	this,
 	m->get_priority(),
 	std::move(to_continue));
-    // 事务完成后只把任务排入恢复队列，执行前还要校验 PG 是否已重置。
+    // 完成通知只负责排队，恢复线程若发现 PG 已重置就销毁续作，不再查 pulling。
     t.register_on_complete(
       new PG_RecoveryQueueAsync(
 	get_parent(),
@@ -1484,7 +1484,7 @@ Message * ReplicatedBackend::generate_subop(
     tid, at_version);
 
   // ship resulting transaction, log entries, and pg_stats
-  // 超出回填边界或异步恢复目标仍缺此对象时，只发送空对象事务。
+  // 本池对象同时越过主端已启动和目标已完成的回填位置，或异步恢复目标仍缺该对象时，省去对象操作。
   if (!parent->should_send_op(peer, soid)) {
     ObjectStore::Transaction t;
     // 对端仍要解码事务并写 PG 日志，所以空事务也要编码。
@@ -1695,7 +1695,7 @@ void ReplicatedBackend::do_repop(OpRequestRef op)
   bool async = false;
   // 用本地缺失表判断这次日志是否还要推进待恢复版本。
   pg_missing_tracker_t pmissing = get_parent()->get_local_missing();
-  // 本地对象仍缺失时启用异步恢复记账。
+  // 是否推进缺失记录由本地缺失表决定，不能仅凭收到空事务就认定为异步恢复。
   if (pmissing.is_missing(soid)) {
     async = true;
     dout(30) << __func__ << " is_missing " << pmissing.is_missing(soid) << dendl;
@@ -1720,13 +1720,13 @@ void ReplicatedBackend::do_repop(OpRequestRef op)
     rm->localt,
     async);
 
-  // 提交回调挂在对象事务上，异步回调取 PG 锁后会过滤已重置的区间。
+  // 即使 opt 为空也要挂提交回调，存储层会汇集同一批次中两个事务的回调。
   rm->opt.register_on_commit(
     parent->bless_context(
       new C_OSD_RepModifyCommit(this, rm)));
   vector<ObjectStore::Transaction> tls;
   tls.reserve(2);
-  // 批次内本地元数据事务在前，收到的对象事务在后。
+  // 先移出本地元数据事务，再移出带回调的对象事务，回调持有的 rm 仍保留原请求。
   tls.push_back(std::move(rm->localt));
   tls.push_back(std::move(rm->opt));
   // 两者一起入队，此时还没有发送 ONDISK。
@@ -1750,7 +1750,7 @@ void ReplicatedBackend::repop_commit(RepModifyRef rm)
   dout(10) << __func__ << " on op " << *m
 	   << ", sending commit to osd." << rm->ackerosd
 	   << dendl;
-  // 此路径要求接收确认的原发送端仍在线。
+  // 断言当前映射仍将原发送端标为 up，这不保证网络可达。
   ceph_assert(get_osdmap()->is_up(rm->ackerosd));
 
   // 使用接收请求时保存的完整进度，避免把之后的内存进度提前算作落盘。
@@ -1845,7 +1845,7 @@ void ReplicatedBackend::calc_head_subsets(
 
   // 只克隆确实需要修复的区间，避免覆盖其余内容。
   cloning.intersection_of(data_subset);
-  // 没有交集就保留原传输计划。
+  // 没有交集就保留原传输计划，已取得的候选锁仍留在 manager 中。
   if (cloning.empty()) {
     dout(10) << "skipping clone, nothing needs to clone" << dendl;
     return;
@@ -1969,7 +1969,7 @@ void ReplicatedBackend::calc_clone_subsets(
 
 
   // what's left for us to push?
-  // 只向数据源索取无法从本地克隆取得的部分。
+  // 推送和拉取共用这份计划，接收端能从快照补齐的区间无需传输。
   data_subset.subtract(cloning);
 
   dout(10) << "calc_clone_subsets " << soid
@@ -2249,7 +2249,7 @@ int ReplicatedBackend::prep_push(
   // 按目标端已有内容判断能否增量恢复。
   push_info.recovery_info.object_exist = missing_iter->second.clean_regions.object_is_exist();
   push_info.recovery_progress.omap_complete = !missing_iter->second.clean_regions.omap_is_dirty();
-  // 将读锁保留到目标收尾或取消，防止跨块期间复用源被修改。
+  // 先把克隆源读锁移入目标记录，正常推送在末块确认后才解锁。
   push_info.lock_manager = std::move(lock_manager);
 
   ObjectRecoveryProgress new_progress;
@@ -2596,7 +2596,7 @@ bool ReplicatedBackend::handle_pull_response(
   uint64_t z_length = pop.after_progress.data_recovered_to - pop.before_progress.data_recovered_to;
   if (z_length)
     data_zeros.insert(z_offset, z_length);
-  // 数据游标覆盖所需末端且 OMAP 已齐才算拉取完成。
+  // 拉取按重算后的范围检查游标和 OMAP，复制范围为空时只需等 OMAP 齐全。
   bool complete = pull_info.is_complete();
   // 本块开始前仍需恢复 OMAP 时，首块覆盖原对象要清掉旧键。
   bool clear_omap = !pop.before_progress.omap_complete;
@@ -2697,7 +2697,7 @@ void ReplicatedBackend::handle_push(
 		   pop.omap_entries,
 		   t);
 
-  // 中间块只写数据，末块才通知 PG 该对象本地恢复完成。
+  // 中间块也可携带 OMAP，只有末块才把本地恢复回调登记到事务中。
   if (complete) {
     // 仅修复请求计入已修复对象数。
     if (is_repair) {
@@ -2953,7 +2953,7 @@ int ReplicatedBackend::build_push_op(const ObjectRecoveryInfo &recovery_info,
         copy_subset.intersection_of(fiemap_included);
       } else {
         // intersection of copy_subset and empty interval_set would be empty anyway
-        // 查询失败在这里按空区间继续，没有直接把错误返回给调用方。
+        // 查询失败按无实数据推进游标，若该块成功发出，接收端会把跨过的待复制区间当作空洞。
         copy_subset.clear();
       }
 
@@ -3095,7 +3095,7 @@ bool ReplicatedBackend::handle_push_reply(
 	       << push_info->recovery_progress.data_recovered_to
 	       << " of " << push_info->recovery_info.copy_subset << dendl;
       ObjectRecoveryProgress new_progress;
-      // 使用上次已发送块的结束位置构造续块。
+      // 从已确认块的末尾续读，续块用默认的读后丢弃提示，不沿用首块的多目标策略。
       int r = build_push_op(
 	push_info->recovery_info,
 	push_info->recovery_progress, &new_progress, reply,
@@ -3259,7 +3259,7 @@ void ReplicatedBackend::_failed_pull(pg_shard_t from, const hobject_t &soid)
     soid,
     it->second.recovery_info.version);
 
-  // 撤销来源索引和读锁，后续恢复需重新选择数据源。
+  // 清掉来源索引并解锁，本次不直接重发，后续能否再拉取取决于 PG 还能否找到来源。
   clear_pull(it);
 }
 
@@ -3317,7 +3317,7 @@ int ReplicatedBackend::start_pushes(
   }
 
   // If more than 1 read will occur ignore possible request to not cache
-  // 仅单目标时采用读后丢弃提示，多目标保留缓存以供重复读取。
+  // 单目标首块沿用批次的缓存提示，多目标首块不建议丢弃缓存，便于重复读取。
   bool cache = shards.size() == 1 ? h->cache_dont_need : false;
 
   // 每个目标按自己的缺失情况选择实际传输区间。

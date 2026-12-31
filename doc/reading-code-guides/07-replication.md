@@ -55,7 +55,7 @@ parent->queue_transactions(tls, op.op);
 if (r->ack_type & CEPH_OSD_FLAG_ONDISK) {
   // 事务仍在表中时重复的落盘确认会触发断言。
   ceph_assert(ip_op.waiting_for_commit.count(from));
-  // 移除本次确认的来源，保留本机和其他未提交分片。
+  // 只移除回包分片，本机若已先提交，此时可能直接清空集合。
   ip_op.waiting_for_commit.erase(from);
 ```
 
