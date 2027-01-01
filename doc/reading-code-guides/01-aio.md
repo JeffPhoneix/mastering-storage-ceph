@@ -2,11 +2,17 @@
 
 上一篇 [回到总图](README.md)　·　[目录](README.md)　·　下一篇 [02 Objecter 路由、重发与响应](02-objecter.md)
 
+[交接依据](architecture.md#arrows)　/　[R RADOS 客户端 详图](images/role-R.svg)　/　[R1 提交接口](architecture.md#layer-r1)　｜　相关角色　[经典 OSD](architecture.md#role-o)
+
+[![Ceph 系统定位 · RADOS 客户端](images/loc-01.svg)](images/loc-01.svg)
+
 假设对普通复制池里的对象 ledger 发起一次异步覆盖，从偏移 8192 开始写 4096 字节。对象坐标是 [8192, 12288)。这里没有文件条带、块设备镜像或 S3 网关，传入的是对象名和对象内偏移。先把问题分成两次返回。调用者能否交出请求？这笔请求最终是否成功？
 
-![RADOS 客户端提交与异步完成](images/aio.svg)
+[![R1 提交接口 · 队首是否已经越过 7](images/aio.svg)](images/aio.svg)
 
-图中从 01「对象名和字节区间」读到 06「唤醒等待者」。受理、对象操作完成和应用收到通知，是三个可以分开观察的时刻。
+先记录等待开始时的写序号，再沿队首移动。判断依据是这个序号之前的写是否全部退出，后来加入的写不能无限延长当前等待。
+
+从[长度检查和负载封装](../../src/librados/librados_c.cc#L3088)进入。关键判断见[按进入时的序号划定等待范围](../../src/librados/IoCtxImpl.cc#L477)。受理、对象操作完成和应用收到通知，是三个可以分开观察的时刻。
 
 ## 哪些错误会在入队前发现？
 
@@ -118,6 +124,10 @@ case RECALC_OP_TARGET_POOL_EIO:
 
 A 随后退出，队头变为 7，大于捕获的 6，即使 C 没有完成也可以结束等待。这里只判断先前写入是否离开在途列表。要知道某次写的业务错误，仍然需要读取各自的完成结果。
 
+**换一个条件推演**　在 flush 释放锁等待后再插入第 8 笔。只要旧前缀退完，第 8 笔仍挂着也不妨碍这次等待结束。返回到应用时，还应从各自的完成对象读取每笔结果。
+
+对照[写回返回值并发出通知](../../src/librados/IoCtxImpl.cc#L2689)，再回到[R1 提交接口](architecture.md#layer-r1)。
+
 ## 谁把等待者叫醒？
 
 **[写回返回值并发出通知 · IoCtxImpl.cc L2689–2697](../../src/librados/IoCtxImpl.cc#L2689)**
@@ -190,8 +200,22 @@ if (r == 0 && c->blp && c->blp->length() > 0) {
 
 ## 顺着源码复盘
 
-[长度检查和负载封装](../../src/librados/librados_c.cc#L3088) → [写入登记、提交和立即返回](../../src/librados/IoCtxImpl.cc#L1299) → [有完成处理时，池错误可直接交还给调用者](../../src/osdc/Objecter.cc#L4017) → [在同一把锁下分配序号并登记](../../src/librados/IoCtxImpl.cc#L392) → [按进入时的序号划定等待范围](../../src/librados/IoCtxImpl.cc#L477) → [写回返回值并发出通知](../../src/librados/IoCtxImpl.cc#L2689) → [记录接收地址，同时建立借用外部内存的缓冲视图](../../src/librados/IoCtxImpl.cc#L1131) → [区分直接填充、需要拷贝与无法交付](../../src/librados/IoCtxImpl.cc#L2700)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [长度检查和负载封装](../../src/librados/librados_c.cc#L3088)
+- [写入登记、提交和立即返回](../../src/librados/IoCtxImpl.cc#L1299)
+- [有完成处理时，池错误可直接交还给调用者](../../src/osdc/Objecter.cc#L4017)
+- [在同一把锁下分配序号并登记](../../src/librados/IoCtxImpl.cc#L392)
+- [按进入时的序号划定等待范围](../../src/librados/IoCtxImpl.cc#L477)
+- [写回返回值并发出通知](../../src/librados/IoCtxImpl.cc#L2689)
+- [记录接收地址，同时建立借用外部内存的缓冲视图](../../src/librados/IoCtxImpl.cc#L1131)
+- [区分直接填充、需要拷贝与无法交付](../../src/librados/IoCtxImpl.cc#L2700)
+
+</details>
 
 假设 A 返回了错误，B 成功，C 仍未结束。flush 可以返回吗？可以，只要前两次写的登记已撤下。要找 A 的结果，用 A 的完成对象，继续沿下一章的 tid 查找响应。
+
+**关联阅读**　[02　同一笔写换了目标，迟到的回复还算数吗？](02-objecter.md)　·　[回到 RADOS 客户端](architecture.md#role-r)
 
 上一篇 [回到总图](README.md)　·　[目录](README.md)　·　下一篇 [02 Objecter 路由、重发与响应](02-objecter.md)

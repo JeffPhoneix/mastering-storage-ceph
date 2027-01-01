@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 310" width="1060" height="310" role="img"><title>谁保留尚欠提交的分片集合？</title><desc>每个在途事务保留待提交成员的值集合和完成回调指针。外层后端用事务号查表。回调被消费后清空指针并撤销索引，下一份迟到回复要重新查找事务。</desc><style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei",sans-serif}</style><defs>
+<marker id="tip0" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#006c66"/></marker>
+<marker id="tip1" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#6245a5"/></marker>
+<marker id="tip2" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#355673"/></marker>
+<marker id="tip3" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#bd303d"/></marker>
+</defs>
+<rect x="0" y="0" width="1060" height="310" rx="0" fill="#f7fafc" stroke="none" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="30" y="34" font-size="21.0" fill="#102d48" font-weight="700" text-anchor="start" data-max="1000">Ceph   /   经典 OSD   /   O3    谁保留尚欠提交的分片集合？</text>
+<rect x="275" y="55" width="510" height="58" rx="9" fill="white" stroke="#006c66" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="530" y="92" font-size="21.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="484">ReplicatedBackend::InProgressOp</text>
+<rect x="222.0" y="222" width="296" height="64" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="370.0" y="263" font-size="19.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="272">pg_shard_t</text>
+<line x1="432.4" y1="113" x2="370.0" y2="222" stroke="#006c66" stroke-width="2.2"/>
+<path transform="translate(432.4 113) rotate(119.79014755615003)" fill="#006c66" d="M0 0L11 -6L22 0L11 6Z"/>
+<text x="374.2" y="174" font-size="16.0" fill="#355673" font-weight="700" text-anchor="end" data-max="209">waiting_for_commit</text>
+<rect x="542.0" y="222" width="296" height="64" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="690.0" y="263" font-size="19.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="272">Context</text>
+<line x1="627.6" y1="113" x2="690.0" y2="222" stroke="#355673" stroke-width="2.2" marker-end="url(#tip2)" />
+<text x="685.8" y="174" font-size="16.0" fill="#355673" font-weight="700" text-anchor="start" data-max="209">on_commit</text>
+</svg>

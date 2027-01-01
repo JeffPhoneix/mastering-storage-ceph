@@ -1,60 +1,37 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="601" viewBox="0 0 1120 601" role="img" aria-labelledby="name"><title id="name">30   公共缓冲、编码与并发</title>
-<style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei","PingFang SC",sans-serif}</style>
-<defs><marker id="d" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#006d69"/></marker></defs>
-<defs><marker id="c" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#2458a3"/></marker></defs>
-<defs><marker id="r" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#a74e12"/></marker></defs>
-<rect x="0" y="0" width="1120" height="601" rx="0" fill="#f3f7fa"/>
-<text x="32" y="46" font-size="25" fill="#102e43" text-anchor="start" font-weight="700">30   公共缓冲、编码与并发</text>
-<path d="M762 37 L801 37" stroke="#006d69" stroke-width="3" marker-end="url(#d)"/>
-<text x="810" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">数据</text>
-<path d="M876 37 L915 37" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
-<text x="924" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">控制</text>
-<path d="M990 37 L1029 37" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
-<text x="1038" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">结果</text>
-<rect x="28" y="72" width="172" height="40" rx="6" fill="#102e43"/>
-<text x="114" y="99" font-size="17" fill="#ffffff" text-anchor="middle" font-weight="500">应用与网关</text>
-<rect x="206" y="72" width="172" height="40" rx="6" fill="#102e43"/>
-<text x="292" y="99" font-size="17" fill="#ffffff" text-anchor="middle" font-weight="500">定位与传输</text>
-<rect x="384" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="470" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">集群控制</text>
-<rect x="562" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="648" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">分片与复制</text>
-<rect x="740" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="826" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">存储引擎</text>
-<rect x="918" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="1004" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">恢复与后台</text>
-<rect x="31.0" y="134" width="260" height="46" rx="8" fill="#d7eeea"/>
-<text x="161.0" y="164" font-size="18" fill="#006d69" text-anchor="middle" font-weight="700">调用者</text>
-<rect x="160.0" y="180" width="2" height="346" rx="0" fill="#bdd0de"/>
-<rect x="297.0" y="134" width="260" height="46" rx="8" fill="#d7eeea"/>
-<text x="427.0" y="164" font-size="18" fill="#006d69" text-anchor="middle" font-weight="700">目标链表</text>
-<rect x="426.0" y="180" width="2" height="346" rx="0" fill="#bdd0de"/>
-<rect x="563.0" y="134" width="260" height="46" rx="8" fill="#d7eeea"/>
-<text x="693.0" y="164" font-size="18" fill="#006d69" text-anchor="middle" font-weight="700">源链表</text>
-<rect x="692.0" y="180" width="2" height="346" rx="0" fill="#bdd0de"/>
-<rect x="829.0" y="134" width="260" height="46" rx="8" fill="#d7eeea"/>
-<text x="959.0" y="164" font-size="18" fill="#006d69" text-anchor="middle" font-weight="700">底层存储</text>
-<rect x="958.0" y="180" width="2" height="346" rx="0" fill="#bdd0de"/>
-<path d="M161.0 240 L427.0 240" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
-<rect x="156.0" y="235" width="10" height="10" rx="5" fill="#2458a3"/>
-<rect x="164.0" y="206" width="260.0" height="30" rx="0" fill="#f3f7fa"/>
-<text x="294.0" y="229" font-size="17" fill="#2458a3" text-anchor="middle" font-weight="600">01   请求截取区间</text>
-<path d="M427.0 302 L693.0 302" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
-<rect x="422.0" y="297" width="10" height="10" rx="5" fill="#2458a3"/>
-<rect x="430.0" y="268" width="260.0" height="30" rx="0" fill="#f3f7fa"/>
-<text x="560.0" y="291" font-size="17" fill="#2458a3" text-anchor="middle" font-weight="600">02   定位首个区间</text>
-<path d="M693.0 364 L427.0 364" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
-<rect x="688.0" y="359" width="10" height="10" rx="5" fill="#a74e12"/>
-<rect x="430.0" y="330" width="260.0" height="30" rx="0" fill="#f3f7fa"/>
-<text x="560.0" y="353" font-size="17" fill="#a74e12" text-anchor="middle" font-weight="600">03   提供节点与偏移</text>
-<path d="M427.0 426 L959.0 426" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
-<rect x="422.0" y="421" width="10" height="10" rx="5" fill="#2458a3"/>
-<rect x="430.0" y="392" width="526.0" height="30" rx="0" fill="#f3f7fa"/>
-<text x="693.0" y="415" font-size="17" fill="#2458a3" text-anchor="middle" font-weight="600">04   持有底层引用</text>
-<path d="M427.0 488 L161.0 488" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
-<rect x="422.0" y="483" width="10" height="10" rx="5" fill="#a74e12"/>
-<rect x="164.0" y="454" width="260.0" height="30" rx="0" fill="#f3f7fa"/>
-<text x="294.0" y="477" font-size="17" fill="#a74e12" text-anchor="middle" font-weight="600">05   返回切片视图</text>
-<rect x="28" y="524" width="1064" height="52" rx="8" fill="#102e43"/>
-<text x="52" y="557" font-size="18" fill="white" text-anchor="start" font-weight="500">按节点重新计算偏移和长度，同时跟踪底层字节的引用关系。</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 574" width="1060" height="574" role="img"><title>30　拼接两个缓冲链，再截取中间一段，会复制多少数据？</title><desc>如果第二段错误地沿用偏移 3，会平白丢掉三个字节。切片只改变节点视图，底层引用仍要存活。把节点数、视图长度和实际载荷复制量分三栏记录。</desc><style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei",sans-serif}</style><defs>
+<marker id="tip0" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#006c66"/></marker>
+<marker id="tip1" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#6245a5"/></marker>
+<marker id="tip2" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#355673"/></marker>
+<marker id="tip3" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#bd303d"/></marker>
+</defs>
+<rect x="0" y="0" width="1060" height="574" rx="0" fill="#f7fafc" stroke="none" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="26" y="36" font-size="21.0" fill="#102d48" font-weight="700" text-anchor="start" data-max="810">Ceph   /   数据面 · 可选代理与共享设施   /   U  Buffer</text>
+<text x="1030" y="36" font-size="17.9" fill="#bd303d" font-weight="700" text-anchor="end" data-max="180">第 30 章   ·   U1</text>
+<rect x="20" y="56" width="1020" height="502" rx="12" fill="white" stroke="#355673" stroke-width="1.3" stroke-dasharray="6 5"/>
+<g id="U1">
+<rect x="37" y="73" width="986" height="48" rx="7" fill="#fff4f2" stroke="#bd303d" stroke-width="2.6" stroke-dasharray="7 4"/>
+<text x="54" y="104" font-size="18.0" fill="#bd303d" font-weight="700" text-anchor="start" data-max="190">U1    缓冲链</text>
+<rect x="249.0" y="79" width="753.0" height="36" rx="6" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="625.5" y="104" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="749.0">buffer::list</text>
+</g>
+<g id="U2">
+<rect x="37" y="130" width="986" height="48" rx="7" fill="#f1f6fb" stroke="#638197" stroke-width="1.5" stroke-dasharray="7 4"/>
+<text x="54" y="161" font-size="18.0" fill="#355673" font-weight="700" text-anchor="start" data-max="190">U2    载荷视图</text>
+<rect x="249.0" y="136" width="753.0" height="36" rx="6" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="625.5" y="161" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="749.0">buffer::ptr</text>
+</g>
+<text x="530" y="226" font-size="21.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="940">源链三个节点分别长 4、6、3 字节</text>
+<line x1="530" y1="237" x2="530" y2="269" stroke="#355673" stroke-width="2.2" marker-end="url(#tip2)" />
+<text x="545" y="259" font-size="16.0" fill="#355673" font-weight="700" text-anchor="start" data-max="427">检查 curbuf</text>
+<rect x="140" y="270" width="780" height="84" rx="9" fill="#fff5f2" stroke="#bd303d" stroke-width="2.4" stroke-dasharray="none"/>
+<text x="530" y="301" font-size="17.0" fill="#bd303d" font-weight="700" text-anchor="middle" data-max="745">U1   /   buffer.cc   L2032   ·   取到当前节点末尾后将偏移归零</text>
+<text x="530" y="337" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="745">从首段偏移 3 截取 8 字节，如何分配？</text>
+<line x1="390" y1="354" x2="285" y2="432" stroke="#006c66" stroke-width="2.2" marker-end="url(#tip0)" />
+<text x="245" y="385" font-size="17.0" fill="#006c66" font-weight="700" text-anchor="end" data-max="190">第一次取片</text>
+<rect x="55" y="433" width="460" height="62" rx="9" fill="#e9f6f3" stroke="#006c66" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="285" y="472" font-size="20.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="436">首段取 1，下一段偏移归零</text>
+<line x1="515" y1="463" x2="545" y2="463" stroke="#006c66" stroke-width="2.2" marker-end="url(#tip0)" />
+<text x="530" y="420" font-size="17.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="190">随后两次</text>
+<rect x="545" y="433" width="460" height="62" rx="9" fill="#e9f6f3" stroke="#006c66" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="775" y="472" font-size="20.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="436">再取 6 和 1，保留底层引用</text>
 </svg>

@@ -2,11 +2,17 @@
 
 上一篇 [07 副本提交与回包](07-replication.md)　·　[目录](README.md)　·　下一篇 [09 BlueFS、键值存储和空间分配](09-bluefs.md)
 
+[交接依据](architecture.md#arrows)　/　[L BlueStore 详图](images/role-L.svg)　/　[L1 本地提交](architecture.md#layer-l1)　｜　相关角色　[经典 OSD](architecture.md#role-o)
+
+[![Ceph 系统定位 · BlueStore](images/loc-08.svg)](images/loc-08.svg)
+
 将第 7 章的 A 放大。只讨论经典 OSD 采用 BlueStore 且没有开启跳过 KV 提交的调试选项。4096 字节是用户请求长度，不能据此判定实际设备操作次数、分配长度或是否采用延迟写。
 
-![对象事务与 BlueStore](images/bluestore.svg)
+[![L1 本地提交 · 集合是否配置了提交队列](images/bluestore.svg)](images/bluestore.svg)
 
-图中从 01「交入对象事务」读到 05「执行本地通知」。延迟记录可以伴随元数据先提交。回调入队和实际运行仍有间隔。
+从 KV_DONE 向上追一次通知。先分清回调被放到哪个队列，再查回调执行后谁修改 PG 等待状态。排队和执行之间存在时间差。
+
+从[分离应用与提交处理](../../src/os/bluestore/BlueStore.cc#L13122)进入。关键判断见[设置 KV_DONE 并选择回调队列](../../src/os/bluestore/BlueStore.cc#L11927)。延迟记录可以伴随元数据先提交。回调入队和实际运行仍有间隔。
 
 ## 三组回调为什么从入口就分开？
 
@@ -120,6 +126,10 @@ if (txc->ch->commit_queue) {
 
 若存在集合级队列就用它，否则进入 finisher。队列接走的是回调，执行时才能进入第 7 章的本地确认。另看 [延迟操作的后续分支](../../src/os/bluestore/BlueStore.cc#L11652)，KV_DONE 后仍可能向延迟写队列交付工作。不能从这些语句单独判断设备每个物理扇区在哪一刻完成写入。
 
+**换一个条件推演**　在回调刚排队时停下。上层等待集合可能还没有移除本地分片。再查延迟记录是否随本次事务保存，不能从回调的入队时刻推断所有延迟数据已经归位。
+
+对照[给延迟事务编号并编码进键值事务](../../src/os/bluestore/BlueStore.cc#L13156)，再回到[L1 本地提交](architecture.md#layer-l1)。
+
 ## 同一对象的 4096 字节怎样读回来？
 
 **[区分对象缺失和正常读取 · BlueStore.cc L9515–9524](../../src/os/bluestore/BlueStore.cc#L9515)**
@@ -199,8 +209,24 @@ if (csum_error) {
 
 ## 顺着源码复盘
 
-[分离应用与提交处理](../../src/os/bluestore/BlueStore.cc#L13122) → [写入器的延迟写选择](../../src/os/bluestore/BlueStore.cc#L14832) → [给延迟事务编号并编码进键值事务](../../src/os/bluestore/BlueStore.cc#L13156) → [有待提交的异步 I/O 时先进入等待](../../src/os/bluestore/BlueStore.cc#L11547) → [从本轮完成列表重新驱动状态机](../../src/os/bluestore/BlueStore.cc#L12656) → [设置 KV_DONE 并选择回调队列](../../src/os/bluestore/BlueStore.cc#L11927) → [区分对象缺失和正常读取](../../src/os/bluestore/BlueStore.cc#L9515) → [再按本地大小裁剪并调入范围映射](../../src/os/bluestore/BlueStore.cc#L9933) → [把就绪区间和待读数据分别收集](../../src/os/bluestore/BlueStore.cc#L9956) → [用两类来源合成返回缓冲](../../src/os/bluestore/BlueStore.cc#L10034)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [分离应用与提交处理](../../src/os/bluestore/BlueStore.cc#L13122)
+- [写入器的延迟写选择](../../src/os/bluestore/BlueStore.cc#L14832)
+- [给延迟事务编号并编码进键值事务](../../src/os/bluestore/BlueStore.cc#L13156)
+- [有待提交的异步 I/O 时先进入等待](../../src/os/bluestore/BlueStore.cc#L11547)
+- [从本轮完成列表重新驱动状态机](../../src/os/bluestore/BlueStore.cc#L12656)
+- [设置 KV_DONE 并选择回调队列](../../src/os/bluestore/BlueStore.cc#L11927)
+- [区分对象缺失和正常读取](../../src/os/bluestore/BlueStore.cc#L9515)
+- [再按本地大小裁剪并调入范围映射](../../src/os/bluestore/BlueStore.cc#L9933)
+- [把就绪区间和待读数据分别收集](../../src/os/bluestore/BlueStore.cc#L9956)
+- [用两类来源合成返回缓冲](../../src/os/bluestore/BlueStore.cc#L10034)
+
+</details>
 
 如果 A 上已经看到 STATE_KV_DONE，客户端仍在等待，下一步查什么？依次确认本地回调是否执行、同伴是否逐个确认、主 PG 有没有中止，以及应答是否到达客户端。
+
+**关联阅读**　[09　BlueFS 同步一个文件，要等到哪一版日志？](09-bluefs.md)　·　[回到 BlueStore](architecture.md#role-l)
 
 上一篇 [07 副本提交与回包](07-replication.md)　·　[目录](README.md)　·　下一篇 [09 BlueFS、键值存储和空间分配](09-bluefs.md)

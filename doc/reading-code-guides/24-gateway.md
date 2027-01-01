@@ -2,11 +2,17 @@
 
 上一篇 [23 目录迁移、快照和隔离](23-migration.md)　·　[目录](README.md)　·　下一篇 [25 对象网关写入与索引](25-put.md)
 
+[交接依据](architecture.md#arrows)　/　[W RGW 详图](images/role-W.svg)　/　[W1 协议入口](architecture.md#layer-w1)
+
+[![Ceph 系统定位 · RGW](images/loc-24.svg)](images/loc-24.svg)
+
 从一个普通用户发来的 PUT 入手。已选中协议处理器时，请求方法仍可能没有对应操作。沿着提前返回的位置读，比从 HTTP 状态码反推更容易找到原因。
 
-![RGW 协议入口与鉴权](images/gateway.svg)
+[![W1 协议入口 · 处理路径本身是否留下负值](images/gateway.svg)](images/gateway.svg)
 
-图中从 01「提交已识别操作」读到 05「执行与完成」。同一个限流错误可以出现在身份验证前，也可以出现在验证后。
+操作和处理器的归还和函数返回码的选择是两件事。保留处理路径的 ret 与请求状态里的结果，直到最后一行再判断哪一个交回调用者。
+
+从[缺少操作时终止请求](../../src/rgw/rgw_process.cc#L615)进入。关键判断见[归还操作和处理器后决定函数返回值](../../src/rgw/rgw_process.cc#L813)。同一个限流错误可以出现在身份验证前，也可以出现在验证后。
 
 ## 先确定要执行哪种操作
 
@@ -143,6 +149,10 @@ return (ret < 0 ? ret : s->err.ret);
 
 例如 ret 为 0 而请求错误状态中仍有负值时，process_request 会把后者交给调用者。若流程本身已经返回负值，则优先保留那个错误。这样就能解释为什么上面那段 return 0 不能独自说明 PUT 的结果。
 
+**换一个条件推演**　把 HTTP 201 代入下一段。即使流程返回 0，函数仍可能返回内部编号的负值。再把流程结果改成 -EPERM，后者会优先返回。只看符号无法区分成功状态编码和权限失败。
+
+对照[执行操作并进入协议完成阶段](../../src/rgw/rgw_process.cc#L519)，再回到[W1 协议入口](architecture.md#layer-w1)。
+
 **[成功的 PUT 也可以带有内部状态编号 · rgw_rest_s3.cc L3717–3721](../../src/rgw/rgw_rest_s3.cc#L3717)**
 
 <a href="../../src/rgw/rgw_rest_s3.cc#L3717">
@@ -161,8 +171,22 @@ return (ret < 0 ? ret : s->err.ret);
 
 ## 顺着源码复盘
 
-[缺少操作时终止请求](../../src/rgw/rgw_process.cc#L615) → [核验请求者的身份](../../src/rgw/rgw_process.cc#L639) → [参数检查通过才做预处理](../../src/rgw/rgw_process.cc#L491) → [第二处限流与授权后的脚本](../../src/rgw/rgw_process.cc#L503) → [执行操作并进入协议完成阶段](../../src/rgw/rgw_process.cc#L519) → [分开观察操作与协议状态](../../src/rgw/rgw_process.cc#L787) → [归还操作和处理器后决定函数返回值](../../src/rgw/rgw_process.cc#L813) → [成功的 PUT 也可以带有内部状态编号](../../src/rgw/rgw_rest_s3.cc#L3717)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [缺少操作时终止请求](../../src/rgw/rgw_process.cc#L615)
+- [核验请求者的身份](../../src/rgw/rgw_process.cc#L639)
+- [参数检查通过才做预处理](../../src/rgw/rgw_process.cc#L491)
+- [第二处限流与授权后的脚本](../../src/rgw/rgw_process.cc#L503)
+- [执行操作并进入协议完成阶段](../../src/rgw/rgw_process.cc#L519)
+- [分开观察操作与协议状态](../../src/rgw/rgw_process.cc#L787)
+- [归还操作和处理器后决定函数返回值](../../src/rgw/rgw_process.cc#L813)
+- [成功的 PUT 也可以带有内部状态编号](../../src/rgw/rgw_rest_s3.cc#L3717)
+
+</details>
 
 若看到 -ERR_RATE_LIMITED，能否断定用户已经通过认证？先比较[调度器的错误转换](../../src/rgw/rgw_process.cc#L626)与上面的第二处限流。
+
+**关联阅读**　[25　最后一段数据被接收后，桶索引何时能看见新对象？](25-put.md)　·　[回到 RGW](architecture.md#role-w)
 
 上一篇 [23 目录迁移、快照和隔离](23-migration.md)　·　[目录](README.md)　·　下一篇 [25 对象网关写入与索引](25-put.md)

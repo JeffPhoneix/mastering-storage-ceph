@@ -2,11 +2,17 @@
 
 上一篇 [22 元数据日志与重放](22-journal.md)　·　[目录](README.md)　·　下一篇 [24 RGW 协议入口与鉴权](24-gateway.md)
 
+[交接依据](architecture.md#arrows)　/　[D MDS 详图](images/role-D.svg)　/　[D1 元数据](architecture.md#layer-d1)
+
+[![Ceph 系统定位 · MDS](images/loc-23.svg)](images/loc-23.svg)
+
 假设目录分片从 rank A 迁到 rank B，双方都处于允许迁移的状态。这里追踪目录树的管理权、边界和客户端能力。文件正文仍可由原 RADOS 对象承载，迁移元数据职责本身不要求逐字节复制所有文件。
 
-![目录迁移、快照和隔离](images/migration.svg)
+[![D1 元数据 · 目录、迁移阶段与事务号都匹配吗](images/migration.svg)](images/migration.svg)
 
-图中从 01「移交子树内容」读到 06「登记导入结果」。比较接收端的确认与导出端完成记账之间的时间窗口。
+导出方按目录取出状态，并检查迁移阶段与事务编号。这里使用断言约束协议，不能把编号不符解释为正常忽略旧消息。
+
+从[导出前先检查文件系统与集群状态](../../src/mds/Migrator.cc#L1106)进入。关键判断见[按目录、阶段和迁移编号核对确认](../../src/mds/Migrator.cc#L2484)。比较接收端的确认与导出端完成记账之间的时间窗口。
 
 ## 一条确认对应哪一次导出？
 
@@ -54,6 +60,10 @@ it->second.set_state(EXPORT_LOGGINGFINISH);
 </a>
 
 此时还要求 [子树处于冻结状态](../../src/mds/Migrator.cc#L2476)。这里使用断言表达预期，不能解释成收到任意旧消息都会被温和忽略。确认中的能力信息被保存，阶段推进到 EXPORT_LOGGINGFINISH。
+
+**换一个条件推演**　把同一目录的上一次迁移编号代入。这里用断言要求编号一致，不能把这段当作允许迟到消息的过滤器。合法 ACK 到达后还要核对完成日志和末次通知。
+
+对照[非末次通知保留导入状态](../../src/mds/Migrator.cc#L3999)，再回到[D1 元数据](architecture.md#layer-d1)。
 
 **[更新权威关系并登记完成回调 · Migrator.cc L2522–2528](../../src/mds/Migrator.cc#L2522)**
 
@@ -109,8 +119,19 @@ if (!last) {
 
 ## 顺着源码复盘
 
-[导出前先检查文件系统与集群状态](../../src/mds/Migrator.cc#L1106) → [按目录、阶段和迁移编号核对确认](../../src/mds/Migrator.cc#L2484) → [更新权威关系并登记完成回调](../../src/mds/Migrator.cc#L2522) → [非末次通知保留导入状态](../../src/mds/Migrator.cc#L3999) → [对端退出时对已进入收尾的导入继续处理](../../src/mds/Migrator.cc#L762)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [导出前先检查文件系统与集群状态](../../src/mds/Migrator.cc#L1106)
+- [按目录、阶段和迁移编号核对确认](../../src/mds/Migrator.cc#L2484)
+- [更新权威关系并登记完成回调](../../src/mds/Migrator.cc#L2522)
+- [非末次通知保留导入状态](../../src/mds/Migrator.cc#L3999)
+- [对端退出时对已进入收尾的导入继续处理](../../src/mds/Migrator.cc#L762)
+
+</details>
 
 日志出现 ExportAck 可以宣布迁移完成吗？要继续查看导出方的日志回调和通知阶段，再到导入方核对末次标记、子树状态与解冻。
+
+**关联阅读**　[22　MDS 日志写指针前进了，等待者可以被唤醒吗？](22-journal.md)　·　[回到 MDS](architecture.md#role-d)
 
 上一篇 [22 元数据日志与重放](22-journal.md)　·　[目录](README.md)　·　下一篇 [24 RGW 协议入口与鉴权](24-gateway.md)

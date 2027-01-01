@@ -2,11 +2,17 @@
 
 上一篇 [24 RGW 协议入口与鉴权](24-gateway.md)　·　[目录](README.md)　·　下一篇 [26 网关多站点同步与回收](26-multisite.md)
 
-限定为走 RADOS 驱动的一次普通原子 PUT。排除分段上传和追加写，沿着[选择原子写入器](../../src/rgw/rgw_op.cc#L5567)、[准备写入](../../src/rgw/rgw_op.cc#L5576)开始读。图中省略过滤器与驱动内部的转发，后三步取自 RADOS 元数据写入路径。
+[交接依据](architecture.md#arrows)　/　[W RGW 详图](images/role-W.svg)　/　[W2 对象提交](architecture.md#layer-w2)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
 
-![对象网关写入与索引](images/put.svg)
+[![Ceph 系统定位 · RGW](images/loc-25.svg)](images/loc-25.svg)
 
-图中从 01「按偏移交付正文」读到 06「完成索引变更」。对象数据已交付时，条件写和索引更新仍有各自的错误出口。
+限定为走 RADOS 驱动的一次普通原子 PUT。排除分段上传和追加写，沿着[选择原子写入器](../../src/rgw/rgw_op.cc#L5567)、[准备写入](../../src/rgw/rgw_op.cc#L5576)开始读。下面分开检查过滤器的偏移、驱动的对象写入和索引的收尾。
+
+[![W2 对象提交 · 错误是否为 ETIMEDOUT](images/put.svg)](images/put.svg)
+
+索引准备后若对象写超时，调用者无法断言写入没有生效。这里保留准备项。其他错误会尝试取消，取消操作本身也可能失败。
+
+从[过滤器成功后才增加偏移](../../src/rgw/rgw_op.cc#L5842)进入。关键判断见[超时分支保留待定项](../../src/rgw/driver/rados/rgw_rados.cc#L4211)。对象数据已交付时，条件写和索引更新仍有各自的错误出口。
 
 ## 交付数据后还保留什么条件？
 
@@ -117,6 +123,10 @@ if (r != -ETIMEDOUT) {
 
 先找最后的右花括号。到达这个出口时，-ETIMEDOUT 会跳过整个条件块，既不调用 cancel，也不在这里设置 meta.canceled。网关此时无法确定对象操作是否生效，保留待定索引项，留给后续列举核对磁盘状态。
 
+**换一个条件推演**　让写入实际生效，但回复丢失。超时只能说明调用方不知道最终状态，贸然取消可能抹掉后续核对所需的线索。再换成明确失败，检查 cancel 自己的返回值。
+
+对照[已有准备记录时不重复准备](../../src/rgw/driver/rados/rgw_rados.cc#L4082)，再回到[W2 对象提交](architecture.md#layer-w2)。
+
 反过来，若进入非超时分支，即使 cancel 自身失败，代码仍会设置 meta.canceled。所以观察到这个标志只能说明走过本地取消分支，不能证明索引取消成功。
 
 **[区分对象操作成功与通知送达 · rgw_op.cc L6097–6102](../../src/rgw/rgw_op.cc#L6097)**
@@ -138,8 +148,20 @@ if (ret < 0) {
 
 ## 顺着源码复盘
 
-[过滤器成功后才增加偏移](../../src/rgw/rgw_op.cc#L5842) → [完成阶段带入条件头与属性](../../src/rgw/rgw_op.cc#L6083) → [已有准备记录时不重复准备](../../src/rgw/driver/rados/rgw_rados.cc#L4082) → [用池号、版本和对象属性完成索引](../../src/rgw/driver/rados/rgw_rados.cc#L4144) → [超时分支保留待定项](../../src/rgw/driver/rados/rgw_rados.cc#L4211) → [区分对象操作成功与通知送达](../../src/rgw/rgw_op.cc#L6097)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [过滤器成功后才增加偏移](../../src/rgw/rgw_op.cc#L5842)
+- [完成阶段带入条件头与属性](../../src/rgw/rgw_op.cc#L6083)
+- [已有准备记录时不重复准备](../../src/rgw/driver/rados/rgw_rados.cc#L4082)
+- [用池号、版本和对象属性完成索引](../../src/rgw/driver/rados/rgw_rados.cc#L4144)
+- [超时分支保留待定项](../../src/rgw/driver/rados/rgw_rados.cc#L4211)
+- [区分对象操作成功与通知送达](../../src/rgw/rgw_op.cc#L6097)
+
+</details>
 
 若头对象操作已有结果而索引完成调用超时，应在记录中区分哪两件事？保留头对象已返回的版本信息，把索引最终状态标为待核实。
+
+**关联阅读**　[26　全量同步已经遍历最后一个键，为什么还不能切到增量？](26-multisite.md)　·　[回到 RGW](architecture.md#role-w)
 
 上一篇 [24 RGW 协议入口与鉴权](24-gateway.md)　·　[目录](README.md)　·　下一篇 [26 网关多站点同步与回收](26-multisite.md)

@@ -2,11 +2,17 @@
 
 上一篇 [16 Manager 与集群调节](16-manager.md)　·　[目录](README.md)　·　下一篇 [18 RBD 锁、快照和克隆](18-exclusive.md)
 
+[交接依据](architecture.md#arrows)　/　[B librbd 详图](images/role-B.svg)　/　[B1 镜像请求](architecture.md#layer-b1)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
+
+[![Ceph 系统定位 · librbd](images/loc-17.svg)](images/loc-17.svg)
+
 取一个无父层的普通镜像，设数据区基址为 0，读取没有被持久写日志缓存接管。数据区按单条带布局、4 MiB 对象大小演算。假定镜像足够长，从 4 MiB 前的 4096 字节开始读 8192 字节，不靠缓存直接满足。这样对象 0 的尾部和对象 1 的头部各承担 4096 字节。
 
-![RBD 镜像读写与缓存](images/rbd.svg)
+[![B1 镜像请求 · pending_count 扣减前是多少](images/rbd.svg)](images/rbd.svg)
 
-图中从 01「给出镜像区间」读到 05「汇总读取结果」。把每段数据的来源和目标缓冲偏移写在一起，观察倒序完成。
+让两个对象按相反顺序结束。记录每次扣减前的值，最后一个回调才能汇总。结果还要看累计的有效长度与错误，回调到达顺序不决定成功。
+
+从[先校验再提交数据区读取](../../src/librbd/api/Io.cc#L301)进入。关键判断见[最后一次扣减触发汇总](../../src/librbd/io/AioCompletion.cc#L271)。把每段数据的来源和目标缓冲偏移写在一起，观察倒序完成。
 
 ## 镜像坐标在哪一层改变？
 
@@ -121,10 +127,25 @@ if (pending_count == 0) {
 
 从 2 降到 1 仍有一项未交付，从 1 降到 0 才触发 finalize。若改成非默认条带，先重新计算 object_extents，本例中的“两项”就不再是固定前提。
 
+**换一个条件推演**　让后一段先成功，前一段最后返回 EIO。两个回调都要扣减，正字节累计和错误记录却分开维护。不能把先完成那段的长度当成镜像读的最终返回值。
+
+对照[区分有效字节数与错误](../../src/librbd/io/AioCompletion.cc#L259)，再回到[B1 镜像请求](architecture.md#layer-b1)。
+
 ## 顺着源码复盘
 
-[先校验再提交数据区读取](../../src/librbd/api/Io.cc#L301) → [按镜像范围转换为对象区间](../../src/librbd/io/ImageRequest.cc#L507) → [读结果对象接管缓冲区间](../../src/librbd/io/ImageRequest.cc#L535) → [区分有效字节数与错误](../../src/librbd/io/AioCompletion.cc#L259) → [最后一次扣减触发汇总](../../src/librbd/io/AioCompletion.cc#L271)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [先校验再提交数据区读取](../../src/librbd/api/Io.cc#L301)
+- [按镜像范围转换为对象区间](../../src/librbd/io/ImageRequest.cc#L507)
+- [读结果对象接管缓冲区间](../../src/librbd/io/ImageRequest.cc#L535)
+- [区分有效字节数与错误](../../src/librbd/io/AioCompletion.cc#L259)
+- [最后一次扣减触发汇总](../../src/librbd/io/AioCompletion.cc#L271)
+
+</details>
 
 两个对象读各自都返回正确字节数，若交换缓冲偏移，结果会怎样？总长度仍是 8192，内容次序却错了。因此应同时核对范围映射与完成计数。
+
+**关联阅读**　[20　一次文件读取经过三个条带，为什么只需要两个对象区间？](20-striper.md)　·　[回到 librbd](architecture.md#role-b)
 
 上一篇 [16 Manager 与集群调节](16-manager.md)　·　[目录](README.md)　·　下一篇 [18 RBD 锁、快照和克隆](18-exclusive.md)

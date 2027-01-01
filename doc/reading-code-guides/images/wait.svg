@@ -1,52 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="590" viewBox="0 0 1120 590" role="img" aria-labelledby="name"><title id="name">07   等待集合  /  谁还没有提交？</title>
-<style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei","PingFang SC",sans-serif}</style>
-<defs><marker id="d" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#006d69"/></marker></defs>
-<defs><marker id="c" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#2458a3"/></marker></defs>
-<defs><marker id="r" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#a74e12"/></marker></defs>
-<rect x="0" y="0" width="1120" height="590" rx="0" fill="#f3f7fa"/>
-<text x="32" y="46" font-size="25" fill="#102e43" text-anchor="start" font-weight="700">07   等待集合  /  谁还没有提交？</text>
-<path d="M762 37 L801 37" stroke="#006d69" stroke-width="3" marker-end="url(#d)"/>
-<text x="810" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">数据</text>
-<path d="M876 37 L915 37" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
-<text x="924" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">控制</text>
-<path d="M990 37 L1029 37" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
-<text x="1038" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">结果</text>
-<rect x="28" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="114" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">应用与网关</text>
-<rect x="206" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="292" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">定位与传输</text>
-<rect x="384" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="470" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">集群控制</text>
-<rect x="562" y="72" width="172" height="40" rx="6" fill="#102e43"/>
-<text x="648" y="99" font-size="17" fill="#ffffff" text-anchor="middle" font-weight="500">分片与复制</text>
-<rect x="740" y="72" width="172" height="40" rx="6" fill="#102e43"/>
-<text x="826" y="99" font-size="17" fill="#ffffff" text-anchor="middle" font-weight="500">存储引擎</text>
-<rect x="918" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="1004" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">恢复与后台</text>
-<rect x="28" y="167" width="224" height="122" rx="8" fill="#d7eeea"/>
-<text x="140" y="207" font-size="19" fill="#426178" text-anchor="middle" font-weight="500">接收事务</text>
-<text x="140" y="254" font-size="26" fill="#006d69" text-anchor="middle" font-weight="700">A、B、C</text>
-<path d="M252 228 L298 228" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
-<rect x="298" y="167" width="224" height="122" rx="8" fill="#d7eeea"/>
-<text x="410" y="207" font-size="19" fill="#426178" text-anchor="middle" font-weight="500">B 先回复</text>
-<text x="410" y="254" font-size="26" fill="#006d69" text-anchor="middle" font-weight="700">A、C</text>
-<path d="M522 228 L568 228" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
-<rect x="568" y="167" width="224" height="122" rx="8" fill="#d7eeea"/>
-<text x="680" y="207" font-size="19" fill="#426178" text-anchor="middle" font-weight="500">A 本地完成</text>
-<text x="680" y="254" font-size="26" fill="#006d69" text-anchor="middle" font-weight="700">C</text>
-<path d="M792 228 L838 228" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
-<rect x="838" y="167" width="224" height="122" rx="8" fill="#102e43"/>
-<text x="950" y="207" font-size="19" fill="white" text-anchor="middle" font-weight="500">C 最后回复</text>
-<text x="950" y="254" font-size="26" fill="white" text-anchor="middle" font-weight="700">空集</text>
-<text x="28" y="340" font-size="20" fill="#102e43" text-anchor="start" font-weight="700">如果在第三步后客户端重试，第一次请求的提交责任还没有解除。</text>
-<rect x="28" y="372" width="346" height="118" rx="8" fill="#e1ebf5"/>
-<text x="201" y="419" font-size="20" fill="#102e43" text-anchor="middle" font-weight="700">C 的确认晚到</text>
-<text x="201" y="455" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">仍需等到 C 的有效回复</text>
-<rect x="384" y="372" width="346" height="118" rx="8" fill="#e1ebf5"/>
-<text x="557" y="419" font-size="20" fill="#102e43" text-anchor="middle" font-weight="700">全部确认但操作已中止</text>
-<text x="557" y="455" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">回到主 PG 核对中止状态</text>
-<rect x="740" y="372" width="346" height="118" rx="8" fill="#e1ebf5"/>
-<text x="913" y="419" font-size="20" fill="#102e43" text-anchor="middle" font-weight="700">应答在途中丢失</text>
-<text x="913" y="455" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">按原请求标识追查去重结果</text>
-<text x="28" y="546" font-size="17" fill="#426178" text-anchor="start" font-weight="500">假定三个参与者且没有额外恢复目标。集合成员来自实际参与者，不能仅按池的副本数推算。</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 235" width="1060" height="235" role="img"><title>初始集合 { A, B, C }  ·  本地为 A</title><desc>各列分别标出对比条件或区间。</desc><style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei",sans-serif}</style><defs>
+<marker id="tip0" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#006c66"/></marker>
+<marker id="tip1" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#6245a5"/></marker>
+<marker id="tip2" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#355673"/></marker>
+<marker id="tip3" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#bd303d"/></marker>
+</defs>
+<rect x="0" y="0" width="1060" height="235" rx="0" fill="#f7fafc" stroke="none" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="34" y="38" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="start" data-max="980">经典 OSD   /   O3 后端提交     ·     初始集合 { A, B, C }  ·  本地为 A</text>
+<rect x="24" y="65" width="330" height="148" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="189" y="104" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="311">B 报 ONDISK</text>
+<text x="189" y="146" font-size="20.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="311">移除 B</text>
+<text x="189" y="188" font-size="20.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="311">剩余 { A, C }</text>
+<rect x="365" y="65" width="330" height="148" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="530" y="104" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="311">A 本地提交</text>
+<text x="530" y="146" font-size="20.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="311">移除 A</text>
+<text x="530" y="188" font-size="20.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="311">剩余 { C }</text>
+<rect x="706" y="65" width="330" height="148" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="871" y="104" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="311">C 报 ONDISK</text>
+<text x="871" y="146" font-size="20.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="311">移除 C</text>
+<text x="871" y="188" font-size="20.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="311">集合空，触发聚合</text>
 </svg>

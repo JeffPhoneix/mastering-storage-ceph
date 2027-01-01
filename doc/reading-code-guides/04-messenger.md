@@ -2,11 +2,17 @@
 
 上一篇 [03 CRUSH 放置与 OSDMap](03-placement.md)　·　[目录](README.md)　·　下一篇 [05 OSD 接入与调度](05-dispatch.md)
 
-这里选经典异步 Messenger 的 ProtocolV2，连接采用保留已发消息的策略。图把接收进度与业务响应分开画，确认可能随反向消息捎带，不能据图推断每一帧都产生独立的确认包。
+[交接依据](architecture.md#arrows)　/　[N Messenger 详图](images/role-N.svg)　/　[N1 帧管理](architecture.md#layer-n1)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
 
-![消息传输与连接](images/messenger.svg)
+[![Ceph 系统定位 · Messenger](images/loc-04.svg)](images/loc-04.svg)
 
-图中从 01「提交消息」读到 06「按请求完成」。帧确认只约束传输层的发送进度。对象写的结果还要等操作应答。
+这里选经典异步 Messenger 的 ProtocolV2，连接采用保留已发消息的策略。确认可以随反向消息捎带，一次确认也可以覆盖多个序号。
+
+[![N1 帧管理 · 连接策略是否为 lossy](images/messenger.svg)](images/messenger.svg)
+
+这里按连接序号确认一段发送历史。对象写另有事务号和结果回包。即使含写请求的帧已从发送队列移除，用户仍可能在等写入结果。
+
+从[为一个方向编号并读取反方向进度](../../src/msg/async/ProtocolV2.cc#L672)进入。关键判断见[先判断连接是否保留已发送消息](../../src/msg/async/ProtocolV2.cc#L763)。帧确认只约束传输层的发送进度。对象写的结果还要等操作应答。
 
 ## 消息序号和操作编号并存
 
@@ -45,6 +51,10 @@ void ProtocolV2::handle_message_ack(uint64_t seq) {
 </a>
 
 若使用 lossy 策略，该处理在这里就返回。下面只讨论维护 sent 的路径。假设其中还有 40、41、42 三条消息，收到的确认序号为 41。
+
+**换一个条件推演**　设发送序号为 6、7、8，确认到 7。若本轮批量上限至少为 2，可靠路径可以释放队首两项，但第 7 条若恰好携带写请求，应用仍要等对象应答。把确认丢失和写结果丢失分开处理。
+
+对照[从队头移走已确认的前缀](../../src/msg/async/ProtocolV2.cc#L779)，再回到[N1 帧管理](architecture.md#layer-n1)。
 
 **[从队头移走已确认的前缀 · ProtocolV2.cc L779–783](../../src/msg/async/ProtocolV2.cc#L779)**
 
@@ -89,8 +99,18 @@ for (; !sent.empty(); sent.pop_back()) {
 
 ## 顺着源码复盘
 
-[为一个方向编号并读取反方向进度](../../src/msg/async/ProtocolV2.cc#L672) → [先判断连接是否保留已发送消息](../../src/msg/async/ProtocolV2.cc#L763) → [从队头移走已确认的前缀](../../src/msg/async/ProtocolV2.cc#L779) → [为重连准备发送队列](../../src/msg/async/ProtocolV2.cc#L262)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [为一个方向编号并读取反方向进度](../../src/msg/async/ProtocolV2.cc#L672)
+- [先判断连接是否保留已发送消息](../../src/msg/async/ProtocolV2.cc#L763)
+- [从队头移走已确认的前缀](../../src/msg/async/ProtocolV2.cc#L779)
+- [为重连准备发送队列](../../src/msg/async/ProtocolV2.cc#L262)
+
+</details>
 
 连接状态已经确认到 41，客户端等待的 ledger 仍然超时，两者能同时发生吗？能。对端取得消息后，OSD 还有排队、检查 PG、提交事务和发送应答等步骤。下一章从请求进入 OSD 开始。
+
+**关联阅读**　[02　同一笔写换了目标，迟到的回复还算数吗？](02-objecter.md)　·　[回到 Messenger](architecture.md#role-n)
 
 上一篇 [03 CRUSH 放置与 OSDMap](03-placement.md)　·　[目录](README.md)　·　下一篇 [05 OSD 接入与调度](05-dispatch.md)

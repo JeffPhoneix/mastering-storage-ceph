@@ -2,11 +2,17 @@
 
 上一篇 [17 RBD 镜像读写与缓存](17-rbd.md)　·　[目录](README.md)　·　下一篇 [19 块镜像与日志复制](19-mirror.md)
 
+[交接依据](architecture.md#arrows)　/　[B librbd 详图](images/role-B.svg)　/　[B2 独占协调](architecture.md#layer-b2)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
+
+[![Ceph 系统定位 · librbd](images/loc-18.svg)](images/loc-18.svg)
+
 只看支持独占锁的可写镜像。假设底层拿锁成功，镜像还在做获取后的处理。分别从一个管理请求和一项内部工作出发，两者能否继续，要读两套判断。
 
-![RBD 锁、快照和克隆](images/exclusive.svg)
+[![B2 独占协调 · 检查的是内部操作还是普通管理请求](images/exclusive.svg)](images/exclusive.svg)
 
-图中从 01「检查是否需要锁」读到 06「按操作类型判断」。获取独占权是其中一步，接着要看后处理和当前状态。
+固定状态在取得锁之后、后处理结束之前，并排除关闭状态。内部操作和普通管理请求使用不同准入条件，必须先选对调用入口。
+
+从[核对特性、只读、快照和已有锁](../../src/librbd/image/RefreshRequest.cc#L1094)进入。关键判断见[内部操作可在获取后阶段进入](../../src/librbd/ExclusiveLock.cc#L100)。获取独占权是其中一步，接着要看后处理和当前状态。
 
 ## 创建锁对象与取得权限分开
 
@@ -79,6 +85,10 @@ bool ExclusiveLock<I>::accept_ops(const ceph::mutex &lock) const {
 
 没有进入关停的前提下，这里还接受 post_acquiring。假如进入该状态后，内部初始化工作也必须等到管理请求完全放行，完成获取所需的工作就可能迟迟无法推进。具体哪项工作能进入，还要核对调用点选择了哪种接口。
 
+**换一个条件推演**　固定状态为 post_acquiring 且没有关闭。分别代入 accept_ops 和普通请求检查。同一时刻两者可以给出不同答案。再到日志打开的回调核实何时结束中间状态。
+
+对照[普通管理请求还要核对阻塞策略](../../src/librbd/ExclusiveLock.cc#L65)，再回到[B2 独占协调](architecture.md#layer-b2)。
+
 **[获取后的中间通知先于日志开启 · PostAcquireRequest.cc L130–137](../../src/librbd/exclusive_lock/PostAcquireRequest.cc#L130)**
 
 <a href="../../src/librbd/exclusive_lock/PostAcquireRequest.cc#L130">
@@ -100,8 +110,19 @@ void PostAcquireRequest<I>::send_open_journal() {
 
 ## 顺着源码复盘
 
-[核对特性、只读、快照和已有锁](../../src/librbd/image/RefreshRequest.cc#L1094) → [保存期望状态，再把后处理排队](../../src/librbd/ManagedLock.cc#L654) → [普通管理请求还要核对阻塞策略](../../src/librbd/ExclusiveLock.cc#L65) → [内部操作可在获取后阶段进入](../../src/librbd/ExclusiveLock.cc#L100) → [获取后的中间通知先于日志开启](../../src/librbd/exclusive_lock/PostAcquireRequest.cc#L130)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [核对特性、只读、快照和已有锁](../../src/librbd/image/RefreshRequest.cc#L1094)
+- [保存期望状态，再把后处理排队](../../src/librbd/ManagedLock.cc#L654)
+- [普通管理请求还要核对阻塞策略](../../src/librbd/ExclusiveLock.cc#L65)
+- [内部操作可在获取后阶段进入](../../src/librbd/ExclusiveLock.cc#L100)
+- [获取后的中间通知先于日志开启](../../src/librbd/exclusive_lock/PostAcquireRequest.cc#L130)
+
+</details>
 
 只检查 is_lock_owner 能否推断快照或克隆请求一定立即获准？还得检查镜像是否是可写头、锁状态、阻塞计数和操作策略。锁的存在只是判断的起点。
+
+**关联阅读**　[19　镜像复制正在处理下一条，上一条已经安全了吗？](19-mirror.md)　·　[回到 librbd](architecture.md#role-b)
 
 上一篇 [17 RBD 镜像读写与缓存](17-rbd.md)　·　[目录](README.md)　·　下一篇 [19 块镜像与日志复制](19-mirror.md)

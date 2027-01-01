@@ -2,11 +2,17 @@
 
 上一篇 [11 回填、快照清理与巡检](11-backfill.md)　·　[目录](README.md)　·　下一篇 [13 Monitor 选举与 Paxos](13-quorum.md)
 
+[交接依据](architecture.md#arrows)　/　[O 经典 OSD 详图](images/role-O.svg)　/　[O3 后端提交](architecture.md#layer-o3)
+
+[![Ceph 系统定位 · 经典 OSD](images/loc-12.svg)](images/loc-12.svg)
+
 换一个池，假定采用支持任意四片恢复的 4+2 编码，并走优化实现。正常复制池里每位同伴可以保存完整对象，这里的每个分片只负责一部分信息。读时能够恢复、写时需要等待、出错后补足冗余分别要问什么？
 
-![纠删码读写和修复](images/erasure.svg)
+[![O3 后端提交 · pending_cache_ops 也为零吗](images/erasure.svg)](images/erasure.svg)
 
-图中从 01「移交对象事务」读到 06「完成聚合回调」。先确定哪个后端接手，再看这次写要等哪些分片。
+从队首读，先把提交计数设为零，再改变缓存计数。队首只要仍欠一项，后面的事务即使全部完成也不能越过它。
+
+从[同时构造成员并依据池属性选择](../../src/osd/ECSwitch.h#L51)进入。关键判断见[队首还有第二个等待计数](../../src/osd/ECCommon.cc#L1510)。先确定哪个后端接手，再看这次写要等哪些分片。
 
 ## 先确认用的是哪个后端
 
@@ -100,6 +106,10 @@ void ECCommon::RMWPipeline::try_finish_rmw() {
 
 即使后面的写请求全部确认，只要队首 pending_cache_ops 仍为 1，循环就直接返回。必须轮到本操作且这两个计数都为零，才会[弹出队首并交给 finish_rmw](../../src/osd/ECCommon.cc#L1521)。
 
+**换一个条件推演**　把第二笔的两个计数都置零，第一笔仍留一个缓存操作。循环从队首开始检查，第二笔不能越过第一笔。读端能够解码所需分片也无法改变这两个计数。
+
+对照[读回复检查本次所需分片](../../src/osd/ECBackend.cc#L1064)，再回到[O3 后端提交](architecture.md#layer-o3)。
+
 ## 缺片时换一个问题
 
 **[巡检检查可用集合能否解码 · ECBackend.cc L1722–1728](../../src/osd/ECBackend.cc#L1722)**
@@ -136,8 +146,21 @@ if (attrs_satisfied && omap_satisfied) {
 
 ## 顺着源码复盘
 
-[同时构造成员并依据池属性选择](../../src/osd/ECSwitch.h#L51) → [将完成处理和请求身份交给读改写操作](../../src/osd/ECBackend.cc#L1381) → [空事务也可能登记一次等待](../../src/osd/ECCommon.cc#L1356) → [只有 committed 分支扣减](../../src/osd/ECBackend.cc#L907) → [队首还有第二个等待计数](../../src/osd/ECCommon.cc#L1510) → [巡检检查可用集合能否解码](../../src/osd/ECBackend.cc#L1722) → [读回复检查本次所需分片](../../src/osd/ECBackend.cc#L1064)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [同时构造成员并依据池属性选择](../../src/osd/ECSwitch.h#L51)
+- [将完成处理和请求身份交给读改写操作](../../src/osd/ECBackend.cc#L1381)
+- [空事务也可能登记一次等待](../../src/osd/ECCommon.cc#L1356)
+- [只有 committed 分支扣减](../../src/osd/ECBackend.cc#L907)
+- [队首还有第二个等待计数](../../src/osd/ECCommon.cc#L1510)
+- [巡检检查可用集合能否解码](../../src/osd/ECBackend.cc#L1722)
+- [读回复检查本次所需分片](../../src/osd/ECBackend.cc#L1064)
+
+</details>
 
 一个分片不含本次更新的数据，是否就可以不等它？先看写计划是否真的跳过该事务，再看计数与回复。只检查分片字节数会漏掉携带其他状态的事务。
+
+**关联阅读**　[07　本地和两份副本，谁最后触发写回包？](07-replication.md)　·　[回到 经典 OSD](architecture.md#role-o)
 
 上一篇 [11 回填、快照清理与巡检](11-backfill.md)　·　[目录](README.md)　·　下一篇 [13 Monitor 选举与 Paxos](13-quorum.md)

@@ -1,0 +1,322 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1520 1525" width="1520" height="1525" role="img"><title>Ceph · 分层总览</title><desc>各角色按系统图的次序排列。虚线框为职责层，实框为模块。</desc><style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei",sans-serif}</style><defs>
+<marker id="tip0" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#006c66"/></marker>
+<marker id="tip1" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#6245a5"/></marker>
+<marker id="tip2" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#355673"/></marker>
+<marker id="tip3" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#bd303d"/></marker>
+</defs>
+<rect x="0" y="0" width="1520" height="1525" rx="0" fill="#f7fafc" stroke="none" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="26" y="43" font-size="30.0" fill="#102d48" font-weight="700" text-anchor="start" data-max="600">Ceph    /    组件内部分层</text>
+<text x="1490" y="42" font-size="21.0" fill="#355673" font-weight="700" text-anchor="end" data-max="865">虚线框标出职责层    /    实框为成员    /    编号用于定位，顺序不表示调用时序</text>
+<rect x="12" y="66" width="1496" height="280" rx="12" fill="#f1effb" stroke="#6245a5" stroke-width="1.6" stroke-dasharray="14 7"/>
+<text x="32" y="97" font-size="21.0" fill="#6245a5" font-weight="700" text-anchor="start" data-max="940">控制面与元数据</text>
+<g id="role-D">
+<rect x="26" y="109" width="361" height="228" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="206.5" y="139" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="338">D   MDS</text>
+<g id="D1">
+<rect x="34" y="151" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="206.5" y="176" font-size="19.0" fill="#6245a5" font-weight="700" text-anchor="middle" data-max="330">D1 元数据</text>
+<rect x="41" y="184" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="122.75" y="212" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">Server</text>
+<rect x="208.5" y="184" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="290.25" y="212" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">Migrator</text>
+</g>
+<g id="D2">
+<rect x="34" y="242" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="206.5" y="267" font-size="19.0" fill="#6245a5" font-weight="700" text-anchor="middle" data-max="330">D2 事件日志</text>
+<rect x="41" y="275" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="122.75" y="303" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">MDLog</text>
+<rect x="208.5" y="275" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="290.25" y="303" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">Journaler</text>
+</g>
+</g>
+<g id="role-M">
+<rect x="395" y="109" width="361" height="228" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="575.5" y="139" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="338">M   MON</text>
+<g id="M1">
+<rect x="403" y="151" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="575.5" y="176" font-size="19.0" fill="#6245a5" font-weight="700" text-anchor="middle" data-max="330">M1 映射服务</text>
+<rect x="410" y="184" width="166.24590163934428" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="493.12295081967216" y="212" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="160.24590163934428">OSDMonitor</text>
+<rect x="580.2459016393443" y="184" width="160.75409836065575" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="660.6229508196722" y="212" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="154.75409836065575">订阅分发</text>
+</g>
+<g id="M2">
+<rect x="403" y="242" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="575.5" y="267" font-size="19.0" fill="#6245a5" font-weight="700" text-anchor="middle" data-max="330">M2 一致性</text>
+<rect x="410" y="275" width="188.0412517780939" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="504.020625889047" y="303" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="182.0412517780939">ElectionLogic</text>
+<rect x="602.041251778094" y="275" width="138.95874822190612" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="671.520625889047" y="303" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="132.95874822190612">Paxos</text>
+</g>
+</g>
+<g id="role-G">
+<rect x="764" y="109" width="361" height="228" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="944.5" y="139" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="338">G   MGR</text>
+<g id="G1">
+<rect x="772" y="151" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="944.5" y="176" font-size="19.0" fill="#6245a5" font-weight="700" text-anchor="middle" data-max="330">G1 管理服务</text>
+<rect x="779" y="184" width="148.27272727272728" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="853.1363636363636" y="212" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="142.27272727272728">MgrStandby</text>
+<rect x="931.2727272727273" y="184" width="178.7272727272727" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1020.6363636363636" y="212" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="172.7272727272727">DaemonServer</text>
+</g>
+<g id="G2">
+<rect x="772" y="242" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="944.5" y="267" font-size="19.0" fill="#6245a5" font-weight="700" text-anchor="middle" data-max="330">G2 均衡策略</text>
+<rect x="779" y="275" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="860.75" y="303" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">balancer</text>
+<rect x="946.5" y="275" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1028.25" y="303" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">MON命令</text>
+</g>
+</g>
+<g id="role-I">
+<rect x="1133" y="109" width="361" height="228" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1313.5" y="139" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="338">I   rbd-mirror</text>
+<g id="I1">
+<rect x="1141" y="151" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="1313.5" y="176" font-size="19.0" fill="#6245a5" font-weight="700" text-anchor="middle" data-max="330">I1 实例管理</text>
+<rect x="1148" y="184" width="331.0" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1313.5" y="212" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="325.0">PoolReplayer</text>
+</g>
+<g id="I2">
+<rect x="1141" y="242" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="1313.5" y="267" font-size="19.0" fill="#6245a5" font-weight="700" text-anchor="middle" data-max="330">I2 回放进度</text>
+<rect x="1148" y="275" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1229.75" y="303" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">日志回放</text>
+<rect x="1315.5" y="275" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1397.25" y="303" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">快照回放</text>
+</g>
+</g>
+<rect x="12" y="360" width="1496" height="371" rx="12" fill="#eaf5f4" stroke="#006c66" stroke-width="1.6" stroke-dasharray="14 7"/>
+<text x="32" y="391" font-size="21.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="940">数据面 · 客户端与网关</text>
+<g id="role-F">
+<rect x="26" y="403" width="361" height="137" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="206.5" y="433" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="338">F   CephFS 客户端</text>
+<g id="F1">
+<rect x="34" y="445" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="206.5" y="470" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">F1 文件请求</text>
+<rect x="41" y="478" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="122.75" y="506" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">Client</text>
+<rect x="208.5" y="478" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="290.25" y="506" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">Striper</text>
+</g>
+</g>
+<g id="role-R">
+<rect x="395" y="403" width="361" height="228" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="575.5" y="433" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="338">R   RADOS 客户端</text>
+<g id="R1">
+<rect x="403" y="445" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="575.5" y="470" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">R1 提交接口</text>
+<rect x="410" y="478" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="491.75" y="506" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">IoCtxImpl</text>
+<rect x="577.5" y="478" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="659.25" y="506" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">完成处理</text>
+</g>
+<g id="R2">
+<rect x="403" y="536" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="575.5" y="561" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">R2 对象路由</text>
+<rect x="410" y="569" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="491.75" y="597" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">Objecter</text>
+<rect x="577.5" y="569" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="659.25" y="597" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">OSDMap</text>
+</g>
+</g>
+<g id="role-B">
+<rect x="764" y="403" width="361" height="228" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="944.5" y="433" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="338">B   librbd</text>
+<g id="B1">
+<rect x="772" y="445" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="944.5" y="470" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">B1 镜像请求</text>
+<rect x="779" y="478" width="156.79999999999998" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="857.4" y="506" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="150.79999999999998">ImageRequest</text>
+<rect x="939.8" y="478" width="170.20000000000002" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1024.8999999999999" y="506" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="164.20000000000002">AioCompletion</text>
+</g>
+<g id="B2">
+<rect x="772" y="536" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="944.5" y="561" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">B2 独占协调</text>
+<rect x="779" y="569" width="136.48387096774195" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="847.241935483871" y="597" font-size="16.2" fill="#102d48" font-weight="700" text-anchor="middle" data-max="130.48387096774195">ExclusiveLock</text>
+<rect x="919.483870967742" y="569" width="190.51612903225808" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1014.741935483871" y="597" font-size="16.5" fill="#102d48" font-weight="700" text-anchor="middle" data-max="184.51612903225808">PostAcquireRequest</text>
+</g>
+</g>
+<g id="role-W">
+<rect x="1133" y="403" width="361" height="319" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1313.5" y="433" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="338">W   RGW</text>
+<g id="W1">
+<rect x="1141" y="445" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="1313.5" y="470" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">W1 协议入口</text>
+<rect x="1148" y="478" width="331.0" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1313.5" y="506" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="325.0">rgw_process</text>
+</g>
+<g id="W2">
+<rect x="1141" y="536" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="1313.5" y="561" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">W2 对象提交</text>
+<rect x="1148" y="569" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1229.75" y="597" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">RGWPutObj</text>
+<rect x="1315.5" y="569" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1397.25" y="597" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">RGWRados</text>
+</g>
+<g id="W3">
+<rect x="1141" y="627" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="1313.5" y="652" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">W3 后台同步</text>
+<rect x="1148" y="660" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1229.75" y="688" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">数据同步</text>
+<rect x="1315.5" y="660" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1397.25" y="688" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">垃圾回收</text>
+</g>
+</g>
+<rect x="12" y="745" width="1496" height="280" rx="12" fill="#eaf5f4" stroke="#006c66" stroke-width="1.6" stroke-dasharray="14 7"/>
+<text x="32" y="776" font-size="21.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="940">数据面 · 可选代理与共享设施</text>
+<g id="role-U">
+<rect x="26" y="788" width="361" height="228" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="206.5" y="818" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="338">U   Buffer</text>
+<g id="U1">
+<rect x="34" y="830" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="206.5" y="855" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">U1 缓冲链</text>
+<rect x="41" y="863" width="331.0" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="206.5" y="891" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="325.0">buffer::list</text>
+</g>
+<g id="U2">
+<rect x="34" y="921" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="206.5" y="946" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">U2 载荷视图</text>
+<rect x="41" y="954" width="331.0" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="206.5" y="982" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="325.0">buffer::ptr</text>
+</g>
+</g>
+<g id="role-N">
+<rect x="395" y="788" width="361" height="137" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="575.5" y="818" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="338">N   Messenger</text>
+<g id="N1">
+<rect x="403" y="830" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="575.5" y="855" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">N1 帧管理</text>
+<rect x="410" y="863" width="166.24590163934428" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="493.12295081967216" y="891" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="160.24590163934428">ProtocolV2</text>
+<rect x="580.2459016393443" y="863" width="160.75409836065575" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="660.6229508196722" y="891" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="154.75409836065575">重连队列</text>
+</g>
+</g>
+<g id="role-P">
+<rect x="764" y="788" width="361" height="137" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="944.5" y="818" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="338">P   libcephfs_proxy</text>
+<g id="P1">
+<rect x="772" y="830" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="944.5" y="855" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">P1 客户端连接</text>
+<rect x="779" y="863" width="331.0" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="944.5" y="891" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="325.0">proxy_link_client</text>
+</g>
+</g>
+<g id="role-A">
+<rect x="1133" y="788" width="361" height="228" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1313.5" y="818" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="338">A   libcephfsd</text>
+<g id="A1">
+<rect x="1141" y="830" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="1313.5" y="855" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">A1 服务分派</text>
+<rect x="1148" y="863" width="331.0" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1313.5" y="891" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="325.0">libcephfsd_mount</text>
+</g>
+<g id="A2">
+<rect x="1141" y="921" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="1313.5" y="946" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">A2 实际挂载</text>
+<rect x="1148" y="954" width="171.4761904761905" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1233.7380952380952" y="982" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="165.4761904761905">ceph_create</text>
+<rect x="1323.4761904761906" y="954" width="155.52380952380952" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1401.2380952380954" y="982" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="149.52380952380952">ceph_mount</text>
+</g>
+</g>
+<rect x="12" y="1039" width="1496" height="462" rx="12" fill="#eaf5f4" stroke="#006c66" stroke-width="1.6" stroke-dasharray="14 7"/>
+<text x="32" y="1070" font-size="21.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="940">数据面 · 两套执行路径</text>
+<g id="role-L">
+<rect x="26" y="1082" width="361" height="228" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="206.5" y="1112" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="338">L   BlueStore</text>
+<g id="L1">
+<rect x="34" y="1124" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="206.5" y="1149" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">L1 本地提交</text>
+<rect x="41" y="1157" width="181.44642857142856" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="131.72321428571428" y="1185" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="175.44642857142856">TransContext</text>
+<rect x="226.44642857142856" y="1157" width="145.55357142857144" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="299.2232142857143" y="1185" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="139.55357142857144">延迟写</text>
+</g>
+<g id="L2">
+<rect x="34" y="1215" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="206.5" y="1240" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">L2 文件支撑</text>
+<rect x="41" y="1248" width="181.44642857142856" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="131.72321428571428" y="1276" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="175.44642857142856">BlueRocksEnv</text>
+<rect x="226.44642857142856" y="1248" width="145.55357142857144" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="299.2232142857143" y="1276" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="139.55357142857144">BlueFS</text>
+</g>
+</g>
+<g id="role-O">
+<rect x="395" y="1082" width="361" height="410" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="575.5" y="1112" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="338">O   经典 OSD</text>
+<g id="O1">
+<rect x="403" y="1124" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="575.5" y="1149" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">O1 请求调度</text>
+<rect x="410" y="1157" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="491.75" y="1185" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">OSD</text>
+<rect x="577.5" y="1157" width="163.5" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="659.25" y="1185" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="157.5">OSDCap</text>
+</g>
+<g id="O2">
+<rect x="403" y="1215" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="575.5" y="1240" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">O2 对象语义</text>
+<rect x="410" y="1248" width="181.44642857142856" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="500.7232142857143" y="1276" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="175.44642857142856">PrimaryLogPG</text>
+<rect x="595.4464285714286" y="1248" width="145.55357142857144" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="668.2232142857142" y="1276" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="139.55357142857144">对象类</text>
+</g>
+<g id="O3">
+<rect x="403" y="1306" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="575.5" y="1331" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">O3 后端提交</text>
+<rect x="410" y="1339" width="209.47642079806528" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="514.7382103990326" y="1367" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="203.47642079806528">ReplicatedBackend</text>
+<rect x="623.4764207980653" y="1339" width="117.52357920193471" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="682.2382103990327" y="1367" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="111.52357920193471">ECCommon</text>
+</g>
+<g id="O4">
+<rect x="403" y="1397" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="575.5" y="1422" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">O4 恢复维护</text>
+<rect x="410" y="1430" width="181.44642857142856" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="500.7232142857143" y="1458" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="175.44642857142856">PeeringState</text>
+<rect x="595.4464285714286" y="1430" width="145.55357142857144" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="668.2232142857142" y="1458" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="139.55357142857144">回填</text>
+</g>
+</g>
+<g id="role-X">
+<rect x="764" y="1082" width="361" height="228" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="944.5" y="1112" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="338">X   Crimson</text>
+<g id="X1">
+<rect x="772" y="1124" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="944.5" y="1149" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">X1 事务管理</text>
+<rect x="779" y="1157" width="209.47642079806528" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="883.7382103990326" y="1185" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="203.47642079806528">ReplicatedBackend</text>
+<rect x="992.4764207980653" y="1157" width="117.52357920193471" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1051.2382103990326" y="1185" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="111.52357920193471">集合变更</text>
+</g>
+<g id="X2">
+<rect x="772" y="1215" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="944.5" y="1240" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">X2 存储选择</text>
+<rect x="779" y="1248" width="331.0" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="944.5" y="1276" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="325.0">FuturizedStore</text>
+</g>
+</g>
+<g id="role-S">
+<rect x="1133" y="1082" width="361" height="228" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1313.5" y="1112" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="338">S   SeaStore</text>
+<g id="S1">
+<rect x="1141" y="1124" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="1313.5" y="1149" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">S1 事务提交</text>
+<rect x="1148" y="1157" width="213.86713286713285" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1254.9335664335665" y="1185" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="207.86713286713285">TransactionManager</text>
+<rect x="1365.8671328671328" y="1157" width="113.13286713286713" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1422.4335664335663" y="1185" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="107.13286713286713">日志提交</text>
+</g>
+<g id="S2">
+<rect x="1141" y="1215" width="345" height="83" rx="8" fill="#f6f9fc" stroke="#638197" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="1313.5" y="1240" font-size="19.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="330">S2 空间回收</text>
+<rect x="1148" y="1248" width="331.0" height="43" rx="5" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="1313.5" y="1276" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="325.0">AsyncCleaner</text>
+</g>
+</g>
+</svg>

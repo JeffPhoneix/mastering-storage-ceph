@@ -2,11 +2,17 @@
 
 上一篇 [14 集群映射变更与订阅](14-epochs.md)　·　[目录](README.md)　·　下一篇 [16 Manager 与集群调节](16-manager.md)
 
+[交接依据](architecture.md#arrows)　/　[O 经典 OSD 详图](images/role-O.svg)　/　[O2 对象语义](architecture.md#layer-o2)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
+
+[![Ceph 系统定位 · 经典 OSD](images/loc-15.svg)](images/loc-15.svg)
+
 假设客户端已正常建立会话，随后尝试在指定池和命名空间内修改 ledger。这个例子只看普通 MOSDOp 在经典 OSD 的授权判断。身份、连接和当前操作各有独立的检查位置。
 
-![认证、会话与授权](images/caps.svg)
+[![O2 对象语义 · 会话权限覆盖本次操作吗](images/caps.svg)](images/caps.svg)
 
-图中从 01「建立身份与会话」读到 06「继续处理或拒绝」。沿一次普通对象操作核对会话、目标对象、操作种类和匹配规则。
+身份确认只回答连接属于谁。把同一对象上的读改成写，观察 PG 怎样结合操作需求与会话授权作出决定。
+
+从[由收到消息的连接取出会话](../../src/osd/PG.cc#L419)进入。关键判断见[在主 PG 把未获许可转换成错误回复](../../src/osd/PrimaryLogPG.cc#L2524)。沿一次普通对象操作核对会话、目标对象、操作种类和匹配规则。
 
 ## 业务操作从哪里取得权限？
 
@@ -94,6 +100,12 @@ if (!op_has_sufficient_caps(op)) {
 
 此处已经具备发送明确拒绝的条件，与请求发出后没有任何响应的超时不同。若客户端收到这条 -EPERM，沿刚才的条件检查授权范围即可。第 7 章的副本提交集合还没有在这个分支建立。
 
+这里的判断在 O2 的 PrimaryLogPG 内，权限匹配另看 [O1 的 OSDCap](architecture.md#layer-o1)。同一条请求跨过这两个位置时，操作需要哪些权限和当前会话授予哪些权限要分别检查。
+
+**换一个条件推演**　保持用户和对象名不变，把读改成写。授权若只覆盖读，原连接仍然有效，PG 却会拒绝新操作。再把普通写换成对象类调用，核对方法所需权限。
+
+对照[逐项检查会话持有的授权](../../src/osd/OSDCap.cc#L485)，再回到[O2 对象语义](architecture.md#layer-o2)。
+
 **[从连接取出权限并决定如何建立会话能力 · OSD.cc L8804–8812](../../src/osd/OSD.cc#L8804)**
 
 <a href="../../src/osd/OSD.cc#L8804">
@@ -116,8 +128,19 @@ if (caps_info.allow_all) {
 
 ## 顺着源码复盘
 
-[由收到消息的连接取出会话](../../src/osd/PG.cc#L419) → [组合定位信息和当前操作所需权限](../../src/osd/PG.cc#L432) → [逐项检查会话持有的授权](../../src/osd/OSDCap.cc#L485) → [在主 PG 把未获许可转换成错误回复](../../src/osd/PrimaryLogPG.cc#L2524) → [从连接取出权限并决定如何建立会话能力](../../src/osd/OSD.cc#L8804)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [由收到消息的连接取出会话](../../src/osd/PG.cc#L419)
+- [组合定位信息和当前操作所需权限](../../src/osd/PG.cc#L432)
+- [逐项检查会话持有的授权](../../src/osd/OSDCap.cc#L485)
+- [在主 PG 把未获许可转换成错误回复](../../src/osd/PrimaryLogPG.cc#L2524)
+- [从连接取出权限并决定如何建立会话能力](../../src/osd/OSD.cc#L8804)
+
+</details>
 
 为什么“已连上集群”和“可以修改某个对象”不能相互替代？连接给出当前会话，操作给出本次所需能力。两份信息到 PG 才在同一处比较。
+
+**关联阅读**　[27　对象类方法返回了结果，OSD 为什么还能改写它？](27-cls.md)　·　[回到 经典 OSD](architecture.md#role-o)
 
 上一篇 [14 集群映射变更与订阅](14-epochs.md)　·　[目录](README.md)　·　下一篇 [16 Manager 与集群调节](16-manager.md)

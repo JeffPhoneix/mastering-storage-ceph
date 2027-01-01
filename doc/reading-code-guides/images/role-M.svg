@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 537" width="1060" height="537" role="img"><title>Ceph / MON</title><desc>集群历史与地图</desc><style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei",sans-serif}</style><defs>
+<marker id="tip0" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#006c66"/></marker>
+<marker id="tip1" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#6245a5"/></marker>
+<marker id="tip2" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#355673"/></marker>
+<marker id="tip3" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#bd303d"/></marker>
+</defs>
+<rect x="0" y="0" width="1060" height="537" rx="0" fill="#f7fafc" stroke="none" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="30" y="36" font-size="18.0" fill="#355673" font-weight="700" text-anchor="start" data-max="620">Ceph    /    控制面与元数据</text>
+<text x="1030" y="36" font-size="17.0" fill="#006c66" font-weight="700" text-anchor="end" data-max="370">同层横排   ·   分工与状态归属</text>
+<text x="30" y="78" font-size="25.0" fill="#102d48" font-weight="700" text-anchor="start" data-max="990">M    MON     /     集群历史与地图</text>
+<g id="M1">
+<rect x="20" y="100" width="1020" height="122" rx="10" fill="#eef4fa" stroke="#638197" stroke-width="1.7" stroke-dasharray="7 5"/>
+<text x="44" y="128" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="920">M1    映射服务</text>
+<rect x="40.0" y="141" width="486.0" height="69" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="283.0" y="169" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="466.0">OSDMonitor</text>
+<text x="283.0" y="197" font-size="17.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="468.0">登记增量和对应版本。</text>
+<rect x="534.0" y="141" width="486.0" height="69" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="777.0" y="169" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="466.0">订阅分发</text>
+<text x="777.0" y="197" font-size="17.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="468.0">依据订阅起点决定可发送的地图。</text>
+</g>
+<g id="M2">
+<rect x="20" y="232" width="1020" height="122" rx="10" fill="#eef4fa" stroke="#638197" stroke-width="1.7" stroke-dasharray="7 5"/>
+<text x="44" y="260" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="920">M2    一致性</text>
+<rect x="40.0" y="273" width="486.0" height="69" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="283.0" y="301" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="466.0">ElectionLogic</text>
+<text x="283.0" y="329" font-size="17.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="468.0">选举阶段检查支持票。</text>
+<rect x="534.0" y="273" width="486.0" height="69" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="777.0" y="301" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="466.0">Paxos</text>
+<text x="777.0" y="329" font-size="17.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="468.0">既定成员内检查接受集合，再启动本地提交。</text>
+</g>
+<g id="left">
+<rect x="24" y="370" width="290" height="88" rx="9" fill="white" stroke="#006c66" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="169" y="421" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="269">OSDMonitor</text>
+</g>
+<g id="right">
+<rect x="746" y="370" width="290" height="88" rx="9" fill="white" stroke="#006c66" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="891" y="421" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="269">订阅者</text>
+</g>
+<g data-from="left" data-to="right">
+<line x1="314" y1="424" x2="746" y2="424" stroke="#006c66" stroke-width="2.2" marker-end="url(#tip0)" />
+<text x="530" y="416" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="412">发送地图更新</text>
+</g>
+<text x="530" y="493" font-size="18.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="970">订阅起点决定发送范围</text>
+</svg>

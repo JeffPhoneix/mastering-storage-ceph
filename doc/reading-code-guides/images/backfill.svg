@@ -1,64 +1,57 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="663" viewBox="0 0 1120 663" role="img" aria-labelledby="name"><title id="name">11   回填、快照清理与巡检</title>
-<style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei","PingFang SC",sans-serif}</style>
-<defs><marker id="d" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#006d69"/></marker></defs>
-<defs><marker id="c" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#2458a3"/></marker></defs>
-<defs><marker id="r" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#a74e12"/></marker></defs>
-<rect x="0" y="0" width="1120" height="663" rx="0" fill="#f3f7fa"/>
-<text x="32" y="46" font-size="25" fill="#102e43" text-anchor="start" font-weight="700">11   回填、快照清理与巡检</text>
-<path d="M762 37 L801 37" stroke="#006d69" stroke-width="3" marker-end="url(#d)"/>
-<text x="810" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">数据</text>
-<path d="M876 37 L915 37" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
-<text x="924" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">控制</text>
-<path d="M990 37 L1029 37" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
-<text x="1038" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">结果</text>
-<rect x="28" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="114" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">应用与网关</text>
-<rect x="206" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="292" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">定位与传输</text>
-<rect x="384" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="470" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">集群控制</text>
-<rect x="562" y="72" width="172" height="40" rx="6" fill="#102e43"/>
-<text x="648" y="99" font-size="17" fill="#ffffff" text-anchor="middle" font-weight="500">分片与复制</text>
-<rect x="740" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="826" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">存储引擎</text>
-<rect x="918" y="72" width="172" height="40" rx="6" fill="#102e43"/>
-<text x="1004" y="99" font-size="17" fill="#ffffff" text-anchor="middle" font-weight="500">恢复与后台</text>
-<rect x="31.0" y="134" width="260" height="46" rx="8" fill="#d7eeea"/>
-<text x="161.0" y="164" font-size="18" fill="#006d69" text-anchor="middle" font-weight="700">主 PG</text>
-<rect x="160.0" y="180" width="2" height="408" rx="0" fill="#bdd0de"/>
-<rect x="297.0" y="134" width="260" height="46" rx="8" fill="#d7eeea"/>
-<text x="427.0" y="164" font-size="18" fill="#006d69" text-anchor="middle" font-weight="700">本地对象范围</text>
-<rect x="426.0" y="180" width="2" height="408" rx="0" fill="#bdd0de"/>
-<rect x="563.0" y="134" width="260" height="46" rx="8" fill="#d7eeea"/>
-<text x="693.0" y="164" font-size="18" fill="#006d69" text-anchor="middle" font-weight="700">目标分片</text>
-<rect x="692.0" y="180" width="2" height="408" rx="0" fill="#bdd0de"/>
-<rect x="829.0" y="134" width="260" height="46" rx="8" fill="#d7eeea"/>
-<text x="959.0" y="164" font-size="18" fill="#006d69" text-anchor="middle" font-weight="700">恢复状态</text>
-<rect x="958.0" y="180" width="2" height="408" rx="0" fill="#bdd0de"/>
-<path d="M161.0 240 L427.0 240" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
-<rect x="156.0" y="235" width="10" height="10" rx="5" fill="#2458a3"/>
-<rect x="164.0" y="206" width="260.0" height="30" rx="0" fill="#f3f7fa"/>
-<text x="294.0" y="229" font-size="17" fill="#2458a3" text-anchor="middle" font-weight="600">01   刷新扫描范围</text>
-<path d="M427.0 302 L693.0 302" stroke="#006d69" stroke-width="3" marker-end="url(#d)"/>
-<rect x="422.0" y="297" width="10" height="10" rx="5" fill="#006d69"/>
-<rect x="430.0" y="268" width="260.0" height="30" rx="0" fill="#f3f7fa"/>
-<text x="560.0" y="291" font-size="17" fill="#006d69" text-anchor="middle" font-weight="600">02   按差异补齐对象</text>
-<path d="M693.0 364 L427.0 364" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
-<rect x="688.0" y="359" width="10" height="10" rx="5" fill="#a74e12"/>
-<rect x="430.0" y="330" width="260.0" height="30" rx="0" fill="#f3f7fa"/>
-<text x="560.0" y="353" font-size="17" fill="#a74e12" text-anchor="middle" font-weight="600">03   交回对象结果</text>
-<path d="M161.0 426 L959.0 426" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
-<rect x="156.0" y="421" width="10" height="10" rx="5" fill="#2458a3"/>
-<rect x="164.0" y="392" width="792.0" height="30" rx="0" fill="#f3f7fa"/>
-<text x="560.0" y="415" font-size="17" fill="#2458a3" text-anchor="middle" font-weight="600">04   推进已完成位置</text>
-<path d="M161.0 488 L693.0 488" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
-<rect x="156.0" y="483" width="10" height="10" rx="5" fill="#2458a3"/>
-<rect x="164.0" y="454" width="526.0" height="30" rx="0" fill="#f3f7fa"/>
-<text x="427.0" y="477" font-size="17" fill="#2458a3" text-anchor="middle" font-weight="600">05   发送进度或结束</text>
-<path d="M693.0 550 L161.0 550" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
-<rect x="688.0" y="545" width="10" height="10" rx="5" fill="#a74e12"/>
-<rect x="164.0" y="516" width="526.0" height="30" rx="0" fill="#f3f7fa"/>
-<text x="427.0" y="539" font-size="17" fill="#a74e12" text-anchor="middle" font-weight="600">06   返回完成确认</text>
-<rect x="28" y="586" width="1064" height="52" rx="8" fill="#102e43"/>
-<text x="52" y="619" font-size="18" fill="white" text-anchor="start" font-weight="500">比较已扫描、在途和已确认三个边界，观察最早未完成的对象。</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 688" width="1060" height="688" role="img"><title>11　回填扫描已经走到末尾，为什么还不能宣布完成？</title><desc>假设对象 x 先发后回，y 后发先回。即便扫描器已到末尾，最早在途的 x 仍约束完成边界。先结算统计，再判断能否对目标宣布结束。</desc><style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei",sans-serif}</style><defs>
+<marker id="tip0" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#006c66"/></marker>
+<marker id="tip1" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#6245a5"/></marker>
+<marker id="tip2" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#355673"/></marker>
+<marker id="tip3" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#bd303d"/></marker>
+</defs>
+<rect x="0" y="0" width="1060" height="688" rx="0" fill="#f7fafc" stroke="none" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="26" y="36" font-size="21.0" fill="#102d48" font-weight="700" text-anchor="start" data-max="810">Ceph   /   数据面 · 两套执行路径   /   O  经典 OSD</text>
+<text x="1030" y="36" font-size="17.9" fill="#bd303d" font-weight="700" text-anchor="end" data-max="180">第 11 章   ·   O4</text>
+<rect x="20" y="56" width="1020" height="616" rx="12" fill="white" stroke="#355673" stroke-width="1.3" stroke-dasharray="6 5"/>
+<g id="O1">
+<rect x="37" y="73" width="986" height="48" rx="7" fill="#f1f6fb" stroke="#638197" stroke-width="1.5" stroke-dasharray="7 4"/>
+<text x="54" y="104" font-size="18.0" fill="#355673" font-weight="700" text-anchor="start" data-max="190">O1    请求调度</text>
+<rect x="249.0" y="79" width="372.5" height="36" rx="6" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="435.25" y="104" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="368.5">OSD</text>
+<rect x="629.5" y="79" width="372.5" height="36" rx="6" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="815.75" y="104" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="368.5">OSDCap</text>
+</g>
+<g id="O2">
+<rect x="37" y="130" width="986" height="48" rx="7" fill="#f1f6fb" stroke="#638197" stroke-width="1.5" stroke-dasharray="7 4"/>
+<text x="54" y="161" font-size="18.0" fill="#355673" font-weight="700" text-anchor="start" data-max="190">O2    对象语义</text>
+<rect x="249.0" y="136" width="372.5" height="36" rx="6" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="435.25" y="161" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="368.5">PrimaryLogPG</text>
+<rect x="629.5" y="136" width="372.5" height="36" rx="6" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="815.75" y="161" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="368.5">对象类</text>
+</g>
+<g id="O3">
+<rect x="37" y="187" width="986" height="48" rx="7" fill="#f1f6fb" stroke="#638197" stroke-width="1.5" stroke-dasharray="7 4"/>
+<text x="54" y="218" font-size="18.0" fill="#355673" font-weight="700" text-anchor="start" data-max="190">O3    后端提交</text>
+<rect x="249.0" y="193" width="372.5" height="36" rx="6" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="435.25" y="218" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="368.5">ReplicatedBackend</text>
+<rect x="629.5" y="193" width="372.5" height="36" rx="6" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="815.75" y="218" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="368.5">ECCommon</text>
+</g>
+<g id="O4">
+<rect x="37" y="244" width="986" height="48" rx="7" fill="#fff4f2" stroke="#bd303d" stroke-width="2.6" stroke-dasharray="7 4"/>
+<text x="54" y="275" font-size="18.0" fill="#bd303d" font-weight="700" text-anchor="start" data-max="190">O4    恢复维护</text>
+<rect x="249.0" y="250" width="372.5" height="36" rx="6" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="435.25" y="275" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="368.5">PeeringState</text>
+<rect x="629.5" y="250" width="372.5" height="36" rx="6" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="815.75" y="275" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="368.5">回填</text>
+</g>
+<text x="530" y="340" font-size="21.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="940">扫描已经走到最大对象位置</text>
+<line x1="530" y1="351" x2="530" y2="383" stroke="#355673" stroke-width="2.2" marker-end="url(#tip2)" />
+<text x="545" y="373" font-size="16.0" fill="#355673" font-weight="700" text-anchor="start" data-max="427">检查 pending_backfill_updates</text>
+<rect x="140" y="384" width="780" height="84" rx="9" fill="#fff5f2" stroke="#bd303d" stroke-width="2.4" stroke-dasharray="none"/>
+<text x="530" y="415" font-size="17.0" fill="#bd303d" font-weight="700" text-anchor="middle" data-max="745">O4   /   PrimaryLogPG.cc   L17044   ·   区分已扫到末尾与可以宣告结束</text>
+<text x="530" y="451" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="745">还有待结算的回填更新吗？</text>
+<line x1="390" y1="468" x2="285" y2="546" stroke="#006c66" stroke-width="2.2" marker-end="url(#tip0)" />
+<text x="290" y="506" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="end" data-max="223">仍有待处理项</text>
+<rect x="55" y="547" width="460" height="62" rx="9" fill="#e9f6f3" stroke="#006c66" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="285" y="586" font-size="20.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="436">仍有更新，不能进入结束分支</text>
+<line x1="670" y1="468" x2="775" y2="546" stroke="#006c66" stroke-width="2.2" marker-end="url(#tip0)" />
+<text x="770" y="506" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="223">待处理表为空</text>
+<rect x="545" y="547" width="460" height="62" rx="9" fill="#e9f6f3" stroke="#006c66" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="775" y="586" font-size="20.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="436">已清空，再断言在途集合为空</text>
 </svg>

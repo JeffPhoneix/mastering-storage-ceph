@@ -2,11 +2,17 @@
 
 上一篇 [28 Crimson 的分片执行](28-crimson.md)　·　[目录](README.md)　·　下一篇 [30 公共缓冲、编码与并发](30-buffers.md)
 
+[交接依据](architecture.md#arrows)　/　[S SeaStore 详图](images/role-S.svg)　/　[S1 事务提交](architecture.md#layer-s1)　｜　相关角色　[Crimson](architecture.md#role-x)
+
+[![Ceph 系统定位 · SeaStore](images/loc-29.svg)](images/loc-29.svg)
+
 本章假定 Crimson 启动时明确选择了 SeaStore。新建 OSD 的通用默认值是 BlueStore。SeaStore 是为 Seastar 异步分片架构开发的原生后端，在这个版本仍处于早期阶段。如果你追的是默认配置，第 8 章才是核对本地事务的入口。这里选一个带延迟分配区间、已有空间预留的修改事务。跟踪预计占用、逻辑地址映射以及日志位置三个量。它们分别回答还要预留多少、数据写在哪里、哪次提交确认了这些变化。
 
-![SeaStore 的事务与回收](images/seastore.svg)
+[![S1 事务提交 · 能否补足差额](images/seastore.svg)](images/seastore.svg)
 
-图中从 01「核算预留与差额」读到 06「按提交位置收尾」。区分预留、外置写入、逻辑映射和日志确认。
+外置写结束后重新估算空间，用差额再申请一次。申请失败会留下超额统计，日志是否最终提交还要继续看后面的异步结果。
+
+从[新建 OSD 的后端配置与候选值](../../src/common/options/global.yaml.in#L4227)进入。关键判断见[尝试补足失败时记录超量](../../src/crimson/os/seastore/transaction_manager.cc#L866)。区分预留、外置写入、逻辑映射和日志确认。
 
 ## 从 Crimson 到 SeaStore 需要什么配置？
 
@@ -127,6 +133,10 @@ if (has_extra && !epm->try_reserve_projected_usage(extra)) {
 
 这条已有预留的路径把 has_extra 复位，随后[按标志决定退出时释放哪些额外预留](../../src/crimson/os/seastore/transaction_manager.cc#L879)，并继续[提交事务](../../src/crimson/os/seastore/transaction_manager.cc#L885)。不能把这段行为推广到首次预留。
 
+**换一个条件推演**　把预留设为 8 个单位，重新估算成 11。计算差额得到 3。这里补足失败会留下超额记录，不能直接推导整笔事务已经失败或完成。日志位置还要从提交结果取。
+
+对照[从提交结果提取日志序号和记录基址](../../src/crimson/os/seastore/transaction_manager.cc#L1110)，再回到[S1 事务提交](architecture.md#layer-s1)。
+
 ## 从外置写入到日志确认
 
 **[等待延迟分配的外置区间写完，再更新逻辑映射 · transaction_manager.cc L1053–1063](../../src/crimson/os/seastore/transaction_manager.cc#L1053)**
@@ -198,8 +208,23 @@ journal_seq_t get_journal_tail() const {
 
 ## 顺着源码复盘
 
-[新建 OSD 的后端配置与候选值](../../src/common/options/global.yaml.in#L4227) → [将有效配置和数据目录交给工厂](../../src/crimson/osd/main.cc#L251) → [按名称直接构造原生后端](../../src/crimson/os/futurized_store.cc#L20) → [进入预留阶段后重新估算用量](../../src/crimson/os/seastore/transaction_manager.cc#L833) → [分别计算三个维度的正差](../../src/crimson/os/seastore/transaction_manager.cc#L848) → [尝试补足失败时记录超量](../../src/crimson/os/seastore/transaction_manager.cc#L866) → [等待延迟分配的外置区间写完，再更新逻辑映射](../../src/crimson/os/seastore/transaction_manager.cc#L1053) → [从提交结果提取日志序号和记录基址](../../src/crimson/os/seastore/transaction_manager.cc#L1110) → [两种尾部位置何时共同约束回收](../../src/crimson/os/seastore/async_cleaner.h#L696)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [新建 OSD 的后端配置与候选值](../../src/common/options/global.yaml.in#L4227)
+- [将有效配置和数据目录交给工厂](../../src/crimson/osd/main.cc#L251)
+- [按名称直接构造原生后端](../../src/crimson/os/futurized_store.cc#L20)
+- [进入预留阶段后重新估算用量](../../src/crimson/os/seastore/transaction_manager.cc#L833)
+- [分别计算三个维度的正差](../../src/crimson/os/seastore/transaction_manager.cc#L848)
+- [尝试补足失败时记录超量](../../src/crimson/os/seastore/transaction_manager.cc#L866)
+- [等待延迟分配的外置区间写完，再更新逻辑映射](../../src/crimson/os/seastore/transaction_manager.cc#L1053)
+- [从提交结果提取日志序号和记录基址](../../src/crimson/os/seastore/transaction_manager.cc#L1110)
+- [两种尾部位置何时共同约束回收](../../src/crimson/os/seastore/async_cleaner.h#L696)
+
+</details>
 
 能否在外置写结束时直接完成流水线句柄？回查[句柄完成的位置](../../src/crimson/os/seastore/transaction_manager.cc#L1145)，它位于等待日志提交和处理返回结果之后。
+
+**关联阅读**　[28　Crimson 的本地事务与远端回复，谁负责完成这笔写？](28-crimson.md)　·　[回到 SeaStore](architecture.md#role-s)
 
 上一篇 [28 Crimson 的分片执行](28-crimson.md)　·　[目录](README.md)　·　下一篇 [30 公共缓冲、编码与并发](30-buffers.md)

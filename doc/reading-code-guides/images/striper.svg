@@ -1,60 +1,33 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="601" viewBox="0 0 1120 601" role="img" aria-labelledby="name"><title id="name">20   CephFS 客户端和文件条带</title>
-<style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei","PingFang SC",sans-serif}</style>
-<defs><marker id="d" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#006d69"/></marker></defs>
-<defs><marker id="c" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#2458a3"/></marker></defs>
-<defs><marker id="r" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#a74e12"/></marker></defs>
-<rect x="0" y="0" width="1120" height="601" rx="0" fill="#f3f7fa"/>
-<text x="32" y="46" font-size="25" fill="#102e43" text-anchor="start" font-weight="700">20   CephFS 客户端和文件条带</text>
-<path d="M762 37 L801 37" stroke="#006d69" stroke-width="3" marker-end="url(#d)"/>
-<text x="810" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">数据</text>
-<path d="M876 37 L915 37" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
-<text x="924" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">控制</text>
-<path d="M990 37 L1029 37" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
-<text x="1038" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">结果</text>
-<rect x="28" y="72" width="172" height="40" rx="6" fill="#102e43"/>
-<text x="114" y="99" font-size="17" fill="#ffffff" text-anchor="middle" font-weight="500">应用与网关</text>
-<rect x="206" y="72" width="172" height="40" rx="6" fill="#102e43"/>
-<text x="292" y="99" font-size="17" fill="#ffffff" text-anchor="middle" font-weight="500">定位与传输</text>
-<rect x="384" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="470" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">集群控制</text>
-<rect x="562" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="648" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">分片与复制</text>
-<rect x="740" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="826" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">存储引擎</text>
-<rect x="918" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="1004" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">恢复与后台</text>
-<rect x="31.0" y="134" width="260" height="46" rx="8" fill="#d7eeea"/>
-<text x="161.0" y="164" font-size="18" fill="#006d69" text-anchor="middle" font-weight="700">CephFS 客户端</text>
-<rect x="160.0" y="180" width="2" height="346" rx="0" fill="#bdd0de"/>
-<rect x="297.0" y="134" width="260" height="46" rx="8" fill="#d7eeea"/>
-<text x="427.0" y="164" font-size="18" fill="#006d69" text-anchor="middle" font-weight="700">Filer</text>
-<rect x="426.0" y="180" width="2" height="346" rx="0" fill="#bdd0de"/>
-<rect x="563.0" y="134" width="260" height="46" rx="8" fill="#d7eeea"/>
-<text x="693.0" y="164" font-size="18" fill="#006d69" text-anchor="middle" font-weight="700">Striper</text>
-<rect x="692.0" y="180" width="2" height="346" rx="0" fill="#bdd0de"/>
-<rect x="829.0" y="134" width="260" height="46" rx="8" fill="#d7eeea"/>
-<text x="959.0" y="164" font-size="18" fill="#006d69" text-anchor="middle" font-weight="700">Objecter</text>
-<rect x="958.0" y="180" width="2" height="346" rx="0" fill="#bdd0de"/>
-<path d="M161.0 240 L427.0 240" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
-<rect x="156.0" y="235" width="10" height="10" rx="5" fill="#2458a3"/>
-<rect x="164.0" y="206" width="260.0" height="30" rx="0" fill="#f3f7fa"/>
-<text x="294.0" y="229" font-size="17" fill="#2458a3" text-anchor="middle" font-weight="600">01   文件区间与截断信息</text>
-<path d="M427.0 302 L693.0 302" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
-<rect x="422.0" y="297" width="10" height="10" rx="5" fill="#2458a3"/>
-<rect x="430.0" y="268" width="260.0" height="30" rx="0" fill="#f3f7fa"/>
-<text x="560.0" y="291" font-size="17" fill="#2458a3" text-anchor="middle" font-weight="600">02   请求布局换算</text>
-<path d="M693.0 364 L427.0 364" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
-<rect x="688.0" y="359" width="10" height="10" rx="5" fill="#a74e12"/>
-<rect x="430.0" y="330" width="260.0" height="30" rx="0" fill="#f3f7fa"/>
-<text x="560.0" y="353" font-size="17" fill="#a74e12" text-anchor="middle" font-weight="600">03   返回对象与缓冲区间</text>
-<path d="M427.0 426 L959.0 426" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
-<rect x="422.0" y="421" width="10" height="10" rx="5" fill="#2458a3"/>
-<rect x="430.0" y="392" width="526.0" height="30" rx="0" fill="#f3f7fa"/>
-<text x="693.0" y="415" font-size="17" fill="#2458a3" text-anchor="middle" font-weight="600">04   按对象发起读</text>
-<path d="M959.0 488 L161.0 488" stroke="#006d69" stroke-width="3" marker-end="url(#d)"/>
-<rect x="954.0" y="483" width="10" height="10" rx="5" fill="#006d69"/>
-<rect x="164.0" y="454" width="792.0" height="30" rx="0" fill="#f3f7fa"/>
-<text x="560.0" y="477" font-size="17" fill="#006d69" text-anchor="middle" font-weight="600">05   按原位置交还结果</text>
-<rect x="28" y="524" width="1064" height="52" rx="8" fill="#102e43"/>
-<text x="52" y="557" font-size="18" fill="white" text-anchor="start" font-weight="500">用文件区间、对象区间和接收缓冲区间三列核对每一段。</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 517" width="1060" height="517" role="img"><title>20　一次文件读取经过三个条带，为什么只需要两个对象区间？</title><desc>对象 0 的前后两段在对象内相邻，却要回填到缓冲区两端。若只保留合并后的长度，会覆盖中间属于对象 1 的数据。对照 buffer_extents 找回每一段。</desc><style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei",sans-serif}</style><defs>
+<marker id="tip0" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#006c66"/></marker>
+<marker id="tip1" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#6245a5"/></marker>
+<marker id="tip2" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#355673"/></marker>
+<marker id="tip3" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#bd303d"/></marker>
+</defs>
+<rect x="0" y="0" width="1060" height="517" rx="0" fill="#f7fafc" stroke="none" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="26" y="36" font-size="21.0" fill="#102d48" font-weight="700" text-anchor="start" data-max="810">Ceph   /   数据面 · 客户端与网关   /   F  CephFS 客户端</text>
+<text x="1030" y="36" font-size="17.9" fill="#bd303d" font-weight="700" text-anchor="end" data-max="180">第 20 章   ·   F1</text>
+<rect x="20" y="56" width="1020" height="445" rx="12" fill="white" stroke="#355673" stroke-width="1.3" stroke-dasharray="6 5"/>
+<g id="F1">
+<rect x="37" y="73" width="986" height="48" rx="7" fill="#fff4f2" stroke="#bd303d" stroke-width="2.6" stroke-dasharray="7 4"/>
+<text x="54" y="104" font-size="18.0" fill="#bd303d" font-weight="700" text-anchor="start" data-max="190">F1    文件请求</text>
+<rect x="249.0" y="79" width="372.5" height="36" rx="6" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="435.25" y="104" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="368.5">Client</text>
+<rect x="629.5" y="79" width="372.5" height="36" rx="6" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="815.75" y="104" font-size="18.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="368.5">Striper</text>
+</g>
+<text x="530" y="169" font-size="21.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="940">三个条带区间映射到两个对象</text>
+<line x1="530" y1="180" x2="530" y2="212" stroke="#355673" stroke-width="2.2" marker-end="url(#tip2)" />
+<text x="545" y="202" font-size="16.0" fill="#355673" font-weight="700" text-anchor="start" data-max="427">检查 object_extents</text>
+<rect x="140" y="213" width="780" height="84" rx="9" fill="#fff5f2" stroke="#bd303d" stroke-width="2.4" stroke-dasharray="none"/>
+<text x="530" y="244" font-size="17.0" fill="#bd303d" font-weight="700" text-anchor="middle" data-max="745">F1   /   Striper.cc   L313   ·   不同对象或不连续范围新建一项</text>
+<text x="530" y="280" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="745">能否并入同一对象的前一个区间？</text>
+<line x1="390" y1="297" x2="285" y2="375" stroke="#006c66" stroke-width="2.2" marker-end="url(#tip0)" />
+<text x="290" y="335" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="end" data-max="223">同对象且连续</text>
+<rect x="55" y="376" width="460" height="62" rx="9" fill="#e9f6f3" stroke="#006c66" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="285" y="415" font-size="20.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="436">合并区间，分别记录缓冲位置</text>
+<line x1="670" y1="297" x2="775" y2="375" stroke="#006c66" stroke-width="2.2" marker-end="url(#tip0)" />
+<text x="770" y="335" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="223">否则</text>
+<rect x="545" y="376" width="460" height="62" rx="9" fill="#e9f6f3" stroke="#006c66" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="775" y="415" font-size="20.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="436">另建对象区间</text>
 </svg>

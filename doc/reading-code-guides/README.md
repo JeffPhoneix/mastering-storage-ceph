@@ -1,10 +1,25 @@
-# Ceph 源码走读
+# Ceph 源码导读
+
+**[先读架构与组件分层](architecture.md)**　·　[按 C++ 类型找持有关系](classes.md)　·　[按判断找源码](architecture.md#questions)
 
 从一次 RADOS 异步写开始。给普通复制池中的对象 `ledger` 写入 4096 字节，起始偏移 8192。主 OSD 记为 A，同伴为 B、C。假定这三个分片都参与本次写入，经典 OSD 使用 BlueStore。先预测成功回包的最早时刻，再试着让 B 先完成、让 A 在提交之后丢失回包。
 
-![一次对象写所经过的组件](images/map.svg)
+[![Ceph 系统分层与交互](images/map.svg)](images/map.svg)
 
-沿绿色实线向右走，追踪对象名、字节范围和参与者。沿橙色虚线返回，查谁仍欠下一次完成通知。蓝线只表示控制依赖，图中 MON 提供的集群映射可以预先送达。常规数据读写无需逐笔向 MON 请求放置决策。每章图顶的深色栏标出本章关注的层次。
+[沿图中箭头查发起方、接收方和生效条件](architecture.md#arrows)
+
+## 按组件查实现
+
+| 职责区域 | 按角色进入独立详图 |
+|---|---|
+| 控制面与元数据 | [D MDS](architecture.md#role-d)　·　[M MON](architecture.md#role-m)　·　[G MGR](architecture.md#role-g)　·　[I rbd-mirror](architecture.md#role-i) |
+| 数据面 · 客户端与网关 | [F CephFS 客户端](architecture.md#role-f)　·　[R RADOS 客户端](architecture.md#role-r)　·　[B librbd](architecture.md#role-b)　·　[W RGW](architecture.md#role-w) |
+| 数据面 · 可选代理与共享设施 | [U Buffer](architecture.md#role-u)　·　[N Messenger](architecture.md#role-n)　·　[P libcephfs_proxy](architecture.md#role-p)　·　[A libcephfsd](architecture.md#role-a) |
+| 数据面 · 两套执行路径 | [L BlueStore](architecture.md#role-l)　·　[O 经典 OSD](architecture.md#role-o)　·　[X Crimson](architecture.md#role-x)　·　[S SeaStore](architecture.md#role-s) |
+
+[![Ceph 各组件内部分层总览](images/layers.svg)](images/layers.svg)
+
+静态走读基线为 [d84db77f9a](https://github.com/JeffPhoneix/mastering-storage-ceph/tree/d84db77f9a42469e60211f8808a3db04dd3605bc)。源码链接指向本阅读分支，点击图片可放大。
 
 ## 第一次阅读
 
@@ -62,7 +77,7 @@
 
 拆解时列入 644 个模块、3598 个候选文件。逐项核对后，639 个模块的 3489 个文件有新增讲解。表中标有“仅核对”的五组涉及诊断工具、模拟资源、独立统计代码、SDK 示例和日志宏，保留原文。每行选一个定位点，章节按主要职责归类。辅助实现、平台适配和备用驱动不一定在示例配置中启用。前端、测试、运维部署和集成任务不在本次范围内。
 
-本导读依据源码 **0985383790b04f11eede489febb1ba6e805e3572** 静态推演，示例数值用于逐步核算。点击标题或代码块可定位源码。图中的箭头表示逻辑交接，跨线程处请结合正文中的队列和完成条件阅读。
+示例数值用于逐步核算。点击标题或代码块可定位源码。图中的箭头表示逻辑交接，跨线程处请结合正文中的队列和完成条件阅读。
 
 | 编号 | 模块 | 文件数 | 主要章节 | 源码入口 |
 |---:|---|---:|---|---|

@@ -2,11 +2,17 @@
 
 上一篇 [10 Peering、日志与恢复](10-peering.md)　·　[目录](README.md)　·　下一篇 [12 纠删码读写和修复](12-erasure.md)
 
+[交接依据](architecture.md#arrows)　/　[O 经典 OSD 详图](images/role-O.svg)　/　[O4 恢复维护](architecture.md#layer-o4)
+
+[![Ceph 系统定位 · 经典 OSD](images/loc-11.svg)](images/loc-11.svg)
+
 为方便演算，把三个按对象排序规则有序的键简记为 K1、K2、K3，假设工作已经发到 K3，K2 仍然在途。这里的排序是 hobject_t 的顺序，不应直接用用户可见的名字做字典序比较。
 
-![回填、快照清理与巡检](images/backfill.svg)
+[![O4 恢复维护 · 还有待结算的回填更新吗](images/backfill.svg)](images/backfill.svg)
 
-图中从 01「刷新扫描范围」读到 06「返回完成确认」。比较已扫描、在途和已确认三个边界，观察最早未完成的对象。
+扫描游标已经到末尾时，继续检查待更新项和在途集合。前者决定是否进入收尾分支，后者在分支内用断言核实。
+
+从[以每个目标自己的位置建立扫描区间](../../src/osd/PrimaryLogPG.cc#L16724)进入。关键判断见[区分已扫到末尾与可以宣告结束](../../src/osd/PrimaryLogPG.cc#L17044)。比较已扫描、在途和已确认三个边界，观察最早未完成的对象。
 
 ## 从哪个位置开始下一轮？
 
@@ -85,6 +91,10 @@ if (pending_backfill_updates.empty() &&
 
 逐目标检查进度是否向前。推进到末尾才会构造 [FINISH 消息](../../src/osd/PrimaryLogPG.cc#L17068)，中途采用 [PROGRESS](../../src/osd/PrimaryLogPG.cc#L17076)。继续沿 [接收端生成确认](../../src/osd/PrimaryLogPG.cc#L5621) 和 [主端接收确认](../../src/osd/PrimaryLogPG.cc#L5654) 看最后一跳。
 
+**换一个条件推演**　假设对象 x 先发后回，y 后发先回。即便扫描器已到末尾，最早在途的 x 仍约束完成边界。先结算统计，再判断能否对目标宣布结束。
+
+对照[以最早的在途对象限制前进范围](../../src/osd/PrimaryLogPG.cc#L17019)，再回到[O4 恢复维护](architecture.md#layer-o4)。
+
 ## 对照巡检的完成条件
 
 **[收齐巡检图后仍然要检查抢占 · scrub_machine.cc L796–807](../../src/osd/scrubber/scrub_machine.cc#L796)**
@@ -112,8 +122,19 @@ if (scrbr->get_preemptor().disable_and_test()) {  // a test&set
 
 ## 顺着源码复盘
 
-[以每个目标自己的位置建立扫描区间](../../src/osd/PrimaryLogPG.cc#L16724) → [以最早的在途对象限制前进范围](../../src/osd/PrimaryLogPG.cc#L17019) → [结算对象统计再前移游标](../../src/osd/PrimaryLogPG.cc#L17034) → [区分已扫到末尾与可以宣告结束](../../src/osd/PrimaryLogPG.cc#L17044) → [收齐巡检图后仍然要检查抢占](../../src/osd/scrubber/scrub_machine.cc#L796)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [以每个目标自己的位置建立扫描区间](../../src/osd/PrimaryLogPG.cc#L16724)
+- [以最早的在途对象限制前进范围](../../src/osd/PrimaryLogPG.cc#L17019)
+- [结算对象统计再前移游标](../../src/osd/PrimaryLogPG.cc#L17034)
+- [区分已扫到末尾与可以宣告结束](../../src/osd/PrimaryLogPG.cc#L17044)
+- [收齐巡检图后仍然要检查抢占](../../src/osd/scrubber/scrub_machine.cc#L796)
+
+</details>
 
 如果 K2 一直没有完成，能否据 K3 的成功更新最后完成位置为 K3？不能。要先核对在途集合和等待结算的有序前缀。巡检发现不一致与把缺失内容补齐也是两件不同的事。
+
+**关联阅读**　[10　重新选主后，哪份 PG 历史可以用来恢复？](10-peering.md)　·　[回到 经典 OSD](architecture.md#role-o)
 
 上一篇 [10 Peering、日志与恢复](10-peering.md)　·　[目录](README.md)　·　下一篇 [12 纠删码读写和修复](12-erasure.md)

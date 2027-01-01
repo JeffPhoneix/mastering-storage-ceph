@@ -2,11 +2,17 @@
 
 上一篇 [18 RBD 锁、快照和克隆](18-exclusive.md)　·　[目录](README.md)　·　下一篇 [20 CephFS 客户端和文件条带](20-striper.md)
 
+[交接依据](architecture.md#arrows)　/　[I rbd-mirror 详图](images/role-I.svg)　/　[I2 回放进度](architecture.md#layer-i2)　｜　相关角色　[librbd](architecture.md#role-b)
+
+[![Ceph 系统定位 · rbd-mirror](images/loc-19.svg)](images/loc-19.svg)
+
 这里选基于日志的 RBD 镜像复制。快照方式的增量同步有另一套进度依据。设两条日志项为 E1、E2，先问何时可以继续取下一条，再问何时可以向远端日志客户端登记 E1 已提交。
 
-![块镜像与日志复制](images/mirror.svg)
+[![I2 回放进度 · 上一条的本地提交是否成功](images/mirror.svg)](images/mirror.svg)
 
-图中从 01「取得日志项」读到 05「登记已提交项」。可以接收下一项时，上一项的提交结果可能尚未返回。
+同一条日志带着两个回调进入本地回放器。on_ready 允许管线继续，on_commit 才能报告这一条是否提交成功，远端进度依赖后者。
+
+从[将旧实例逐个同目标表比对](../../src/tools/rbd_mirror/PoolReplayer.cc#L742)进入。关键判断见[根据本地提交结果通知远端日志客户端](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1455)。可以接收下一项时，上一项的提交结果可能尚未返回。
 
 ## 复制目标改变时，旧实例怎么办？
 
@@ -115,6 +121,10 @@ if (r < 0) {
 
 若 E1 提交结果为负，进入重放结束处理。只有成功分支调用 committed(replay_entry)。这里完成了向远端日志客户端的交接，不能仅凭这个调用断言远端设备已经刷新进度记录。
 
+**换一个条件推演**　把 on_ready 提前到本地提交之前，让后者失败。此时允许推进流水线的通知已经发出，但远端不能据此释放旧进度。快照回放另有最终进度写入。
+
+对照[区分 on_ready 与 on_commit](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1396)，再回到[I2 回放进度](architecture.md#layer-i2)。
+
 **[在工作队列上继续调度刷新 · Replayer.cc L1474–1479](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1474)**
 
 <a href="../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1474">
@@ -156,8 +166,21 @@ if (r < 0) {
 
 ## 顺着源码复盘
 
-[将旧实例逐个同目标表比对](../../src/tools/rbd_mirror/PoolReplayer.cc#L742) → [新实例完成初始化后才登记](../../src/tools/rbd_mirror/PoolReplayer.cc#L782) → [区分 on_ready 与 on_commit](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1396) → [更新处理状态并继续推进](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1432) → [根据本地提交结果通知远端日志客户端](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1455) → [在工作队列上继续调度刷新](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1474) → [最终进度写失败时终止回放](../../src/tools/rbd_mirror/image_replayer/snapshot/Replayer.cc#L1554)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [将旧实例逐个同目标表比对](../../src/tools/rbd_mirror/PoolReplayer.cc#L742)
+- [新实例完成初始化后才登记](../../src/tools/rbd_mirror/PoolReplayer.cc#L782)
+- [区分 on_ready 与 on_commit](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1396)
+- [更新处理状态并继续推进](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1432)
+- [根据本地提交结果通知远端日志客户端](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1455)
+- [在工作队列上继续调度刷新](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1474)
+- [最终进度写失败时终止回放](../../src/tools/rbd_mirror/image_replayer/snapshot/Replayer.cc#L1554)
+
+</details>
 
 处理量持续增加，是否足以证明复制点同样前进？查同一条目的 commit_tid、提交回调结果与后续刷新。单独看到 ready 只能说明流水线能够继续。
+
+**关联阅读**　[18　镜像锁已经拿到，为什么管理操作仍要等待？](18-exclusive.md)　·　[回到 rbd-mirror](architecture.md#role-i)
 
 上一篇 [18 RBD 锁、快照和克隆](18-exclusive.md)　·　[目录](README.md)　·　下一篇 [20 CephFS 客户端和文件条带](20-striper.md)

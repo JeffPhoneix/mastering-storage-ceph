@@ -2,11 +2,17 @@
 
 上一篇 [09 BlueFS、键值存储和空间分配](09-bluefs.md)　·　[目录](README.md)　·　下一篇 [11 回填、快照清理与巡检](11-backfill.md)
 
+[交接依据](architecture.md#arrows)　/　[O 经典 OSD 详图](images/role-O.svg)　/　[O4 恢复维护](architecture.md#layer-o4)　｜　相关角色　[MON](architecture.md#role-m)
+
+[![Ceph 系统定位 · 经典 OSD](images/loc-10.svg)](images/loc-10.svg)
+
 回到第 3 章的目标变化。假设 A 暂时离开，B 接手协调。B 需要判断哪些旧写应当保留，哪些对象仍缺数据。只按各自报告的最大更新版本排序，会丢失一个重要条件，这份历史是否有资格参加比较。
 
-![Peering、日志与恢复](images/peering.svg)
+[![O4 恢复维护 · 本地 last_update 能否接上日志尾](images/peering.svg)](images/peering.svg)
 
-图中从 01「开始新区间」读到 06「更新缺失信息」。先筛资格，再选来源。拿到日志还要验证两端的历史有无重叠。
+日志能否接上取决于远端还保留着哪一段历史。先比较本地末版本和远端日志尾，再看后续如何补齐对象，不能只选末版本最大的同伴。
+
+从[先求历史与更新下界](../../src/osd/PeeringState.cc#L2022)进入。关键判断见[发现本地更新与对端日志之间有缺口](../../src/osd/PeeringState.cc#L10113)。先筛资格，再选来源。拿到日志还要验证两端的历史有无重叠。
 
 ## 候选怎么进场？
 
@@ -100,6 +106,10 @@ if (ps->info.last_update < best.log_tail) {
 
 假定本地更新到同一轮的第 30 项，对端日志下界已经到第 35 项。这里会投递 IsIncomplete 事件并返回。若刚好相等，严格小于的条件就不成立，后面仍要检查其他条件。
 
+**换一个条件推演**　固定相同 epoch 和其他筛选条件。较新的远端末版本不能填补更早已经裁掉的历史。把本地推进到尾部仅解除这个障碍，缺失对象仍要靠后续恢复补齐。
+
+对照[区分权威候选与日志来源](../../src/osd/PeeringState.cc#L3262)，再回到[O4 恢复维护](architecture.md#layer-o4)。
+
 **[核对本地历史与送来历史的范围 · PGLog.cc L508–511](../../src/osd/PGLog.cc#L508)**
 
 <a href="../../src/osd/PGLog.cc#L508">
@@ -117,8 +127,20 @@ ceph_assert(log.head >= olog.tail && olog.head >= log.tail);
 
 ## 顺着源码复盘
 
-[先求历史与更新下界](../../src/osd/PeeringState.cc#L2022) → [排除历史过旧或不完整的项](../../src/osd/PeeringState.cc#L2044) → [区分权威候选与日志来源](../../src/osd/PeeringState.cc#L3262) → [是否需要改变本轮取日志的来源](../../src/osd/PeeringState.cc#L3284) → [发现本地更新与对端日志之间有缺口](../../src/osd/PeeringState.cc#L10113) → [核对本地历史与送来历史的范围](../../src/osd/PGLog.cc#L508)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [先求历史与更新下界](../../src/osd/PeeringState.cc#L2022)
+- [排除历史过旧或不完整的项](../../src/osd/PeeringState.cc#L2044)
+- [区分权威候选与日志来源](../../src/osd/PeeringState.cc#L3262)
+- [是否需要改变本轮取日志的来源](../../src/osd/PeeringState.cc#L3284)
+- [发现本地更新与对端日志之间有缺口](../../src/osd/PeeringState.cc#L10113)
+- [核对本地历史与送来历史的范围](../../src/osd/PGLog.cc#L508)
+
+</details>
 
 一个分片已经被选作日志来源，是否代表它持有所有对象的最新正文？不能从这个选择推出结论。日志描述版本要求，真正让各分片补齐还要有恢复和回填流程。
+
+**关联阅读**　[11　回填扫描已经走到末尾，为什么还不能宣布完成？](11-backfill.md)　·　[回到 经典 OSD](architecture.md#role-o)
 
 上一篇 [09 BlueFS、键值存储和空间分配](09-bluefs.md)　·　[目录](README.md)　·　下一篇 [11 回填、快照清理与巡检](11-backfill.md)

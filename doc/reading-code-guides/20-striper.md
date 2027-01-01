@@ -2,11 +2,17 @@
 
 上一篇 [19 块镜像与日志复制](19-mirror.md)　·　[目录](README.md)　·　下一篇 [21 MDS 请求、缓存与锁](21-mds.md)
 
+[交接依据](architecture.md#arrows)　/　[F CephFS 客户端 详图](images/role-F.svg)　/　[F1 文件请求](architecture.md#layer-f1)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)　·　[libcephfs_proxy](architecture.md#role-p)　·　[libcephfsd](architecture.md#role-a)
+
+[![Ceph 系统定位 · CephFS 客户端](images/loc-20.svg)](images/loc-20.svg)
+
 选择绕过客户端文件缓存的同步读路径。设布局的条带单元为 64 KiB、条带数为 2、对象大小为 4 MiB。在文件偏移 60 KiB 开始读 72 KiB。文件区间结束于 132 KiB，跨过 64 和 128 两个边界。
 
-![CephFS 客户端和文件条带](images/striper.svg)
+[![F1 文件请求 · 能否并入同一对象的前一个区间](images/striper.svg)](images/striper.svg)
 
-图中从 01「文件区间与截断信息」读到 05「按原位置交还结果」。用文件区间、对象区间和接收缓冲区间三列核对每一段。
+先把文件范围换算成对象区间，再把每个区间对应的缓冲位置单独记录。相邻的对象字节可能落到用户缓冲的两端。
+
+从[用条带号和槽位计算对象号](../../src/osdc/Striper.cc#L267)进入。关键判断见[不同对象或不连续范围新建一项](../../src/osdc/Striper.cc#L313)。用文件区间、对象区间和接收缓冲区间三列核对每一段。
 
 ## 从文件坐标算到对象坐标
 
@@ -40,7 +46,7 @@ uint64_t objectno = objectsetno * stripe_count + stripepos;
 | [64,128) | 1 | [0,64) | [4,68) |
 | [128,132) | 0 | [64,68) | [68,72) |
 
-![对象内连续与接收区间分离](images/stripe.svg)
+[![对象内连续与接收区间分离](images/stripe.svg)](images/stripe.svg)
 
 **[不同对象或不连续范围新建一项 · Striper.cc L313–320](../../src/osdc/Striper.cc#L313)**
 
@@ -60,6 +66,12 @@ if (rev_it == object_extents->rend() ||
 </a>
 
 第一段与第三段在文件里不相邻，在对象 0 里却首尾相接。程序可以[增加已有区间的长度](../../src/osdc/Striper.cc#L330)，让对象 0 只读 [60,68)。此时千万别把它当成一个连续的用户缓冲区。
+
+选用代理挂载时，入口多了[本地代理请求](../../src/libcephfs_proxy/libcephfs_proxy.c#L1186)和[守护进程分派](../../src/libcephfs_proxy/libcephfsd.c#L413)。这里的条带计算仍在文件客户端路径上，代理不负责选择目标对象。
+
+**换一个条件推演**　对象 0 的前后两段在对象内相邻，却要回填到缓冲区两端。若只保留合并后的长度，会覆盖中间属于对象 1 的数据。对照 buffer_extents 找回每一段。
+
+对照[单独保存每段的缓冲区目标](../../src/osdc/Striper.cc#L334)，再回到[F1 文件请求](architecture.md#layer-f1)。
 
 **[单独保存每段的缓冲区目标 · Striper.cc L334–334](../../src/osdc/Striper.cc#L334)**
 
@@ -165,8 +177,22 @@ if (checkeof) {
 
 ## 顺着源码复盘
 
-[用条带号和槽位计算对象号](../../src/osdc/Striper.cc#L267) → [不同对象或不连续范围新建一项](../../src/osdc/Striper.cc#L313) → [单独保存每段的缓冲区目标](../../src/osdc/Striper.cc#L334) → [只有一段时直接交出原回调](../../src/osdc/Objecter.h#L5527) → [进入组装时没有传下汇总错误码](../../src/osdc/Objecter.h#L5517) → [依据缓冲区间合并，末尾不主动补零](../../src/osdc/Objecter.cc#L7323) → [等待读取结果并单独处理不存在](../../src/client/Client.cc#L13375) → [保留已读前缀，重新取文件长度](../../src/client/Client.cc#L13035)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [用条带号和槽位计算对象号](../../src/osdc/Striper.cc#L267)
+- [不同对象或不连续范围新建一项](../../src/osdc/Striper.cc#L313)
+- [单独保存每段的缓冲区目标](../../src/osdc/Striper.cc#L334)
+- [只有一段时直接交出原回调](../../src/osdc/Objecter.h#L5527)
+- [进入组装时没有传下汇总错误码](../../src/osdc/Objecter.h#L5517)
+- [依据缓冲区间合并，末尾不主动补零](../../src/osdc/Objecter.cc#L7323)
+- [等待读取结果并单独处理不存在](../../src/client/Client.cc#L13375)
+- [保留已读前缀，重新取文件长度](../../src/client/Client.cc#L13035)
+
+</details>
 
 若只把条带数改为 1，还能按原表演算吗？先看 [单条带的特殊处理](../../src/osdc/Striper.cc#L249)，此时会把计算用的单元大小改成对象大小。
+
+**关联阅读**　[17　一笔镜像读为什么会等两份对象结果？](17-rbd.md)　·　[回到 CephFS 客户端](architecture.md#role-f)
 
 上一篇 [19 块镜像与日志复制](19-mirror.md)　·　[目录](README.md)　·　下一篇 [21 MDS 请求、缓存与锁](21-mds.md)

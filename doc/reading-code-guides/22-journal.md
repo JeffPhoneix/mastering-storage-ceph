@@ -2,11 +2,17 @@
 
 上一篇 [21 MDS 请求、缓存与锁](21-mds.md)　·　[目录](README.md)　·　下一篇 [23 目录迁移、快照和隔离](23-migration.md)
 
+[交接依据](architecture.md#arrows)　/　[D MDS 详图](images/role-D.svg)　/　[D2 事件日志](architecture.md#layer-d2)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
+
+[![Ceph 系统定位 · MDS](images/loc-22.svg)](images/loc-22.svg)
+
 把一条元数据事件记为 E，其后紧跟一个要求等到安全位置的操作 W。要读懂 E 和 W 的先后关系，先分清事件序号、编码后占据的字节区间、已经得到刷出通知的位置。
 
-![元数据日志与重放](images/journal.svg)
+[![D2 事件日志 · 调用者是否传入 onsafe](images/journal.svg)](images/journal.svg)
 
-图中从 01「登记事件」读到 06「交回完成处理」。先找到登记的等待位置，再检查刷新结果由谁转交。
+事件追加之后，写位置只标识要等到哪里。调用方若提供 onsafe，Journaler 才会为它保留等待项。回调仍需等安全位置推进。
+
+从[在提交保护范围内分配事件序号](../../src/mds/MDLog.cc#L483)进入。关键判断见[以写位置为键登记等待者](../../src/osdc/Journaler.cc#L1005)。先找到登记的等待位置，再检查刷新结果由谁转交。
 
 ## 事件在哪一步取得字节地址？
 
@@ -112,6 +118,10 @@ if (onsafe) {
 
 假定 write_pos 为 200，safe_pos 为 160。这里把回调登记在 200，主动刷新还要沿[flush 的内部调用](../../src/osdc/Journaler.cc#L1023)继续读。如果两个位置已经相同，[完成回调交给 finisher](../../src/osdc/Journaler.cc#L998)，也不需要重复写入一份数据。
 
+**换一个条件推演**　把两位等待者放在同一写位置，观察容器按位置追加回调。写指针前进仅确定他们在等哪里，还要追踪安全位置和回调转交。空回调也不能证明日志已安全。
+
+对照[让等待动作排在已有事件后面](../../src/mds/MDLog.cc#L873)，再回到[D2 事件日志](architecture.md#layer-d2)。
+
 ## 重新启动时如何读出已经写入的事件？
 
 **[读取一条记录，再按事件格式解码 · MDLog.cc L2038–2047](../../src/mds/MDLog.cc#L2038)**
@@ -158,8 +168,21 @@ le->replay(mds);
 
 ## 顺着源码复盘
 
-[在提交保护范围内分配事件序号](../../src/mds/MDLog.cc#L483) → [编码后取得当前追加位置](../../src/mds/MDLog.cc#L789) → [让等待动作排在已有事件后面](../../src/mds/MDLog.cc#L873) → [刷新请求同样可以经队列交接](../../src/mds/MDLog.cc#L901) → [以写位置为键登记等待者](../../src/osdc/Journaler.cc#L1005) → [读取一条记录，再按事件格式解码](../../src/mds/MDLog.cc#L2038) → [重新取得 MDS 锁后确认守护进程仍可继续](../../src/mds/MDLog.cc#L2142)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [在提交保护范围内分配事件序号](../../src/mds/MDLog.cc#L483)
+- [编码后取得当前追加位置](../../src/mds/MDLog.cc#L789)
+- [让等待动作排在已有事件后面](../../src/mds/MDLog.cc#L873)
+- [刷新请求同样可以经队列交接](../../src/mds/MDLog.cc#L901)
+- [以写位置为键登记等待者](../../src/osdc/Journaler.cc#L1005)
+- [读取一条记录，再按事件格式解码](../../src/mds/MDLog.cc#L2038)
+- [重新取得 MDS 锁后确认守护进程仍可继续](../../src/mds/MDLog.cc#L2142)
+
+</details>
 
 E 已经取得序号，进度查询却还看不到对应字节，是否矛盾？不矛盾。沿提交线程观察编码、追加、等待登记和实际通知，才能判断 E 走到了哪里。
+
+**关联阅读**　[21　为什么元数据操作能在日志安全之前回复？](21-mds.md)　·　[回到 MDS](architecture.md#role-d)
 
 上一篇 [21 MDS 请求、缓存与锁](21-mds.md)　·　[目录](README.md)　·　下一篇 [23 目录迁移、快照和隔离](23-migration.md)

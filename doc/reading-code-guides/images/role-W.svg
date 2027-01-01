@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 669" width="1060" height="669" role="img"><title>Ceph / RGW</title><desc>请求与桶索引</desc><style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei",sans-serif}</style><defs>
+<marker id="tip0" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#006c66"/></marker>
+<marker id="tip1" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#6245a5"/></marker>
+<marker id="tip2" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#355673"/></marker>
+<marker id="tip3" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#bd303d"/></marker>
+</defs>
+<rect x="0" y="0" width="1060" height="669" rx="0" fill="#f7fafc" stroke="none" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="30" y="36" font-size="18.0" fill="#355673" font-weight="700" text-anchor="start" data-max="620">Ceph    /    数据面 · 客户端与网关</text>
+<text x="1030" y="36" font-size="17.0" fill="#006c66" font-weight="700" text-anchor="end" data-max="370">同层横排   ·   分工与状态归属</text>
+<text x="30" y="78" font-size="25.0" fill="#102d48" font-weight="700" text-anchor="start" data-max="990">W    RGW     /     请求与桶索引</text>
+<g id="W1">
+<rect x="20" y="100" width="1020" height="122" rx="10" fill="#eef4fa" stroke="#638197" stroke-width="1.7" stroke-dasharray="7 5"/>
+<text x="44" y="128" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="920">W1    协议入口</text>
+<rect x="40.0" y="141" width="980.0" height="69" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="530.0" y="169" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="960.0">rgw_process</text>
+<text x="530.0" y="197" font-size="17.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="962.0">完成权限和参数检查后执行操作，随后进入协议收尾。</text>
+</g>
+<g id="W2">
+<rect x="20" y="232" width="1020" height="122" rx="10" fill="#eef4fa" stroke="#638197" stroke-width="1.7" stroke-dasharray="7 5"/>
+<text x="44" y="260" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="920">W2    对象提交</text>
+<rect x="40.0" y="273" width="486.0" height="69" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="283.0" y="301" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="466.0">RGWPutObj</text>
+<text x="283.0" y="329" font-size="17.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="468.0">完成时传入属性和条件头。</text>
+<rect x="534.0" y="273" width="486.0" height="69" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="777.0" y="301" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="466.0">RGWRados</text>
+<text x="777.0" y="329" font-size="17.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="468.0">写入结果不明时避免误撤销索引准备项。</text>
+</g>
+<g id="W3">
+<rect x="20" y="364" width="1020" height="122" rx="10" fill="#eef4fa" stroke="#638197" stroke-width="1.7" stroke-dasharray="7 5"/>
+<text x="44" y="392" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="920">W3    后台同步</text>
+<rect x="40.0" y="405" width="486.0" height="69" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="283.0" y="433" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="466.0">数据同步</text>
+<text x="283.0" y="461" font-size="17.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="468.0">排空后按取页时记录的失标和丢锁标志决定是否写进度。</text>
+<rect x="534.0" y="405" width="486.0" height="69" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="777.0" y="433" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="466.0">垃圾回收</text>
+<text x="777.0" y="461" font-size="17.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="468.0">单独登记回收链与等待时间。</text>
+</g>
+<g id="left">
+<rect x="24" y="502" width="290" height="88" rx="9" fill="white" stroke="#006c66" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="169" y="553" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="269">RGWPutObj</text>
+</g>
+<g id="right">
+<rect x="746" y="502" width="290" height="88" rx="9" fill="white" stroke="#006c66" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="891" y="553" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="269">写入处理器</text>
+</g>
+<g data-from="left" data-to="right">
+<line x1="314" y1="556" x2="746" y2="556" stroke="#006c66" stroke-width="2.2" marker-end="url(#tip0)" />
+<text x="530" y="548" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="412">请求完成写入</text>
+</g>
+<text x="530" y="625" font-size="18.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="970">传入属性和条件头，后续仍须检查结果</text>
+</svg>

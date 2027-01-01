@@ -2,11 +2,17 @@
 
 上一篇 [27 对象类与服务端扩展](27-cls.md)　·　[目录](README.md)　·　下一篇 [29 SeaStore 的事务与回收](29-seastore.md)
 
-这里跟踪 Crimson 的复制后端。它通过分片内的事务记录、计数和共享 future 等待结果。图示只选了一种到达顺序。与经典 OSD 的第七章对照时，分开看两套实现的等待对象。
+[交接依据](architecture.md#arrows)　/　[X Crimson 详图](images/role-X.svg)　/　[X1 事务管理](architecture.md#layer-x1)
 
-![Crimson 的分片执行](images/crimson.svg)
+[![Ceph 系统定位 · Crimson](images/loc-28.svg)](images/loc-28.svg)
 
-图中从 01「提交复制事务」读到 06「计数归零完成写」。两种完成顺序共享同一个计数，参与集合变化还会使等待异常结束。
+这里跟踪 Crimson 的复制后端。它通过分片内的事务记录、计数和共享 future 等待结果。与经典 OSD 的第七章对照时，分开看两套实现的等待对象。
+
+[![X1 事务管理 · 等待期间 acting 集合是否变化](images/crimson.svg)](images/crimson.svg)
+
+用 Crimson 后端的事务号跟踪等待项。成员集合变化会让旧等待以异常结束，所以看到表被清空时，还要检查完成值是正常结果还是异常。
+
+从[按事务号建立在途记录](../../src/crimson/osd/replicated_backend.cc#L175)进入。关键判断见[用异常结束旧的等待并清表](../../src/crimson/osd/replicated_backend.cc#L345)。两种完成顺序共享同一个计数，参与集合变化还会使等待异常结束。
 
 ## 先固定需要等待的参与者
 
@@ -121,10 +127,25 @@ void ReplicatedBackend::on_actingset_changed(bool same_primary)
 
 一旦走到这里，已经拿到共享 future 的等待者会得到集合变化异常。若仍在等本地存储，继续执行前还要经过[可中断的本地回调](../../src/crimson/osd/replicated_backend.cc#L287)。旧回复后来到达时，[查不到对应事务](../../src/crimson/osd/replicated_backend.cc#L365)就直接返回。晚到消息不会在这条分支创建新的等待项。
 
+**换一个条件推演**　令本地和一个同伴已经完成，最后一份应答尚在途中。改变参与集合会终止旧等待，不能把清表解释为成功归零。追踪这条路径要用 Crimson 的事务号和 future。
+
+对照[记录分片落盘进度再判断是否结束](../../src/crimson/osd/replicated_backend.cc#L373)，再回到[X1 事务管理](architecture.md#layer-x1)。
+
 ## 顺着源码复盘
 
-[按事务号建立在途记录](../../src/crimson/osd/replicated_backend.cc#L175) → [未归零就等待同一个完成信号](../../src/crimson/osd/replicated_backend.cc#L300) → [记录分片落盘进度再判断是否结束](../../src/crimson/osd/replicated_backend.cc#L373) → [给不同目标选择是否携带完整事务](../../src/crimson/osd/replicated_backend.cc#L221) → [用异常结束旧的等待并清表](../../src/crimson/osd/replicated_backend.cc#L345)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [按事务号建立在途记录](../../src/crimson/osd/replicated_backend.cc#L175)
+- [未归零就等待同一个完成信号](../../src/crimson/osd/replicated_backend.cc#L300)
+- [记录分片落盘进度再判断是否结束](../../src/crimson/osd/replicated_backend.cc#L373)
+- [给不同目标选择是否携带完整事务](../../src/crimson/osd/replicated_backend.cc#L221)
+- [用异常结束旧的等待并清表](../../src/crimson/osd/replicated_backend.cc#L345)
+
+</details>
 
 只知道某个远端更新了 last_complete_ondisk，能否断定整笔写已完成？还要看减一后的 pending，另一个分片或本地事务可能仍未完成。
+
+**关联阅读**　[29　SeaStore 已经写完外置数据，为什么事务还要等待日志？](29-seastore.md)　·　[回到 Crimson](architecture.md#role-x)
 
 上一篇 [27 对象类与服务端扩展](27-cls.md)　·　[目录](README.md)　·　下一篇 [29 SeaStore 的事务与回收](29-seastore.md)

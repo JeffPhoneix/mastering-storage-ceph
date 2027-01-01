@@ -2,11 +2,17 @@
 
 上一篇 [01 RADOS 客户端提交与异步完成](01-aio.md)　·　[目录](README.md)　·　下一篇 [03 CRUSH 放置与 OSDMap](03-placement.md)
 
+[交接依据](architecture.md#arrows)　/　[R RADOS 客户端 详图](images/role-R.svg)　/　[R2 对象路由](architecture.md#layer-r2)　｜　相关角色　[Messenger](architecture.md#role-n)
+
+[![Ceph 系统定位 · RADOS 客户端](images/loc-02.svg)](images/loc-02.svg)
+
 继续追踪 ledger 的 4096 字节。现在把两张纸放在一起，一张记对象和不可随重发改变的写入范围，另一张记本次路由、会话、请求标识与尝试号。映射可能变化，旧连接也可能迟到。
 
-![Objecter 路由、重发与响应](images/objecter.svg)
+[![R2 对象路由 · 应答带的非负尝试号是否仍匹配](images/objecter.svg)](images/objecter.svg)
 
-图中从 01「交入写操作」读到 06「调用完成处理」。把同一个在途请求与一次具体的发包尝试分开看。
+事务号能定位操作，尝试号才区分同一操作的多次发送。固定请求身份，交换两次回包顺序，就能看出旧响应会在哪个判断被挡住。
+
+从[普通写进入目标计算](../../src/osdc/Objecter.cc#L4008)进入。关键判断见[拦下带有旧尝试号的回复](../../src/osdc/Objecter.cc#L5788)。把同一个在途请求与一次具体的发包尝试分开看。
 
 ## 在锁外换了图，能继续用刚才选的连接吗？
 
@@ -88,6 +94,10 @@ m->set_retry_attempt(op->attempts++);
 
 当前期望为 2 − 1 = 1。回复里的 0 不匹配，释放锁后直接退出。这个比较有前提，只有回复携带非负尝试号才进入这里。后面还有[重置 tid 的分支](../../src/osdc/Objecter.cc#L5972)，不能假设所有重定向和重新提交都沿用最初的编号。
 
+**换一个条件推演**　初值为 0 时，首次发出 0，重发带 1，此时 attempts 为 2。先收到 0 会被过滤。若对端没有携带有效尝试号，则不会进入这层比较，仍有其他身份检查。
+
+对照[给报文填写本次尝试号](../../src/osdc/Objecter.cc#L5408)，再回到[R2 对象路由](architecture.md#layer-r2)。
+
 ## 操作从表中消失就表示用户回调已运行吗？
 
 **[取出完成处理，再收尾操作 · Objecter.cc L6091–6102](../../src/osdc/Objecter.cc#L6091)**
@@ -115,8 +125,19 @@ _finish_op(op, 0);
 
 ## 顺着源码复盘
 
-[普通写进入目标计算](../../src/osdc/Objecter.cc#L4008) → [再拿锁后比较 epoch](../../src/osdc/Objecter.cc#L4044) → [给报文填写本次尝试号](../../src/osdc/Objecter.cc#L5408) → [拦下带有旧尝试号的回复](../../src/osdc/Objecter.cc#L5788) → [取出完成处理，再收尾操作](../../src/osdc/Objecter.cc#L6091)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [普通写进入目标计算](../../src/osdc/Objecter.cc#L4008)
+- [再拿锁后比较 epoch](../../src/osdc/Objecter.cc#L4044)
+- [给报文填写本次尝试号](../../src/osdc/Objecter.cc#L5408)
+- [拦下带有旧尝试号的回复](../../src/osdc/Objecter.cc#L5788)
+- [取出完成处理，再收尾操作](../../src/osdc/Objecter.cc#L6091)
+
+</details>
 
 为什么不能在换图时简单清空全部在途请求？已发出的写可能在旧目标上完成。客户端需要重新选择目的地，服务端还得根据请求身份处理重复到达。下一章先解释新目标从何而来。
+
+**关联阅读**　[06　丢了回包再写一次，主 PG 会重新修改对象吗？](06-primary.md)　·　[回到 RADOS 客户端](architecture.md#role-r)
 
 上一篇 [01 RADOS 客户端提交与异步完成](01-aio.md)　·　[目录](README.md)　·　下一篇 [03 CRUSH 放置与 OSDMap](03-placement.md)

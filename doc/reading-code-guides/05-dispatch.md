@@ -2,11 +2,17 @@
 
 上一篇 [04 消息传输与连接](04-messenger.md)　·　[目录](README.md)　·　下一篇 [06 主 PG 的读写、版本和去重](06-primary.md)
 
+[交接依据](architecture.md#arrows)　/　[O 经典 OSD 详图](images/role-O.svg)　/　[O1 请求调度](architecture.md#layer-o1)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
+
+[![Ceph 系统定位 · 经典 OSD](images/loc-05.svg)](images/loc-05.svg)
+
 假设这是普通客户端写，走经典 OSD。跟踪同一条请求时，要把消息到达、进入分片队列、线程取到任务、真正交到 PG 这四个时间点分开。处理函数返回也不意味着第 7 章的异步回调已经结束。
 
-![OSD 接入与调度](images/dispatch.svg)
+[![O1 请求调度 · 非旧路径且支持拆分后重发吗](images/dispatch.svg)](images/dispatch.svg)
 
-图中从 01「检查特性与映射」读到 04「本次处理返回」。队列放行后还要检查目标分片和映射。等待中的请求可能改变去向。
+固定消息为普通 MOSDOp。直接进入分片队列需要同时满足路径和连接能力条件。队列接收之后还会重新检查映射，避免在错误的 PG 上执行。
+
+从[具备相应能力时直接向目标分片排队](../../src/osd/OSD.cc#L8753)进入。对照[普通操作把请求引用移给 PGOpItem](../../src/osd/OSD.cc#L11236)。队列放行后还要检查目标分片和映射。等待中的请求可能改变去向。
 
 ## 直达和等待映射两条路
 
@@ -29,6 +35,10 @@ if (!legacy &&
 </a>
 
 在 [判断兼容行为](../../src/osd/OSD.cc#L8739) 时，协议特性与分片号都参与判断。本例假设 legacy 为假且支持 RESEND_ON_SPLIT。消息带着 spg 与映射 epoch 一起交给队列。对于不满足条件的客户端消息，再看另一条路径。
+
+**换一个条件推演**　固定消息类型，单独去掉 RESEND_ON_SPLIT 能力。此时不能再靠同一条件直接入分片队列。恢复能力后仍要追踪工作项出队时的映射，队列位置不保证 PG 还在本机。
+
+对照[普通操作把请求引用移给 PGOpItem](../../src/osd/OSD.cc#L11236)，再回到[O1 请求调度](architecture.md#layer-o1)。
 
 **[先进入会话的等待列表 · OSD.cc L8767–8778](../../src/osd/OSD.cc#L8767)**
 
@@ -136,8 +146,20 @@ op_shardedwq.queue(
 
 ## 顺着源码复盘
 
-[具备相应能力时直接向目标分片排队](../../src/osd/OSD.cc#L8753) → [先进入会话的等待列表](../../src/osd/OSD.cc#L8767) → [从消息读取时间、优先级、成本与来源](../../src/osd/OSD.cc#L11198) → [普通操作把请求引用移给 PGOpItem](../../src/osd/OSD.cc#L11236) → [先检查映射分享和 PG 生存状态](../../src/osd/OSD.cc#L11286) → [分片仍属于本机时保留等待项](../../src/osd/OSD.cc#L12148)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [具备相应能力时直接向目标分片排队](../../src/osd/OSD.cc#L8753)
+- [先进入会话的等待列表](../../src/osd/OSD.cc#L8767)
+- [从消息读取时间、优先级、成本与来源](../../src/osd/OSD.cc#L11198)
+- [普通操作把请求引用移给 PGOpItem](../../src/osd/OSD.cc#L11236)
+- [先检查映射分享和 PG 生存状态](../../src/osd/OSD.cc#L11286)
+- [分片仍属于本机时保留等待项](../../src/osd/OSD.cc#L12148)
+
+</details>
 
 日志里有 enqueue 却没有开始对象事务，如何缩小范围？先核实排队的具体类型，再看是否出队、是否通过删除检查、是否到达 PG。到达之后还可能因为已经处理过同一请求而等待旧版本。
+
+**关联阅读**　[06　丢了回包再写一次，主 PG 会重新修改对象吗？](06-primary.md)　·　[回到 经典 OSD](architecture.md#role-o)
 
 上一篇 [04 消息传输与连接](04-messenger.md)　·　[目录](README.md)　·　下一篇 [06 主 PG 的读写、版本和去重](06-primary.md)

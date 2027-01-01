@@ -2,11 +2,17 @@
 
 上一篇 [05 OSD 接入与调度](05-dispatch.md)　·　[目录](README.md)　·　下一篇 [07 副本提交与回包](07-replication.md)
 
+[交接依据](architecture.md#arrows)　/　[O 经典 OSD 详图](images/role-O.svg)　/　[O2 对象语义](architecture.md#layer-o2)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
+
+[![Ceph 系统定位 · 经典 OSD](images/loc-06.svg)](images/loc-06.svg)
+
 在同一份对象历史中分别追踪两次到达。本章讨论可能写入或操作缓存的请求，第二次携带相同请求身份。应用主动再发一笔内容相同的写，可能获得不同身份，不能自动套用本章的结论。
 
-![主 PG 的读写、版本和去重](images/primary.svg)
+[![O2 对象语义 · already_complete 是否成立](images/primary.svg)](images/primary.svg)
 
-图中从 01「递交对象请求」读到 07「交回应答」。第二次收到相同请求，先追踪原操作的版本和提交进度。
+请求身份命中历史版本后，再查这个版本的提交状态。先前的写若还在复制，重复请求会挂到对应版本的等待表，不能提前拿到成功。
+
+从[按请求身份取出历史结果](../../src/osd/PrimaryLogPG.cc#L2788)进入。关键判断见[直接应答或排入版本等待表](../../src/osd/PrimaryLogPG.cc#L2802)。第二次收到相同请求，先追踪原操作的版本和提交进度。
 
 ## 找到旧记录，先问什么？
 
@@ -51,6 +57,10 @@ if (got) {
 </a>
 
 设旧请求对应版本 v。若已经可以交付，连同原先的结果一起回复。否则重复到达者挂到 waiting_for_ondisk[v]，随后返回。此处返回结束的是这次分派，重复请求仍在等。
+
+**换一个条件推演**　同一写请求第一次仍在复制，第二次已到达。它可以命中版本，却不能立刻回成功。等该版本完成后，沿 waiting_for_ondisk 找到后来者。改用新身份则要重新判断是否命中。
+
+对照[给等在同一版本上的重复请求发回结果](../../src/osd/PrimaryLogPG.cc#L13626)，再回到[O2 对象语义](architecture.md#layer-o2)。
 
 ## 重复请求对应的版本 v 已交齐，为什么还要看队头？
 
@@ -194,8 +204,23 @@ index(dups.back());
 
 ## 顺着源码复盘
 
-[按请求身份取出历史结果](../../src/osd/PrimaryLogPG.cc#L2788) → [直接应答或排入版本等待表](../../src/osd/PrimaryLogPG.cc#L2802) → [跳过空版本并在越过 v 时停止](../../src/osd/PrimaryLogPG.cc#L20103) → [创建副本操作编号并提交](../../src/osd/PrimaryLogPG.cc#L5422) → [给等在同一版本上的重复请求发回结果](../../src/osd/PrimaryLogPG.cc#L13626) → [核对截断序号和请求指定的截断位置](../../src/osd/PrimaryLogPG.cc#L7056) → [先判断起点，再裁剪右端](../../src/osd/PrimaryLogPG.cc#L7066) → [普通复制池把调整后的范围和输出缓冲交给后端](../../src/osd/PrimaryLogPG.cc#L7142) → [额外请求的精简记录保留哪些结果](../../src/osd/PGLog.cc#L145)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [按请求身份取出历史结果](../../src/osd/PrimaryLogPG.cc#L2788)
+- [直接应答或排入版本等待表](../../src/osd/PrimaryLogPG.cc#L2802)
+- [跳过空版本并在越过 v 时停止](../../src/osd/PrimaryLogPG.cc#L20103)
+- [创建副本操作编号并提交](../../src/osd/PrimaryLogPG.cc#L5422)
+- [给等在同一版本上的重复请求发回结果](../../src/osd/PrimaryLogPG.cc#L13626)
+- [核对截断序号和请求指定的截断位置](../../src/osd/PrimaryLogPG.cc#L7056)
+- [先判断起点，再裁剪右端](../../src/osd/PrimaryLogPG.cc#L7066)
+- [普通复制池把调整后的范围和输出缓冲交给后端](../../src/osd/PrimaryLogPG.cc#L7142)
+- [额外请求的精简记录保留哪些结果](../../src/osd/PGLog.cc#L145)
+
+</details>
 
 相同偏移、相同长度、相同内容，是否足够辨认重复写？不够。先要有可匹配的请求身份和仍可查到的记录，再结合版本是否已经完成判断等待或应答。
+
+**关联阅读**　[07　本地和两份副本，谁最后触发写回包？](07-replication.md)　·　[回到 经典 OSD](architecture.md#role-o)
 
 上一篇 [05 OSD 接入与调度](05-dispatch.md)　·　[目录](README.md)　·　下一篇 [07 副本提交与回包](07-replication.md)

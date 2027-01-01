@@ -2,11 +2,17 @@
 
 上一篇 [25 对象网关写入与索引](25-put.md)　·　[目录](README.md)　·　下一篇 [27 对象类与服务端扩展](27-cls.md)
 
+[交接依据](architecture.md#arrows)　/　[W RGW 详图](images/role-W.svg)　/　[W3 后台同步](architecture.md#layer-w3)
+
+[![Ceph 系统定位 · RGW](images/loc-26.svg)](images/loc-26.svg)
+
 沿一个数据同步分片的全量阶段阅读。区分已扫描的键、已完成的任务以及下一阶段可恢复的起点。它们的数值可能恰好相同，却在不同位置更新。
 
-![网关多站点同步与回收](images/multisite.svg)
+[![W3 后台同步 · 先前记录的 lost_bid 或 lost_lock 已置位吗](images/multisite.svg)](images/multisite.svg)
 
-图中从 01「登记待处理键」读到 05「写增量起点」。最后一个键已扫描时，前面的协程仍可能没有结束。
+等完在途任务后仍有两道关。先前已记录失标会先刷新跟踪器，仅记录丢锁则跳过这次刷新。两条路径都返回 -EBUSY。只有两个标志均为假才尝试持久化增量标记，写标记失败仍会报错。
+
+从[解析失败时尝试更新高水位后跳过](../../src/rgw/driver/rados/rgw_data_sync.cc#L2256)进入。关键判断见[收回在途任务后选择如何保存进度](../../src/rgw/driver/rados/rgw_data_sync.cc#L2290)。最后一个键已扫描时，前面的协程仍可能没有结束。
 
 ## 让后一个键先完成
 
@@ -99,7 +105,15 @@ if (lost_bid) {
 
 </a>
 
-若 lost_bid 为真，调用跟踪器的 flush。否则还须 lost_lock 为假才会切换状态，并取 next_step_marker 作为增量起点。[写状态对象](../../src/rgw/driver/rados/rgw_data_sync.cc#L2305)本身也可能报错，内存里换了状态并不足以证明下次能从这里恢复。
+| 取页时留下的标志 | 排空后的动作 | 本轮能否完成切换 |
+|---|---|---|
+| `lost_bid` 为真 | 尝试刷新进度前缀 | [返回 -EBUSY](../../src/rgw/driver/rados/rgw_data_sync.cc#L2324) |
+| 只有 `lost_lock` 为真 | 跳过刷新和状态写入 | 同样返回 -EBUSY |
+| 两个标志均为假 | 取 `next_step_marker`，尝试[写状态对象](../../src/rgw/driver/rados/rgw_data_sync.cc#L2305) | [写入失败](../../src/rgw/driver/rados/rgw_data_sync.cc#L2309)仍会返回错误 |
+
+**换一个条件推演**　对照两个时点。取下一页之前已记下 lost_lock 时，排空后返回 -EBUSY。若只在排空期间失租，两个标志仍为假，代码仍可能尝试写入增量标记。能否保存成功要看写入结果。
+
+对照[取下一页之前检查锁与竞标结果](../../src/rgw/driver/rados/rgw_data_sync.cc#L2223)，再回到[W3 后台同步](architecture.md#layer-w3)。
 
 ## 元数据日志已经裁剪怎么办？
 
@@ -154,12 +168,25 @@ int i = tag_index(tag);
 
 </a>
 
-回收有独立队列。[首次操作返回后](../../src/rgw/driver/rados/rgw_gc.cc#L169)只有 -ECANCELED 或 -EPERM 会走另一种写入方式，其余结果直接返回。入队成功仍不代表数据已经被清理。图中只画同步流程，两者没有这里可以证明的先后关系。
+回收有独立队列。[首次操作返回后](../../src/rgw/driver/rados/rgw_gc.cc#L169)只有 -ECANCELED 或 -EPERM 会走另一种写入方式，其余结果直接返回。入队成功仍不代表数据已经被清理。仅凭同步进度无法判断回收链是否处理完毕。
 
 ## 顺着源码复盘
 
-[解析失败时尝试更新高水位后跳过](../../src/rgw/driver/rados/rgw_data_sync.cc#L2256) → [由跟踪器登记，再按并发窗口启动协程](../../src/rgw/driver/rados/rgw_data_sync.cc#L2266) → [取下一页之前检查锁与竞标结果](../../src/rgw/driver/rados/rgw_data_sync.cc#L2223) → [收回在途任务后选择如何保存进度](../../src/rgw/driver/rados/rgw_data_sync.cc#L2290) → [本地历史早于远端保留范围时回到初始化](../../src/rgw/driver/rados/rgw_sync.cc#L3121) → [初始化遇忙时退避重来](../../src/rgw/driver/rados/rgw_sync.cc#L3152) → [回收链带标签与最小等待时间入队](../../src/rgw/driver/rados/rgw_gc.cc#L156)
+<details>
+<summary>按正文顺序查阅全部断点（含互斥分支）</summary>
+
+- [解析失败时尝试更新高水位后跳过](../../src/rgw/driver/rados/rgw_data_sync.cc#L2256)
+- [由跟踪器登记，再按并发窗口启动协程](../../src/rgw/driver/rados/rgw_data_sync.cc#L2266)
+- [取下一页之前检查锁与竞标结果](../../src/rgw/driver/rados/rgw_data_sync.cc#L2223)
+- [收回在途任务后选择如何保存进度](../../src/rgw/driver/rados/rgw_data_sync.cc#L2290)
+- [本地历史早于远端保留范围时回到初始化](../../src/rgw/driver/rados/rgw_sync.cc#L3121)
+- [初始化遇忙时退避重来](../../src/rgw/driver/rados/rgw_sync.cc#L3152)
+- [回收链带标签与最小等待时间入队](../../src/rgw/driver/rados/rgw_gc.cc#L156)
+
+</details>
 
 如果只知道在 drain_all 期间丢了锁，能否断言不会发起状态写入？不能。要看之前的检查有没有置位 lost_lock 或 lost_bid，以及后续状态写入的实际结果。
+
+**关联阅读**　[25　最后一段数据被接收后，桶索引何时能看见新对象？](25-put.md)　·　[回到 RGW](architecture.md#role-w)
 
 上一篇 [25 对象网关写入与索引](25-put.md)　·　[目录](README.md)　·　下一篇 [27 对象类与服务端扩展](27-cls.md)
