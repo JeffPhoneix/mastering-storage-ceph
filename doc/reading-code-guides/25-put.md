@@ -2,13 +2,13 @@
 
 上一篇 [24 RGW 协议入口与鉴权](24-gateway.md)　·　[目录](README.md)　·　下一篇 [26 网关多站点同步与回收](26-multisite.md)
 
-[交接依据](architecture.md#arrows)　/　[W RGW 详图](images/role-W.svg)　/　[W2 对象提交](architecture.md#layer-w2)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
+[交接依据](architecture.md#arrows)　/　[RGW 详图](images/role-W.svg)　/　[对象提交](architecture.md#layer-w2)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
 
 [![Ceph 系统定位 · RGW](images/loc-25.svg)](images/loc-25.svg)
 
 限定为走 RADOS 驱动的一次普通原子 PUT。排除分段上传和追加写，沿着[选择原子写入器](../../src/rgw/rgw_op.cc#L5567)、[准备写入](../../src/rgw/rgw_op.cc#L5576)开始读。下面分开检查过滤器的偏移、驱动的对象写入和索引的收尾。
 
-[![W2 对象提交 · 错误是否为 ETIMEDOUT](images/put.svg)](images/put.svg)
+[![对象提交 · 错误是否为 ETIMEDOUT](images/put.svg)](images/put.svg)
 
 索引准备后若对象写超时，调用者无法断言写入没有生效。这里保留准备项。其他错误会尝试取消，取消操作本身也可能失败。
 
@@ -125,7 +125,7 @@ if (r != -ETIMEDOUT) {
 
 **换一个条件推演**　让写入实际生效，但回复丢失。超时只能说明调用方不知道最终状态，贸然取消可能抹掉后续核对所需的线索。再换成明确失败，检查 cancel 自己的返回值。
 
-对照[已有准备记录时不重复准备](../../src/rgw/driver/rados/rgw_rados.cc#L4082)，再回到[W2 对象提交](architecture.md#layer-w2)。
+对照[已有准备记录时不重复准备](../../src/rgw/driver/rados/rgw_rados.cc#L4082)，再回到[对象提交](architecture.md#layer-w2)。
 
 反过来，若进入非超时分支，即使 cancel 自身失败，代码仍会设置 meta.canceled。所以观察到这个标志只能说明走过本地取消分支，不能证明索引取消成功。
 

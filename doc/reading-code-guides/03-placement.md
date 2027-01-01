@@ -2,13 +2,13 @@
 
 上一篇 [02 Objecter 路由、重发与响应](02-objecter.md)　·　[目录](README.md)　·　下一篇 [04 消息传输与连接](04-messenger.md)
 
-[交接依据](architecture.md#arrows)　/　[R RADOS 客户端 详图](images/role-R.svg)　/　[R2 对象路由](architecture.md#layer-r2)　｜　相关角色　[经典 OSD](architecture.md#role-o)
+[交接依据](architecture.md#arrows)　/　[RADOS 客户端 详图](images/role-R.svg)　/　[对象路由](architecture.md#layer-r2)　｜　相关角色　[经典 OSD](architecture.md#role-o)
 
 [![Ceph 系统定位 · RADOS 客户端](images/loc-03.svg)](images/loc-03.svg)
 
 保持 ledger、池和命名空间不变，先只改偏移。为什么普通对象内从 8192 改写到 12288，不需要因此改变 PG？因为进入这一层的是对象身份。第 20 章的文件偏移则可能先被换成另一个对象名。
 
-[![R2 对象路由 · 过滤后的 acting 是否为空](images/placement.svg)](images/placement.svg)
+[![对象路由 · 过滤后的 acting 是否为空](images/placement.svg)](images/placement.svg)
 
 先看候选向量怎样经过过滤，再看是否回退到 up。没有可用设备和向量长度为零是两种判断，保留占位的池尤其容易混淆。
 
@@ -105,7 +105,7 @@ if (_acting.empty()) {
 
 **换一个条件推演**　让临时向量中唯一成员下线。允许移位时它会被跳过，禁止移位时槽位可能留着 CRUSH_ITEM_NONE。先数向量长度，再数可服务成员，两者可能不同。
 
-对照[同一个下线成员有两种去向](../../src/osd/OSDMap.cc#L3893)，再回到[R2 对象路由](architecture.md#layer-r2)。
+对照[同一个下线成员有两种去向](../../src/osd/OSDMap.cc#L3893)，再回到[对象路由](architecture.md#layer-r2)。
 
 **[同一个下线成员有两种去向 · OSDMap.cc L3893–3902](../../src/osd/OSDMap.cc#L3893)**
 

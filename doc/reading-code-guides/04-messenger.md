@@ -2,13 +2,13 @@
 
 上一篇 [03 CRUSH 放置与 OSDMap](03-placement.md)　·　[目录](README.md)　·　下一篇 [05 OSD 接入与调度](05-dispatch.md)
 
-[交接依据](architecture.md#arrows)　/　[N Messenger 详图](images/role-N.svg)　/　[N1 帧管理](architecture.md#layer-n1)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
+[交接依据](architecture.md#arrows)　/　[Messenger 详图](images/role-N.svg)　/　[帧管理](architecture.md#layer-n1)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
 
 [![Ceph 系统定位 · Messenger](images/loc-04.svg)](images/loc-04.svg)
 
 这里选经典异步 Messenger 的 ProtocolV2，连接采用保留已发消息的策略。确认可以随反向消息捎带，一次确认也可以覆盖多个序号。
 
-[![N1 帧管理 · 连接策略是否为 lossy](images/messenger.svg)](images/messenger.svg)
+[![帧管理 · 连接策略是否为 lossy](images/messenger.svg)](images/messenger.svg)
 
 这里按连接序号确认一段发送历史。对象写另有事务号和结果回包。即使含写请求的帧已从发送队列移除，用户仍可能在等写入结果。
 
@@ -54,7 +54,7 @@ void ProtocolV2::handle_message_ack(uint64_t seq) {
 
 **换一个条件推演**　设发送序号为 6、7、8，确认到 7。若本轮批量上限至少为 2，可靠路径可以释放队首两项，但第 7 条若恰好携带写请求，应用仍要等对象应答。把确认丢失和写结果丢失分开处理。
 
-对照[从队头移走已确认的前缀](../../src/msg/async/ProtocolV2.cc#L779)，再回到[N1 帧管理](architecture.md#layer-n1)。
+对照[从队头移走已确认的前缀](../../src/msg/async/ProtocolV2.cc#L779)，再回到[帧管理](architecture.md#layer-n1)。
 
 **[从队头移走已确认的前缀 · ProtocolV2.cc L779–783](../../src/msg/async/ProtocolV2.cc#L779)**
 

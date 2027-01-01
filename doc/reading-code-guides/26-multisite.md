@@ -2,13 +2,13 @@
 
 上一篇 [25 对象网关写入与索引](25-put.md)　·　[目录](README.md)　·　下一篇 [27 对象类与服务端扩展](27-cls.md)
 
-[交接依据](architecture.md#arrows)　/　[W RGW 详图](images/role-W.svg)　/　[W3 后台同步](architecture.md#layer-w3)
+[交接依据](architecture.md#arrows)　/　[RGW 详图](images/role-W.svg)　/　[后台同步](architecture.md#layer-w3)
 
 [![Ceph 系统定位 · RGW](images/loc-26.svg)](images/loc-26.svg)
 
 沿一个数据同步分片的全量阶段阅读。区分已扫描的键、已完成的任务以及下一阶段可恢复的起点。它们的数值可能恰好相同，却在不同位置更新。
 
-[![W3 后台同步 · 先前记录的 lost_bid 或 lost_lock 已置位吗](images/multisite.svg)](images/multisite.svg)
+[![后台同步 · 先前记录的 lost_bid 或 lost_lock 已置位吗](images/multisite.svg)](images/multisite.svg)
 
 等完在途任务后仍有两道关。先前已记录失标会先刷新跟踪器，仅记录丢锁则跳过这次刷新。两条路径都返回 -EBUSY。只有两个标志均为假才尝试持久化增量标记，写标记失败仍会报错。
 
@@ -113,7 +113,7 @@ if (lost_bid) {
 
 **换一个条件推演**　对照两个时点。取下一页之前已记下 lost_lock 时，排空后返回 -EBUSY。若只在排空期间失租，两个标志仍为假，代码仍可能尝试写入增量标记。能否保存成功要看写入结果。
 
-对照[取下一页之前检查锁与竞标结果](../../src/rgw/driver/rados/rgw_data_sync.cc#L2223)，再回到[W3 后台同步](architecture.md#layer-w3)。
+对照[取下一页之前检查锁与竞标结果](../../src/rgw/driver/rados/rgw_data_sync.cc#L2223)，再回到[后台同步](architecture.md#layer-w3)。
 
 ## 元数据日志已经裁剪怎么办？
 

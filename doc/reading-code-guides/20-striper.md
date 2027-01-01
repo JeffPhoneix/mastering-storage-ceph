@@ -2,13 +2,13 @@
 
 上一篇 [19 块镜像与日志复制](19-mirror.md)　·　[目录](README.md)　·　下一篇 [21 MDS 请求、缓存与锁](21-mds.md)
 
-[交接依据](architecture.md#arrows)　/　[F CephFS 客户端 详图](images/role-F.svg)　/　[F1 文件请求](architecture.md#layer-f1)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)　·　[libcephfs_proxy](architecture.md#role-p)　·　[libcephfsd](architecture.md#role-a)
+[交接依据](architecture.md#arrows)　/　[CephFS 客户端 详图](images/role-F.svg)　/　[文件请求](architecture.md#layer-f1)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)　·　[libcephfs_proxy](architecture.md#role-p)　·　[libcephfsd](architecture.md#role-a)
 
 [![Ceph 系统定位 · CephFS 客户端](images/loc-20.svg)](images/loc-20.svg)
 
 选择绕过客户端文件缓存的同步读路径。设布局的条带单元为 64 KiB、条带数为 2、对象大小为 4 MiB。在文件偏移 60 KiB 开始读 72 KiB。文件区间结束于 132 KiB，跨过 64 和 128 两个边界。
 
-[![F1 文件请求 · 能否并入同一对象的前一个区间](images/striper.svg)](images/striper.svg)
+[![文件请求 · 能否并入同一对象的前一个区间](images/striper.svg)](images/striper.svg)
 
 先把文件范围换算成对象区间，再把每个区间对应的缓冲位置单独记录。相邻的对象字节可能落到用户缓冲的两端。
 
@@ -71,7 +71,7 @@ if (rev_it == object_extents->rend() ||
 
 **换一个条件推演**　对象 0 的前后两段在对象内相邻，却要回填到缓冲区两端。若只保留合并后的长度，会覆盖中间属于对象 1 的数据。对照 buffer_extents 找回每一段。
 
-对照[单独保存每段的缓冲区目标](../../src/osdc/Striper.cc#L334)，再回到[F1 文件请求](architecture.md#layer-f1)。
+对照[单独保存每段的缓冲区目标](../../src/osdc/Striper.cc#L334)，再回到[文件请求](architecture.md#layer-f1)。
 
 **[单独保存每段的缓冲区目标 · Striper.cc L334–334](../../src/osdc/Striper.cc#L334)**
 

@@ -2,13 +2,13 @@
 
 上一篇 [08 对象事务与 BlueStore](08-bluestore.md)　·　[目录](README.md)　·　下一篇 [10 Peering、日志与恢复](10-peering.md)
 
-[交接依据](architecture.md#arrows)　/　[L BlueStore 详图](images/role-L.svg)　/　[L2 文件支撑](architecture.md#layer-l2)
+[交接依据](architecture.md#arrows)　/　[BlueStore 详图](images/role-L.svg)　/　[文件支撑](architecture.md#layer-l2)
 
 [![Ceph 系统定位 · BlueStore](images/loc-09.svg)](images/loc-09.svg)
 
 第 8 章讨论对象事务，这里缩小到采用 BlueRocksEnv 的本地 KV 文件。假设一次文件写使文件元数据发生变化。待解决的问题是文件内容和描述它的元数据分别在哪一步被处理。
 
-[![L2 文件支撑 · 全局稳定序号是否仍小于 12](images/bluefs.svg)](images/bluefs.svg)
+[![文件支撑 · 全局稳定序号是否仍小于 12](images/bluefs.svg)](images/bluefs.svg)
 
 比较本文件要求的日志位置与全局稳定位置。即使两者相等，也只能说明这里没有额外的元数据差距，数据写入和前面的错误检查仍需单独核对。
 
@@ -108,7 +108,7 @@ if (h->file->is_dirty || force_dirty) {
 
 **换一个条件推演**　用相同文件先调用 Flush，再调用 Sync。即使数据已经提交给设备，仍要分别检查异步等待与日志目标。序号相等只消除本处的差距，不能替代前面的错误检查。
 
-对照[选择异步写时的显式等待](../../src/os/bluestore/BlueFS.cc#L5229)，再回到[L2 文件支撑](architecture.md#layer-l2)。
+对照[选择异步写时的显式等待](../../src/os/bluestore/BlueFS.cc#L5229)，再回到[文件支撑](architecture.md#layer-l2)。
 
 ## 顺着源码复盘
 

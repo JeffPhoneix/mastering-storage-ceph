@@ -2,13 +2,13 @@
 
 上一篇 [23 目录迁移、快照和隔离](23-migration.md)　·　[目录](README.md)　·　下一篇 [25 对象网关写入与索引](25-put.md)
 
-[交接依据](architecture.md#arrows)　/　[W RGW 详图](images/role-W.svg)　/　[W1 协议入口](architecture.md#layer-w1)
+[交接依据](architecture.md#arrows)　/　[RGW 详图](images/role-W.svg)　/　[协议入口](architecture.md#layer-w1)
 
 [![Ceph 系统定位 · RGW](images/loc-24.svg)](images/loc-24.svg)
 
 从一个普通用户发来的 PUT 入手。已选中协议处理器时，请求方法仍可能没有对应操作。沿着提前返回的位置读，比从 HTTP 状态码反推更容易找到原因。
 
-[![W1 协议入口 · 处理路径本身是否留下负值](images/gateway.svg)](images/gateway.svg)
+[![协议入口 · 处理路径本身是否留下负值](images/gateway.svg)](images/gateway.svg)
 
 操作和处理器的归还和函数返回码的选择是两件事。保留处理路径的 ret 与请求状态里的结果，直到最后一行再判断哪一个交回调用者。
 
@@ -151,7 +151,7 @@ return (ret < 0 ? ret : s->err.ret);
 
 **换一个条件推演**　把 HTTP 201 代入下一段。即使流程返回 0，函数仍可能返回内部编号的负值。再把流程结果改成 -EPERM，后者会优先返回。只看符号无法区分成功状态编码和权限失败。
 
-对照[执行操作并进入协议完成阶段](../../src/rgw/rgw_process.cc#L519)，再回到[W1 协议入口](architecture.md#layer-w1)。
+对照[执行操作并进入协议完成阶段](../../src/rgw/rgw_process.cc#L519)，再回到[协议入口](architecture.md#layer-w1)。
 
 **[成功的 PUT 也可以带有内部状态编号 · rgw_rest_s3.cc L3717–3721](../../src/rgw/rgw_rest_s3.cc#L3717)**
 

@@ -2,13 +2,13 @@
 
 上一篇 [05 OSD 接入与调度](05-dispatch.md)　·　[目录](README.md)　·　下一篇 [07 副本提交与回包](07-replication.md)
 
-[交接依据](architecture.md#arrows)　/　[O 经典 OSD 详图](images/role-O.svg)　/　[O2 对象语义](architecture.md#layer-o2)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
+[交接依据](architecture.md#arrows)　/　[经典 OSD 详图](images/role-O.svg)　/　[对象语义](architecture.md#layer-o2)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
 
 [![Ceph 系统定位 · 经典 OSD](images/loc-06.svg)](images/loc-06.svg)
 
 在同一份对象历史中分别追踪两次到达。本章讨论可能写入或操作缓存的请求，第二次携带相同请求身份。应用主动再发一笔内容相同的写，可能获得不同身份，不能自动套用本章的结论。
 
-[![O2 对象语义 · already_complete 是否成立](images/primary.svg)](images/primary.svg)
+[![对象语义 · already_complete 是否成立](images/primary.svg)](images/primary.svg)
 
 请求身份命中历史版本后，再查这个版本的提交状态。先前的写若还在复制，重复请求会挂到对应版本的等待表，不能提前拿到成功。
 
@@ -60,7 +60,7 @@ if (got) {
 
 **换一个条件推演**　同一写请求第一次仍在复制，第二次已到达。它可以命中版本，却不能立刻回成功。等该版本完成后，沿 waiting_for_ondisk 找到后来者。改用新身份则要重新判断是否命中。
 
-对照[给等在同一版本上的重复请求发回结果](../../src/osd/PrimaryLogPG.cc#L13626)，再回到[O2 对象语义](architecture.md#layer-o2)。
+对照[给等在同一版本上的重复请求发回结果](../../src/osd/PrimaryLogPG.cc#L13626)，再回到[对象语义](architecture.md#layer-o2)。
 
 ## 重复请求对应的版本 v 已交齐，为什么还要看队头？
 

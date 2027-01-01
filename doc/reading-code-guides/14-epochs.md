@@ -2,13 +2,13 @@
 
 上一篇 [13 Monitor 选举与 Paxos](13-quorum.md)　·　[目录](README.md)　·　下一篇 [15 认证、会话与授权](15-caps.md)
 
-[交接依据](architecture.md#arrows)　/　[R RADOS 客户端 详图](images/role-R.svg)　/　[R2 对象路由](architecture.md#layer-r2)　｜　相关角色　[MON](architecture.md#role-m)
+[交接依据](architecture.md#arrows)　/　[RADOS 客户端 详图](images/role-R.svg)　/　[对象路由](architecture.md#layer-r2)　｜　相关角色　[MON](architecture.md#role-m)
 
 [![Ceph 系统定位 · RADOS 客户端](images/loc-14.svg)](images/loc-14.svg)
 
 假设客户端持有 epoch 91，服务端已经走到 93。一次对象操作从计算目标到发出消息之间，也可能正好遇到映射更新。把待议变更、服务端已提交版本、客户端当前版本分别记下来。
 
-[![R2 对象路由 · 手里的增量能否接上本地地图](images/epochs.svg)](images/epochs.svg)
+[![对象路由 · 手里的增量能否接上本地地图](images/epochs.svg)](images/epochs.svg)
 
 把本地地图停在 40。增量 42 需要的基线是 41，若缺少这一版，就要沿全图或补取路径继续追踪。服务端版本不会自动成为客户端版本。
 
@@ -68,7 +68,7 @@ if (osdmap->get_epoch() == e-1 &&
 
 **换一个条件推演**　让缺失的 41 已被裁掉。此时请求相邻增量可能无法补洞，应查完整地图路径。MON 已提交到 42 只给出了服务端进度，不能替客户端改变路由。
 
-对照[缺失版本仍在可请求范围内时补取](../../src/osdc/Objecter.cc#L1807)，再回到[R2 对象路由](architecture.md#layer-r2)。
+对照[缺失版本仍在可请求范围内时补取](../../src/osdc/Objecter.cc#L1807)，再回到[对象路由](architecture.md#layer-r2)。
 
 **[完整映射可以替换现有对象 · Objecter.cc L1794–1801](../../src/osdc/Objecter.cc#L1794)**
 

@@ -6,9 +6,9 @@
 
 ## 先选一个持有关系
 
-1. [R2　重发时目标和连接分别在哪里？](#type-1)
+1. [RADOS 客户端 / 对象路由　重发时目标和连接分别在哪里？](#type-1)
 
-2. [O3　谁保留尚欠提交的分片集合？](#type-2)
+2. [经典 OSD / 后端提交　谁保留尚欠提交的分片集合？](#type-2)
 
 本页只展开下列两个问题直接涉及的类型及字段。实心菱形贴在按值持有者一侧，箭头从指针持有者指向被引用对象。指针本身不说明谁释放，嵌套声明也不代表按值持有。表中直接基类按当前头文件的声明列出。
 
@@ -19,7 +19,7 @@
 
 <a id="type-1"></a>
 
-## R2　重发时目标和连接分别在哪里？
+## RADOS 客户端 / 对象路由　重发时目标和连接分别在哪里？
 
 [![重发时目标和连接分别在哪里？](images/types-1.svg)](images/types-1.svg)
 
@@ -33,11 +33,11 @@ Objecter 的嵌套类型共享声明作用域。单次 Op 内嵌目标信息，�
 
 核对成员　[target](../../src/osdc/Objecter.h#L2574) · [session](../../src/osdc/Objecter.h#L2569)
 
-[回到 R2](architecture.md#layer-r2) · [沿请求继续读](02-objecter.md) · [返回问题](#topics)
+[回到RADOS 客户端 / 对象路由](architecture.md#layer-r2) · [沿请求继续读](02-objecter.md) · [返回问题](#topics)
 
 <a id="type-2"></a>
 
-## O3　谁保留尚欠提交的分片集合？
+## 经典 OSD / 后端提交　谁保留尚欠提交的分片集合？
 
 [![谁保留尚欠提交的分片集合？](images/types-2.svg)](images/types-2.svg)
 
@@ -51,4 +51,4 @@ Objecter 的嵌套类型共享声明作用域。单次 Op 内嵌目标信息，�
 
 核对成员　[waiting_for_commit](../../src/osd/ReplicatedBackend.h#L497) · [on_commit](../../src/osd/ReplicatedBackend.h#L499)
 
-[回到 O3](architecture.md#layer-o3) · [沿请求继续读](07-replication.md) · [返回问题](#topics)
+[回到经典 OSD / 后端提交](architecture.md#layer-o3) · [沿请求继续读](07-replication.md) · [返回问题](#topics)

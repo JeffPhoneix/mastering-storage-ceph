@@ -2,13 +2,13 @@
 
 上一篇 [27 对象类与服务端扩展](27-cls.md)　·　[目录](README.md)　·　下一篇 [29 SeaStore 的事务与回收](29-seastore.md)
 
-[交接依据](architecture.md#arrows)　/　[X Crimson 详图](images/role-X.svg)　/　[X1 事务管理](architecture.md#layer-x1)
+[交接依据](architecture.md#arrows)　/　[Crimson 详图](images/role-X.svg)　/　[事务管理](architecture.md#layer-x1)
 
 [![Ceph 系统定位 · Crimson](images/loc-28.svg)](images/loc-28.svg)
 
 这里跟踪 Crimson 的复制后端。它通过分片内的事务记录、计数和共享 future 等待结果。与经典 OSD 的第七章对照时，分开看两套实现的等待对象。
 
-[![X1 事务管理 · 等待期间 acting 集合是否变化](images/crimson.svg)](images/crimson.svg)
+[![事务管理 · 等待期间 acting 集合是否变化](images/crimson.svg)](images/crimson.svg)
 
 用 Crimson 后端的事务号跟踪等待项。成员集合变化会让旧等待以异常结束，所以看到表被清空时，还要检查完成值是正常结果还是异常。
 
@@ -129,7 +129,7 @@ void ReplicatedBackend::on_actingset_changed(bool same_primary)
 
 **换一个条件推演**　令本地和一个同伴已经完成，最后一份应答尚在途中。改变参与集合会终止旧等待，不能把清表解释为成功归零。追踪这条路径要用 Crimson 的事务号和 future。
 
-对照[记录分片落盘进度再判断是否结束](../../src/crimson/osd/replicated_backend.cc#L373)，再回到[X1 事务管理](architecture.md#layer-x1)。
+对照[记录分片落盘进度再判断是否结束](../../src/crimson/osd/replicated_backend.cc#L373)，再回到[事务管理](architecture.md#layer-x1)。
 
 ## 顺着源码复盘
 

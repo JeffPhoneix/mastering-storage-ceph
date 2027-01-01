@@ -2,13 +2,13 @@
 
 上一篇 [06 主 PG 的读写、版本和去重](06-primary.md)　·　[目录](README.md)　·　下一篇 [08 对象事务与 BlueStore](08-bluestore.md)
 
-[交接依据](architecture.md#arrows)　/　[O 经典 OSD 详图](images/role-O.svg)　/　[O3 后端提交](architecture.md#layer-o3)　｜　相关角色　[BlueStore](architecture.md#role-l)　·　[RADOS 客户端](architecture.md#role-r)
+[交接依据](architecture.md#arrows)　/　[经典 OSD 详图](images/role-O.svg)　/　[后端提交](architecture.md#layer-o3)　｜　相关角色　[BlueStore](architecture.md#role-l)　·　[RADOS 客户端](architecture.md#role-r)
 
 [![Ceph 系统定位 · 经典 OSD](images/loc-07.svg)](images/loc-07.svg)
 
 假设普通复制池当前参与写入的分片集合为 A、B、C，A 是主分片。本例没有额外恢复目标。本地提交回调移除 A，带 ONDISK 的同伴应答分别移除 B 和 C。把三个名字写在纸上，每收到一次有效确认就划掉一个，观察谁让集合变空。
 
-[![O3 后端提交 · 本地提交移除 A 后集合是否为空](images/replication.svg)](images/replication.svg)
+[![后端提交 · 本地提交移除 A 后集合是否为空](images/replication.svg)](images/replication.svg)
 
 在本地和同伴两条路径上追踪同一个集合。每次有效确认只删除自己的分片，最后一个删除者负责触发总回调。客户端回包还要经过主 PG。
 
@@ -91,7 +91,7 @@ if (op->waiting_for_commit.empty()) {
 
 **换一个条件推演**　假设只收到不含 ONDISK 的 ACK，处理器不会从集合扣掉 C。普通复制写实际构造的是带 ONDISK 的应答。再交换 A 和 C 的提交顺序，最后触发聚合的可以是任意一方，响应还受主 PG 状态约束。
 
-对照[远端确认要带 ONDISK](../../src/osd/ReplicatedBackend.cc#L952)，再回到[O3 后端提交](architecture.md#layer-o3)。
+对照[远端确认要带 ONDISK](../../src/osd/ReplicatedBackend.cc#L952)，再回到[后端提交](architecture.md#layer-o3)。
 
 ## 为什么等齐之后仍然要回到 PG？
 

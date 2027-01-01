@@ -2,13 +2,13 @@
 
 上一篇 [17 RBD 镜像读写与缓存](17-rbd.md)　·　[目录](README.md)　·　下一篇 [19 块镜像与日志复制](19-mirror.md)
 
-[交接依据](architecture.md#arrows)　/　[B librbd 详图](images/role-B.svg)　/　[B2 独占协调](architecture.md#layer-b2)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
+[交接依据](architecture.md#arrows)　/　[librbd 详图](images/role-B.svg)　/　[独占协调](architecture.md#layer-b2)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
 
 [![Ceph 系统定位 · librbd](images/loc-18.svg)](images/loc-18.svg)
 
 只看支持独占锁的可写镜像。假设底层拿锁成功，镜像还在做获取后的处理。分别从一个管理请求和一项内部工作出发，两者能否继续，要读两套判断。
 
-[![B2 独占协调 · 检查的是内部操作还是普通管理请求](images/exclusive.svg)](images/exclusive.svg)
+[![独占协调 · 检查的是内部操作还是普通管理请求](images/exclusive.svg)](images/exclusive.svg)
 
 固定状态在取得锁之后、后处理结束之前，并排除关闭状态。内部操作和普通管理请求使用不同准入条件，必须先选对调用入口。
 
@@ -87,7 +87,7 @@ bool ExclusiveLock<I>::accept_ops(const ceph::mutex &lock) const {
 
 **换一个条件推演**　固定状态为 post_acquiring 且没有关闭。分别代入 accept_ops 和普通请求检查。同一时刻两者可以给出不同答案。再到日志打开的回调核实何时结束中间状态。
 
-对照[普通管理请求还要核对阻塞策略](../../src/librbd/ExclusiveLock.cc#L65)，再回到[B2 独占协调](architecture.md#layer-b2)。
+对照[普通管理请求还要核对阻塞策略](../../src/librbd/ExclusiveLock.cc#L65)，再回到[独占协调](architecture.md#layer-b2)。
 
 **[获取后的中间通知先于日志开启 · PostAcquireRequest.cc L130–137](../../src/librbd/exclusive_lock/PostAcquireRequest.cc#L130)**
 

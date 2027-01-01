@@ -2,13 +2,13 @@
 
 上一篇 [21 MDS 请求、缓存与锁](21-mds.md)　·　[目录](README.md)　·　下一篇 [23 目录迁移、快照和隔离](23-migration.md)
 
-[交接依据](architecture.md#arrows)　/　[D MDS 详图](images/role-D.svg)　/　[D2 事件日志](architecture.md#layer-d2)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
+[交接依据](architecture.md#arrows)　/　[MDS 详图](images/role-D.svg)　/　[事件日志](architecture.md#layer-d2)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
 
 [![Ceph 系统定位 · MDS](images/loc-22.svg)](images/loc-22.svg)
 
 把一条元数据事件记为 E，其后紧跟一个要求等到安全位置的操作 W。要读懂 E 和 W 的先后关系，先分清事件序号、编码后占据的字节区间、已经得到刷出通知的位置。
 
-[![D2 事件日志 · 调用者是否传入 onsafe](images/journal.svg)](images/journal.svg)
+[![事件日志 · 调用者是否传入 onsafe](images/journal.svg)](images/journal.svg)
 
 事件追加之后，写位置只标识要等到哪里。调用方若提供 onsafe，Journaler 才会为它保留等待项。回调仍需等安全位置推进。
 
@@ -120,7 +120,7 @@ if (onsafe) {
 
 **换一个条件推演**　把两位等待者放在同一写位置，观察容器按位置追加回调。写指针前进仅确定他们在等哪里，还要追踪安全位置和回调转交。空回调也不能证明日志已安全。
 
-对照[让等待动作排在已有事件后面](../../src/mds/MDLog.cc#L873)，再回到[D2 事件日志](architecture.md#layer-d2)。
+对照[让等待动作排在已有事件后面](../../src/mds/MDLog.cc#L873)，再回到[事件日志](architecture.md#layer-d2)。
 
 ## 重新启动时如何读出已经写入的事件？
 

@@ -2,13 +2,13 @@
 
 上一篇 [04 消息传输与连接](04-messenger.md)　·　[目录](README.md)　·　下一篇 [06 主 PG 的读写、版本和去重](06-primary.md)
 
-[交接依据](architecture.md#arrows)　/　[O 经典 OSD 详图](images/role-O.svg)　/　[O1 请求调度](architecture.md#layer-o1)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
+[交接依据](architecture.md#arrows)　/　[经典 OSD 详图](images/role-O.svg)　/　[请求调度](architecture.md#layer-o1)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
 
 [![Ceph 系统定位 · 经典 OSD](images/loc-05.svg)](images/loc-05.svg)
 
 假设这是普通客户端写，走经典 OSD。跟踪同一条请求时，要把消息到达、进入分片队列、线程取到任务、真正交到 PG 这四个时间点分开。处理函数返回也不意味着第 7 章的异步回调已经结束。
 
-[![O1 请求调度 · 非旧路径且支持拆分后重发吗](images/dispatch.svg)](images/dispatch.svg)
+[![请求调度 · 非旧路径且支持拆分后重发吗](images/dispatch.svg)](images/dispatch.svg)
 
 固定消息为普通 MOSDOp。直接进入分片队列需要同时满足路径和连接能力条件。队列接收之后还会重新检查映射，避免在错误的 PG 上执行。
 
@@ -38,7 +38,7 @@ if (!legacy &&
 
 **换一个条件推演**　固定消息类型，单独去掉 RESEND_ON_SPLIT 能力。此时不能再靠同一条件直接入分片队列。恢复能力后仍要追踪工作项出队时的映射，队列位置不保证 PG 还在本机。
 
-对照[普通操作把请求引用移给 PGOpItem](../../src/osd/OSD.cc#L11236)，再回到[O1 请求调度](architecture.md#layer-o1)。
+对照[普通操作把请求引用移给 PGOpItem](../../src/osd/OSD.cc#L11236)，再回到[请求调度](architecture.md#layer-o1)。
 
 **[先进入会话的等待列表 · OSD.cc L8767–8778](../../src/osd/OSD.cc#L8767)**
 

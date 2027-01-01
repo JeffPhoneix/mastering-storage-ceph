@@ -2,13 +2,13 @@
 
 上一篇 [01 RADOS 客户端提交与异步完成](01-aio.md)　·　[目录](README.md)　·　下一篇 [03 CRUSH 放置与 OSDMap](03-placement.md)
 
-[交接依据](architecture.md#arrows)　/　[R RADOS 客户端 详图](images/role-R.svg)　/　[R2 对象路由](architecture.md#layer-r2)　｜　相关角色　[Messenger](architecture.md#role-n)
+[交接依据](architecture.md#arrows)　/　[RADOS 客户端 详图](images/role-R.svg)　/　[对象路由](architecture.md#layer-r2)　｜　相关角色　[Messenger](architecture.md#role-n)
 
 [![Ceph 系统定位 · RADOS 客户端](images/loc-02.svg)](images/loc-02.svg)
 
 继续追踪 ledger 的 4096 字节。现在把两张纸放在一起，一张记对象和不可随重发改变的写入范围，另一张记本次路由、会话、请求标识与尝试号。映射可能变化，旧连接也可能迟到。
 
-[![R2 对象路由 · 应答带的非负尝试号是否仍匹配](images/objecter.svg)](images/objecter.svg)
+[![对象路由 · 应答带的非负尝试号是否仍匹配](images/objecter.svg)](images/objecter.svg)
 
 事务号能定位操作，尝试号才区分同一操作的多次发送。固定请求身份，交换两次回包顺序，就能看出旧响应会在哪个判断被挡住。
 
@@ -96,7 +96,7 @@ m->set_retry_attempt(op->attempts++);
 
 **换一个条件推演**　初值为 0 时，首次发出 0，重发带 1，此时 attempts 为 2。先收到 0 会被过滤。若对端没有携带有效尝试号，则不会进入这层比较，仍有其他身份检查。
 
-对照[给报文填写本次尝试号](../../src/osdc/Objecter.cc#L5408)，再回到[R2 对象路由](architecture.md#layer-r2)。
+对照[给报文填写本次尝试号](../../src/osdc/Objecter.cc#L5408)，再回到[对象路由](architecture.md#layer-r2)。
 
 ## 操作从表中消失就表示用户回调已运行吗？
 

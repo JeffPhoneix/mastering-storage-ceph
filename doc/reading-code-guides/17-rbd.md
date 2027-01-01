@@ -2,13 +2,13 @@
 
 上一篇 [16 Manager 与集群调节](16-manager.md)　·　[目录](README.md)　·　下一篇 [18 RBD 锁、快照和克隆](18-exclusive.md)
 
-[交接依据](architecture.md#arrows)　/　[B librbd 详图](images/role-B.svg)　/　[B1 镜像请求](architecture.md#layer-b1)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
+[交接依据](architecture.md#arrows)　/　[librbd 详图](images/role-B.svg)　/　[镜像请求](architecture.md#layer-b1)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
 
 [![Ceph 系统定位 · librbd](images/loc-17.svg)](images/loc-17.svg)
 
 取一个无父层的普通镜像，设数据区基址为 0，读取没有被持久写日志缓存接管。数据区按单条带布局、4 MiB 对象大小演算。假定镜像足够长，从 4 MiB 前的 4096 字节开始读 8192 字节，不靠缓存直接满足。这样对象 0 的尾部和对象 1 的头部各承担 4096 字节。
 
-[![B1 镜像请求 · pending_count 扣减前是多少](images/rbd.svg)](images/rbd.svg)
+[![镜像请求 · pending_count 扣减前是多少](images/rbd.svg)](images/rbd.svg)
 
 让两个对象按相反顺序结束。记录每次扣减前的值，最后一个回调才能汇总。结果还要看累计的有效长度与错误，回调到达顺序不决定成功。
 
@@ -129,7 +129,7 @@ if (pending_count == 0) {
 
 **换一个条件推演**　让后一段先成功，前一段最后返回 EIO。两个回调都要扣减，正字节累计和错误记录却分开维护。不能把先完成那段的长度当成镜像读的最终返回值。
 
-对照[区分有效字节数与错误](../../src/librbd/io/AioCompletion.cc#L259)，再回到[B1 镜像请求](architecture.md#layer-b1)。
+对照[区分有效字节数与错误](../../src/librbd/io/AioCompletion.cc#L259)，再回到[镜像请求](architecture.md#layer-b1)。
 
 ## 顺着源码复盘
 

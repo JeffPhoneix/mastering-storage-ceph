@@ -7,17 +7,17 @@
 <rect x="0" y="0" width="1060" height="537" rx="0" fill="#f7fafc" stroke="none" stroke-width="1.5" stroke-dasharray="none"/>
 <text x="30" y="36" font-size="18.0" fill="#355673" font-weight="700" text-anchor="start" data-max="620">Ceph    /    数据面 · 可选代理与共享设施</text>
 <text x="1030" y="36" font-size="17.0" fill="#006c66" font-weight="700" text-anchor="end" data-max="370">同层横排   ·   分工与状态归属</text>
-<text x="30" y="78" font-size="25.0" fill="#102d48" font-weight="700" text-anchor="start" data-max="990">U    Buffer     /     字节视图与寿命</text>
+<text x="30" y="78" font-size="25.0" fill="#102d48" font-weight="700" text-anchor="start" data-max="990">Buffer     /     字节视图与寿命</text>
 <g id="U1">
 <rect x="20" y="100" width="1020" height="122" rx="10" fill="#eef4fa" stroke="#638197" stroke-width="1.7" stroke-dasharray="7 5"/>
-<text x="44" y="128" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="920">U1    缓冲链</text>
+<text x="44" y="128" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="920">缓冲链</text>
 <rect x="40.0" y="141" width="980.0" height="69" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
 <text x="530.0" y="169" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="960.0">buffer::list</text>
 <text x="530.0" y="197" font-size="17.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="962.0">保存节点和区间，跨节点时重置段内偏移。</text>
 </g>
 <g id="U2">
 <rect x="20" y="232" width="1020" height="122" rx="10" fill="#eef4fa" stroke="#638197" stroke-width="1.7" stroke-dasharray="7 5"/>
-<text x="44" y="260" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="920">U2    载荷视图</text>
+<text x="44" y="260" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="920">载荷视图</text>
 <rect x="40.0" y="273" width="980.0" height="69" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
 <text x="530.0" y="301" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="960.0">buffer::ptr</text>
 <text x="530.0" y="329" font-size="17.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="962.0">切片保留原始内存引用，在已有偏移上累加。</text>

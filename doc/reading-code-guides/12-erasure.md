@@ -2,13 +2,13 @@
 
 上一篇 [11 回填、快照清理与巡检](11-backfill.md)　·　[目录](README.md)　·　下一篇 [13 Monitor 选举与 Paxos](13-quorum.md)
 
-[交接依据](architecture.md#arrows)　/　[O 经典 OSD 详图](images/role-O.svg)　/　[O3 后端提交](architecture.md#layer-o3)
+[交接依据](architecture.md#arrows)　/　[经典 OSD 详图](images/role-O.svg)　/　[后端提交](architecture.md#layer-o3)
 
 [![Ceph 系统定位 · 经典 OSD](images/loc-12.svg)](images/loc-12.svg)
 
 换一个池，假定采用支持任意四片恢复的 4+2 编码，并走优化实现。正常复制池里每位同伴可以保存完整对象，这里的每个分片只负责一部分信息。读时能够恢复、写时需要等待、出错后补足冗余分别要问什么？
 
-[![O3 后端提交 · pending_cache_ops 也为零吗](images/erasure.svg)](images/erasure.svg)
+[![后端提交 · pending_cache_ops 也为零吗](images/erasure.svg)](images/erasure.svg)
 
 从队首读，先把提交计数设为零，再改变缓存计数。队首只要仍欠一项，后面的事务即使全部完成也不能越过它。
 
@@ -108,7 +108,7 @@ void ECCommon::RMWPipeline::try_finish_rmw() {
 
 **换一个条件推演**　把第二笔的两个计数都置零，第一笔仍留一个缓存操作。循环从队首开始检查，第二笔不能越过第一笔。读端能够解码所需分片也无法改变这两个计数。
 
-对照[读回复检查本次所需分片](../../src/osd/ECBackend.cc#L1064)，再回到[O3 后端提交](architecture.md#layer-o3)。
+对照[读回复检查本次所需分片](../../src/osd/ECBackend.cc#L1064)，再回到[后端提交](architecture.md#layer-o3)。
 
 ## 缺片时换一个问题
 

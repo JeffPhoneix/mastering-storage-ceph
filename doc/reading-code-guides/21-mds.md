@@ -2,13 +2,13 @@
 
 上一篇 [20 CephFS 客户端和文件条带](20-striper.md)　·　[目录](README.md)　·　下一篇 [22 元数据日志与重放](22-journal.md)
 
-[交接依据](architecture.md#arrows)　/　[F CephFS 客户端 详图](images/role-F.svg)　/　[F1 文件请求](architecture.md#layer-f1)　｜　相关角色　[MDS](architecture.md#role-d)
+[交接依据](architecture.md#arrows)　/　[CephFS 客户端 详图](images/role-F.svg)　/　[文件请求](architecture.md#layer-f1)　｜　相关角色　[MDS](architecture.md#role-d)
 
 [![Ceph 系统定位 · CephFS 客户端](images/loc-21.svg)](images/loc-21.svg)
 
 沿客户端收到两次消息的场景读。选取允许提前回复的普通请求，假定未分配新 inode，没有需要排除的同伴日志操作，其他开关也已满足。只讨论 MDS 的元数据变更，不直接套用普通对象写的 ONDISK 语义。
 
-[![F1 文件请求 · 这条回复是否标成安全](images/mds.svg)](images/mds.svg)
+[![文件请求 · 这条回复是否标成安全](images/mds.svg)](images/mds.svg)
 
 先排除重复的早回复。首次 unsafe 回复到达后，调用者可能已经得到结果，客户端仍要保留会话里的未安全请求，以便后续同步或恢复。
 
@@ -84,7 +84,7 @@ if (!is_safe) {
 
 **换一个条件推演**　在早回复之后、日志安全之前断开连接。客户端还保存 unsafe 请求，服务端也仍有日志责任。把早回复关闭重新读同一调用点，区分调用 early_reply 和实际发出早回复。
 
-对照[把临时结果明确标为 unsafe](../../src/mds/Server.cc#L2655)，再回到[F1 文件请求](architecture.md#layer-f1)。
+对照[把临时结果明确标为 unsafe](../../src/mds/Server.cc#L2655)，再回到[文件请求](architecture.md#layer-f1)。
 
 **[预分配号码由会话交出 · Server.cc L4200–4204](../../src/mds/Server.cc#L4200)**
 

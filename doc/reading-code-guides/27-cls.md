@@ -2,13 +2,13 @@
 
 上一篇 [26 网关多站点同步与回收](26-multisite.md)　·　[目录](README.md)　·　下一篇 [28 Crimson 的分片执行](28-crimson.md)
 
-[交接依据](architecture.md#arrows)　/　[O 经典 OSD 详图](images/role-O.svg)　/　[O2 对象语义](architecture.md#layer-o2)
+[交接依据](architecture.md#arrows)　/　[经典 OSD 详图](images/role-O.svg)　/　[对象语义](architecture.md#layer-o2)
 
 [![Ceph 系统定位 · 经典 OSD](images/loc-27.svg)](images/loc-27.svg)
 
 以锁对象类为例。先区分方法是否存在、输入能否解码、方法执行是否符合声明这三类问题。沿请求方向阅读时，注册发生在请求抵达前。
 
-[![O2 对象语义 · 新增读写是否违反方法的权限声明](images/cls.svg)](images/cls.svg)
+[![对象语义 · 新增读写是否违反方法的权限声明](images/cls.svg)](images/cls.svg)
 
 方法返回以后比较读写计数的增量。只检查本次方法实际增加的操作，先前已有的计数不归它负责。新增读或写缺少相应声明都会导致错误。
 
@@ -107,7 +107,7 @@ if (ctx->num_write > prev_wr && !(flags & CLS_METHOD_WR)) {
 
 **换一个条件推演**　令调用前写计数为 3。调用后仍为 3 时，该检查不会追究更早的写。若变为 4 且缺少写标记，即便方法自身报告成功，外层也会改写结果。
 
-对照[以本次调用为边界取样](../../src/osd/PrimaryLogPG.cc#L7539)，再回到[O2 对象语义](architecture.md#layer-o2)。
+对照[以本次调用为边界取样](../../src/osd/PrimaryLogPG.cc#L7539)，再回到[对象语义](architecture.md#layer-o2)。
 
 ## 顺着源码复盘
 

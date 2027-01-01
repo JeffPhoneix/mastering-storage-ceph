@@ -2,13 +2,13 @@
 
 上一篇 [22 元数据日志与重放](22-journal.md)　·　[目录](README.md)　·　下一篇 [24 RGW 协议入口与鉴权](24-gateway.md)
 
-[交接依据](architecture.md#arrows)　/　[D MDS 详图](images/role-D.svg)　/　[D1 元数据](architecture.md#layer-d1)
+[交接依据](architecture.md#arrows)　/　[MDS 详图](images/role-D.svg)　/　[元数据](architecture.md#layer-d1)
 
 [![Ceph 系统定位 · MDS](images/loc-23.svg)](images/loc-23.svg)
 
 假设目录分片从 rank A 迁到 rank B，双方都处于允许迁移的状态。这里追踪目录树的管理权、边界和客户端能力。文件正文仍可由原 RADOS 对象承载，迁移元数据职责本身不要求逐字节复制所有文件。
 
-[![D1 元数据 · 目录、迁移阶段与事务号都匹配吗](images/migration.svg)](images/migration.svg)
+[![元数据 · 目录、迁移阶段与事务号都匹配吗](images/migration.svg)](images/migration.svg)
 
 导出方按目录取出状态，并检查迁移阶段与事务编号。这里使用断言约束协议，不能把编号不符解释为正常忽略旧消息。
 
@@ -63,7 +63,7 @@ it->second.set_state(EXPORT_LOGGINGFINISH);
 
 **换一个条件推演**　把同一目录的上一次迁移编号代入。这里用断言要求编号一致，不能把这段当作允许迟到消息的过滤器。合法 ACK 到达后还要核对完成日志和末次通知。
 
-对照[非末次通知保留导入状态](../../src/mds/Migrator.cc#L3999)，再回到[D1 元数据](architecture.md#layer-d1)。
+对照[非末次通知保留导入状态](../../src/mds/Migrator.cc#L3999)，再回到[元数据](architecture.md#layer-d1)。
 
 **[更新权威关系并登记完成回调 · Migrator.cc L2522–2528](../../src/mds/Migrator.cc#L2522)**
 

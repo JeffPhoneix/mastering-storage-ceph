@@ -5,7 +5,7 @@
 <marker id="tip3" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#bd303d"/></marker>
 </defs>
 <rect x="0" y="0" width="1060" height="235" rx="0" fill="#f7fafc" stroke="none" stroke-width="1.5" stroke-dasharray="none"/>
-<text x="34" y="38" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="start" data-max="980">CephFS 客户端   /   F1 文件请求     ·     同一文件的三个条带区间  ·  单位 KiB</text>
+<text x="34" y="38" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="start" data-max="980">CephFS 客户端   /   文件请求     ·     同一文件的三个条带区间  ·  单位 KiB</text>
 <rect x="24" y="65" width="330" height="148" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
 <text x="189" y="104" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="311">文件 [60, 64)</text>
 <text x="189" y="146" font-size="20.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="311">对象 0   [60, 64)</text>

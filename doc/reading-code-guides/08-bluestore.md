@@ -2,13 +2,13 @@
 
 上一篇 [07 副本提交与回包](07-replication.md)　·　[目录](README.md)　·　下一篇 [09 BlueFS、键值存储和空间分配](09-bluefs.md)
 
-[交接依据](architecture.md#arrows)　/　[L BlueStore 详图](images/role-L.svg)　/　[L1 本地提交](architecture.md#layer-l1)　｜　相关角色　[经典 OSD](architecture.md#role-o)
+[交接依据](architecture.md#arrows)　/　[BlueStore 详图](images/role-L.svg)　/　[本地提交](architecture.md#layer-l1)　｜　相关角色　[经典 OSD](architecture.md#role-o)
 
 [![Ceph 系统定位 · BlueStore](images/loc-08.svg)](images/loc-08.svg)
 
 将第 7 章的 A 放大。只讨论经典 OSD 采用 BlueStore 且没有开启跳过 KV 提交的调试选项。4096 字节是用户请求长度，不能据此判定实际设备操作次数、分配长度或是否采用延迟写。
 
-[![L1 本地提交 · 集合是否配置了提交队列](images/bluestore.svg)](images/bluestore.svg)
+[![本地提交 · 集合是否配置了提交队列](images/bluestore.svg)](images/bluestore.svg)
 
 从 KV_DONE 向上追一次通知。先分清回调被放到哪个队列，再查回调执行后谁修改 PG 等待状态。排队和执行之间存在时间差。
 
@@ -128,7 +128,7 @@ if (txc->ch->commit_queue) {
 
 **换一个条件推演**　在回调刚排队时停下。上层等待集合可能还没有移除本地分片。再查延迟记录是否随本次事务保存，不能从回调的入队时刻推断所有延迟数据已经归位。
 
-对照[给延迟事务编号并编码进键值事务](../../src/os/bluestore/BlueStore.cc#L13156)，再回到[L1 本地提交](architecture.md#layer-l1)。
+对照[给延迟事务编号并编码进键值事务](../../src/os/bluestore/BlueStore.cc#L13156)，再回到[本地提交](architecture.md#layer-l1)。
 
 ## 同一对象的 4096 字节怎样读回来？
 

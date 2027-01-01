@@ -2,13 +2,13 @@
 
 上一篇 [28 Crimson 的分片执行](28-crimson.md)　·　[目录](README.md)　·　下一篇 [30 公共缓冲、编码与并发](30-buffers.md)
 
-[交接依据](architecture.md#arrows)　/　[S SeaStore 详图](images/role-S.svg)　/　[S1 事务提交](architecture.md#layer-s1)　｜　相关角色　[Crimson](architecture.md#role-x)
+[交接依据](architecture.md#arrows)　/　[SeaStore 详图](images/role-S.svg)　/　[事务提交](architecture.md#layer-s1)　｜　相关角色　[Crimson](architecture.md#role-x)
 
 [![Ceph 系统定位 · SeaStore](images/loc-29.svg)](images/loc-29.svg)
 
 本章假定 Crimson 启动时明确选择了 SeaStore。新建 OSD 的通用默认值是 BlueStore。SeaStore 是为 Seastar 异步分片架构开发的原生后端，在这个版本仍处于早期阶段。如果你追的是默认配置，第 8 章才是核对本地事务的入口。这里选一个带延迟分配区间、已有空间预留的修改事务。跟踪预计占用、逻辑地址映射以及日志位置三个量。它们分别回答还要预留多少、数据写在哪里、哪次提交确认了这些变化。
 
-[![S1 事务提交 · 能否补足差额](images/seastore.svg)](images/seastore.svg)
+[![事务提交 · 能否补足差额](images/seastore.svg)](images/seastore.svg)
 
 外置写结束后重新估算空间，用差额再申请一次。申请失败会留下超额统计，日志是否最终提交还要继续看后面的异步结果。
 
@@ -135,7 +135,7 @@ if (has_extra && !epm->try_reserve_projected_usage(extra)) {
 
 **换一个条件推演**　把预留设为 8 个单位，重新估算成 11。计算差额得到 3。这里补足失败会留下超额记录，不能直接推导整笔事务已经失败或完成。日志位置还要从提交结果取。
 
-对照[从提交结果提取日志序号和记录基址](../../src/crimson/os/seastore/transaction_manager.cc#L1110)，再回到[S1 事务提交](architecture.md#layer-s1)。
+对照[从提交结果提取日志序号和记录基址](../../src/crimson/os/seastore/transaction_manager.cc#L1110)，再回到[事务提交](architecture.md#layer-s1)。
 
 ## 从外置写入到日志确认
 

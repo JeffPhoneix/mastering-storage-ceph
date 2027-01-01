@@ -2,13 +2,13 @@
 
 上一篇 [14 集群映射变更与订阅](14-epochs.md)　·　[目录](README.md)　·　下一篇 [16 Manager 与集群调节](16-manager.md)
 
-[交接依据](architecture.md#arrows)　/　[O 经典 OSD 详图](images/role-O.svg)　/　[O2 对象语义](architecture.md#layer-o2)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
+[交接依据](architecture.md#arrows)　/　[经典 OSD 详图](images/role-O.svg)　/　[对象语义](architecture.md#layer-o2)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
 
 [![Ceph 系统定位 · 经典 OSD](images/loc-15.svg)](images/loc-15.svg)
 
 假设客户端已正常建立会话，随后尝试在指定池和命名空间内修改 ledger。这个例子只看普通 MOSDOp 在经典 OSD 的授权判断。身份、连接和当前操作各有独立的检查位置。
 
-[![O2 对象语义 · 会话权限覆盖本次操作吗](images/caps.svg)](images/caps.svg)
+[![对象语义 · 会话权限覆盖本次操作吗](images/caps.svg)](images/caps.svg)
 
 身份确认只回答连接属于谁。把同一对象上的读改成写，观察 PG 怎样结合操作需求与会话授权作出决定。
 
@@ -100,11 +100,11 @@ if (!op_has_sufficient_caps(op)) {
 
 此处已经具备发送明确拒绝的条件，与请求发出后没有任何响应的超时不同。若客户端收到这条 -EPERM，沿刚才的条件检查授权范围即可。第 7 章的副本提交集合还没有在这个分支建立。
 
-这里的判断在 O2 的 PrimaryLogPG 内，权限匹配另看 [O1 的 OSDCap](architecture.md#layer-o1)。同一条请求跨过这两个位置时，操作需要哪些权限和当前会话授予哪些权限要分别检查。
+这里的判断在对象语义层的 PrimaryLogPG 内，权限匹配另看[请求调度层的 OSDCap](architecture.md#layer-o1)。同一条请求跨过这两个位置时，操作需要哪些权限和当前会话授予哪些权限要分别检查。
 
 **换一个条件推演**　保持用户和对象名不变，把读改成写。授权若只覆盖读，原连接仍然有效，PG 却会拒绝新操作。再把普通写换成对象类调用，核对方法所需权限。
 
-对照[逐项检查会话持有的授权](../../src/osd/OSDCap.cc#L485)，再回到[O2 对象语义](architecture.md#layer-o2)。
+对照[逐项检查会话持有的授权](../../src/osd/OSDCap.cc#L485)，再回到[对象语义](architecture.md#layer-o2)。
 
 **[从连接取出权限并决定如何建立会话能力 · OSD.cc L8804–8812](../../src/osd/OSD.cc#L8804)**
 

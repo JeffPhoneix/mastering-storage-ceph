@@ -2,13 +2,13 @@
 
 上一篇 [15 认证、会话与授权](15-caps.md)　·　[目录](README.md)　·　下一篇 [17 RBD 镜像读写与缓存](17-rbd.md)
 
-[交接依据](architecture.md#arrows)　/　[G MGR 详图](images/role-G.svg)　/　[G2 均衡策略](architecture.md#layer-g2)　｜　相关角色　[MON](architecture.md#role-m)
+[交接依据](architecture.md#arrows)　/　[MGR 详图](images/role-G.svg)　/　[均衡策略](architecture.md#layer-g2)　｜　相关角色　[MON](architecture.md#role-m)
 
 [![Ceph 系统定位 · MGR](images/loc-16.svg)](images/loc-16.svg)
 
 选举与映射由 Monitor 维护，Manager 消费集群状态，还可通过模块发起调节。把角色变更、状态收集、执行策略拆开，才能解释已经选出活动实例时，为什么并非每项管理工作都已经可用。
 
-[![G2 均衡策略 · 自动均衡或优化仍在运行吗](images/manager.svg)](images/manager.svg)
+[![均衡策略 · 自动均衡或优化仍在运行吗](images/manager.svg)](images/manager.svg)
 
 手工执行计划时，自动均衡和优化状态都先于名称查找。先确定当前是否允许执行，再追踪计划是否存在以及命令能否成功。
 
@@ -119,7 +119,7 @@ r, detail = self.execute(plan_)
 
 **换一个条件推演**　故意传入不存在的名字。自动均衡开启时先得到 EINVAL，关掉且优化结束后才可能得到 ENOENT。接管成功、计划存在与下发成功是三个独立条件。
 
-对照[初始化活动实例](../../src/mgr/MgrStandby.cc#L552)，再回到[G2 均衡策略](architecture.md#layer-g2)。
+对照[初始化活动实例](../../src/mgr/MgrStandby.cc#L552)，再回到[均衡策略](architecture.md#layer-g2)。
 
 ## 谁能让兼容权重集的创建真正生效？
 

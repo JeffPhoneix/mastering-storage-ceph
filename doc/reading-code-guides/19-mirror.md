@@ -2,13 +2,13 @@
 
 上一篇 [18 RBD 锁、快照和克隆](18-exclusive.md)　·　[目录](README.md)　·　下一篇 [20 CephFS 客户端和文件条带](20-striper.md)
 
-[交接依据](architecture.md#arrows)　/　[I rbd-mirror 详图](images/role-I.svg)　/　[I2 回放进度](architecture.md#layer-i2)　｜　相关角色　[librbd](architecture.md#role-b)
+[交接依据](architecture.md#arrows)　/　[rbd-mirror 详图](images/role-I.svg)　/　[回放进度](architecture.md#layer-i2)　｜　相关角色　[librbd](architecture.md#role-b)
 
 [![Ceph 系统定位 · rbd-mirror](images/loc-19.svg)](images/loc-19.svg)
 
 这里选基于日志的 RBD 镜像复制。快照方式的增量同步有另一套进度依据。设两条日志项为 E1、E2，先问何时可以继续取下一条，再问何时可以向远端日志客户端登记 E1 已提交。
 
-[![I2 回放进度 · 上一条的本地提交是否成功](images/mirror.svg)](images/mirror.svg)
+[![回放进度 · 上一条的本地提交是否成功](images/mirror.svg)](images/mirror.svg)
 
 同一条日志带着两个回调进入本地回放器。on_ready 允许管线继续，on_commit 才能报告这一条是否提交成功，远端进度依赖后者。
 
@@ -123,7 +123,7 @@ if (r < 0) {
 
 **换一个条件推演**　把 on_ready 提前到本地提交之前，让后者失败。此时允许推进流水线的通知已经发出，但远端不能据此释放旧进度。快照回放另有最终进度写入。
 
-对照[区分 on_ready 与 on_commit](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1396)，再回到[I2 回放进度](architecture.md#layer-i2)。
+对照[区分 on_ready 与 on_commit](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1396)，再回到[回放进度](architecture.md#layer-i2)。
 
 **[在工作队列上继续调度刷新 · Replayer.cc L1474–1479](../../src/tools/rbd_mirror/image_replayer/journal/Replayer.cc#L1474)**
 

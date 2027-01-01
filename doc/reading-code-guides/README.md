@@ -1,5 +1,9 @@
 # Ceph 源码导读
 
+**[交互式架构图集](ceph-atlas.html)**　30 章 · 82 张图　｜　[下载单文件 HTML](https://github.com/JeffPhoneix/mastering-storage-ceph/raw/refs/heads/reading-code-branch-main/doc/reading-code-guides/ceph-atlas.html)
+
+在 GitHub 文件页点右上角的 **Download raw file**，用浏览器打开下载的 `ceph-atlas.html`。可离线切换章节、对照系统图与组件详图、放大图片。跳转正文和源码需要联网。
+
 **[先读架构与组件分层](architecture.md)**　·　[按 C++ 类型找持有关系](classes.md)　·　[按判断找源码](architecture.md#questions)
 
 从一次 RADOS 异步写开始。给普通复制池中的对象 `ledger` 写入 4096 字节，起始偏移 8192。主 OSD 记为 A，同伴为 B、C。假定这三个分片都参与本次写入，经典 OSD 使用 BlueStore。先预测成功回包的最早时刻，再试着让 B 先完成、让 A 在提交之后丢失回包。
@@ -12,10 +16,10 @@
 
 | 职责区域 | 按角色进入独立详图 |
 |---|---|
-| 控制面与元数据 | [D MDS](architecture.md#role-d)　·　[M MON](architecture.md#role-m)　·　[G MGR](architecture.md#role-g)　·　[I rbd-mirror](architecture.md#role-i) |
-| 数据面 · 客户端与网关 | [F CephFS 客户端](architecture.md#role-f)　·　[R RADOS 客户端](architecture.md#role-r)　·　[B librbd](architecture.md#role-b)　·　[W RGW](architecture.md#role-w) |
-| 数据面 · 可选代理与共享设施 | [U Buffer](architecture.md#role-u)　·　[N Messenger](architecture.md#role-n)　·　[P libcephfs_proxy](architecture.md#role-p)　·　[A libcephfsd](architecture.md#role-a) |
-| 数据面 · 两套执行路径 | [L BlueStore](architecture.md#role-l)　·　[O 经典 OSD](architecture.md#role-o)　·　[X Crimson](architecture.md#role-x)　·　[S SeaStore](architecture.md#role-s) |
+| 控制面与元数据 | [MDS](architecture.md#role-d)　·　[MON](architecture.md#role-m)　·　[MGR](architecture.md#role-g)　·　[rbd-mirror](architecture.md#role-i) |
+| 数据面 · 客户端与网关 | [CephFS 客户端](architecture.md#role-f)　·　[RADOS 客户端](architecture.md#role-r)　·　[librbd](architecture.md#role-b)　·　[RGW](architecture.md#role-w) |
+| 数据面 · 可选代理与共享设施 | [Buffer](architecture.md#role-u)　·　[Messenger](architecture.md#role-n)　·　[libcephfs_proxy](architecture.md#role-p)　·　[libcephfsd](architecture.md#role-a) |
+| 数据面 · 两套执行路径 | [BlueStore](architecture.md#role-l)　·　[经典 OSD](architecture.md#role-o)　·　[Crimson](architecture.md#role-x)　·　[SeaStore](architecture.md#role-s) |
 
 [![Ceph 各组件内部分层总览](images/layers.svg)](images/layers.svg)
 

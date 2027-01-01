@@ -2,13 +2,13 @@
 
 上一篇 [12 纠删码读写和修复](12-erasure.md)　·　[目录](README.md)　·　下一篇 [14 集群映射变更与订阅](14-epochs.md)
 
-[交接依据](architecture.md#arrows)　/　[M MON 详图](images/role-M.svg)　/　[M2 一致性](architecture.md#layer-m2)
+[交接依据](architecture.md#arrows)　/　[MON 详图](images/role-M.svg)　/　[一致性](architecture.md#layer-m2)
 
 [![Ceph 系统定位 · MON](images/loc-13.svg)](images/loc-13.svg)
 
 假设有三个 Monitor，A、B、C 都属于当前 quorum，A 为主。区分三个问题。选举结束需要多少支持者？当前提议在代码中等谁？本地提交又在哪里结束？它们和三个对象副本的等待集合毫无共享关系。
 
-[![M2 一致性 · accepted 与本轮成员集合相等吗](images/quorum.svg)](images/quorum.svg)
+[![一致性 · accepted 与本轮成员集合相等吗](images/quorum.svg)](images/quorum.svg)
 
 先固定本轮已经建立的 quorum，再比较接受提议的成员集合。这里检查集合相等，不能把选举阶段的多数门槛直接搬过来。
 
@@ -68,7 +68,7 @@ if (accepted == mon.get_quorum()) {
 
 **换一个条件推演**　把成员集合改成只有 A、B，再给同样的两份接受。结果随本轮集合而变。选举的过半门槛和已建立成员后的提议条件分别读，开始提交后还要等本地完成。
 
-对照[检查参选状态和支持票](../../src/mon/ElectionLogic.cc#L240)，再回到[M2 一致性](architecture.md#layer-m2)。
+对照[检查参选状态和支持票](../../src/mon/ElectionLogic.cc#L240)，再回到[一致性](architecture.md#layer-m2)。
 
 ## 调用 commit_start 时，版本已经前进了吗？
 

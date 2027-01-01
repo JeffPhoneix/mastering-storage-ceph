@@ -2,13 +2,13 @@
 
 上一篇 [10 Peering、日志与恢复](10-peering.md)　·　[目录](README.md)　·　下一篇 [12 纠删码读写和修复](12-erasure.md)
 
-[交接依据](architecture.md#arrows)　/　[O 经典 OSD 详图](images/role-O.svg)　/　[O4 恢复维护](architecture.md#layer-o4)
+[交接依据](architecture.md#arrows)　/　[经典 OSD 详图](images/role-O.svg)　/　[恢复维护](architecture.md#layer-o4)
 
 [![Ceph 系统定位 · 经典 OSD](images/loc-11.svg)](images/loc-11.svg)
 
 为方便演算，把三个按对象排序规则有序的键简记为 K1、K2、K3，假设工作已经发到 K3，K2 仍然在途。这里的排序是 hobject_t 的顺序，不应直接用用户可见的名字做字典序比较。
 
-[![O4 恢复维护 · 还有待结算的回填更新吗](images/backfill.svg)](images/backfill.svg)
+[![恢复维护 · 还有待结算的回填更新吗](images/backfill.svg)](images/backfill.svg)
 
 扫描游标已经到末尾时，继续检查待更新项和在途集合。前者决定是否进入收尾分支，后者在分支内用断言核实。
 
@@ -93,7 +93,7 @@ if (pending_backfill_updates.empty() &&
 
 **换一个条件推演**　假设对象 x 先发后回，y 后发先回。即便扫描器已到末尾，最早在途的 x 仍约束完成边界。先结算统计，再判断能否对目标宣布结束。
 
-对照[以最早的在途对象限制前进范围](../../src/osd/PrimaryLogPG.cc#L17019)，再回到[O4 恢复维护](architecture.md#layer-o4)。
+对照[以最早的在途对象限制前进范围](../../src/osd/PrimaryLogPG.cc#L17019)，再回到[恢复维护](architecture.md#layer-o4)。
 
 ## 对照巡检的完成条件
 

@@ -2,13 +2,13 @@
 
 上一篇 [29 SeaStore 的事务与回收](29-seastore.md)　·　[目录](README.md)　·　下一篇 [回到总图](README.md)
 
-[交接依据](architecture.md#arrows)　/　[U Buffer 详图](images/role-U.svg)　/　[U1 缓冲链](architecture.md#layer-u1)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
+[交接依据](architecture.md#arrows)　/　[Buffer 详图](images/role-U.svg)　/　[缓冲链](architecture.md#layer-u1)　｜　相关角色　[RADOS 客户端](architecture.md#role-r)
 
 [![Ceph 系统定位 · Buffer](images/loc-30.svg)](images/loc-30.svg)
 
 设源链由长度为 4、6、3 字节的三个非空节点组成，目标链与源链是不同对象。先比较两种拼接，再回到原来的源链推演偏移 3、长度 8 的切片。这里统计的是载荷字节，节点分配和引用计数另算。
 
-[![U1 缓冲链 · 从首段偏移 3 截取 8 字节，如何分配](images/buffers.svg)](images/buffers.svg)
+[![缓冲链 · 从首段偏移 3 截取 8 字节，如何分配](images/buffers.svg)](images/buffers.svg)
 
 把偏移写在节点内部。首段取完后，剩余长度减少，段内偏移归零。后续节点可以复用原始存储，新增的只是描述各段范围的视图。
 
@@ -95,7 +95,7 @@ off = 0;
 
 **换一个条件推演**　如果第二段错误地沿用偏移 3，会平白丢掉三个字节。切片只改变节点视图，底层引用仍要存活。把节点数、视图长度和实际载荷复制量分三栏记录。
 
-对照[切片继承底层引用并累加已有偏移](../../src/common/buffer.cc#L471)，再回到[U1 缓冲链](architecture.md#layer-u1)。
+对照[切片继承底层引用并累加已有偏移](../../src/common/buffer.cc#L471)，再回到[缓冲链](architecture.md#layer-u1)。
 
 **[切片继承底层引用并累加已有偏移 · buffer.cc L471–478](../../src/common/buffer.cc#L471)**
 

@@ -2,13 +2,13 @@
 
 上一篇 [回到总图](README.md)　·　[目录](README.md)　·　下一篇 [02 Objecter 路由、重发与响应](02-objecter.md)
 
-[交接依据](architecture.md#arrows)　/　[R RADOS 客户端 详图](images/role-R.svg)　/　[R1 提交接口](architecture.md#layer-r1)　｜　相关角色　[经典 OSD](architecture.md#role-o)
+[交接依据](architecture.md#arrows)　/　[RADOS 客户端 详图](images/role-R.svg)　/　[提交接口](architecture.md#layer-r1)　｜　相关角色　[经典 OSD](architecture.md#role-o)
 
 [![Ceph 系统定位 · RADOS 客户端](images/loc-01.svg)](images/loc-01.svg)
 
 假设对普通复制池里的对象 ledger 发起一次异步覆盖，从偏移 8192 开始写 4096 字节。对象坐标是 [8192, 12288)。这里没有文件条带、块设备镜像或 S3 网关，传入的是对象名和对象内偏移。先把问题分成两次返回。调用者能否交出请求？这笔请求最终是否成功？
 
-[![R1 提交接口 · 队首是否已经越过 7](images/aio.svg)](images/aio.svg)
+[![提交接口 · 队首是否已经越过 7](images/aio.svg)](images/aio.svg)
 
 先记录等待开始时的写序号，再沿队首移动。判断依据是这个序号之前的写是否全部退出，后来加入的写不能无限延长当前等待。
 
@@ -126,7 +126,7 @@ A 随后退出，队头变为 7，大于捕获的 6，即使 C 没有完成也�
 
 **换一个条件推演**　在 flush 释放锁等待后再插入第 8 笔。只要旧前缀退完，第 8 笔仍挂着也不妨碍这次等待结束。返回到应用时，还应从各自的完成对象读取每笔结果。
 
-对照[写回返回值并发出通知](../../src/librados/IoCtxImpl.cc#L2689)，再回到[R1 提交接口](architecture.md#layer-r1)。
+对照[写回返回值并发出通知](../../src/librados/IoCtxImpl.cc#L2689)，再回到[提交接口](architecture.md#layer-r1)。
 
 ## 谁把等待者叫醒？
 

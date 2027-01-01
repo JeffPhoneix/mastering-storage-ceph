@@ -2,13 +2,13 @@
 
 上一篇 [09 BlueFS、键值存储和空间分配](09-bluefs.md)　·　[目录](README.md)　·　下一篇 [11 回填、快照清理与巡检](11-backfill.md)
 
-[交接依据](architecture.md#arrows)　/　[O 经典 OSD 详图](images/role-O.svg)　/　[O4 恢复维护](architecture.md#layer-o4)　｜　相关角色　[MON](architecture.md#role-m)
+[交接依据](architecture.md#arrows)　/　[经典 OSD 详图](images/role-O.svg)　/　[恢复维护](architecture.md#layer-o4)　｜　相关角色　[MON](architecture.md#role-m)
 
 [![Ceph 系统定位 · 经典 OSD](images/loc-10.svg)](images/loc-10.svg)
 
 回到第 3 章的目标变化。假设 A 暂时离开，B 接手协调。B 需要判断哪些旧写应当保留，哪些对象仍缺数据。只按各自报告的最大更新版本排序，会丢失一个重要条件，这份历史是否有资格参加比较。
 
-[![O4 恢复维护 · 本地 last_update 能否接上日志尾](images/peering.svg)](images/peering.svg)
+[![恢复维护 · 本地 last_update 能否接上日志尾](images/peering.svg)](images/peering.svg)
 
 日志能否接上取决于远端还保留着哪一段历史。先比较本地末版本和远端日志尾，再看后续如何补齐对象，不能只选末版本最大的同伴。
 
@@ -108,7 +108,7 @@ if (ps->info.last_update < best.log_tail) {
 
 **换一个条件推演**　固定相同 epoch 和其他筛选条件。较新的远端末版本不能填补更早已经裁掉的历史。把本地推进到尾部仅解除这个障碍，缺失对象仍要靠后续恢复补齐。
 
-对照[区分权威候选与日志来源](../../src/osd/PeeringState.cc#L3262)，再回到[O4 恢复维护](architecture.md#layer-o4)。
+对照[区分权威候选与日志来源](../../src/osd/PeeringState.cc#L3262)，再回到[恢复维护](architecture.md#layer-o4)。
 
 **[核对本地历史与送来历史的范围 · PGLog.cc L508–511](../../src/osd/PGLog.cc#L508)**
 
